@@ -9,6 +9,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // WSSWGFirewallEvidence is a point-in-time, read-only host firewall inventory
@@ -144,6 +146,7 @@ func (p wgIngressSpec) checkWGFirewallCoexistence(e WGFirewallEvidence, guards [
 		return err
 	}
 	seen := map[string]bool{}
+	protectedPorts := map[uint16]struct{}{p.listenPort: {}}
 	for _, owned := range guards {
 		if err := owned.validate(); err != nil {
 			return err
@@ -152,14 +155,18 @@ func (p wgIngressSpec) checkWGFirewallCoexistence(e WGFirewallEvidence, guards [
 			return fmt.Errorf("duplicate kernel WG ingress guard attestation")
 		}
 		seen[owned.tableName()] = true
+		protectedPorts[owned.listenPort] = struct{}{}
 		filtered, err := owned.filterVerifiedWGOwnGuard(e.NFTRuleset)
 		if err != nil {
-			return err
+			return wgFirewallInventoryError("verified sibling guard readback", err)
 		}
 		e.NFTRuleset = filtered
 	}
-	if err := p.CheckWGNFTCoexistence(e.NFTRuleset); err != nil {
-		return err
+	if err := p.checkWGNFTCoexistence(e.NFTRuleset, protectedPorts); err != nil {
+		if stlerr.Public(err).ReasonCode == "wg_firewall_pre_guard_conflict" {
+			return err
+		}
+		return wgFirewallInventoryError("nft ruleset validation", err)
 	}
 	for _, entry := range []struct {
 		family  string
@@ -178,10 +185,10 @@ func (p wgIngressSpec) checkWGFirewallCoexistence(e WGFirewallEvidence, guards [
 		}
 		if len(strings.Fields(version)) != 3 || strings.ContainsAny(version, "\r\n") ||
 			!strings.HasPrefix(version, prefix) || !strings.HasSuffix(version, " (nf_tables)") {
-			return fmt.Errorf("WSS WG %s iptables backend is unknown or not nf_tables", entry.family)
+			return wgFirewallInventoryError(entry.family+" iptables backend", fmt.Errorf("WSS WG %s iptables backend is unknown or not nf_tables", entry.family))
 		}
 		if err := inspectWSSWGLegacySave(entry.legacy); err != nil {
-			return fmt.Errorf("WSS WG %s legacy iptables coexistence is unverified: %w", entry.family, err)
+			return wgFirewallInventoryError(entry.family+" legacy iptables policy", fmt.Errorf("WSS WG %s legacy iptables coexistence is unverified: %w", entry.family, err))
 		}
 	}
 	return nil
@@ -313,10 +320,12 @@ func (p wgIngressSpec) probeWGFirewallCoexistence(
 		if err != nil {
 			// Never include raw stdout/stderr: firewall comments may contain
 			// foreign application credentials or private host metadata.
-			return nil, safeWSSWGReadbackFailure(stage, executable, err)
+			cause := safeWSSWGReadbackFailure(stage, executable, err)
+			return nil, wgFirewallInventoryError(cause.Error(), cause)
 		}
 		if len(bytes.TrimSpace(result.Stderr)) != 0 {
-			return nil, fmt.Errorf("WSS WG %s readback reported unexpected stderr", stage)
+			cause := fmt.Errorf("WSS WG %s readback reported unexpected stderr", stage)
+			return nil, wgFirewallInventoryError(cause.Error(), cause)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("kernel WG host firewall %s observation canceled", stage)
@@ -463,6 +472,7 @@ type wssWGHostChain struct {
 	Family string          `json:"family"`
 	Table  string          `json:"table"`
 	Name   string          `json:"name"`
+	Type   string          `json:"type"`
 	Hook   string          `json:"hook"`
 	Prio   json.RawMessage `json:"prio"`
 	Policy string          `json:"policy"`
@@ -558,6 +568,10 @@ func (p WSSWGIngressPlan) CheckWSSWGNFTCoexistence(raw []byte) error {
 }
 
 func (p wgIngressSpec) CheckWGNFTCoexistence(raw []byte) error {
+	return p.checkWGNFTCoexistence(raw, map[uint16]struct{}{p.listenPort: {}})
+}
+
+func (p wgIngressSpec) checkWGNFTCoexistence(raw []byte, protectedPorts map[uint16]struct{}) error {
 	if err := p.validate(); err != nil {
 		return err
 	}
@@ -579,7 +593,7 @@ func (p wgIngressSpec) CheckWGNFTCoexistence(raw []byte) error {
 	metadata := 0
 	tables := map[string]bool{}
 	chains := map[string]wssWGHostChain{}
-	ruleCount := map[string]int{}
+	rules := map[string][]wssWGHostRule{}
 	for _, item := range dump.Nftables {
 		if len(item) != 1 {
 			return fmt.Errorf("WSS WG nft ruleset entry has unexpected shape")
@@ -631,7 +645,8 @@ func (p wgIngressSpec) CheckWGNFTCoexistence(raw []byte) error {
 					r.Family == "" || r.Table == "" || r.Chain == "" || len(r.Expr) == 0 {
 					return fmt.Errorf("WSS WG nft rule is invalid")
 				}
-				ruleCount[wssWGChainKey(r.Family, r.Table, r.Chain)]++
+				key := wssWGChainKey(r.Family, r.Table, r.Chain)
+				rules[key] = append(rules[key], r)
 			case "set", "element", "map", "counter", "quota", "limit", "ct helper", "ct timeout", "ct expectation", "secmark":
 				// Only rules referenced from hazardous hooks can affect input.
 				if !json.Valid(data) {
@@ -677,11 +692,19 @@ func (p wgIngressSpec) CheckWGNFTCoexistence(raw []byte) error {
 		// A later input ACCEPT cannot cancel an earlier DROP.
 		earlier := c.Hook == "ingress" || c.Hook == "prerouting" ||
 			(c.Hook == "input" && priority <= wssWGIngressPriority)
-		if earlier && (c.Policy != "accept" || ruleCount[key] != 0) {
-			return fmt.Errorf("WSS WG nft contains an active foreign pre-guard hook")
+		if earlier && (c.Policy != "accept" || len(rules[key]) != 0) {
+			// NAT prerouting precedes the input guard regardless of its
+			// numeric priority. Admit only a fully understood rule graph
+			// whose translations cannot match any protected UDP port.
+			if c.Hook == "prerouting" && c.Type == "nat" && c.Policy == "accept" &&
+				(c.Family == "ip" || c.Family == "ip6" || c.Family == "inet") &&
+				wgDisjointPreroutingNAT(key, chains, rules, protectedPorts) {
+				continue
+			}
+			return newWGPreGuardConflict(c, priority)
 		}
 	}
-	for key := range ruleCount {
+	for key := range rules {
 		if _, ok := chains[key]; !ok {
 			return fmt.Errorf("WSS WG nft rule refers to an unknown chain")
 		}

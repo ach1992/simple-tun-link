@@ -379,6 +379,35 @@ manual recovery when the trusted generation is unavailable, and do not
 manually edit or backfill UUIDs/receipts. The separate manual journaled
 recovery below applies only when its own admission gates can be met.
 
+## Managed WSS/QUIC: firewall admission rejected before Apply
+
+The reasons `wg_firewall_pre_guard_conflict` and
+`wg_firewall_inventory_unverified` distinguish an active, unproven
+early firewall hook from incomplete or unsupported inventory. The
+diagnostic reports safe hook/family/type/priority or a fixed readback
+stage; raw rules, comments and credentials are not public output.
+Never flush a foreign firewall or disable the managed ingress guard.
+Ordinary unrelated NAT port publication can coexist when its effect is
+proved disjoint from all managed UDP listeners.
+
+For an initial WSS receiver rejected with `stage=validate`,
+`host_mutation=not_attempted`, and `credential_provision=attempted`,
+retain the exact original private handoff and its verified digest.
+Check the exact Link ID, saved State, crash journal, protected material
+identity and owned resources before retrying. If there is no pending
+journal, committed Link or removal receipt and the staged material
+matches the original, correct the firewall admission problem and retry
+the original confirmed `import-wss` handoff. Staging is no-replace:
+a mismatched existing key or TLS file is an error, not permission to
+overwrite it. Do not manufacture an ordinary Remove receipt, regenerate
+credentials, or delete files solely because the Link is absent from State.
+If a WSS journal exists, follow its specific recovery procedure instead.
+If the original unjournaled WSS attempt must be abandoned, there is no
+automatic receipt-bound retirement for that case; preserve the material
+until exact owner-scoped reconciliation is reviewed. For QUIC, follow
+the existing journal and abandonment receipt procedure below, rather
+than applying the unjournaled WSS retry procedure.
+
 ## Managed WSS: no-reboot, fully independent replacement
 
 The normal objective is to **restore the original when safely possible**.

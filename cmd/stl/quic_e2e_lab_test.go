@@ -30,6 +30,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/quicguard"
 	"github.com/ach1992/simple-tun-link/internal/quichelper"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // This tagged executable runs real public CLI/Engine transactions, protected
@@ -124,6 +125,9 @@ func quicNamespaceDiagnosticReason(err error) string {
 	if err == nil {
 		return "none"
 	}
+	if stlerr.Public(err).ReasonCode == "wg_firewall_pre_guard_conflict" {
+		return "nft_foreign_early_hook"
+	}
 	// Match only authored complete literals. Unrecognized text stays redacted;
 	// these labels diagnose a failed check and never authorize an action.
 	for current, depth := err, 0; current != nil && depth < 8; current, depth = errors.Unwrap(current), depth+1 {
@@ -136,8 +140,6 @@ func quicNamespaceDiagnosticReason(err error) string {
 			return "iptables_version_stderr"
 		case "WSS WG IPv4 iptables backend is unknown or not nf_tables", "WSS WG IPv6 iptables backend is unknown or not nf_tables":
 			return "iptables_backend"
-		case "WSS WG nft contains an active foreign pre-guard hook":
-			return "nft_foreign_early_hook"
 		case "WSS WG nft metadata is absent, malformed or unsupported", "WSS WG nft ruleset JSON is invalid", "WSS WG nft ruleset must contain exactly one valid metadata object":
 			return "nft_ruleset_schema"
 		case "WSS WG nft base-chain priority cannot be inspected", "WSS WG nft base-chain priority is unsupported", "WSS WG nft base-chain policy is unsupported":

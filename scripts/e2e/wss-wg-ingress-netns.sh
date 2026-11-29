@@ -188,6 +188,21 @@ iptables -I INPUT 1 -p udp --dport 51820 -j ACCEPT
 nft -j list ruleset > "$testdir/snapshot.json"
 STL_WSS_HOST_NFT_JSON="$testdir/snapshot.json" go test ./internal/linux -run '^TestWSSWGHostCoexistenceIsolatedNftReadback$' -count=1
 echo 'NFT_CONVENTIONAL_INPUT_ACCEPT_OBSERVED=PASS'
+# Real iptables-nft compatibility expressions, with arbitrary chain names.
+# Leave the unrelated NAT installed during the actual guard packet checks.
+iptables -t nat -N fixture_ports
+iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j fixture_ports
+iptables -t nat -A fixture_ports -p tcp --dport 18080 -j DNAT --to-destination 192.0.2.10:80
+iptables -t nat -A fixture_ports -p udp --dport 18053 -j DNAT --to-destination 192.0.2.10:53
+nft -j list ruleset > "$testdir/snapshot.json"
+STL_WSS_HOST_NFT_JSON="$testdir/snapshot.json" go test ./internal/linux -run '^TestWSSWGHostCoexistenceIsolatedNftReadback$' -count=1
+echo 'NFT_DISJOINT_CONTAINER_NAT_OBSERVED=PASS'
+iptables -t nat -A fixture_ports -p udp --dport 51820 -j DNAT --to-destination 192.0.2.10:53
+nft -j list ruleset > "$testdir/snapshot.json"
+STL_WSS_HOST_NFT_JSON="$testdir/snapshot.json" STL_WSS_HOST_EXPECT_REJECT=yes go test ./internal/linux -run '^TestWSSWGHostCoexistenceIsolatedNftReadback$' -count=1
+iptables -t nat -D fixture_ports -p udp --dport 51820 -j DNAT --to-destination 192.0.2.10:53
+echo 'NFT_OVERLAPPING_CONTAINER_NAT_REJECTED=PASS'
+
 
 # A separate, foreign pre-guard hook must be rejected without modifying it.
 nft -f - <<'EOF_HOST_FOREIGN'
