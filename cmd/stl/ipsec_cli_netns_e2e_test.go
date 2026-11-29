@@ -22,6 +22,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
@@ -225,7 +226,7 @@ func TestIPsecCanonicalCLIRealIsolatedE2E(t *testing.T) {
 		backendImpl.AddAddr = func(context.Context, int, netip.Prefix) error { return fmt.Errorf("fixture interruption after alias") }
 	}
 	opts := &runtimeOptions{stateRoot: stateRoot, backends: []backend.Backend{backendImpl},
-		probeRunner: runner}
+		probeRunner: runner, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	l := fixtureLinkForCLI(t, side, suffix, encap)
 	if op == "saved-mtu-lifecycle" {
 		// Exercise only the new, not-yet-negotiated NAT-T fixture with all
@@ -408,6 +409,27 @@ func TestIPsecCanonicalCLIRealIsolatedE2E(t *testing.T) {
 		// Outputs in this deliberately SENSITIVE execution are never logged
 		// in full on failure. Only exit status and fixed operation are safe.
 		t.Fatalf("canonical CLI IPsec %s failed with exit %d", op, code)
+	}
+	// The fresh CLI process must retain the explicit MTU committed by the
+	// earlier lifecycle scenario when replaying the legacy v1 Ensure input.
+	if op == "ensure" && crossMode && side == "a" && suffix == "d" {
+		snapshot, err := state.NewFileStore(opts.stateRoot).Load(ctx)
+		if err != nil {
+			t.Fatal("cannot verify persisted IPsec MTU after Ensure")
+		}
+		record, ok := snapshot.Find(l.ID)
+		if !ok || record.Desired.MTU != (domain.MTUPolicy{Mode: domain.MTUManual, Bytes: ipsecSavedMTUFinal}) {
+			t.Fatal("fresh CLI Ensure lost the saved IPsec MTU policy")
+		}
+		profile, err := ipsec.NewProfile(record.Desired)
+		if err != nil {
+			t.Fatal("cannot resolve saved IPsec profile")
+		}
+		iface, err := net.InterfaceByName(profile.InterfaceName)
+		if err != nil || iface.MTU != ipsecSavedMTUFinal {
+			t.Fatal("fresh CLI Ensure did not preserve the verified IPsec MTU")
+		}
+		t.Log("IPSEC_SAVED_MTU_FRESH_ENSURE=PASS")
 	}
 	if op == "status" {
 		var envelope struct {

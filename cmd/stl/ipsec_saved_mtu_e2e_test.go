@@ -12,9 +12,10 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
-	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/state"
 )
+
+const ipsecSavedMTUFinal = 1320
 
 // Called only through the existing disconnected cross-backend CLI fixture.
 // The test deliberately removes only its fresh, not-yet-negotiated target's
@@ -22,7 +23,6 @@ import (
 // key replacement or manipulation of the live sibling Links is needed.
 func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtimeOptions, impl *ipsec.OperationalBackend, keys *ipsec.PSKStore, writer ipsec.ScopedWriter, link domain.Link) {
 	t.Helper()
-	opts.mtuManager = managedmtu.HostMTUManager{Runner: linux.ExecRunner{}, SetByIndex: linux.SetLinkMTUByIndex}
 	store := state.NewFileStore(opts.stateRoot)
 	want, err := store.Load(ctx)
 	if err != nil || len(want.Links) != 6 {
@@ -175,7 +175,7 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 		}
 	}
 	removeDevice()
-	deny(1320)
+	deny(ipsecSavedMTUFinal)
 	if err := impl.XFRM.RequireVacant(ctx, profile); err != nil {
 		t.Fatal("rejected edit recreated XFRM resources")
 	}
@@ -184,9 +184,9 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 		t.Fatal("rejected edit disturbed existing VICI configuration")
 	}
 	repair()
-	set(1320, true, true)
+	set(ipsecSavedMTUFinal, true, true)
 	// An unchanged policy is exact committed intent and may reconstruct.
 	removeDevice()
-	set(1320, false, true)
+	set(ipsecSavedMTUFinal, false, true)
 	t.Log("IPSEC_SAVED_MTU_REPAIR_LIFECYCLE=PASS")
 }
