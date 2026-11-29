@@ -67,27 +67,28 @@ This is not a claim that H3 has shipped in a Stable release.
 ## What it is
 
 An **optional native STL Backend** for authenticated RFC 9484 CONNECT-IP
-transport over **HTTP/2 + TLS/TCP**. It carries private IPv4 **L3 IP packets**
-over a point-to-point TUN, with independent, per-Link client/server TLS keys.
+transport over **HTTP/2 + TLS/TCP** by default, with optional native
+**HTTP/3 + QUIC/UDP** in the #270 development candidate. It carries
+private IPv4 **L3 IP packets** over a point-to-point TUN, with independent, per-Link client/server TLS keys.
 A self-issued server CA and exact peer certificate identity are bound to the
 original protected receiver offer. The normal **single Engine** owns the
 Link ID, resources, locks, State, journal, rollback, recovery and persistence.
 It does not create another Link controller, use a WireGuard interface, or
 require a separately installed QUIC/WSS helper.
 
-The physical listener uses a TCP port selected by the operator (usually 443),
-and both physical endpoints must use the same address family (either IPv4 or
+The physical listener uses an operator-selected TCP port for H2 or UDP
+port for H3 (often 443), and both physical endpoints must use the same address family (either IPv4 or
 IPv6). The **private overlay stays IPv4 `/32`** even on IPv6 physical hosts.
 The listener must accept inbound connections; no automatically assumed NAT,
 CDN, firewall evasion or reverse tunnel is provided. The dialer reconnects
-with bounded backoff and verifies the listener's TLS CA/name. The listener
-requires the original matching client certificate identity **by default**.
+with bounded backoff and verifies the listener's selected TLS trust
+policy/name. The listener requires the original matching client certificate identity **by default**.
 An explicit opt-in `"public_tls": true` mode uses ordinary TLS without
 a client certificate, but requires a fresh per-Link 256-bit
-`Authorization: Bearer` value on the HTTP/2 extended CONNECT-IP
+`Authorization: Bearer` value on the extended CONNECT-IP
 request **before** the private TUN can be accessed. The dialer still
-verifies the listener's CA and certificate SAN. This request bearer remains
-only in protected original per-Link material and the sensitive receiver
+verifies the selected server trust policy and certificate SAN. This request
+bearer remains only in protected original per-Link material and the sensitive receiver
 handoff, never in public State, Preview, Status, diagnostics or process argv.
 Original mTLS Links and their protected file inventory remain unchanged;
 switching authentication modes requires an explicit Remove and fresh
@@ -211,7 +212,7 @@ canonical package plan before asking for addresses or issuing credentials.
 **Import setup link → MASQUE** performs the same check after confirming
 the offered receiver identity and physical local address, before staging
 any private material.
-MASQUE uses the built-in Go TLS/H2 implementation: its only installable
+MASQUE uses native Go TLS/H2 and optional H3: its only installable
 prerequisite is `iproute2`; it does not require WireGuard, strongSwan, nftables,
 iptables, kmod, or an external MASQUE helper package. If `iproute2` is missing,
 the interactive installed root terminal offers a separate **PREPARE** step

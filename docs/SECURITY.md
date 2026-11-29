@@ -488,25 +488,37 @@ or changed-host-kernel condition. A namespace or container restart never
 supplies host-kernel extinction. Physical reboot and two-peer acceptance
 remain separately authorized deployment activities.
 
-## MASQUE HTTP/2 authentication modes and owned material
+## MASQUE CONNECT-IP authentication modes and owned material
 
 MASQUE private mTLS remains the default: the exact peer certificate SPKI
 must pass TLS authentication before CONNECT-IP. Explicit
 `public_tls=true` does not require a TLS client certificate; instead
-a random 256-bit per-Link bearer is mandatory on the HTTP/2 extended
+a random 256-bit per-Link bearer is mandatory on the extended
 CONNECT-IP request together with exact authority, scheme, path and
 capsule-protocol verification. Missing, wrong or duplicate request
 authorization never opens the private TUN. First-party GET/HEAD can
 return public responses without granting tunnel access. The dialer always
-checks the server's per-Link CA and SAN. A self-issued CA is not normally
+checks the intended server name and the selected trust policy (dedicated
+Link CA by default). A self-issued CA is not normally
 trusted by public browsers, and HTTP responses alone do not demonstrate
 browser-fingerprint parity, website camouflage or censorship resistance.
 Both modes reuse the existing owner-scoped protected materials, State,
 Engine, receipt-bound retirement and no-silent-mode-transition guards.
 
+The #270 native H3 candidate uses the same admission policy over TLS 1.3
+and negotiated HTTP/3 DATAGRAM; no early-data tunnel admission. Explicit
+`server_trust=system` is independent of client authentication. Certificate
+manager-owned chain/key references are local to the listener, not part of
+the receiver offer; validated renewal does not alter the original Link
+identity. External files are not owned by STL and are not retired by Remove.
+Invalid renewal cannot disable certificate verification or permit an expired
+certificate. A separately configured first-party H3 web origin does not
+receive CONNECT or tunnel credentials. See the carrier guide for its local
+ownership and request-admission boundaries.
+
 ## MASQUE protected material and authentication boundary
 
-The MASQUE private mTLS mode (Stable v0.1.28+) authenticates HTTP/2
+The MASQUE private mTLS mode (Stable v0.1.28+) authenticates
 CONNECT-IP using TLS certificates with pinned CA/peer identity; the
 PublicTLS bearer mode (Stable v0.1.29+) is described above. The public Link
 State carries only topology and an immutable exact protected-material SHA256,

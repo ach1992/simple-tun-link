@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/sys/unix"
 )
 
@@ -87,6 +89,15 @@ func TestManagedCertificateDescriptorRead(t *testing.T) {
 }
 
 func TestManagedCertificateRenewalRealH2(t *testing.T) {
+	testManagedCertificateRenewalReal(t, false)
+}
+
+func TestManagedCertificateRenewalRealH3(t *testing.T) {
+	testManagedCertificateRenewalReal(t, true)
+}
+
+func testManagedCertificateRenewalReal(t *testing.T, h3 bool) {
+	t.Helper()
 	const name = "masque-test.invalid"
 	const id domain.LinkID = "lnk_0123456789abcdef0123456789abcdef"
 	pair, err := GeneratePair(id, name, 1)
@@ -122,46 +133,84 @@ func TestManagedCertificateRenewalRealH2(t *testing.T) {
 	}
 	token := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x57}, 32))
 	pipe := &channelPrivatePipe{toServer: make(chan []byte, 8), toClient: make(chan []byte, 8)}
-	addr := availableListener(t)
-	server, err := NewH2Server(H2ListenConfig{
+	var addr string
+	var serve func(context.Context) error
+	cfgServer := H2ListenConfig{
 		ListenAddress: addr, TLSServerName: name, GetCertificate: source.getCertificate, PublicTLS: true,
 		BearerToken: []byte(token), LocalIPv4: netip.MustParseAddr("10.251.95.1"), PeerIPv4: netip.MustParseAddr("10.251.95.2"),
-	}, pipe)
-	if err != nil {
-		t.Fatal(err)
 	}
-	if !server.TLSConfig().SessionTicketsDisabled {
-		t.Fatal("managed expiration could be bypassed by TLS resumption")
+	if h3 {
+		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer socket.Close()
+		addr = socket.LocalAddr().String()
+		cfgServer.ListenAddress = addr
+		server, err := NewH3Server(cfgServer, pipe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serve = func(ctx context.Context) error { return server.ServePacketConn(ctx, socket) }
+	} else {
+		addr = availableListener(t)
+		cfgServer.ListenAddress = addr
+		server, err := NewH2Server(cfgServer, pipe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !server.TLSConfig().SessionTicketsDisabled {
+			t.Fatal("managed expiration could be bypassed by TLS resumption")
+		}
+		serve = server.Serve
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(ctx) }()
+	go func() { done <- serve(ctx) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
 	}()
-	for i := 0; i < 50; i++ {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			break
+	if !h3 {
+		for i := 0; i < 50; i++ {
+			conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				break
+			}
+			if i == 49 {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if i == 49 {
-			t.Fatal(err)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	handshake := func(want []byte, ok bool) {
 		t.Helper()
-		raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-		if err != nil {
-			t.Fatal(err)
+		var peer []byte
+		var err error
+		handshakeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+		defer stop()
+		if h3 {
+			conn, e := quic.DialAddr(handshakeCtx, addr, &tls.Config{RootCAs: roots, ServerName: name, NextProtos: []string{http3.NextProtoH3}, MinVersion: tls.VersionTLS13}, h3QUICConfig())
+			err = e
+			if e == nil {
+				peer = conn.ConnectionState().TLS.PeerCertificates[0].Raw
+				defer conn.CloseWithError(0, "closed")
+			}
+		} else {
+			raw, e := (&net.Dialer{}).DialContext(handshakeCtx, "tcp", addr)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer raw.Close()
+			conn := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: name, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
+			err = conn.HandshakeContext(handshakeCtx)
+			if err == nil {
+				peer = conn.ConnectionState().PeerCertificates[0].Raw
+			}
 		}
-		defer raw.Close()
-		conn := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: name, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
-		err = conn.HandshakeContext(ctx)
 		if !ok {
 			if err == nil {
 				t.Fatal("invalid certificate still offered")
@@ -171,7 +220,7 @@ func TestManagedCertificateRenewalRealH2(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(conn.ConnectionState().PeerCertificates[0].Raw, want) {
+		if !bytes.Equal(peer, want) {
 			t.Fatal("served wrong certificate generation")
 		}
 	}
@@ -181,15 +230,51 @@ func TestManagedCertificateRenewalRealH2(t *testing.T) {
 	cfg := H2Config{Address: addr, ServerName: name, Roots: roots, ExpectedIPv4: netip.MustParseAddr("10.251.95.2"), ConnectTimeout: 2 * time.Second, BearerToken: token}
 	bad := cfg
 	bad.BearerToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x99}, 32))
-	if client, err := DialH2(ctx, bad); err == nil {
-		client.Close()
-		t.Fatal("wrong bearer admitted")
+	var send func([]byte) error
+	if h3 {
+		local := netip.MustParseAddr("127.0.0.1")
+		if client, err := DialH3(ctx, bad, local); err == nil {
+			client.Close()
+			t.Fatal("wrong bearer admitted")
+		}
+		link, err := DialH3(ctx, cfg, local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer link.Close()
+		clientPipe := &channelPrivatePipe{toServer: make(chan []byte, 8), toClient: make(chan []byte, 8)}
+		runCtx, stop := context.WithCancel(ctx)
+		runDone := make(chan error, 1)
+		go func() { runDone <- link.Run(runCtx, clientPipe, cfg.ExpectedIPv4, cfgServer.LocalIPv4) }()
+		defer func() {
+			stop()
+			link.Close()
+			select {
+			case <-runDone:
+			case <-time.After(3 * time.Second):
+				t.Error("H3 session did not retire")
+			}
+		}()
+		send = func(packet []byte) error {
+			select {
+			case clientPipe.toClient <- packet:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	} else {
+		if client, err := DialH2(ctx, bad); err == nil {
+			client.Close()
+			t.Fatal("wrong bearer admitted")
+		}
+		link, err := DialH2(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer link.Close()
+		send = func(packet []byte) error { return link.SendPackets(ctx, [][]byte{packet}) }
 	}
-	link, err := DialH2(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer link.Close()
 	// A certificate manager may replace files independently. Never present
 	// a mismatched generation, and do not tear down the active session.
 	swap(renewed.ServerCertificate, pair.ServerPrivateKey, clock().Add(6*time.Second))
@@ -197,7 +282,7 @@ func TestManagedCertificateRenewalRealH2(t *testing.T) {
 	swap(renewed.ServerCertificate, renewed.ServerPrivateKey, clock().Add(6*time.Second))
 	handshake(second.Certificate[0], true)
 	packet := testPacket()
-	if err := link.SendPackets(ctx, [][]byte{packet}); err != nil {
+	if err := send(packet); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -218,7 +303,7 @@ func TestManagedCertificateRenewalRealH2(t *testing.T) {
 	handshake(nil, false)
 	// Existing authenticated streams are not terminated by certificate
 	// refresh or expiry of the certificate used at their own handshake.
-	if err := link.SendPackets(ctx, [][]byte{packet}); err != nil {
+	if err := send(packet); err != nil {
 		t.Fatal(err)
 	}
 	select {

@@ -19,4 +19,3 @@ mkdir -m 700 "$lab/tmp"
 CGO_ENABLED=0 go test -c -o "$lab/test" ./internal/masquehost
 STL_MANAGED_CERTIFICATE_FILE_LAB=approved unshare -Urn -- chroot "$lab" /test \
   -test.run '^TestManagedCertificateStagingSystemTrustLab$' -test.v
-
