@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"os"
 	"os/exec"
+	"os/signal"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
+	spoofcarrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
@@ -28,7 +31,6 @@ import (
 
 const (
 	defaultThroughputSeconds = 3
-	maxThroughputSeconds     = 10
 
 	throughputVersionBudget     = 3 * time.Second
 	throughputBenchmarkOverhead = 6 * time.Second
@@ -76,50 +78,13 @@ func knownSafeIperf3TCPDeviceBinding(raw []byte) bool {
 	return err == nil && minor >= 11
 }
 
-type linkThroughputResult struct {
-	SchemaVersion int            `json:"schema_version"`
-	Operation     string         `json:"operation"`
-	LinkID        domain.LinkID  `json:"link_id"`
-	Backend       domain.Backend `json:"backend"`
-	Protocol      string         `json:"protocol"`
-	Direction     string         `json:"direction"`
-	Seconds       int            `json:"seconds"`
-	SentBytes     uint64         `json:"sent_bytes"`
-	ReceivedBytes uint64         `json:"received_bytes"`
-	SentMbps      float64        `json:"sent_mbps"`
-	ReceivedMbps  float64        `json:"received_mbps"`
-}
-
-// Exact CLI grammar requires a repeated Link-ID confirmation before any
-// traffic. No automatic launch from health, create, restore or the menu.
-func parseThroughputArgs(args []string) (domain.LinkID, int, bool, bool) {
-	isJSON := len(args) > 0 && args[len(args)-1] == "--json"
-	if len(args) < 4 || args[0] != "throughput" || args[2] != "--confirm" || args[1] != args[3] {
-		return "", 0, isJSON, false
-	}
-	id := domain.LinkID(args[1])
-	if id.Validate() != nil {
-		return "", 0, isJSON, false
-	}
-	seconds, rest := defaultThroughputSeconds, args[4:]
-	if len(rest) >= 2 && rest[0] == "--seconds" {
-		n, err := strconv.Atoi(rest[1])
-		if err != nil || n < 1 || n > maxThroughputSeconds {
-			return "", 0, isJSON, false
-		}
-		seconds, rest = n, rest[2:]
-	}
-	if len(rest) != 0 && !(len(rest) == 1 && rest[0] == "--json") {
-		return "", 0, isJSON, false
-	}
-	return id, seconds, isJSON, true
-}
-
 func throughputMeasuredInterface(m linkDiagnostic, desired domain.Backend) string {
 	switch r := m.report.(type) {
 	case diagnostics.GREReport:
 		return r.State.Interface
 	case diagnostics.IPIPReport:
+		return r.State.Interface
+	case diagnostics.L2TPv3Report:
 		return r.State.Interface
 	case diagnostics.WireGuardReport:
 		return r.State.Interface
@@ -133,6 +98,8 @@ func throughputMeasuredInterface(m linkDiagnostic, desired domain.Backend) strin
 		switch desired {
 		case domain.BackendMASQUE:
 			name, err = masque.AgentInterfaceName(r.LinkID)
+		case domain.BackendSpoof:
+			name, err = spoofcarrier.TunnelName(r.LinkID)
 		case domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC:
 			name, err = wgbackend.InterfaceName(r.LinkID)
 		default:
@@ -168,62 +135,26 @@ func throughputFailure(out, errOut io.Writer, asJSON bool, code stlerr.Code, rea
 	return readCommandPublicError(out, errOut, asJSON, e)
 }
 
-type iperfSummary struct {
-	Bytes   *uint64  `json:"bytes"`
-	Bitrate *float64 `json:"bits_per_second"`
-	Seconds *float64 `json:"seconds"`
-}
-
-// Return a **bounded numerical projection**, never raw iperf3 JSON,
-// supplied server metadata, public underlay, stderr or process errors.
-func parseThroughputOutput(raw []byte, id domain.LinkID, backend domain.Backend, seconds int) (linkThroughputResult, error) {
-	if len(raw) == 0 || len(raw) > 64<<10 {
-		return linkThroughputResult{}, fmt.Errorf("unverified throughput output length")
-	}
-	var r struct {
-		Error string `json:"error"`
-		End   struct {
-			Sent     *iperfSummary `json:"sum_sent"`
-			Received *iperfSummary `json:"sum_received"`
-		} `json:"end"`
-	}
-	if json.Unmarshal(raw, &r) != nil || r.Error != "" || r.End.Sent == nil || r.End.Received == nil {
-		return linkThroughputResult{}, fmt.Errorf("unverified iperf completion")
-	}
-	for _, item := range []*iperfSummary{r.End.Sent, r.End.Received} {
-		if item.Bytes == nil || item.Bitrate == nil || item.Seconds == nil ||
-			math.IsNaN(*item.Bitrate) || math.IsInf(*item.Bitrate, 0) ||
-			*item.Bitrate < 0 || *item.Bitrate > 100e12 ||
-			math.IsNaN(*item.Seconds) || math.IsInf(*item.Seconds, 0) ||
-			*item.Seconds <= 0 || *item.Seconds > float64(seconds)+5 {
-			return linkThroughputResult{}, fmt.Errorf("incomplete or invalid iperf metrics")
-		}
-	}
-	return linkThroughputResult{
-		SchemaVersion: jsonSchemaVersion, Operation: "link_throughput",
-		LinkID: id, Backend: backend, Protocol: "tcp", Direction: "local_to_peer",
-		Seconds: seconds, SentBytes: *r.End.Sent.Bytes, ReceivedBytes: *r.End.Received.Bytes,
-		SentMbps: *r.End.Sent.Bitrate / 1e6, ReceivedMbps: *r.End.Received.Bitrate / 1e6,
-	}, nil
-}
-
 // Optional throughput is deliberately traffic-generating but requires
 // specific operator opt-in, prior Link identity/reachability verification,
-// route-to-peer ownership, and a TCP client *bound to the Link device*.
-// It neither configures a server nor permits arbitrary target/port choices.
+// route-to-peer ownership, and a client *bound to the Link device*.
+// It neither configures a server nor permits arbitrary destination choices.
 func linkThroughputCommand(args []string, out, errOut io.Writer, opts *runtimeOptions) int {
-	return linkThroughputWithContext(context.Background(), args, out, errOut, opts)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return linkThroughputWithContext(ctx, args, out, errOut, opts)
 }
 
 // This context seam allows deterministic cancellation tests of the actual
-// opt-in command. Production always uses its own bounded background context.
+// opt-in command. Production derives its bounded context from an interruptible command.
 func linkThroughputWithContext(parent context.Context, args []string, out, errOut io.Writer, opts *runtimeOptions) int {
-	id, seconds, asJSON, ok := parseThroughputArgs(args)
+	o, asJSON, ok := parseThroughputArgs(args)
 	if !ok {
 		return readCommandError(out, errOut, asJSON, stlerr.CodeInvalid, "link_throughput",
-			"usage: stl link throughput <link-id> --confirm <link-id> [--seconds <1..10>] [--json]")
+			"usage: "+throughputUsage)
 	}
-	ctx, cancel := context.WithTimeout(parent, throughputOperationBudget(seconds))
+	id, seconds := o.id, o.seconds
+	ctx, cancel := context.WithTimeout(parent, o.budget())
 	defer cancel()
 
 	root := state.DefaultRoot
@@ -243,7 +174,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 	if preliminary, loadErr := store.Load(ctx); loadErr == nil {
 		if candidate, present := preliminary.Find(id); present && candidate.Desired.Backend == domain.BackendWireGuardQUIC {
 			if opts == nil {
-				initialized, initErr := productionRuntimeOptions()
+				initialized, initErr := assembleRuntimeOptionsForBackend(root, candidate.Desired.Backend)
 				if initErr != nil {
 					return throughputFailure(out, errOut, asJSON, stlerr.CodeState,
 						"throughput_backend_unavailable", "cannot initialize observational runtime", "Inspect backend prerequisites; no traffic was attempted.")
@@ -295,7 +226,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			"throughput_link_not_found", "Link is not committed locally", "Choose a committed Link; no traffic was attempted.")
 	}
 	if opts == nil {
-		opts, err = productionRuntimeOptions()
+		opts, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
 		if err != nil {
 			return throughputFailure(out, errOut, asJSON, stlerr.CodeState,
 				"throughput_backend_unavailable", "cannot initialize observational runtime", "Inspect backend prerequisites; no traffic was attempted.")
@@ -388,54 +319,97 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			next = "Install iperf3 >= 3.11 before explicitly retrying; no throughput traffic was sent."
 		}
 		return throughputFailure(out, errOut, asJSON, code, reason,
-			"cannot verify local iperf3 TCP data-socket binding capability", next)
+			"cannot verify local iperf3 data-socket binding capability", next)
 	}
-	benchCtx, finish := context.WithTimeout(ctx, time.Duration(seconds)*time.Second+throughputBenchmarkOverhead)
-	defer finish()
-	// The explicit Linux --bind-dev form requests SO_BINDTODEVICE on
-	// control AND data TCP sockets in the known-safe version family.
-	// Never fall back to address-only binding after a tool failure.
-	result, err := tool.RunBounded(benchCtx, linux.CaptureLimits{Stdout: 64 << 10, Stderr: 2048},
-		"iperf3", "--client", record.Desired.Addresses.Peer.Addr().String(),
-		"--bind", record.Desired.Addresses.Local.Addr().String(),
-		"--bind-dev", iface,
-		"--port", "5201", "--time", strconv.Itoa(seconds),
-		"--connect-timeout", "2000", "--json")
-	if ctx.Err() != nil {
-		return throughputFailure(out, errOut, asJSON, stlerr.CodeInspect,
-			"throughput_interrupted", "operation expired before the benchmark could be verified",
-			"Recheck Link state and explicitly retry when host resources are available; no complete measurement was recorded.")
-	}
-	if err != nil || benchCtx.Err() != nil {
-		code, reason := stlerr.CodeInspect, "throughput_server_unavailable"
-		if errors.Is(err, exec.ErrNotFound) {
-			code, reason = stlerr.CodeUnsupported, "throughput_tool_unavailable"
+	batch := linkThroughputBatch{SchemaVersion: jsonSchemaVersion, Operation: "link_throughput",
+		LinkID: id, Backend: record.Desired.Backend, Direction: "both_sequential", Status: "complete",
+		Measurements: []linkThroughputResult{}}
+	directions := o.directions()
+	fail := func(direction string, code stlerr.Code, reason, summary, next string) int {
+		if len(batch.Measurements) == 0 || len(directions) == 1 {
+			return throughputFailure(out, errOut, asJSON, code, reason, summary, next)
 		}
-		return throughputFailure(out, errOut, asJSON, code, reason,
-			"bounded iperf3 client measurement did not complete",
-			"Install compatible iperf3 and have the authorized peer explicitly listen on its Link Address TCP/5201; STL never starts a server.")
+		batch.Status, batch.FailedDirection, batch.Reason = "partial", direction, reason
+		batch.Detail, batch.NextStep = summary, next
+		if asJSON {
+			if json.NewEncoder(out).Encode(batch) != nil {
+				fmt.Fprintln(errOut, "failed to encode throughput report")
+			}
+		} else {
+			for _, m := range batch.Measurements {
+				writeThroughputMeasurement(out, m)
+			}
+			fmt.Fprintf(errOut, "Partial throughput: %s failed: %s. %s\n", direction, summary, next)
+		}
+		return 1
 	}
-	projected, err := parseThroughputOutput(result.Stdout, id, record.Desired.Backend, seconds)
-	if ctx.Err() != nil {
-		return throughputFailure(out, errOut, asJSON, stlerr.CodeInspect,
-			"throughput_interrupted", "operation expired before throughput results were verified",
-			"Recheck the Link and explicitly retry; the expired observation was not published.")
-	}
-	if err != nil {
-		return throughputFailure(out, errOut, asJSON, stlerr.CodeInspect,
-			"throughput_result_unverified", "no complete numeric throughput measurement",
-			"Inspect the separately managed peer listener and explicitly retry.")
+	for index, direction := range directions {
+		if ctx.Err() != nil {
+			return fail(direction, stlerr.CodeInspect, "throughput_interrupted", "operation expired before benchmark", "Retry explicitly after checking Link state.")
+		}
+		if index != 0 {
+			// Keep the canonical lease throughout both tests. Recheck
+			// live route and saved identity before the next traffic window.
+			now, loadErr := store.Load(ctx)
+			if loadErr != nil {
+				return fail(direction, stlerr.CodeState, "throughput_state_changed", "cannot read Link between measurements", "Retry after the Link stabilizes.")
+			}
+			current, exists := now.Find(id)
+			if !exists || current.Desired != record.Desired {
+				return fail(direction, stlerr.CodeConflict, "throughput_state_changed", "local Link changed between measurements", "Retry after the Link stabilizes.")
+			}
+			route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
+			if err != nil || route.Source != record.Desired.Addresses.Local.Addr() ||
+				route.Device != iface || route.Gateway.IsValid() || ctx.Err() != nil {
+				return fail(direction, stlerr.CodeInspect, "throughput_route_unverified", "peer Link route changed between measurements", "Check the owned Link route; no second test ran.")
+			}
+		}
+		benchCtx, finish := context.WithTimeout(ctx, time.Duration(seconds)*time.Second+throughputBenchmarkOverhead)
+		result, err := tool.RunBounded(benchCtx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048},
+			"iperf3", o.clientArgs(record.Desired.Addresses.Local.Addr().String(),
+				record.Desired.Addresses.Peer.Addr().String(), iface, direction)...)
+		benchErr := benchCtx.Err()
+		finish()
+		if ctx.Err() != nil || benchErr != nil {
+			return fail(direction, stlerr.CodeInspect, "throughput_interrupted",
+				"operation expired before the benchmark could be verified", "Recheck Link state and explicitly retry; no complete measurement was recorded for this direction.")
+		}
+		if err != nil {
+			code, reason := stlerr.CodeInspect, "throughput_server_unavailable"
+			if errors.Is(err, linux.ErrOutputLimit) {
+				return fail(direction, stlerr.CodeInspect, "throughput_output_limit", "iperf3 exceeded bounded report capture", "Inspect the local tool and peer; the incomplete result was not published.")
+			}
+			if errors.Is(err, exec.ErrNotFound) {
+				code, reason = stlerr.CodeUnsupported, "throughput_tool_unavailable"
+			}
+			return fail(direction, code, reason, "bounded iperf3 client measurement did not complete",
+				fmt.Sprintf("Use compatible iperf3 and have the authorized peer explicitly listen on its Link Address port %d; STL never starts a server.", o.port))
+		}
+		projected, err := parseThroughputOutput(result.Stdout, o, record.Desired.Backend, direction)
+		if ctx.Err() != nil {
+			return fail(direction, stlerr.CodeInspect, "throughput_interrupted", "operation expired before results were verified",
+				"Recheck the Link and explicitly retry; the expired observation was not published.")
+		}
+		if err != nil {
+			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
+				"Inspect the separately managed peer listener and explicitly retry.")
+		}
+		batch.Measurements = append(batch.Measurements, projected)
 	}
 	if asJSON {
-		if json.NewEncoder(out).Encode(projected) != nil {
+		var report any = batch.Measurements[0]
+		if len(directions) > 1 {
+			report = batch
+		}
+		if json.NewEncoder(out).Encode(report) != nil {
 			fmt.Fprintln(errOut, "failed to encode throughput report")
 			return 1
 		}
 		return 0
 	}
-	fmt.Fprintf(out, "Link %s: explicitly requested %ds single-stream TCP test (local to peer).\n", id, seconds)
-	fmt.Fprintf(out, "Sent %.3f Mbit/s (%d bytes); peer received %.3f Mbit/s (%d bytes).\n",
-		projected.SentMbps, projected.SentBytes, projected.ReceivedMbps, projected.ReceivedBytes)
-	fmt.Fprintln(out, "A short opt-in sample is not a sustained-capacity or availability guarantee.")
+	for _, m := range batch.Measurements {
+		writeThroughputMeasurement(out, m)
+	}
+	fmt.Fprintln(out, "An opt-in sample is not a sustained-capacity or availability guarantee.")
 	return 0
 }

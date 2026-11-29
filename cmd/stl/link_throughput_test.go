@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ import (
 )
 
 const goodIperfJSON = `{
-	"start":{"connected":[{"host":"peer-private-hostname"}]},
+	"start":{"connected":[{"host":"peer-private-hostname"}],"test_start":{"protocol":"TCP","num_streams":1,"duration":3,"reverse":0}},
 	"end":{
 		"sum_sent":{"seconds":3.01,"bytes":3750000,"bits_per_second":10000000},
 		"sum_received":{"seconds":3.01,"bytes":3712500,"bits_per_second":9900000}
@@ -81,7 +82,14 @@ func (f *throughputFakeTool) RunBounded(_ context.Context, limits linux.CaptureL
 	if f.onCall != nil {
 		f.onCall()
 	}
-	if limits.Stdout != 64<<10 || limits.Stderr != 2048 {
+	expectedCapture := 64 << 10
+	for i, arg := range args {
+		if arg == "--parallel" && i+1 < len(args) {
+			n, _ := strconv.Atoi(args[i+1])
+			expectedCapture += (n - 1) * (8 << 10)
+		}
+	}
+	if limits.Stdout != expectedCapture || limits.Stderr != 2048 {
 		return linux.CommandResult{}, errors.New("not bounded")
 	}
 	if f.errorText != "" {
@@ -131,7 +139,7 @@ func TestThroughputExplicitOptInProvesOwnedInterfaceRouteAndNumericResult(t *tes
 	expected := "iperf3 --client " + link.Addresses.Peer.Addr().String() +
 		" --bind " + link.Addresses.Local.Addr().String() +
 		" --bind-dev " + route.name +
-		" --port 5201 --time 3 --connect-timeout 2000 --json"
+		" --port 5201 --time 3 --connect-timeout 2000 --interval 0 --json"
 	if tool.versionCalls != 1 || tool.calls != 1 || strings.Join(tool.args, " ") != expected {
 		t.Fatalf("unbounded/unscoped iperf3 call: version=%d calls=%d argv=%s",
 			tool.versionCalls, tool.calls, tool.args)
@@ -154,7 +162,7 @@ func TestThroughputInvalidConfirmationOrDurationNeverTouchesRuntime(t *testing.T
 		{"link", "throughput", id},
 		{"link", "throughput", id, "--confirm", "lnk_ffffffffffffffffffffffffffffffff"},
 		{"link", "throughput", id, "--confirm", id, "--seconds", "0", "--json"},
-		{"link", "throughput", id, "--confirm", id, "--seconds", "11", "--json"},
+		{"link", "throughput", id, "--confirm", id, "--seconds", "86401", "--json"},
 		{"link", "throughput", id, "--confirm", id, "--json", "--seconds", "1"},
 		{"link", "throughput", id, "--confirm", id, "--unknown", "--json"},
 		{"link", "throughput", "bad-id", "--confirm", "bad-id", "--json"},
@@ -200,11 +208,11 @@ func TestThroughputRedactsToolErrorsAndFailsClosedOnMalformedMetrics(t *testing.
 		`not-json`,
 		strings.Repeat("x", 65<<10),
 	} {
-		if result, err := parseThroughputOutput([]byte(raw), link.ID, link.Backend, 3); err == nil {
+		if result, err := parseThroughputOutput([]byte(raw), throughputOptions{id: link.ID, seconds: 3, parallel: 1, port: 5201, protocol: "tcp"}, link.Backend, "local_to_peer"); err == nil {
 			t.Fatalf("unverified numeric output treated as measurement: %+v", result)
 		}
 	}
-	tool.output = `{"end":{"sum_sent":{"seconds":1.9,"bytes":0,"bits_per_second":0},"sum_received":{"seconds":1.9,"bytes":0,"bits_per_second":0}}}`
+	tool.output = `{"start":{"test_start":{"protocol":"TCP","num_streams":1,"duration":3,"reverse":0}},"end":{"sum_sent":{"seconds":1.9,"bytes":0,"bits_per_second":0},"sum_received":{"seconds":1.9,"bytes":0,"bits_per_second":0}}}`
 	code, out, errText = callThroughput([]string{"link", "throughput", id, "--confirm", id, "--json"}, opts)
 	if code != 0 || !strings.Contains(out, `"sent_mbps":0`) || errText != "" {
 		t.Fatalf("measured zero wrongly hidden: code=%d out=%s err=%s", code, out, errText)

@@ -69,7 +69,7 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   lifecycle's conservative auto MTU and pinned-helper capacity bound are
   separate configuration rules, described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-- `link throughput`: a separate, explicitly approved short TCP
+- `link throughput`: a separate, explicitly approved TCP or UDP
   traffic test; not a default health check or a tunnel bandwidth cap.
 
 An ICMP reply means the particular probe reached the peer at that
@@ -285,33 +285,54 @@ availability or a general RFC 3550 jitter measurement.
 No measured samples yield unavailable/`null`, not `0 ms`
 or fabricated 100% loss.
 
-The opt-in `stl link throughput <id> --confirm <id>
-[--seconds <1..10>] [--json]` sends one short TCP stream
-only to the committed peer **Link Address**, port **5201**.
-The remote operator must independently authorize and start
-an iperf3 listener bound to that Link IP; STL never starts it.
-Before traffic, require exact owned interface and source IP,
-a kernel route without gateway/underlay fallback, unchanged
-Link identity and locally supported iperf3 **3.x >= 3.11**.
-The client uses `--bind` plus `--bind-dev` for the
-**actual data socket**, with no unbound retry if checks fail.
-The Engine per-Link lock prevents concurrent STL Remove/Ensure
-while the brief test runs.
+The opt-in `stl link throughput` command (see [CLI.md](CLI.md#diagnostics-and-explicit-traffic))
+uses the same backend-neutral read-only identity and route preflight.
+Default: three seconds, one TCP stream, local to peer, port 5201.
+Explicit direction may be send, receive or both sequentially; the
+operator selects protocol, duration, streams, port, per-stream pacing
+and optionally UDP payload. The offered UDP rate must be explicit,
+including 0 for an unlimited-rate test. The receiver must be an
+independently authorized iperf3 server listening on its private Link
+Address; STL never starts it. 86400 seconds and 128 streams are
+iperf3's real `MAX_TIME` and `MAX_STREAMS` bounds
+([upstream](https://github.com/esnet/iperf/blob/master/src/iperf.h)),
+and 16–65507 bytes are iperf's minimum header and IPv4 UDP payload
+bounds; they do not cap ongoing Link traffic.
 
-The throughput operation reserves the same bounded 35-second
-diagnostic preflight, five seconds for scoped preparation, three
-seconds to verify iperf3, the requested test duration plus six
-seconds of subprocess allowance, and two seconds for result
-completion: **51 seconds plus the requested duration** overall.
-This does not increase the requested TCP traffic duration or
-introduce automatic retries. A genuinely expired operation cannot
-publish late or incomplete metrics as a successful measurement.
+Before traffic, require exact owned interface and source IP, a verified
+private-peer reply, a kernel route without gateway/underlay fallback,
+unchanged committed identity and locally supported iperf3 3.x >= 3.11.
+The client uses `--bind` and `--bind-dev` for control and data sockets
+(never an unbound retry). The Engine per-Link lease prevents concurrent
+STL Remove/Ensure while the explicitly selected test runs. Recheck live
+route and saved identity between the two sequential tests. SIGINT and
+SIGTERM cancel the command and its subprocess; a long test deliberately
+holds the Link lifecycle lease longer.
 
-The throughput report projects bounded numeric byte/Mbit/s
-rates, test duration, Link ID/backend/protocol only. Tool
-failure, missing listener, malformed JSON or unknown version
-does not become measured zero. A short benchmark does not
-establish sustained capacity or act as a tunnel-wide limiter.
+The single-direction operation reserves the bounded 35-second diagnostic
+preflight, five seconds for preparation, three seconds to verify
+iperf3, requested test duration plus six seconds of subprocess
+allowance, and two seconds for completion. Both sequential adds another
+selected duration plus a second preparation and subprocess allowance.
+No automatic retry or periodic background traffic. Disable periodic
+iperf3 reporting (`--interval 0`) and size the bounded capture for
+the selected streams rather than duration. A genuinely expired
+operation cannot publish late or incomplete metrics as successful.
+
+Verify actual iperf request metadata (protocol, direction, streams,
+duration, requested rate and UDP payload where selected) before projecting
+separate sender/receiver bytes, Mbit/s and measured seconds. TCP sender
+retransmits are optional; UDP loss and jitter are the tool's actual
+receiver values, not an ambiguous combined sender/receiver summary or
+ICMP jitter. Receiver goodput is the useful delivery rate. Both-direction
+reports explicitly label sequential measurements; if the second fails,
+return a partial report and nonzero exit with the already verified first
+measurement, failed direction, reason and next step. Unknown counters
+remain absent; a measured zero remains valid. Raw peer metadata and
+arbitrary tool output are not copied into the report. A single
+short or long test is not a guarantee of sustained capacity or
+availability, nor proof of peer authentication beyond the selected
+backend's verified admission and actual delivery evidence.
 
 ## Testing and evidence
 
@@ -321,6 +342,12 @@ check iputils syntax without touching external peers:
 
 ~~~sh
 STL_LIVE_LOOPBACK_PING=1 go test ./internal/diagnostics -run '^TestLinuxDFProberLoopbackSmoke$' -count=1
+~~~
+
+An explicit loopback-only real iperf3 parser/argv smoke (requires compatible iperf3 and ss):
+
+~~~sh
+STL_LIVE_IPERF_LOOPBACK=1 go test ./cmd/stl -run '^TestThroughputLiveIperfLoopback$' -count=1 -v
 ~~~
 
 Real native kernel packets, multi-Link ownership, XFRM counter

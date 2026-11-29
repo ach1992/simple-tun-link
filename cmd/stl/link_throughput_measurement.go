@@ -1,0 +1,151 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+
+	"github.com/ach1992/simple-tun-link/internal/domain"
+)
+
+type linkThroughputResult struct {
+	SchemaVersion      int            `json:"schema_version"`
+	Operation          string         `json:"operation"`
+	LinkID             domain.LinkID  `json:"link_id"`
+	Backend            domain.Backend `json:"backend"`
+	Protocol           string         `json:"protocol"`
+	Direction          string         `json:"direction"`
+	Seconds            int            `json:"seconds"`
+	Parallel           int            `json:"parallel"`
+	Port               int            `json:"port"`
+	BitratePerStream   *uint64        `json:"requested_bitrate_bps_per_stream,omitempty"`
+	PayloadBytes       *int           `json:"udp_payload_bytes,omitempty"`
+	SentBytes          uint64         `json:"sent_bytes"`
+	ReceivedBytes      uint64         `json:"received_bytes"`
+	SentMbps           float64        `json:"sent_mbps"`
+	ReceivedMbps       float64        `json:"received_mbps"`
+	SenderSeconds      float64        `json:"sender_seconds"`
+	ReceiverSeconds    float64        `json:"receiver_seconds"`
+	Retransmits        *uint64        `json:"tcp_retransmits,omitempty"`
+	UDPLostPackets     *int64         `json:"udp_lost_packets,omitempty"`
+	UDPReportedPackets *uint64        `json:"udp_receiver_reported_packets,omitempty"`
+	UDPLossPct         *float64       `json:"udp_loss_pct,omitempty"`
+	UDPJitterMs        *float64       `json:"udp_jitter_ms,omitempty"`
+}
+
+type linkThroughputBatch struct {
+	SchemaVersion   int                    `json:"schema_version"`
+	Operation       string                 `json:"operation"`
+	LinkID          domain.LinkID          `json:"link_id"`
+	Backend         domain.Backend         `json:"backend"`
+	Direction       string                 `json:"direction"`
+	Status          string                 `json:"status"`
+	Measurements    []linkThroughputResult `json:"measurements"`
+	FailedDirection string                 `json:"failed_direction,omitempty"`
+	Reason          string                 `json:"reason,omitempty"`
+	Detail          string                 `json:"detail,omitempty"`
+	NextStep        string                 `json:"next_step,omitempty"`
+}
+
+type iperfSummary struct {
+	Bytes       *uint64  `json:"bytes"`
+	Bitrate     *float64 `json:"bits_per_second"`
+	Seconds     *float64 `json:"seconds"`
+	Retransmits *uint64  `json:"retransmits"`
+	Jitter      *float64 `json:"jitter_ms"`
+	LostPackets *int64   `json:"lost_packets"`
+	Packets     *uint64  `json:"packets"`
+	Loss        *float64 `json:"lost_percent"`
+}
+
+func finiteNonnegative(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+// Return only the verified numerical projection, never raw peer metadata or
+// tool errors. Sender/receiver are traffic endpoints, not necessarily the
+// machine running this command.
+func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backend, direction string) (linkThroughputResult, error) {
+	if len(raw) == 0 || len(raw) > o.captureLimit() {
+		return linkThroughputResult{}, fmt.Errorf("unverified throughput output length")
+	}
+	var r struct {
+		Error string `json:"error"`
+		Start struct {
+			Test *struct {
+				Protocol string   `json:"protocol"`
+				Streams  int      `json:"num_streams"`
+				Duration int      `json:"duration"`
+				Reverse  *int     `json:"reverse"`
+				Bidir    int      `json:"bidir"`
+				Blksize  int      `json:"blksize"`
+				Bitrate  *float64 `json:"target_bitrate"`
+			} `json:"test_start"`
+		} `json:"start"`
+		End struct {
+			Sent     *iperfSummary `json:"sum_sent"`
+			Received *iperfSummary `json:"sum_received"`
+		} `json:"end"`
+	}
+	if json.Unmarshal(raw, &r) != nil || r.Error != "" || r.End.Sent == nil || r.End.Received == nil || r.Start.Test == nil {
+		return linkThroughputResult{}, fmt.Errorf("unverified iperf completion")
+	}
+	t := r.Start.Test
+	reverse := 0
+	if direction == "peer_to_local" {
+		reverse = 1
+	}
+	if t.Protocol != strings.ToUpper(o.protocol) || t.Streams != o.parallel || t.Duration != o.seconds ||
+		t.Reverse == nil || *t.Reverse != reverse || t.Bidir != 0 ||
+		(o.bitrate != nil && (t.Bitrate == nil || *t.Bitrate != float64(*o.bitrate))) {
+		return linkThroughputResult{}, fmt.Errorf("iperf measurement does not match requested test")
+	}
+	for _, item := range []*iperfSummary{r.End.Sent, r.End.Received} {
+		if item.Bytes == nil || item.Bitrate == nil || item.Seconds == nil ||
+			!finiteNonnegative(*item.Bitrate) || !finiteNonnegative(*item.Seconds) ||
+			*item.Seconds <= 0 || *item.Seconds > float64(o.seconds)+throughputBenchmarkOverhead.Seconds() {
+			return linkThroughputResult{}, fmt.Errorf("incomplete or invalid iperf metrics")
+		}
+	}
+	out := linkThroughputResult{
+		SchemaVersion: jsonSchemaVersion, Operation: "link_throughput", LinkID: o.id,
+		Backend: backend, Protocol: o.protocol, Direction: direction, Seconds: o.seconds,
+		Parallel: o.parallel, Port: o.port, BitratePerStream: o.bitrate,
+		SentBytes: *r.End.Sent.Bytes, ReceivedBytes: *r.End.Received.Bytes,
+		SentMbps: *r.End.Sent.Bitrate / 1e6, ReceivedMbps: *r.End.Received.Bitrate / 1e6,
+		SenderSeconds: *r.End.Sent.Seconds, ReceiverSeconds: *r.End.Received.Seconds,
+	}
+	if o.protocol == "udp" {
+		q := r.End.Received
+		if t.Blksize < 16 || t.Blksize > 65507 || (o.payload != 0 && t.Blksize != o.payload) ||
+			q.Jitter == nil || !finiteNonnegative(*q.Jitter) || q.LostPackets == nil ||
+			q.Packets == nil || q.Loss == nil || math.IsNaN(*q.Loss) || math.IsInf(*q.Loss, 0) ||
+			*q.Loss > 100 {
+			return linkThroughputResult{}, fmt.Errorf("incomplete or invalid UDP receiver metrics")
+		}
+		// Some tool versions report signed loss after reordered packets.
+		// Retain that observation rather than silently replacing it by zero.
+		out.PayloadBytes = &t.Blksize
+		out.UDPLostPackets, out.UDPReportedPackets, out.UDPLossPct, out.UDPJitterMs =
+			q.LostPackets, q.Packets, q.Loss, q.Jitter
+	} else {
+		out.Retransmits = r.End.Sent.Retransmits
+	}
+	return out, nil
+}
+
+func writeThroughputMeasurement(out io.Writer, m linkThroughputResult) {
+	fmt.Fprintf(out, "Link %s: %ds %s, %d stream(s), %s.\n",
+		m.LinkID, m.Seconds, strings.ToUpper(m.Protocol), m.Parallel, m.Direction)
+	fmt.Fprintf(out, "Sender %.3f Mbit/s (%d bytes); receiver %.3f Mbit/s (%d bytes).\n",
+		m.SentMbps, m.SentBytes, m.ReceivedMbps, m.ReceivedBytes)
+	if m.Retransmits != nil {
+		fmt.Fprintf(out, "TCP sender retransmits: %d.\n", *m.Retransmits)
+	}
+	if m.UDPLossPct != nil {
+		fmt.Fprintf(out, "UDP payload: %d bytes; receiver loss %.3f%% (%d reported lost); jitter %.3f ms.\n",
+			*m.PayloadBytes, *m.UDPLossPct, *m.UDPLostPackets, *m.UDPJitterMs)
+	}
+}
