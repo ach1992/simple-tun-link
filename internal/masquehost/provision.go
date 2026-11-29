@@ -53,17 +53,22 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 	switch link.MASQUE.Role {
 	case "listen":
 		cfg := masque.ListenAgentConfig{
-			SchemaVersion: 1, LinkID: link.ID, Interface: name,
+			SchemaVersion: 1, LinkID: link.ID, Interface: name, Transport: link.MASQUE.Transport,
 			PrivateIPv4: link.Addresses.Local.Addr().String(),
 			PeerIPv4:    link.Addresses.Peer.Addr().String(),
-			MTU:         mtu, ListenAddress: net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.TCPPort))),
+			MTU:         mtu, ListenAddress: net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.Port()))),
 			TLSServerName:  link.MASQUE.TLSServerName,
 			ServerCertFile: filepath.Join(dir, "server-cert.pem"),
 			ServerKeyFile:  filepath.Join(dir, "server-key.pem"),
 			PeerSPKIBase64: pair.ClientSPKIBase64,
 		}
-		files["server-cert.pem"] = bytes.Clone(pair.ServerCertificate)
-		files["server-key.pem"] = bytes.Clone(pair.ServerPrivateKey)
+		if link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+			cfg.SystemTrust = true
+			cfg.ServerCertFile, cfg.ServerKeyFile = "", ""
+		} else {
+			files["server-cert.pem"] = bytes.Clone(pair.ServerCertificate)
+			files["server-key.pem"] = bytes.Clone(pair.ServerPrivateKey)
+		}
 		if link.MASQUE.PublicTLS {
 			cfg.PublicTLS = true
 			cfg.PeerSPKIBase64 = ""
@@ -77,16 +82,24 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 		files["agent.json"] = raw
 	case "dial":
 		cfg := masque.DialAgentConfig{
-			SchemaVersion: 1, LinkID: link.ID, Interface: name,
+			SchemaVersion: 1, LinkID: link.ID, Interface: name, Transport: link.MASQUE.Transport,
 			PrivateIPv4: link.Addresses.Local.Addr().String(),
 			PeerIPv4:    link.Addresses.Peer.Addr().String(),
-			MTU:         mtu, Address: net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.TCPPort))),
+			MTU:         mtu, Address: net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.Port()))),
 			ServerName:     link.MASQUE.TLSServerName,
 			CACertFile:     filepath.Join(dir, "server-ca.pem"),
 			ClientCertFile: filepath.Join(dir, "client-cert.pem"),
 			ClientKeyFile:  filepath.Join(dir, "client-key.pem"),
 		}
-		files["server-ca.pem"] = bytes.Clone(pair.ServerCA)
+		if link.MASQUE.TransportName() == domain.MASQUETransportH3 {
+			cfg.LocalUnderlay = link.Underlay.Local.String()
+		}
+		if link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+			cfg.SystemTrust = true
+			cfg.CACertFile = ""
+		} else {
+			files["server-ca.pem"] = bytes.Clone(pair.ServerCA)
+		}
 		if link.MASQUE.PublicTLS {
 			cfg.PublicTLS = true
 			cfg.ClientCertFile = ""
@@ -103,6 +116,17 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 		}
 		files["agent.json"] = raw
 	}
+	link.MASQUE.MaterialSHA256 = materialDigest(files)
+	if err = link.Validate(); err != nil {
+		ClearFiles(files)
+		return link, nil, err
+	}
+	return link, files, nil
+}
+
+// materialDigest is the exact protected generation identity, not a digest of
+// renewable external certificate contents. Local references are hashed once.
+func materialDigest(files map[string][]byte) string {
 	hasher := sha256.New()
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -112,12 +136,62 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 	for _, name := range names {
 		writeMaterialHash(hasher, name, files[name])
 	}
-	link.MASQUE.MaterialSHA256 = hex.EncodeToString(hasher.Sum(nil))
-	if err = link.Validate(); err != nil {
-		ClearFiles(files)
-		return link, nil, err
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// BindLocalListenerOptions finalizes local listener options after
+// the operator has verified the original handoff. It is pure: only the exact
+// local protected config changes, never the externally managed certificate or web origin.
+func BindLocalListenerOptions(root string, link domain.Link, files map[string][]byte, cert, key, origin string) (domain.Link, error) {
+	if link.MASQUE.Role != "listen" {
+		return link, errors.New("MASQUE local listener options require the listener role")
 	}
-	return link, files, nil
+	if origin != "" {
+		if !link.MASQUE.PublicTLS || link.MASQUE.TransportName() != domain.MASQUETransportH3 {
+			return link, errors.New("web origin requires public TLS HTTP/3")
+		}
+		if err := masque.ValidateWebOrigin(origin); err != nil {
+			return link, err
+		}
+	}
+
+	if err := VerifyOfferMaterial(root, link, files); err != nil {
+		return link, err
+	}
+	if link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+		if err := masque.ValidateManagedCertificatePaths(cert, key); err != nil {
+			return link, err
+		}
+	} else if cert != "" || key != "" {
+		return link, errors.New("managed certificate references require system trust")
+	}
+	var cfg masque.ListenAgentConfig
+	if err := json.Unmarshal(files["agent.json"], &cfg); err != nil {
+		return link, errors.New("invalid MASQUE unbound listener template")
+	}
+	if cfg.SystemTrust {
+		cfg.ServerCertFile, cfg.ServerKeyFile = cert, key
+	}
+	cfg.WebOrigin = origin
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return link, err
+	}
+	// Validate before replacing the caller's original template.
+	bound := make(map[string][]byte, len(files))
+	for name, data := range files {
+		bound[name] = data
+	}
+	bound["agent.json"] = raw
+	desired := link
+	desired.MASQUE.MaterialSHA256 = materialDigest(bound)
+	if err := VerifyMaterialBundle(root, desired, bound); err != nil {
+		clear(raw)
+		return link, err
+	}
+	clear(files["agent.json"])
+	files["agent.json"] = raw
+	return desired, nil
 }
 
 func ClearFiles(files map[string][]byte) {
@@ -131,6 +205,16 @@ func ClearFiles(files map[string][]byte) {
 // protected filesystem publication, instead of leaving a partially staged
 // credential generation that the Engine cannot safely activate.
 func VerifyMaterialBundle(root string, link domain.Link, files map[string][]byte) error {
+	return verifyMaterialBundle(root, link, files, false)
+}
+
+// VerifyOfferMaterial never permits a peer to choose a local certificate
+// path, even if the caller supplies the corresponding handoff hash.
+func VerifyOfferMaterial(root string, link domain.Link, files map[string][]byte) error {
+	return verifyMaterialBundle(root, link, files, true)
+}
+
+func verifyMaterialBundle(root string, link domain.Link, files map[string][]byte, offer bool) error {
 	if link.Backend != domain.BackendMASQUE || link.Validate() != nil ||
 		!filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
 		return errors.New("MASQUE imported Link/material root invalid")
@@ -162,13 +246,14 @@ func VerifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 		dec := json.NewDecoder(bytes.NewReader(files["agent.json"]))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&cfg) != nil || cfg.SchemaVersion != 1 ||
-			cfg.LinkID != link.ID || cfg.Interface != name ||
+			cfg.LinkID != link.ID || cfg.Interface != name || cfg.Transport != link.MASQUE.Transport ||
 			cfg.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			cfg.PeerIPv4 != link.Addresses.Peer.Addr().String() || cfg.MTU != mtu ||
-			cfg.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			cfg.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			cfg.TLSServerName != link.MASQUE.TLSServerName ||
-			cfg.ServerCertFile != filepath.Join(dir, "server-cert.pem") ||
-			cfg.ServerKeyFile != filepath.Join(dir, "server-key.pem") {
+			cfg.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
+			(!cfg.SystemTrust && (cfg.ServerCertFile != filepath.Join(dir, "server-cert.pem") ||
+				cfg.ServerKeyFile != filepath.Join(dir, "server-key.pem"))) {
 			return errors.New("MASQUE imported listener config differs from expected Link")
 		}
 		if cfg.PublicTLS != link.MASQUE.PublicTLS ||
@@ -178,8 +263,15 @@ func VerifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 		if link.MASQUE.PublicTLS && !masque.ValidBearerToken(files["bearer-token"]) {
 			return errors.New("MASQUE listener protected request bearer invalid")
 		}
-		if _, _, err := cfg.Validate(); err != nil {
+		validate := cfg.Validate
+		if offer {
+			validate = cfg.ValidateOffer
+		}
+		if _, _, err := validate(); err != nil {
 			return err
+		}
+		if cfg.SystemTrust {
+			return nil
 		}
 		cert, err := tls.X509KeyPair(files["server-cert.pem"], files["server-key.pem"])
 		if err != nil {
@@ -194,16 +286,17 @@ func VerifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 		dec := json.NewDecoder(bytes.NewReader(files["agent.json"]))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&cfg) != nil || cfg.SchemaVersion != 1 ||
-			cfg.LinkID != link.ID || cfg.Interface != name ||
+			cfg.LinkID != link.ID || cfg.Interface != name || cfg.Transport != link.MASQUE.Transport ||
 			cfg.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			cfg.PeerIPv4 != link.Addresses.Peer.Addr().String() || cfg.MTU != mtu ||
-			cfg.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			cfg.LocalUnderlay != masqueDialUnderlay(link) || cfg.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			cfg.ServerName != link.MASQUE.TLSServerName ||
 			cfg.PublicTLS != link.MASQUE.PublicTLS ||
 			cfg.ClientCertFile != credentialPath(link.MASQUE.PublicTLS, dir, "client-cert.pem") ||
 			cfg.ClientKeyFile != credentialPath(link.MASQUE.PublicTLS, dir, "client-key.pem") ||
 			cfg.BearerFile != credentialPath(!link.MASQUE.PublicTLS, dir, "bearer-token") ||
-			cfg.CACertFile != filepath.Join(dir, "server-ca.pem") ||
+			cfg.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
+			cfg.CACertFile != credentialPath(cfg.SystemTrust, dir, "server-ca.pem") ||
 			cfg.User != "" || cfg.PasswordFile != "" || cfg.RequestPath != "" {
 			return errors.New("MASQUE imported dial config differs from expected Link")
 		}
@@ -217,9 +310,11 @@ func VerifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 		} else if _, err := tls.X509KeyPair(files["client-cert.pem"], files["client-key.pem"]); err != nil {
 			return errors.New("MASQUE imported client certificate/key invalid")
 		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(files["server-ca.pem"]) {
-			return errors.New("MASQUE imported server trust root invalid")
+		if !cfg.SystemTrust {
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(files["server-ca.pem"]) {
+				return errors.New("MASQUE imported server trust root invalid")
+			}
 		}
 	}
 	return nil
@@ -235,6 +330,15 @@ func StageFiles(root string, link domain.Link, files map[string][]byte) error {
 	}
 	if err := VerifyMaterialBundle(root, link, files); err != nil {
 		return err
+	}
+	if link.MASQUE.Role == "listen" && link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+		var cfg masque.ListenAgentConfig
+		if err := json.Unmarshal(files["agent.json"], &cfg); err != nil {
+			return errors.New("MASQUE managed certificate config invalid")
+		}
+		if err := masque.VerifyManagedCertificateSource(cfg.ServerCertFile, cfg.ServerKeyFile, cfg.TLSServerName); err != nil {
+			return err
+		}
 	}
 	if err := safeRootDirectory(root); err != nil {
 		return err

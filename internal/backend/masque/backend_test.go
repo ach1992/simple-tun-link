@@ -190,3 +190,32 @@ func TestMASQUELinkClaimPortScope(t *testing.T) {
 		t.Fatal("listen must reserve global TCP port")
 	}
 }
+
+func TestMASQUEH3ClaimsOnlyExactUDPListener(t *testing.T) {
+	link := testLink()
+	link.MASQUE.Transport = domain.MASQUETransportH3
+	link.MASQUE.TCPPort = 0
+	link.MASQUE.UDPPort = 443
+	for _, role := range []string{"dial", "listen"} {
+		link.MASQUE.Role = role
+		claims, err := expectedClaims(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, claim := range claims {
+			if claim.Kind == domain.ResourceTCPListenPort {
+				t.Fatal("H3 must not claim TCP")
+			}
+			if claim.Kind == domain.ResourceUDPListenPort {
+				if claim.Key != "443" {
+					t.Fatalf("wrong UDP port %s", claim.Key)
+				}
+				count++
+			}
+		}
+		if (role == "dial" && count != 0) || (role == "listen" && count != 1) {
+			t.Fatalf("role=%s UDP claims=%d", role, count)
+		}
+	}
+}

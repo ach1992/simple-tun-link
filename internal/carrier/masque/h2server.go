@@ -74,14 +74,17 @@ func readPrivateBurst(ctx context.Context, pipe PrivatePacketIO, own, peer netip
 }
 
 type H2ListenConfig struct {
-	ListenAddress string
-	TLSServerName string
-	ServerCert    tls.Certificate
+	ListenAddress  string
+	TLSServerName  string
+	ServerCert     tls.Certificate
+	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	// Private default: exact mTLS peer SPKI. Public TLS: protected per-Link
 	// bearer checked on the CONNECT-IP request, never on ordinary HTTP GET.
 	PeerSPKI    []byte
 	PublicTLS   bool
 	BearerToken []byte
+	WebOrigin   string
+	events      *sessionEvents
 	LocalIPv4   netip.Addr
 	PeerIPv4    netip.Addr
 }
@@ -132,8 +135,12 @@ func validateH2ListenConfig(c H2ListenConfig) error {
 	if err != nil || p < 1 || p > 65535 {
 		return errors.New("MASQUE listener port is invalid")
 	}
-	if len(c.ServerCert.Certificate) == 0 || c.ServerCert.PrivateKey == nil {
-		return errors.New("MASQUE server TLS certificate and protected key required")
+	if c.GetCertificate == nil {
+		if len(c.ServerCert.Certificate) == 0 || c.ServerCert.PrivateKey == nil {
+			return errors.New("MASQUE server TLS certificate and protected key required")
+		}
+	} else if len(c.ServerCert.Certificate) != 0 || c.ServerCert.PrivateKey != nil {
+		return errors.New("MASQUE listener requires exactly one certificate source")
 	}
 	return nil
 }
@@ -143,6 +150,9 @@ func NewH2Server(cfg H2ListenConfig, pipe PrivatePacketIO) (*H2Server, error) {
 }
 
 func newH2ServerWithLiveness(cfg H2ListenConfig, pipe PrivatePacketIO, idleLimit time.Duration) (*H2Server, error) {
+	if cfg.WebOrigin != "" {
+		return nil, errors.New("operator web origin is currently supported by the native HTTP/3 listener")
+	}
 	if idleLimit <= 0 {
 		return nil, errors.New("MASQUE H2 peer idle limit must be positive")
 	}
@@ -156,17 +166,29 @@ func newH2ServerWithLiveness(cfg H2ListenConfig, pipe PrivatePacketIO, idleLimit
 }
 
 func (s *H2Server) TLSConfig() *tls.Config {
+	return serverTLSConfig(s.cfg)
+}
+
+func serverTLSConfig(cfg H2ListenConfig) *tls.Config {
 	config := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2"},
-		Certificates: []tls.Certificate{s.cfg.ServerCert},
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"h2"},
+		GetCertificate: cfg.GetCertificate,
 	}
-	if s.cfg.PublicTLS {
+	if cfg.GetCertificate == nil {
+		config.Certificates = []tls.Certificate{cfg.ServerCert}
+	} else {
+		// A resumed handshake could skip GetCertificate, including the
+		// expiration check. Every new managed-certificate session verifies
+		// the current generation and the independent client admission.
+		config.SessionTicketsDisabled = true
+	}
+	if cfg.PublicTLS {
 		// The server certificate is always verified by the dialer; client
 		// admission moves from TLS to the authenticated CONNECT-IP request.
 		return config
 	}
-	expected := append([]byte(nil), s.cfg.PeerSPKI...)
+	expected := append([]byte(nil), cfg.PeerSPKI...)
 	config.ClientAuth = tls.RequireAnyClientCert
 	config.VerifyPeerCertificate = func(chain [][]byte, _ [][]*x509.Certificate) error {
 		if len(chain) == 0 {
@@ -604,7 +626,7 @@ func publicHTTPAuthorityMatches(name, listenAddress, authority string) bool {
 	return port == "443" && strings.EqualFold(authority, strings.TrimSuffix(full, ":443"))
 }
 
-func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
+func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	closeOnCancel := make(chan struct{})
@@ -757,6 +779,8 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 			s.active = true
 			s.activeMu.Unlock()
 			var outboundDone chan struct{}
+			attempt := s.cfg.events.begin()
+			established := false
 			defer func() {
 				// Retain exclusive ownership until the previous reader
 				// cannot consume a packet intended for a new connection.
@@ -765,6 +789,13 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 				if outboundDone != nil {
 					<-outboundDone
 				}
+				reason := resultErr
+				select {
+				case outboundErr := <-outErrors:
+					reason = outboundErr
+				default:
+				}
+				s.cfg.events.finish(attempt, established, parent, reason)
 				s.activeMu.Lock()
 				s.active = false
 				s.activeMu.Unlock()
@@ -803,6 +834,8 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 					cancel()
 					return
 				}
+				established = true
+				s.cfg.events.emit(attempt, "session_established", "", 0)
 				for {
 					packets, err := readPrivateBurst(ctx, s.pipe, s.cfg.LocalIPv4, s.cfg.PeerIPv4)
 					if err == nil {

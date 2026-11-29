@@ -1,5 +1,56 @@
 # MASQUE CONNECT-IP Carrier (Stable v0.1.28+)
 
+
+## Development candidate: optional native HTTP/3
+
+The #270 candidate adds an explicit H3 transport using quic-go's public HTTP/3
+and QUIC DATAGRAM APIs, with the same native MASQUE backend and Link Engine.
+This is not a claim that H3 has shipped in a Stable release.
+
+- Existing and default H2 Links retain their TCP port and original material.
+  Create menu item 9 selects H2; item 11 explicitly selects H3. JSON create
+  and desired topology use `transport: "h3"`, `udp_port`, and no
+  `tcp_port`; both endpoints and protected configuration must agree.
+  No transport fallback or implicit conversion is performed.
+- H3 binds its exact UDP underlay, negotiates TLS 1.3 and HTTP/3 settings,
+  uses private mTLS or explicitly selected request bearer authentication,
+  and accepts only the paired private IPv4 /32 identities. Managed server
+  certificate trust/renewal is shared with H2. No unauthenticated 0-RTT
+  tunnel admission, general IP routing, or external QUIC helper.
+- Inner packets use context-zero HTTP Datagrams, not reliable data capsules.
+  QUIC congestion control, packet-size discovery and loss apply. An oversized
+  datagram may generate an ICMP fragmentation-needed response for the local
+  private source, derived from the current QUIC datagram budget. This is not
+  a measured outer PMTU, and neither MTU nor host tuning is changed
+  automatically.
+- Existing passive status and local readiness are not proof of active remote
+  delivery. Private ICMP, application TCP/UDP and explicit throughput tests
+  remain distinct. The simple public GET/HEAD status response is not by itself an
+  integration with an existing web origin.
+- On a **public TLS H3 listener only**, the listener operator may explicitly
+  select an existing first-party HTTP(S) service running on the same host,
+  e.g. `--web-origin http://127.0.0.1:8080` during Create or Import
+  (also available in the guided review). The loopback address and explicit
+  port are fixed in protected local material, never imported from a peer.
+  Existing ordinary request methods, query, headers and streaming content
+  use Go's standard reverse proxy. CONNECT is exclusively handled by the
+  tunnel admission path, not the origin. The reserved tunnel resource,
+  tunnel bearer, foreign authority, TRACE and protocol upgrades are rejected.
+  Origin transport failures return HTTP 502 without retiring the private
+  session; no environment proxy or user-selected destination is used.
+  The origin remains externally owned. HTTPS origin TLS uses normal system
+  verification. This slice does not replace the H2 datapath or implement
+  H2 web-origin forwarding.
+
+- Opt-in isolated kernel lab:
+  `STL_MASQUE_PUBLIC_TLS_E2E=approved STL_MASQUE_LAB_TRANSPORT=h3 bash scripts/e2e/masque-public-h2-kernel.sh`.
+  Without the transport override the same lab exercises H2. No production
+  network or global host settings are changed.
+- H3 WAN performance, loss behavior, and complete systemd lifecycle remain
+  separate evidence gates. Do not infer 250 Mbps or field suitability from
+  local packet tests.
+
+
 > **Version availability:** Private mTLS first shipped in Stable `v0.1.28`.
 > Opt-in Public TLS with bearer-authorized CONNECT-IP and same-listener
 > HTTP/2 GET/HEAD shipped in `v0.1.29`. Stable `v0.1.30` added verification
@@ -45,9 +96,64 @@ pairing, not an in-place Ensure.
 An opt-in public-TLS listener offers a real first-party HTTP/2
 `GET /` and `HEAD /` response with HTTP 404 on unknown paths,
 on the **same TLS port**. These ordinary unauthenticated requests cannot
-start CONNECT-IP or forward private packets. This is not a third-party
-website impersonation, CDN proxy, public browser-trusted certificate or
-proof of browser TLS fingerprint equivalence.
+start CONNECT-IP or forward private packets. These responses are not third-party website impersonation or a CDN proxy,
+and are not proof of browser TLS fingerprint equivalence.
+
+### Operator-managed trusted server certificate (candidate, Issue #270)
+
+Server certificate trust and private Link admission are independent.
+The existing JSON field `"public_tls": true` selects per-Link bearer
+admission instead of pinned client mTLS; it does not select the CA.
+Omit `server_trust` for the existing dedicated Link CA, or set
+`"server_trust": "system"` to verify the intended TLS server name
+against the system CA store. Both authentication choices work with
+either trust mode. The listener uses an already-issued trusted
+certificate; STL does not issue ACME certificates or modify trust stores.
+
+If the creator is the listener, add the two flags when creating:
+
+```sh
+stl link create-masque --stdin --output /root/stl-masque-receiver.json \
+  --certificate-file /etc/letsencrypt/live/your-domain/fullchain.pem \
+  --private-key-file /etc/letsencrypt/live/your-domain/privkey.pem --json
+```
+
+The creator JSON must include `"server_trust": "system"` and the actual
+`tls_server_name` in the certificate SAN. If the creator is the dialer,
+do not supply the flags there; the receiver is the listener and adds
+the same two flags to its confirmed `import-masque` command. Guided
+Create/Import prompts for local references on the listener only.
+Preview reports `server_trust` and `local_certificate_required`.
+The exact original handoff is confirmed before binding the local
+listener paths. The receiver's local protected digest includes its
+selected paths, not the external PEM bytes. Retrying the same offer
+with the same local paths preserves the same generation.
+
+The certificate manager owns the chain and key files. STL follows
+root-owned, non-writable-by-others directory and symlink components,
+including ordinary Certbot live-to-archive symlinks. The key must not
+be world-readable or writable by group/others. Use a matching full
+chain and private key; the server verifies the SAN, validity and chain
+against its system trust store, and the dialer performs normal TLS
+verification independently. Both trust stores must trust the issuer.
+
+On incoming new handshakes, the helper refreshes the validated pair
+at most once per five seconds. A temporary mismatch or unsafe/missing
+source keeps the last still-valid chain; new sessions are rejected
+when that chain expires. Successful refresh and failure transitions
+are recorded without key contents or external paths. No background
+renewal daemon, service restart or Link identity change is required
+for ordinary certificate renewal at the selected paths. Existing
+authenticated connections are not interrupted. TLS session tickets
+are disabled in managed-certificate mode so new connections cannot
+skip the current certificate and client-admission checks. The process
+uses the normal Go system-root store; changing the system CA store may
+require restarting the helper. Removing or retiring a Link only
+removes its original STL material and never removes the external files.
+Changing trust mode, peer authentication or the bound paths requires
+a fresh, explicitly paired Link; renewing certificate contents does not.
+Status reports local owned runtime, not the live validity of the last
+remote handshake.
 
 The public HTTP/2 listener advertises and enforces a per-TLS-connection
 maximum of 64 concurrent active request streams. A new request at capacity

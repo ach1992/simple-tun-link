@@ -1477,7 +1477,14 @@ extended CONNECT-IP at HTTP/2 request admission via a protected per-Link
 bearer and offers ordinary GET/HEAD on the same TLS listener. Existing
 private mTLS behavior is unchanged; the Engine rejects silent in-place
 authentication-mode changes. The original exact protected material and
-receipt-bound retirement lifecycle governs both modes. It accepts a
+receipt-bound retirement lifecycle governs both modes. The candidate
+`MASQUE.ServerTrust=system` mode is orthogonal to client admission:
+operator-owned certificate references are bound locally in the protected
+agent config; external chain/key contents are not part of the immutable
+generation or retirement inventory. An unbound listener offer cannot
+activate until the receiver operator supplies verified local paths.
+The existing helper refreshes a validated certificate pair for new TLS
+handshakes; no separate certificate issuance or Link controller is added. It accepts a
 versioned, explicit IPv4/IPv6 physical source/peer pair and private IPv4
 `/32` routes; a root-owned transient per-Link systemd helper runs authenticated
 RFC 9484 CONNECT-IP over HTTP/2/TLS/TCP. It does **not** add a second Engine

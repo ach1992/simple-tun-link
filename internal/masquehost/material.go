@@ -83,16 +83,20 @@ func credentialPath(disabled bool, dir, name string) string {
 }
 
 func materialNames(link domain.Link) []string {
-	if link.MASQUE.Role == "listen" {
-		if link.MASQUE.PublicTLS {
-			return []string{"agent.json", "bearer-token", "server-cert.pem", "server-key.pem"}
-		}
-		return []string{"agent.json", "server-cert.pem", "server-key.pem"}
-	}
+	names := []string{"agent.json"}
 	if link.MASQUE.PublicTLS {
-		return []string{"agent.json", "bearer-token", "server-ca.pem"}
+		names = append(names, "bearer-token")
+	} else if link.MASQUE.Role == "dial" {
+		names = append(names, "client-cert.pem", "client-key.pem")
 	}
-	return []string{"agent.json", "client-cert.pem", "client-key.pem", "server-ca.pem"}
+	if link.MASQUE.ServerTrust != domain.MASQUEServerTrustSystem {
+		if link.MASQUE.Role == "listen" {
+			names = append(names, "server-cert.pem", "server-key.pem")
+		} else {
+			names = append(names, "server-ca.pem")
+		}
+	}
+	return names // stable lexical order, including existing protected generations
 }
 
 func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
@@ -136,12 +140,13 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 		if readErr != nil {
 			return "", "", readErr
 		}
-		if c.LinkID != link.ID || c.Interface != name || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
+		if c.LinkID != link.ID || c.Interface != name || c.Transport != link.MASQUE.Transport || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			c.PeerIPv4 != link.Addresses.Peer.Addr().String() || c.MTU != mtu ||
-			c.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			c.LocalUnderlay != masqueDialUnderlay(link) || c.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			c.ServerName != link.MASQUE.TLSServerName ||
 			(c.RequestPath != "" && c.RequestPath != "/.well-known/masque/ip/") ||
-			c.CACertFile != filepath.Join(d, "server-ca.pem") ||
+			c.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
+			c.CACertFile != credentialPath(c.SystemTrust, d, "server-ca.pem") ||
 			c.PublicTLS != link.MASQUE.PublicTLS ||
 			c.ClientCertFile != credentialPath(link.MASQUE.PublicTLS, d, "client-cert.pem") ||
 			c.ClientKeyFile != credentialPath(link.MASQUE.PublicTLS, d, "client-key.pem") ||
@@ -154,12 +159,13 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 		if readErr != nil {
 			return "", "", readErr
 		}
-		if c.LinkID != link.ID || c.Interface != name || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
+		if c.LinkID != link.ID || c.Interface != name || c.Transport != link.MASQUE.Transport || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			c.PeerIPv4 != link.Addresses.Peer.Addr().String() || c.MTU != mtu ||
-			c.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			c.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			c.TLSServerName != link.MASQUE.TLSServerName ||
-			c.ServerCertFile != filepath.Join(d, "server-cert.pem") ||
-			c.ServerKeyFile != filepath.Join(d, "server-key.pem") ||
+			c.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
+			(!c.SystemTrust && (c.ServerCertFile != filepath.Join(d, "server-cert.pem") ||
+				c.ServerKeyFile != filepath.Join(d, "server-key.pem"))) ||
 			c.PublicTLS != link.MASQUE.PublicTLS ||
 			c.BearerFile != credentialPath(!link.MASQUE.PublicTLS, d, "bearer-token") ||
 			strings.ContainsAny(c.PeerSPKIBase64, "\r\n\x00") {
@@ -169,4 +175,11 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 		return "", "", errors.New("MASQUE role invalid")
 	}
 	return agent, digest, nil
+}
+
+func masqueDialUnderlay(link domain.Link) string {
+	if link.MASQUE.TransportName() == domain.MASQUETransportH3 {
+		return link.Underlay.Local.String()
+	}
+	return ""
 }

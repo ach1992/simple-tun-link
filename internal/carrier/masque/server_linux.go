@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"golang.org/x/sys/unix"
@@ -31,16 +32,29 @@ type ListenAgentConfig struct {
 	PrivateIPv4    string        `json:"private_ipv4"`
 	PeerIPv4       string        `json:"peer_ipv4"`
 	MTU            int           `json:"mtu"`
+	Transport      string        `json:"transport,omitempty"`
 	ListenAddress  string        `json:"listen_address"`
 	TLSServerName  string        `json:"tls_server_name"`
 	ServerCertFile string        `json:"server_cert_file"`
 	ServerKeyFile  string        `json:"server_key_file"`
+	SystemTrust    bool          `json:"system_trust,omitempty"`
 	PeerSPKIBase64 string        `json:"peer_spki_base64,omitempty"`
 	PublicTLS      bool          `json:"public_tls,omitempty"`
 	BearerFile     string        `json:"bearer_file,omitempty"`
+	WebOrigin      string        `json:"web_origin,omitempty"`
 }
 
 func (c ListenAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
+	return c.validate(false)
+}
+
+// ValidateOffer accepts only an unbound local certificate source in a
+// system-trust receiver offer; paths must be chosen on the receiving host.
+func (c ListenAgentConfig) ValidateOffer() (netip.Addr, netip.Addr, error) {
+	return c.validate(true)
+}
+
+func (c ListenAgentConfig) validate(offer bool) (netip.Addr, netip.Addr, error) {
 	if c.SchemaVersion != 1 || c.LinkID.Validate() != nil {
 		return netip.Addr{}, netip.Addr{}, errors.New("invalid MASQUE listener schema or owner Link")
 	}
@@ -59,8 +73,30 @@ func (c ListenAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
 	if c.MTU < 576 || c.MTU > 9000 {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TUN MTU is invalid")
 	}
-	if c.ListenAddress == "" || c.TLSServerName == "" || c.ServerCertFile == "" || c.ServerKeyFile == "" {
+	if c.Transport != "" && c.Transport != domain.MASQUETransportH2 && c.Transport != domain.MASQUETransportH3 {
+		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener transport invalid")
+	}
+	if c.ListenAddress == "" || c.TLSServerName == "" {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TLS identity incomplete")
+	}
+	if c.SystemTrust {
+		if offer {
+			if c.ServerCertFile != "" || c.ServerKeyFile != "" {
+				return netip.Addr{}, netip.Addr{}, errors.New("MASQUE managed certificate references must be selected locally, not imported")
+			}
+		} else if err := ValidateManagedCertificatePaths(c.ServerCertFile, c.ServerKeyFile); err != nil {
+			return netip.Addr{}, netip.Addr{}, err
+		}
+	} else if c.ServerCertFile == "" || c.ServerKeyFile == "" {
+		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TLS identity incomplete")
+	}
+	if c.WebOrigin != "" {
+		if offer || c.Transport != domain.MASQUETransportH3 || !c.PublicTLS {
+			return netip.Addr{}, netip.Addr{}, errors.New("web origin must be selected locally for a public TLS HTTP/3 listener")
+		}
+		if err := ValidateWebOrigin(c.WebOrigin); err != nil {
+			return netip.Addr{}, netip.Addr{}, err
+		}
 	}
 	if c.PublicTLS {
 		if c.BearerFile == "" || c.PeerSPKIBase64 != "" {
@@ -220,22 +256,32 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 	if err != nil {
 		return err
 	}
-	cert, err := readPrivateFile(cfg.ServerCertFile, 1<<20)
-	if err != nil {
-		return err
-	}
-	key, err := readPrivateFile(cfg.ServerKeyFile, 1<<20)
-	if err != nil {
-		return err
-	}
-	identity, err := tls.X509KeyPair(cert, key)
-	clear(key)
-	if err != nil {
-		return errors.New("MASQUE listener protected TLS material invalid")
-	}
-	serverLeaf, err := x509.ParseCertificate(identity.Certificate[0])
-	if err != nil || serverLeaf.VerifyHostname(cfg.TLSServerName) != nil {
-		return errors.New("MASQUE listener certificate does not match configured TLS name")
+	var identity tls.Certificate
+	var getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if cfg.SystemTrust {
+		source, err := newManagedCertificateSource(cfg.ServerCertFile, cfg.ServerKeyFile, cfg.TLSServerName, nil, readManagedCertificateFile, time.Now)
+		if err != nil {
+			return err
+		}
+		getCertificate = source.getCertificate
+	} else {
+		cert, err := readPrivateFile(cfg.ServerCertFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		key, err := readPrivateFile(cfg.ServerKeyFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		identity, err = tls.X509KeyPair(cert, key)
+		clear(key)
+		if err != nil {
+			return errors.New("MASQUE listener protected TLS material invalid")
+		}
+		serverLeaf, err := x509.ParseCertificate(identity.Certificate[0])
+		if err != nil || serverLeaf.VerifyHostname(cfg.TLSServerName) != nil {
+			return errors.New("MASQUE listener certificate does not match configured TLS name")
+		}
 	}
 	pin, _ := base64.StdEncoding.DecodeString(cfg.PeerSPKIBase64)
 	var bearer []byte
@@ -249,16 +295,40 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 			return errors.New("MASQUE protected listener request bearer invalid")
 		}
 	}
+	// Reserve the exact UDP listener before publishing the owned TUN.
+	// An occupied port is a startup failure, not local Link readiness.
+	var socket *net.UDPConn
+	if cfg.Transport == domain.MASQUETransportH3 {
+		address, resolveErr := net.ResolveUDPAddr("udp", cfg.ListenAddress)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		socket, err = net.ListenUDP("udp", address)
+		if err != nil {
+			return fmt.Errorf("MASQUE H3 UDP listener bind failed: %w", err)
+		}
+		defer socket.Close()
+	}
 	tun, err := createPrivateTun(cfg.Interface, cfg.MTU, own, peer, cfg.LinkID)
 	if err != nil {
 		return err
 	}
 	defer tun.Close()
-	server, err := NewH2Server(H2ListenConfig{
+	listenConfig := H2ListenConfig{
 		ListenAddress: cfg.ListenAddress, TLSServerName: cfg.TLSServerName,
-		ServerCert: identity, PeerSPKI: pin, PublicTLS: cfg.PublicTLS,
-		BearerToken: bearer, LocalIPv4: own, PeerIPv4: peer,
-	}, &kernelTun{fd: int(tun.Fd()), mtu: cfg.MTU})
+		ServerCert: identity, GetCertificate: getCertificate, PeerSPKI: pin, PublicTLS: cfg.PublicTLS,
+		BearerToken: bearer, LocalIPv4: own, PeerIPv4: peer, WebOrigin: cfg.WebOrigin,
+		events: newSessionEvents(cfg.LinkID, "listen", cfg.Transport),
+	}
+	pipe := &kernelTun{fd: int(tun.Fd()), mtu: cfg.MTU}
+	if socket != nil {
+		server, err := NewH3Server(listenConfig, pipe)
+		if err != nil {
+			return err
+		}
+		return server.ServePacketConn(ctx, socket)
+	}
+	server, err := NewH2Server(listenConfig, pipe)
 	if err != nil {
 		return err
 	}

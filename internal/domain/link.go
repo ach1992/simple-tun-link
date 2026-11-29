@@ -166,12 +166,52 @@ type QUICOptions struct {
 // MASQUEOptions is endpoint-local public topology for a dedicated authenticated
 // RFC 9484 CONNECT-IP Link. No certificates, signing keys, passwords, arbitrary
 // executable paths or credentials belong in desired State.
+const MASQUEServerTrustSystem = "system"
+const (
+	MASQUETransportH2 = "h2"
+	MASQUETransportH3 = "h3"
+)
+
 type MASQUEOptions struct {
 	Role           string `json:"role"`
-	TCPPort        uint16 `json:"tcp_port"`
+	TCPPort        uint16 `json:"tcp_port,omitempty"`
+	UDPPort        uint16 `json:"udp_port,omitempty"`
+	Transport      string `json:"transport,omitempty"`
 	TLSServerName  string `json:"tls_server_name"`
 	PublicTLS      bool   `json:"public_tls,omitempty"`
+	ServerTrust    string `json:"server_trust,omitempty"`
 	MaterialSHA256 string `json:"material_sha256"`
+}
+
+// An omitted transport is the existing H2 State/material contract. Explicit
+// H2 and H3 are both pinned, never auto-negotiated across TCP and UDP.
+func (m MASQUEOptions) TransportName() string {
+	if m.Transport == "" {
+		return MASQUETransportH2
+	}
+	return m.Transport
+}
+func (m MASQUEOptions) ValidTransportPort() bool {
+	switch m.TransportName() {
+	case MASQUETransportH2:
+		return m.TCPPort != 0 && m.UDPPort == 0
+	case MASQUETransportH3:
+		return m.UDPPort != 0 && m.TCPPort == 0
+	default:
+		return false
+	}
+}
+func (m MASQUEOptions) Port() uint16 {
+	if m.TransportName() == MASQUETransportH3 {
+		return m.UDPPort
+	}
+	return m.TCPPort
+}
+func (m MASQUEOptions) SocketProtocol() string {
+	if m.TransportName() == MASQUETransportH3 {
+		return "UDP"
+	}
+	return "TCP"
 }
 
 // SpoofOptions is public endpoint-local topology for the Direct TUN Spoof
@@ -486,10 +526,13 @@ func (l Link) Validate() error {
 	}
 	if l.Backend == BackendMASQUE {
 		if l.Encapsulation != EncapTLS || (l.MASQUE.Role != "dial" && l.MASQUE.Role != "listen") ||
-			l.MASQUE.TCPPort == 0 || strings.TrimSpace(l.MASQUE.TLSServerName) != l.MASQUE.TLSServerName ||
+			!l.MASQUE.ValidTransportPort() || strings.TrimSpace(l.MASQUE.TLSServerName) != l.MASQUE.TLSServerName ||
 			l.MASQUE.TLSServerName == "" || len(l.MASQUE.TLSServerName) > 253 ||
 			strings.ContainsAny(l.MASQUE.TLSServerName, "\x00\r\n\t /") {
 			return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "invalid MASQUE TLS role, port or server name")
+		}
+		if l.MASQUE.ServerTrust != "" && l.MASQUE.ServerTrust != MASQUEServerTrustSystem {
+			return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "unsupported MASQUE server trust mode")
 		}
 		if len(l.MASQUE.MaterialSHA256) != 64 {
 			return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "MASQUE original protected material identity is required")

@@ -17,7 +17,7 @@ import (
 // native pairing strings. No key is staged before an explicit fresh YES.
 func menuImportMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, opts *runtimeOptions) int {
 	menuScreen(out, "Import / private MASQUE receiver handoff")
-	menuNotice(out, "WARNING", "Enter the absolute path to the original private receiver offer (mode 0600), or paste its complete single-line JSON. It contains a TLS private key.")
+	menuNotice(out, "WARNING", "Enter the absolute path to the original private receiver offer (mode 0600), or paste its complete single-line JSON. It contains sensitive Link authentication material.")
 	raw, err := readPrivateMenuURLWithPromptLimit(input, reader, func() {
 		fmt.Fprint(out, "Private MASQUE offer file or JSON (terminal echo off; q=back): ")
 	}, maxMASQUEOfferBytes)
@@ -51,25 +51,27 @@ func menuImportMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 		return code
 	}
 	var details struct {
-		Role      string `json:"role"`
-		PublicTLS bool   `json:"public_tls"`
-		Underlay  string `json:"local_underlay"`
-		PrivateIP string `json:"local_private"`
-		Confirm   string `json:"confirmation_sha256"`
+		Role        string `json:"role"`
+		PublicTLS   bool   `json:"public_tls"`
+		ServerTrust string `json:"server_trust"`
+		Transport   string `json:"transport"`
+		Underlay    string `json:"local_underlay"`
+		PrivateIP   string `json:"local_private"`
+		Confirm     string `json:"confirmation_sha256"`
 	}
-	if json.Unmarshal(preview.Bytes(), &details) != nil || details.Confirm != setupLinkConfirmation(raw) || details.Role != offer.Receiver.MASQUE.Role || details.PublicTLS != offer.Receiver.MASQUE.PublicTLS {
+	if json.Unmarshal(preview.Bytes(), &details) != nil || details.Confirm != setupLinkConfirmation(raw) || details.Role != offer.Receiver.MASQUE.Role || details.PublicTLS != offer.Receiver.MASQUE.PublicTLS || details.ServerTrust != offer.Receiver.MASQUE.ServerTrust || details.Transport != offer.Receiver.MASQUE.TransportName() {
 		menuNotice(out, "WARNING", "Original private handoff confirmation is inconsistent; no action taken.")
 		return 2
 	}
 	menuScreen(out, "Review / MASQUE receiver")
 	menuField(out, "Link ID", string(offer.Receiver.ID))
-	menuField(out, "Backend", "RFC 9484 CONNECT-IP / authenticated HTTP/2 TCP")
+	menuField(out, "Backend", "RFC 9484 CONNECT-IP / "+offer.Receiver.MASQUE.TransportName()+" "+offer.Receiver.MASQUE.SocketProtocol())
 	menuField(out, "THIS server role", details.Role)
 	menuField(out, "THIS physical source", details.Underlay)
 	menuField(out, "OTHER physical endpoint", offer.Receiver.Underlay.Peer.String())
 	menuField(out, "THIS private IPv4", details.PrivateIP)
 	menuField(out, "OTHER private IPv4", offer.Receiver.Addresses.Peer.String())
-	menuField(out, "HTTPS TCP port", fmt.Sprintf("%d", offer.Receiver.MASQUE.TCPPort))
+	menuField(out, "HTTPS "+offer.Receiver.MASQUE.SocketProtocol()+" port", fmt.Sprintf("%d", offer.Receiver.MASQUE.Port()))
 	menuField(out, "TLS server name", safeMenuText(offer.Receiver.MASQUE.TLSServerName))
 	if details.PublicTLS {
 		menuField(out, "TLS authentication", "Public TLS + per-Link request bearer")
@@ -88,6 +90,25 @@ func menuImportMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 		menuNotice(out, "INFO", "MASQUE import stopped before any receiver credential or Link change. Complete the selected prerequisites, then import the same original offer.")
 		return 0
 	}
+	var local masqueLocalOptions
+	if details.ServerTrust == domain.MASQUEServerTrustSystem && details.Role == "listen" {
+		p := createPrompts{reader: reader, out: out, errOut: errOut}
+		local, err = askMASQUELocalCertificate(p, offer.Receiver.MASQUE.TLSServerName)
+		if err != nil {
+			return p.failed(err)
+		}
+	}
+	if details.Transport == domain.MASQUETransportH3 && details.PublicTLS && details.Role == "listen" {
+		p := createPrompts{reader: reader, out: out, errOut: errOut}
+		local.origin, err = askMASQUEWebOrigin(p)
+		if err != nil {
+			return p.failed(err)
+		}
+	}
+	showMASQUEServerTrust(out, details.ServerTrust, details.Role, local)
+	if local.origin != "" {
+		menuField(out, "Authorized local web origin", safeMenuText(local.origin))
+	}
 	if err := clearQueuedMenuConfirmation(input, reader); err != nil {
 		return 2
 	}
@@ -99,7 +120,7 @@ func menuImportMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	if err != nil {
 		return 2
 	}
-	code := linkMASQUECommand([]string{"import-masque", "--stdin", "--confirm", details.Confirm}, strings.NewReader(raw), out, errOut, opts)
+	code := linkMASQUECommand(append([]string{"import-masque", "--stdin", "--confirm", details.Confirm}, local.flags()...), strings.NewReader(raw), out, errOut, opts)
 	if code == 0 {
 		menuNotice(out, "OK", "Receiver Link locally ensured; now verify real authenticated stream and private IPv4 traffic in both directions.")
 	} else {

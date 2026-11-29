@@ -93,8 +93,11 @@ func TestNativeH2MASQUEServerMatchesH2Client(t *testing.T) {
 	clientIdentity, peerSPKI := testClientIdentity(t)
 	pipe := &channelPrivatePipe{toServer: make(chan []byte, 10), toClient: make(chan []byte, 10)}
 	addr := availableListener(t)
+	events := newSessionEvents("lnk_0123456789abcdef0123456789abcdef", "listen", "h2")
+	var observed []SessionEvent
+	events.write = func(e SessionEvent) { observed = append(observed, e) }
 	srv, err := NewH2Server(H2ListenConfig{
-		ListenAddress: addr, TLSServerName: "masque-test.invalid",
+		events: events, ListenAddress: addr, TLSServerName: "masque-test.invalid",
 		ServerCert: serverIdentity, PeerSPKI: peerSPKI,
 		LocalIPv4: netip.MustParseAddr("10.251.95.1"),
 		PeerIPv4:  netip.MustParseAddr("10.251.95.2"),
@@ -176,6 +179,9 @@ func TestNativeH2MASQUEServerMatchesH2Client(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("server failed to stop after context cancellation")
+	}
+	if len(observed) != 3 || observed[0].Event != "attempt_started" || observed[1].Event != "session_established" || observed[2].Event != "session_ended" {
+		t.Fatalf("H2 listener event history incorrect: %+v", observed)
 	}
 }
 
