@@ -148,10 +148,9 @@ func linkThroughputCommand(args []string, out, errOut io.Writer, opts *runtimeOp
 // This context seam allows deterministic cancellation tests of the actual
 // opt-in command. Production derives its bounded context from an interruptible command.
 func linkThroughputWithContext(parent context.Context, args []string, out, errOut io.Writer, opts *runtimeOptions) int {
-	o, asJSON, ok := parseThroughputArgs(args)
-	if !ok {
-		return readCommandError(out, errOut, asJSON, stlerr.CodeInvalid, "link_throughput",
-			"usage: "+throughputUsage)
+	o, asJSON, issue := parseThroughputArgs(args)
+	if issue != nil {
+		return readCommandPublicError(out, errOut, asJSON, issue)
 	}
 	id, seconds := o.id, o.seconds
 	ctx, cancel := context.WithTimeout(parent, o.budget())

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // The duration and stream bounds are iperf3's own MAX_TIME and MAX_STREAMS
@@ -73,25 +74,38 @@ func (o throughputOptions) clientArgs(local, peer, iface, direction string) []st
 
 // The repeated Link ID authorizes only the selected private-peer test.
 // Every option is typed; no arbitrary destination, shell argv, or retry.
-func parseThroughputArgs(args []string) (throughputOptions, bool, bool) {
+func parseThroughputArgs(args []string) (throughputOptions, bool, *stlerr.Error) {
 	isJSON := len(args) > 0 && args[len(args)-1] == "--json"
+	if isJSON {
+		args = args[:len(args)-1]
+	}
 	o := throughputOptions{seconds: defaultThroughputSeconds, parallel: 1, port: 5201,
 		protocol: "tcp", direction: "send"}
-	if len(args) < 4 || args[0] != "throughput" || args[2] != "--confirm" || args[1] != args[3] {
-		return o, isJSON, false
+	usageError := stlerr.New(stlerr.CodeInvalid, "link_throughput", "", "", "usage: "+throughputUsage)
+	if len(args) < 2 || args[0] != "throughput" {
+		return o, isJSON, usageError
 	}
 	o.id = domain.LinkID(args[1])
 	if o.id.Validate() != nil {
-		return o, isJSON, false
+		return o, isJSON, usageError
+	}
+	// Preserve the existing invalid_request category/exit code. Only
+	// diagnose confirmation failures after validating the selected ID;
+	// never echo arbitrary supplied tokens or initialize runtime here.
+	if len(args) < 4 || args[2] != "--confirm" || args[1] != args[3] {
+		if len(args) < 4 || args[2] != "--confirm" {
+			usageError.Detail = "throughput requires --confirm <link-id> immediately after the selected Link ID"
+		} else {
+			usageError.Detail = "the --confirm Link ID does not match the selected Link ID"
+		}
+		usageError.NextStep = "Use the same saved Link ID in both positions, review the remaining options, and explicitly retry. No throughput traffic was sent."
+		return o, isJSON, usageError
 	}
 	rest := args[4:]
-	if isJSON {
-		rest = rest[:len(rest)-1]
-	}
 	seen := map[string]bool{}
 	for len(rest) != 0 {
 		if seen[rest[0]] {
-			return o, isJSON, false
+			return o, isJSON, usageError
 		}
 		if rest[0] == "--observe-load" {
 			seen[rest[0]] = true
@@ -100,46 +114,46 @@ func parseThroughputArgs(args []string) (throughputOptions, bool, bool) {
 			continue
 		}
 		if len(rest) < 2 {
-			return o, isJSON, false
+			return o, isJSON, usageError
 		}
 		key, value := rest[0], rest[1]
 		seen[key] = true
 		switch key {
 		case "--direction":
 			if value != "send" && value != "receive" && value != "both" {
-				return o, isJSON, false
+				return o, isJSON, usageError
 			}
 			o.direction = value
 		case "--protocol":
 			if value != "tcp" && value != "udp" {
-				return o, isJSON, false
+				return o, isJSON, usageError
 			}
 			o.protocol = value
 		case "--seconds", "--parallel", "--port", "--payload":
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 {
-				return o, isJSON, false
+				return o, isJSON, usageError
 			}
 			switch key {
 			case "--seconds":
 				if n > maxThroughputSeconds {
-					return o, isJSON, false
+					return o, isJSON, usageError
 				}
 				o.seconds = n
 			case "--parallel":
 				if n > maxThroughputStreams {
-					return o, isJSON, false
+					return o, isJSON, usageError
 				}
 				o.parallel = n
 			case "--port":
 				if n > 65535 {
-					return o, isJSON, false
+					return o, isJSON, usageError
 				}
 				o.port = n
 			case "--payload":
 				// iperf UDP timestamp/counter header and IPv4 UDP payload bounds.
 				if n < 16 || n > 65507 {
-					return o, isJSON, false
+					return o, isJSON, usageError
 				}
 				o.payload = n
 			}
@@ -148,18 +162,18 @@ func parseThroughputArgs(args []string) (throughputOptions, bool, bool) {
 			// Retain exact integer representation, rather than rounding it.
 			n, err := strconv.ParseUint(value, 10, 53)
 			if err != nil {
-				return o, isJSON, false
+				return o, isJSON, usageError
 			}
 			o.bitrate = &n
 		default:
-			return o, isJSON, false
+			return o, isJSON, usageError
 		}
 		rest = rest[2:]
 	}
 	// An offered UDP load, including an explicitly unlimited test, must
 	// be deliberate. Do not silently substitute the tool's default rate.
 	if (o.protocol == "udp" && o.bitrate == nil) || (o.protocol != "udp" && o.payload != 0) {
-		return o, isJSON, false
+		return o, isJSON, usageError
 	}
-	return o, isJSON, true
+	return o, isJSON, nil
 }

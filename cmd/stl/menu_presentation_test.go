@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/version"
 	"golang.org/x/sys/unix"
 )
 
@@ -406,7 +407,83 @@ func TestTwentyFourColumnTerminalReflowsHumanMenuText(t *testing.T) {
 	}
 }
 
+// Exercise the real header with release-shaped metadata, not the short "dev"
+// value used by ordinary go test builds. The version is an exact token.
+func TestMenuHeaderAdaptsToActualPTYWidth(t *testing.T) {
+	const snapshot = "dev-ec22371fc114"
+	const title = "SIMPLE TUN LINK"
+	const joined = title + "  " + snapshot
+	old := version.Version
+	t.Cleanup(func() { version.Version = old })
+	for _, tc := range []struct {
+		name       string
+		cols       int
+		term       string
+		monochrome bool
+		build      string
+		stack      bool
+	}{
+		{"snapshot_narrow", 24, "xterm-256color", false, snapshot, true},
+		{"just_short", len(joined) - 1, "xterm-256color", true, snapshot, true},
+		{"exact_fit", len(joined), "xterm-256color", false, snapshot, false},
+		{"wide", 80, "xterm-256color", true, snapshot, false},
+		{"dumb", 24, "dumb", false, snapshot, true},
+		{"stable", 24, "xterm-256color", false, "v0.1.36", false},
+		{"long_version", 24, "xterm-256color", false, "v0.2.0-rc.12345678901234567890", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			version.Version = tc.build
+			master, slave := openMenuPTY(t)
+			if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 35, Col: uint16(tc.cols)}); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TERM", tc.term)
+			t.Setenv("CLICOLOR", "1")
+			previous, had := os.LookupEnv("NO_COLOR")
+			_ = os.Unsetenv("NO_COLOR")
+			t.Cleanup(func() {
+				if had {
+					_ = os.Setenv("NO_COLOR", previous)
+				} else {
+					_ = os.Unsetenv("NO_COLOR")
+				}
+			})
+			if tc.monochrome {
+				t.Setenv("NO_COLOR", "1")
+			}
+			printMenuHeader(slave, &runtimeOptions{stateRoot: t.TempDir()})
+			fmt.Fprintln(slave, "END-HEADER")
+			raw := readMenuPTYUntil(t, master, "END-HEADER")
+			plain := strings.ReplaceAll(terminalColorSequence.ReplaceAllString(raw, ""), "\r", "")
+			want := title + "  " + tc.build + "\n"
+			if tc.stack {
+				want = title + "\n" + tc.build + "\n"
+			}
+			if !strings.HasPrefix(plain, want) {
+				t.Fatalf("header width %d: want prefix %q, got %q", tc.cols, want, plain)
+			}
+			if !tc.monochrome && tc.term != "dumb" {
+				if !strings.Contains(raw, "\x1b["+menuBlue+"m"+title) || !strings.Contains(raw, "\x1b["+menuCyan+"m"+tc.build) {
+					t.Fatalf("header semantic colors missing: %q", raw)
+				}
+			} else if strings.Contains(raw, "\x1b[") {
+				t.Fatalf("header emitted ANSI when styling was disabled: %q", raw)
+			}
+		})
+	}
+	version.Version = snapshot
+	var redirected bytes.Buffer
+	printMenuHeader(&redirected, &runtimeOptions{stateRoot: t.TempDir()})
+	if !strings.HasPrefix(redirected.String(), joined+"\n") || strings.Contains(redirected.String(), "\x1b[") {
+		t.Fatalf("redirected header changed: %q", redirected.String())
+	}
+}
+
 func TestTwentyFourColumnRealMenuManageNavigation(t *testing.T) {
+	oldVersion := version.Version
+	version.Version = "dev-ec22371fc114"
+	t.Cleanup(func() { version.Version = oldVersion })
+
 	for _, noColor := range []bool{false, true} {
 		t.Run(fmt.Sprintf("no_color=%t", noColor), func(t *testing.T) {
 			t.Setenv("TERM", "xterm-256color")

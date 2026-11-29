@@ -46,7 +46,7 @@ func printMenuHeader(out io.Writer, options *runtimeOptions) {
 			count = fmt.Sprintf("%d saved", len(snapshot.Links))
 		}
 	}
-	fmt.Fprintf(out, "%s  %s\n", menuPaint(out, menuBlue, "SIMPLE TUN LINK"), menuPaint(out, menuCyan, version.Version))
+	menuProgramIdentity(out, "SIMPLE TUN LINK", version.Version)
 	fmt.Fprintln(out, menuPaint(out, menuDim, strings.Repeat("-", menuRuleWidth(out))))
 	menuField(out, "Host", safeMenuText(host))
 	menuField(out, "IPv4 candidate", safeMenuText(localAddressCandidate()))

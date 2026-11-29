@@ -14,14 +14,14 @@ import (
 func TestThroughputOptionsExplicitOperatorChoices(t *testing.T) {
 	id := "lnk_1234567890abcdef1234567890abcdef"
 	base := []string{"throughput", id, "--confirm", id}
-	o, asJSON, ok := parseThroughputArgs(append(append([]string{}, base...),
+	o, asJSON, issue := parseThroughputArgs(append(append([]string{}, base...),
 		"--direction", "both", "--seconds", "120", "--port", "5202", "--parallel", "4",
 		"--protocol", "udp", "--bitrate", "62500000", "--payload", "1200", "--json"))
-	if !ok || !asJSON || o.id != domain.LinkID(id) || o.seconds != 120 || o.port != 5202 ||
+	if issue != nil || !asJSON || o.id != domain.LinkID(id) || o.seconds != 120 || o.port != 5202 ||
 		o.parallel != 4 || o.bitrate == nil || *o.bitrate != 62500000 || o.payload != 1200 ||
 		!reflect.DeepEqual(o.directions(), []string{"local_to_peer", "peer_to_local"}) ||
 		o.budget() != 2*throughputOperationBudget(120)-diagnoseOperationTimeout-throughputVersionBudget-throughputCompletionReserve {
-		t.Fatalf("bad operator settings: %+v json=%v ok=%v budget=%v", o, asJSON, ok, o.budget())
+		t.Fatalf("bad operator settings: %+v json=%v issue=%v budget=%v", o, asJSON, issue, o.budget())
 	}
 	got := strings.Join(o.clientArgs("10.0.0.1", "10.0.0.2", "stl-test", "peer_to_local"), " ")
 	want := "--client 10.0.0.2 --bind 10.0.0.1 --bind-dev stl-test --port 5202 --time 120 --connect-timeout 2000 --interval 0 --json --parallel 4 --bitrate 62500000 --udp --udp-counters-64bit --length 1200 --reverse"
@@ -36,7 +36,7 @@ func TestThroughputOptionsExplicitOperatorChoices(t *testing.T) {
 		{"--direction", "send", "--direction", "receive"}, {"--json", "--parallel", "1"},
 		{"--client", "198.51.100.1"},
 	} {
-		if _, _, ok := parseThroughputArgs(append(append([]string{}, base...), flags...)); ok {
+		if _, _, issue := parseThroughputArgs(append(append([]string{}, base...), flags...)); issue == nil {
 			t.Fatalf("accepted invalid test %v", flags)
 		}
 	}
@@ -44,7 +44,7 @@ func TestThroughputOptionsExplicitOperatorChoices(t *testing.T) {
 		{"--seconds", "86400", "--parallel", "128"},
 		{"--protocol", "udp", "--bitrate", "0", "--payload", "65507"},
 	} {
-		if _, _, ok := parseThroughputArgs(append(append([]string{}, base...), flags...)); !ok {
+		if _, _, issue := parseThroughputArgs(append(append([]string{}, base...), flags...)); issue != nil {
 			t.Fatalf("rejected supported tool limit %v", flags)
 		}
 	}

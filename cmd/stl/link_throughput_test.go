@@ -20,6 +20,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/quichelper"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 const goodIperfJSON = `{
@@ -171,6 +172,57 @@ func TestThroughputInvalidConfirmationOrDurationNeverTouchesRuntime(t *testing.T
 		if code != 2 || tool.calls != 0 || route.probes != 0 {
 			t.Fatalf("invalid explicit opt-in touched runtime: args=%v code=%d tool=%d probes=%d", args, code, tool.calls, route.probes)
 		}
+	}
+}
+
+// Invalid confirmation is an explicit operator action failure, not an
+// ambiguous syntax error. Preserve the invalid_request wire contract and
+// do not echo the supplied token or initialize any traffic preflight.
+func TestThroughputConfirmationGuidanceHumanAndJSON(t *testing.T) {
+	_, link, opts, tool, route := fixtureThroughput(t)
+	id := string(link.ID)
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		detail string
+	}{
+		{"missing", []string{}, "requires --confirm"},
+		{"missing_value", []string{"--confirm"}, "requires --confirm"},
+		{"wrong_value", []string{"--confirm", "untrusted-confirmation-value"}, "does not match"},
+		{"wrong_position", []string{"--seconds", "3"}, "requires --confirm"},
+	} {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/json=%t", tc.name, asJSON), func(t *testing.T) {
+				args := append([]string{"link", "throughput", id}, tc.args...)
+				if asJSON {
+					args = append(args, "--json")
+				}
+				code, stdout, stderr := callThroughput(args, opts)
+				if code != 2 || tool.calls != 0 || tool.versionCalls != 0 || route.probes != 0 || len(route.commands) != 0 {
+					t.Fatalf("invalid confirmation touched runtime: code=%d tool=%+v route=%+v", code, tool, route)
+				}
+				if strings.Contains(stdout+stderr, "untrusted-confirmation-value") {
+					t.Fatal("echoed invalid operator input")
+				}
+				if asJSON {
+					var response linkReadErrorResponse
+					if err := json.Unmarshal([]byte(stdout), &response); err != nil || stderr != "" || response.SchemaVersion != jsonSchemaVersion ||
+						response.Error == nil || response.Error.Code != stlerr.CodeInvalid || response.Error.Operation != "link_throughput" ||
+						response.Error.ReasonCode != "invalid_request" || !strings.Contains(response.Error.Detail, tc.detail) ||
+						!strings.Contains(response.Error.NextStep, "same saved Link ID") || !strings.Contains(response.Error.NextStep, "No throughput traffic was sent") {
+						t.Fatalf("unexpected JSON guidance: %q stderr=%q err=%v", stdout, stderr, err)
+					}
+				} else if stdout != "" || !strings.Contains(stderr, tc.detail) || !strings.Contains(stderr, "same saved Link ID") ||
+					!strings.Contains(stderr, "Reason: invalid_request") || !strings.Contains(stderr, "No throughput traffic was sent") {
+					t.Fatalf("unexpected human guidance: stdout=%q stderr=%q", stdout, stderr)
+				}
+			})
+		}
+	}
+	// A genuinely unrelated malformed option remains a usage error.
+	code, stdout, stderr := callThroughput([]string{"link", "throughput", id, "--confirm", id, "--seconds", "0"}, opts)
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "usage: "+throughputUsage) || tool.versionCalls != 0 || tool.calls != 0 || len(route.commands) != 0 {
+		t.Fatalf("unrelated syntax classification or runtime regression: %d %q %q", code, stdout, stderr)
 	}
 }
 

@@ -714,6 +714,11 @@ On the **local client**, substitute the saved Link ID obtained from
 sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --seconds 3 --json
 ~~~
 
+A missing or mismatched `--confirm` for a valid selected Link ID is rejected
+before any runtime checks or throughput traffic. Human and JSON errors
+explain the confirmation problem and the required matching saved ID;
+the existing `invalid_request` reason and exit code 2 remain unchanged.
+
 The default is a three-second, single-stream TCP send test, on port 5201.
 To measure both directions **sequentially**, select `--direction both`.
 Use `--direction receive` to ask the peer to send back. You can choose
