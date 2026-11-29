@@ -227,6 +227,16 @@ func TestIPsecCanonicalCLIRealIsolatedE2E(t *testing.T) {
 	opts := &runtimeOptions{stateRoot: stateRoot, backends: []backend.Backend{backendImpl},
 		probeRunner: runner}
 	l := fixtureLinkForCLI(t, side, suffix, encap)
+	if op == "saved-mtu-lifecycle" {
+		// Exercise only the new, not-yet-negotiated NAT-T fixture with all
+		// other cross-backend Links live. Existing disconnected guest,
+		// root, namespace, state-root and daemon admission checks above apply.
+		if !crossMode || side != "a" || suffix != "d" || encap != "nat-t" {
+			t.Fatal("saved MTU lifecycle requires the exact isolated NAT-T fixture")
+		}
+		testIPsecSavedMTULifecycle(ctx, t, opts, backendImpl, keys, writer, l)
+		return
+	}
 	if op == "inject-remove" {
 		if side != "a" {
 			t.Fatal("only fixture endpoint A may inject an isolated Remove checkpoint")

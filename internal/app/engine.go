@@ -1157,6 +1157,18 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		} else {
 			requiresVICILoad = specialized.NeedsIPsecVICILoad()
 		}
+		// The recovery journal is bound to the exact committed Link,
+		// whereas MTU editing submits a new desired policy. Do not stage
+		// an incompatible journal or combine two different transitions.
+		// An unchanged policy can still repair the committed Link.
+		if request.Prior != nil && request.Prior.MTU != link.MTU {
+			blocked := stlerr.New(stlerr.CodeConflict, "ipsec_reapply", string(link.ID), "ipsec",
+				"IPsec requires local resource reconstruction before changing its saved MTU policy; no changes made")
+			blocked.ReasonCode = "ipsec_mtu_repair_required"
+			blocked.NextStep = "Run stl link repair " + string(link.ID) + " --confirm " + string(link.ID) +
+				" (or My tunnels -> Repair tunnel). After successful local Repair, retry the MTU edit. If Repair fails, follow its recovery guidance."
+			return Result{}, blocked
+		}
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return Result{}, stlerr.New(stlerr.CodeState, "ipsec_reapply", string(link.ID), "ipsec", "cannot allocate IPsec reapply nonce")

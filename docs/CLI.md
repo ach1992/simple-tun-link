@@ -398,6 +398,16 @@ Other carriers currently bind topology/MTU to their original protected
 generation and need a separately implemented generation-aware transition;
 STL must not change those contracts by rewriting State. The menu rejects
 stale previews, and CLI operations target the currently committed intent.
+For IPsec, an actual change of saved MTU policy is admitted directly
+when the validated backend plan requires no XFRM/VICI reconstruction.
+If reconstruction is required, the Engine rejects the edit before
+host Apply or desired-state commit with reason
+`ipsec_mtu_repair_required`. Run Repair with the existing saved intent,
+then retry the MTU edit after successful local recovery. An unchanged
+MTU policy can still reapply the original committed intent. Uncertain
+or interrupted ownership journals retain their separate reconciliation
+requirements; Repair is not a bypass.
+
 These operations may restore missing owned resources or interrupt traffic;
 they do not re-pair the peer or verify delivered application traffic.
 
@@ -460,6 +470,12 @@ exit codes, not the English text of the terminal menu.
 | `link repair` | Same local lifecycle result; existing saved Link only |
 | `link set-mtu` | Same result plus `desired_changed`, independent of `changed` (local resource effects); an unmanaged opt-out may change only desired state |
 | IPsec doctor | Backend, `runtime_mode: "native_exclusive"`, classified checks and `activation_allowed`; successful admission is not peer traffic |
+
+The existing `changed` flag describes Link-resource effects (including
+managed MTU writes), not independent host restore-unit persistence
+publication. A successful operation can restore that persistence
+while returning `changed: false`. `desired_changed` on `link set-mtu`
+reports the saved policy transition separately.
 
 A lifecycle error is a redacted, nonzero, versioned result with stable
 `error.code`, `reason_code`, `next_step` and optionally safe

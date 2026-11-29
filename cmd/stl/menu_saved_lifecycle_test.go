@@ -58,3 +58,34 @@ func TestMenuRepairRedirectedInputDoesNotMutate(t *testing.T) {
 		t.Fatal("redirected menu admitted mutation")
 	}
 }
+
+func TestMenuIPsecMTURepairRequiredPTY(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "1")
+	opts, fake, link := savedIPsecMTURepairFixture(t)
+	tty, done := startManageTTY(t, opts)
+	tty.expect("Choose a task: ")
+	tty.send("3")
+	tty.expect("Choose tunnel number: ")
+	tty.send("1")
+	tty.expect("Choose an action: ")
+	tty.send("9")
+	tty.expect("New MTU (auto, unmanaged or bytes; Enter cancels): ")
+	tty.send("1300")
+	tty.expect("To confirm, type")
+	tty.send("APPLY")
+	tty.expect("No backend network Apply was attempted")
+	tty.expect("Run stl link repair")
+	tty.expect("ipsec_mtu_repair_required")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose a task: ")
+	tty.send("8")
+	manageTTYDone(t, done, 0)
+	snapshot, err := state.NewFileStore(opts.stateRoot).Load(context.Background())
+	record, ok := snapshot.Find(link.ID)
+	if err != nil || !ok || record.Desired != link || len(fake.applies) != 0 ||
+		len(snapshot.IPsecReapplyOperations) != 0 {
+		t.Fatal("rejected menu edit invoked mutation or changed committed intent")
+	}
+}

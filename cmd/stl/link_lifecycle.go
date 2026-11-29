@@ -449,6 +449,18 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			// Do not override real cancellation, rollback or post-Apply evidence.
 			safe.ReasonCode = "ipip_kernel_inventory_unverified"
 			safe.NextStep = "On THIS server inspect ip -details -json link show type ipip and the ipip module. Invalid/incomplete inventory is not a free interface or an empty Link list. Correct module/iproute2 readiness before retrying; do not erase State or other interfaces. Engine did not invoke host Apply."
+		case observedPublic != nil && observedPublic.Code == stlerr.CodeConflict &&
+			observedPublic.Backend == string(domain.BackendIPsec) &&
+			observedPublic.ReasonCode == "ipsec_mtu_repair_required" &&
+			(observedPublic.ObjectID != "" && domain.LinkID(observedPublic.ObjectID).Validate() == nil) &&
+			evidence.Stage == "validate" && evidence.HostMutation == "not_attempted" &&
+			evidence.DesiredState == "no_commit_attempted" && evidence.Rollback == "not_required" &&
+			evidence.CredentialProvision == "":
+			// Authored Engine guidance for a proven pre-effect transition
+			// boundary; never substitute this for failed journal recovery.
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.Detail = observedPublic.Detail
+			safe.NextStep = observedPublic.NextStep
 		case evidence.HostMutation == "not_attempted" && operation == "link_remove":
 			safe.ReasonCode = "rejected_before_host_apply"
 			safe.NextStep = "Inspect only this Link's saved owner identity, local kernel, firewall, helper and recovery journal. No remote connectivity or Create preparation is needed; reconcile uncertain resources before retrying removal. Engine did not invoke host Apply."
