@@ -55,6 +55,18 @@ func menuPaint(out io.Writer, role, value string) string {
 	return "\x1b[" + role + "m" + value + "\x1b[0m"
 }
 
+// Keep a compact title/version line when it fits the actual terminal.
+// Otherwise reflow the human title and give the exact build identifier its
+// own line. A token wider than the terminal remains intact and copyable.
+func menuProgramIdentity(out io.Writer, title, build string) {
+	if cols := menuColumns(out); cols > 0 && len(title)+2+len(build) > cols {
+		menuNarrowProse(out, "", title, menuBlue)
+		fmt.Fprintln(out, menuPaint(out, menuCyan, build))
+		return
+	}
+	fmt.Fprintf(out, "%s  %s\n", menuPaint(out, menuBlue, title), menuPaint(out, menuCyan, build))
+}
+
 // Action colors are a single menu-wide vocabulary. They never change
 // machine output or the meaning of a confirmation.
 func menuActionRole(action string) string {
