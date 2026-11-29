@@ -108,6 +108,12 @@ if [[ $ready != 1 ]]; then
 fi
 echo 'PASS: native MASQUE public TLS TUN and bilateral private ICMP'
 
+# Run the real shared diagnostic adapter, including the full-size DF echo.
+for side in alpha beta; do
+  STL_MASQUE_SAMPLE_SIDE="$side" ip netns exec "$side" "$lab/stl-stage" -test.run '^TestMASQUEKernelLabInnerSample$' -test.v
+done
+echo 'PASS: bilateral 1280-byte inner IPv4 DF sample without outer PMTU claim'
+
 # Stock curl negotiates H2 with no client certificate on the same listener.
 meta=$(ip netns exec beta curl --noproxy '*' --http2 -sS --max-time 5 \
   --cacert "$ca" --output "$lab/get.txt" --write-out '%{http_code}:%{http_version}' \

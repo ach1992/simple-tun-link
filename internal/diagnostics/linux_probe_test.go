@@ -67,7 +67,7 @@ func (r *scriptedLinuxRunner) Run(_ context.Context, name string, args ...string
 			if dataBytes+28 > r.pingMax {
 				return linux.CommandResult{Stderr: []byte("ping: local error: message too long, mtu=1400")}, &linux.CommandError{Command: "env", ExitCode: 1}
 			}
-			return linux.CommandResult{Stdout: []byte("PING 10.80.20.1 (10.80.20.1)\n64 bytes from 10.80.20.1: icmp_seq=1 ttl=64 time=0.045 ms\n\n--- 10.80.20.1 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\n")}, nil
+			return linux.CommandResult{Stdout: []byte(fmt.Sprintf("PING 10.80.20.1 (10.80.20.1)\n%d bytes from 10.80.20.1: icmp_seq=1 ttl=64 time=0.045 ms\n\n--- 10.80.20.1 ping statistics ---\n1 packets transmitted, 1 received, 0%% packet loss, time 0ms\n", dataBytes+8))}, nil
 		}
 		return r.pingResult, r.pingErr
 	default:
@@ -181,6 +181,7 @@ func TestLinuxPingOutcomeClassificationRejectsUnprovenReplies(t *testing.T) {
 		{"missing tool", linux.CommandResult{}, fmt.Errorf("spawn: %w", exec.ErrNotFound), ProbeUnsupported, false},
 		{"unsupported ping option", linux.CommandResult{}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeUnsupported, false},
 		{"false summary", linux.CommandResult{Stdout: []byte("1 packets transmitted, 1 received, 0% packet loss")}, nil, "", true},
+		{"truncated reply", linux.CommandResult{Stdout: []byte(strings.Replace(reply, "64 bytes", "48 bytes", 1))}, nil, "", true},
 		{"wrong peer", linux.CommandResult{Stdout: []byte(strings.Replace(reply, "bytes from 10.80.20.1", "bytes from 10.80.20.99", 1))}, nil, "", true},
 		{"inconsistent success", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, 100% packet loss")}, nil, "", true},
 		{"empty transport failure", linux.CommandResult{}, empty, "", true},
@@ -188,7 +189,7 @@ func TestLinuxPingOutcomeClassificationRejectsUnprovenReplies(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parsePingSample(tc.result, tc.err, peer)
+			got, err := parsePingSample(tc.result, tc.err, peer, 84)
 			if (err != nil) != tc.fails || (!tc.fails && got.Outcome != tc.want) {
 				t.Fatalf("probe=%+v err=%v want=%s fails=%v", got, err, tc.want, tc.fails)
 			}

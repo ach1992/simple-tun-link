@@ -69,6 +69,18 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   lifecycle's conservative auto MTU and pinned-helper capacity bound are
   separate configuration rules, described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+- `link diagnose <id> --sample-inner-mtu [--json]` adds one bounded
+  DF echo at the observed local IPv4 interface MTU for MASQUE, WSS,
+  QUIC and Spoof, after the same carrier ownership and private-route checks.
+  Interface identity, alias and MTU are rechecked before and after the
+  additional probe. The optional `inner_datagram_sample` reports the requested
+  IPv4 bytes (including headers) and outcome: `reply`, `too_large`,
+  `timeout`, `unsupported` or `unavailable`. A reply must match the
+  requested ICMP length. A timeout is not a size ceiling. This sample
+  neither discovers outer PMTU nor proposes or applies an MTU; the
+  normal five-echo statistics remain separate. It is mutually exclusive
+  with `--mtu` and not used by status, the all-Link inventory, or throughput.
+
 - `link throughput`: a separate, explicitly approved TCP or UDP
   traffic test; not a default health check or a tunnel bandwidth cap.
 

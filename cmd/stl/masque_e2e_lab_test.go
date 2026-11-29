@@ -3,14 +3,19 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
+	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/masquehost"
 )
 
@@ -18,7 +23,8 @@ import (
 // material and writes via the production protected StageFiles implementation.
 // A separate rootless namespace harness runs the actual production STL
 // helper on two kernel TUNs, without affecting any host systemd service.
-func TestMASQUEKernelLabStage(t *testing.T) {
+func verifiedMASQUEKernelLab(t *testing.T) string {
+	t.Helper()
 	root := os.Getenv("STL_MASQUE_LAB_ROOT")
 	if root == "" {
 		t.Skip("requires explicit disposable rootless namespace lab")
@@ -56,6 +62,11 @@ func TestMASQUEKernelLabStage(t *testing.T) {
 	if err != nil || !stat.IsDir() || stat.Mode().Perm()&0o077 != 0 {
 		t.Fatal("MASQUE lab scratch root has unsafe type or permissions")
 	}
+	return root
+}
+
+func TestMASQUEKernelLabStage(t *testing.T) {
+	root := verifiedMASQUEKernelLab(t)
 	id := domain.LinkID("lnk_0123456789abcdef0123456789abcdef")
 	listener := domain.Link{
 		ID: id, Backend: domain.BackendMASQUE, Encapsulation: domain.EncapTLS,
@@ -92,5 +103,47 @@ func TestMASQUEKernelLabStage(t *testing.T) {
 			t.Fatal(err)
 		}
 		masquehost.ClearFiles(files)
+		raw, err := json.Marshal(owned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, tc.side+"-link.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+}
+
+// The launcher checks that actual helpers on two isolated TUNs are ready.
+// Exercise the common diagnostic adapter on both directions of that real
+// private path; this is not a production systemd/Engine admission test.
+func TestMASQUEKernelLabInnerSample(t *testing.T) {
+	root := verifiedMASQUEKernelLab(t)
+	side := os.Getenv("STL_MASQUE_SAMPLE_SIDE")
+	if side != "alpha" && side != "beta" {
+		t.Fatal("invalid lab side")
+	}
+	raw, err := os.ReadFile(filepath.Join(root, side+"-link.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var link domain.Link
+	if err := json.Unmarshal(raw, &link); err != nil {
+		t.Fatal(err)
+	}
+	if err := link.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	iface, err := masque.AgentInterfaceName(link.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, linux.ExecRunner{}, true)
+	if err != nil || report.InnerDatagramSample == nil ||
+		report.InnerDatagramSample.Outcome != "reply" || report.InnerDatagramSample.RequestedBytes != 1280 ||
+		report.Quality.PacketsReceived != 5 || report.MTU.Verified || report.MTU.SelectedMTU != 0 {
+		t.Fatalf("real TUN sample failed: %+v, %v", report, err)
+	}
+	t.Log(report.Summary())
 }

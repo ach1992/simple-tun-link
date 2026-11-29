@@ -29,10 +29,10 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 		return linkDiagnoseAllCommand(args, stdout, stderr, options)
 	}
 	jsonOutput := slices.Contains(args, "--json")
-	manualMTU, ok := parseDiagnoseOptions(args)
+	manualMTU, sampleInner, ok := parseDiagnoseOptions(args)
 	if !ok {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_diagnose",
-			"usage: stl link diagnose <link-id> [--mtu <bytes>] [--json]")
+			"usage: stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]")
 	}
 	id := domain.LinkID(args[1])
 	if err := id.Validate(); err != nil {
@@ -55,6 +55,13 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 	record, exists := snapshot.Find(id)
 	if !exists {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_diagnose", "Link ID is not present in local desired state")
+	}
+	if sampleInner {
+		switch record.Desired.Backend {
+		case domain.BackendMASQUE, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC, domain.BackendSpoof:
+		default:
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_diagnose", "inner MTU sampling is for carriers without an established outer PMTU model; use ordinary diagnose for this backend")
+		}
 	}
 	if record.Desired.Backend == domain.BackendSpoof && manualMTU != 0 {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_diagnose",
@@ -99,7 +106,7 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 	if record.Desired.Backend == domain.BackendIPsec && !hasOperationalIPsec(*options) {
 		return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_diagnose", id)
 	}
-	measurement, err := inspectLinkDiagnostic(ctx, record.Desired, *options, manualMTU)
+	measurement, err := inspectLinkDiagnostic(ctx, record.Desired, *options, manualMTU, sampleInner)
 	if err != nil {
 		code := stlerr.CodeOf(err)
 		if record.Desired.Backend == domain.BackendSpoof {
@@ -152,31 +159,36 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 // The optional mtu value is deliberately inner IPv4 packet bytes (not
 // iputils ping -s payload bytes). The common diagnostics algorithm performs
 // final validation against the kernel-observed outer MTU and backend overhead.
-func parseDiagnoseOptions(args []string) (int, bool) {
+func parseDiagnoseOptions(args []string) (int, bool, bool) {
 	if len(args) < 2 || args[0] != "diagnose" {
-		return 0, false
+		return 0, false, false
 	}
-	manual, seenMTU, seenJSON := 0, false, false
+	manual, seenMTU, seenJSON, sampleInner := 0, false, false, false
 	for i := 2; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
 			if seenJSON {
-				return 0, false
+				return 0, false, false
 			}
 			seenJSON = true
+		case "--sample-inner-mtu":
+			if sampleInner || seenMTU {
+				return 0, false, false
+			}
+			sampleInner = true
 		case "--mtu":
-			if seenMTU || i+1 >= len(args) {
-				return 0, false
+			if seenMTU || sampleInner || i+1 >= len(args) {
+				return 0, false, false
 			}
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < diagnostics.MinIPv4MTU || n > diagnostics.MaxIPv4MTU {
-				return 0, false
+				return 0, false, false
 			}
 			manual, seenMTU = n, true
 			i++
 		default:
-			return 0, false
+			return 0, false, false
 		}
 	}
-	return manual, true
+	return manual, sampleInner, true
 }

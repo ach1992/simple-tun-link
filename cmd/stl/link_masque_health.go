@@ -15,7 +15,7 @@ import (
 // An active ICMP probe requires exact, committed original ownership AND a
 // read-only verified local TUN/service. This does not assume an open remote
 // CONNECT-IP stream, which the actual five pings must measure separately.
-func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOptions) (linkDiagnostic, error) {
+func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOptions, sampleInner bool) (linkDiagnostic, error) {
 	snapshot, err := state.NewFileStore(opts.stateRoot).Load(ctx)
 	if err != nil {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "cannot read saved original Link identity")
@@ -53,7 +53,7 @@ func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOpt
 	if runner == nil {
 		runner = linux.ExecRunner{}
 	}
-	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner)
+	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner, sampleInner)
 	if err != nil {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "private MASQUE ICMP observation unavailable")
 	}

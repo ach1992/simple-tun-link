@@ -182,7 +182,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 				opts = initialized
 			}
 			observeCtx, done := context.WithTimeout(ctx, diagnoseOperationTimeout)
-			observed, observeErr := inspectLinkDiagnostic(observeCtx, candidate.Desired, *opts, 0)
+			observed, observeErr := inspectLinkDiagnostic(observeCtx, candidate.Desired, *opts, 0, false)
 			expired := observeCtx.Err()
 			done()
 			if observeErr != nil || expired != nil || ctx.Err() != nil {
@@ -251,7 +251,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		measurement = *preflight
 	} else {
 		diagnoseCtx, endDiagnose := context.WithTimeout(ctx, diagnoseOperationTimeout)
-		observed, inspectErr := inspectLinkDiagnostic(diagnoseCtx, record.Desired, *opts, 0)
+		observed, inspectErr := inspectLinkDiagnostic(diagnoseCtx, record.Desired, *opts, 0, false)
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
 		if inspectErr != nil || diagnoseErr != nil || ctx.Err() != nil {

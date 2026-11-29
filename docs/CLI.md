@@ -341,7 +341,7 @@ stl version [--json]
 
 stl link list [--json]
 stl link status <link-id> [--json]
-stl link diagnose <link-id> [--mtu <bytes>] [--json]
+stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]
 stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]
 stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]
 
