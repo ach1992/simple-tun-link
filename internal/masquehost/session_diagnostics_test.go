@@ -2,9 +2,11 @@ package masquehost
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
+	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 )
 
@@ -47,3 +49,47 @@ func TestSessionJournalOnlyAttributedClassifiedEvents(t *testing.T) {
 		t.Fatal("accepted incomplete journal")
 	}
 }
+
+func TestAbsentSessionUnitDoesNotInventNumericObservations(t *testing.T) {
+	report := masquebackend.SessionDiagnostics{UnitLoaded: false, JournalState: "no_current_invocation"}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"restart_count", "exit_status"} {
+		if value, ok := got[key]; !ok || value != nil {
+			t.Errorf("unavailable %s presented as %v", key, value)
+		}
+	}
+}
+
+func TestSessionNumericPropertyAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		loaded                bool
+		props                 map[string]string
+		wantRestart, wantExit *uint64
+	}{
+		{"zero", true, map[string]string{"NRestarts": "0", "ExecMainStatus": "0"}, new(uint64), new(uint64)},
+		{"nonzero", true, map[string]string{"NRestarts": "3", "ExecMainStatus": "17"}, ptrSessionUint(3), ptrSessionUint(17)},
+		{"missing restart", true, map[string]string{"ExecMainStatus": "0"}, nil, new(uint64)},
+		{"missing exit", true, map[string]string{"NRestarts": "0"}, new(uint64), nil},
+		{"malformed", true, map[string]string{"NRestarts": "bad", "ExecMainStatus": "-1"}, nil, nil},
+		{"overflow", true, map[string]string{"NRestarts": "18446744073709551616", "ExecMainStatus": ""}, nil, nil},
+		{"absent unit placeholder", false, map[string]string{"NRestarts": "0", "ExecMainStatus": "0"}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := masquebackend.SessionDiagnostics{UnitLoaded: tc.loaded}
+			observeSessionCounters(&out, tc.props)
+			if !reflect.DeepEqual(out.RestartCount, tc.wantRestart) || !reflect.DeepEqual(out.ExitStatus, tc.wantExit) {
+				t.Fatalf("wrong observed properties: %+v", out)
+			}
+		})
+	}
+}
+
+func ptrSessionUint(v uint64) *uint64 { return &v }

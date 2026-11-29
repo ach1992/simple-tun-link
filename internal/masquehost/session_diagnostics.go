@@ -84,6 +84,24 @@ func parseSessionJournal(raw []byte, link domain.Link, unit, invocation, boot st
 	return events, nil
 }
 
+// Numeric properties are observations, not default values. A loaded unit
+// can still have a missing or invalid property on a particular systemd host.
+func observeSessionCounters(out *masquebackend.SessionDiagnostics, props map[string]string) {
+	out.RestartCount, out.ExitStatus = nil, nil
+	if !out.UnitLoaded {
+		return
+	}
+	observed := func(key string) *uint64 {
+		value, err := strconv.ParseUint(props[key], 10, 64)
+		if err != nil {
+			return nil
+		}
+		return &value
+	}
+	out.RestartCount = observed("NRestarts")
+	out.ExitStatus = observed("ExecMainStatus")
+}
+
 func (h *Host) DiagnoseSession(ctx context.Context, link domain.Link) (masquebackend.SessionDiagnostics, error) {
 	out := masquebackend.SessionDiagnostics{
 		SchemaVersion: 1, LinkID: link.ID, Role: link.MASQUE.Role, Transport: link.MASQUE.TransportName(),
@@ -103,6 +121,7 @@ func (h *Host) DiagnoseSession(ctx context.Context, link domain.Link) (masquebac
 		return out, errors.New("original MASQUE unit identity unverified")
 	}
 	out.UnitLoaded, out.UnitActive = exists, active
+	observeSessionCounters(&out, props)
 	switch props["ActiveState"] {
 	case "active", "inactive", "failed", "activating", "deactivating", "reloading", "maintenance":
 		out.UnitState = props["ActiveState"]
@@ -129,8 +148,6 @@ func (h *Host) DiagnoseSession(ctx context.Context, link domain.Link) (masquebac
 		}
 		out.PID, _ = strconv.Atoi(props["MainPID"])
 	}
-	out.RestartCount, _ = strconv.ParseUint(props["NRestarts"], 10, 64)
-	out.ExitStatus, _ = strconv.ParseUint(props["ExecMainStatus"], 10, 64)
 	switch props["Result"] {
 	case "success", "resources", "timeout", "exit-code", "signal", "core-dump", "watchdog", "start-limit-hit", "protocol", "oom-kill":
 		out.UnitResult = props["Result"]

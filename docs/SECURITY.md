@@ -494,8 +494,9 @@ MASQUE private mTLS remains the default: the exact peer certificate SPKI
 must pass TLS authentication before CONNECT-IP. Explicit
 `public_tls=true` does not require a TLS client certificate; instead
 a random 256-bit per-Link bearer is mandatory on the extended
-CONNECT-IP request together with exact authority, scheme, path and
-capsule-protocol verification. Missing, wrong or duplicate request
+CONNECT-IP request together with exact authority, path and
+capsule-protocol verification. The native H2 listener additionally checks
+that the raw `:scheme` pseudo-header is `https`. Missing, wrong or duplicate request
 authorization never opens the private TUN. First-party GET/HEAD can
 return public responses without granting tunnel access. The dialer always
 checks the intended server name and the selected trust policy (dedicated
@@ -506,7 +507,13 @@ Both modes reuse the existing owner-scoped protected materials, State,
 Engine, receipt-bound retirement and no-silent-mode-transition guards.
 
 The #270 native H3 candidate uses the same admission policy over TLS 1.3
-and negotiated HTTP/3 DATAGRAM; no early-data tunnel admission. Explicit
+and negotiated HTTP/3 DATAGRAM; no early-data tunnel admission. The
+pinned quic-go v0.66.0 extended CONNECT parser requires a nonempty scheme
+but does not expose the raw `:scheme` in the handler's request object.
+STL verifies the HTTPS/TLS transport, exact authority, path and CONNECT-IP
+admission; it does not claim a separate H2-equivalent raw scheme check in
+H3. Retain the supported upstream interface rather than duplicating the
+HTTP/3 parser. Explicit
 `server_trust=system` is independent of client authentication. Certificate
 manager-owned chain/key references are local to the listener, not part of
 the receiver offer; validated renewal does not alter the original Link

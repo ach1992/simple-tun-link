@@ -1579,7 +1579,10 @@ sudo stl link diagnose-masque LINK_ID --json
 Read-only original managed H2/H3 helper inspection and bounded attributed
 current-invocation session history. Reports local readiness, process restarts,
 exit status, admission attempts, session termination/failure categories and
-retry scheduling. No private-path probe or configuration change is made.
+retry scheduling. The numeric `restart_count` and `exit_status` fields are
+JSON `null` when not observed (text `unavailable`); a measured zero remains
+numeric zero. The initiating failure is retained through worker cleanup.
+No private-path probe or configuration change is made.
 Use `stl link diagnose LINK_ID --json` separately to measure peer reachability.
 History may be absent or unavailable, and an earlier authenticated session is
 not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).

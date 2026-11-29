@@ -311,7 +311,7 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 				_ = client.Close()
 			}
 		}
-		events.finish(attempt, established, ctx, connectErr)
+		events.finish(attempt, established, connectErr)
 		if ctx.Err() != nil {
 			break
 		}

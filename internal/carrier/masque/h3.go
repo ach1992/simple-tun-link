@@ -383,7 +383,9 @@ func (s *H3Server) serveRequest(w http.ResponseWriter, r *http.Request) {
 	established := false
 	var sessionErr error
 	defer func() {
-		s.cfg.events.finish(attempt, established, r.Context(), sessionErr)
+		// runH3PacketSession selects its initiating result before stream/
+		// connection teardown. The request context can now be cancelled.
+		s.cfg.events.finish(attempt, established, sessionErr)
 		s.mu.Lock()
 		s.active = false
 		s.mu.Unlock()
@@ -417,11 +419,12 @@ func (c *H3Client) Run(ctx context.Context, pipe PrivatePacketIO, own, peer neti
 }
 
 func runH3PacketSession(parent context.Context, stream h3Stream, pipe PrivatePacketIO, own, peer netip.Addr, closeConnection func()) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	var wg sync.WaitGroup
-	failures := make(chan error, 3)
-	run := func(fn func() error) { wg.Go(func() { failures <- fn() }) }
+	// Publish the first worker failure or parent termination before any
+	// stream/connection close can introduce secondary cancellation errors.
+	run := func(fn func() error) { wg.Go(func() { cancel(fn()) }) }
 	run(func() error {
 		// Read the reliable control stream so FIN/RST, unexpected route or
 		// address changes and oversized control messages retire the session.
@@ -490,13 +493,8 @@ func runH3PacketSession(parent context.Context, stream h3Stream, pipe PrivatePac
 			}
 		}
 	})
-	var result error
-	select {
-	case <-parent.Done():
-		result = parent.Err()
-	case result = <-failures:
-	}
-	cancel()
+	<-ctx.Done()
+	result := context.Cause(ctx)
 	stopH3Stream(stream)
 	// quic-go SendDatagram can block on its bounded connection send queue;
 	// closing just the request stream does not release that wait. This

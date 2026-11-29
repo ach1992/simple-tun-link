@@ -103,15 +103,17 @@ type rejectedConnect struct{ message string }
 
 func (e *rejectedConnect) Error() string { return e.message }
 
-func sessionReason(ctx context.Context, err error) string {
+// Classify the initiating error, not a context inspected after worker teardown.
+// Callers preserve the initiating result before cancelling or closing resources.
+func sessionReason(err error) string {
 	var cert *tls.CertificateVerificationError
 	var rejection *rejectedConnect
 	var ne net.Error
 	switch {
-	case ctx.Err() != nil || errors.Is(err, context.Canceled):
-		return "context_ended"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
 		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "context_ended"
 	case errors.As(err, &cert):
 		return "tls_verification_failed"
 	case errors.As(err, &rejection):
@@ -123,10 +125,10 @@ func sessionReason(ctx context.Context, err error) string {
 	}
 }
 
-func (s *sessionEvents) finish(attempt uint64, established bool, ctx context.Context, err error) {
+func (s *sessionEvents) finish(attempt uint64, established bool, err error) {
 	event := "attempt_failed"
 	if established {
 		event = "session_ended"
 	}
-	s.emit(attempt, event, sessionReason(ctx, err), 0)
+	s.emit(attempt, event, sessionReason(err), 0)
 }

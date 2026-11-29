@@ -75,7 +75,13 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   structured local attempt/established/ended/failure/retry events; raw journal
   messages, HTTP credentials, and arbitrary error text are not copied. The
   listener records a session only after authorized ownership and sending its
-  address assignment. The dialer records successful CONNECT-IP admission after
+  address assignment. Termination reasons preserve the initiating error or
+  external cancellation/deadline before teardown; secondary worker errors
+  do not overwrite that reason. `restart_count` and `exit_status` are
+  observed systemd numeric properties: JSON `null` (text `unavailable`)
+  denotes an absent unit or missing/invalid property; observed zero stays
+  zero. An exit-status property by itself does not prove that a process
+  exited successfully. The dialer records successful CONNECT-IP admission after
   negotiation and address validation. Missing or unavailable history is not a
   session failure or proof of connectivity. A historical established event is
   not proof of a current usable session. Ordinary `link diagnose` and explicit

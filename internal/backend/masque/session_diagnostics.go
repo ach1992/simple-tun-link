@@ -16,21 +16,22 @@ type ObservedSessionEvent struct {
 // SessionDiagnostics describes the original local helper and bounded historical
 // events for one systemd invocation. Private path traffic is measured elsewhere.
 type SessionDiagnostics struct {
-	SchemaVersion      int                    `json:"schema_version"`
-	LinkID             domain.LinkID          `json:"link_id"`
-	Transport          string                 `json:"transport"`
-	Role               string                 `json:"role"`
-	Unit               string                 `json:"unit"`
-	UnitLoaded         bool                   `json:"unit_loaded"`
-	UnitActive         bool                   `json:"unit_active"`
-	LocalRuntimeReady  bool                   `json:"local_runtime_ready"`
-	LocalRuntimeState  string                 `json:"local_runtime_state"`
-	UnitState          string                 `json:"unit_state"`
-	InvocationID       string                 `json:"invocation_id,omitempty"`
-	PID                int                    `json:"pid,omitempty"`
-	RestartCount       uint64                 `json:"restart_count"`
+	SchemaVersion     int           `json:"schema_version"`
+	LinkID            domain.LinkID `json:"link_id"`
+	Transport         string        `json:"transport"`
+	Role              string        `json:"role"`
+	Unit              string        `json:"unit"`
+	UnitLoaded        bool          `json:"unit_loaded"`
+	UnitActive        bool          `json:"unit_active"`
+	LocalRuntimeReady bool          `json:"local_runtime_ready"`
+	LocalRuntimeState string        `json:"local_runtime_state"`
+	UnitState         string        `json:"unit_state"`
+	InvocationID      string        `json:"invocation_id,omitempty"`
+	PID               int           `json:"pid,omitempty"`
+	// Nil represents an unavailable numeric property, not a measured zero.
+	RestartCount       *uint64                `json:"restart_count"`
 	UnitResult         string                 `json:"unit_result,omitempty"`
-	ExitStatus         uint64                 `json:"exit_status"`
+	ExitStatus         *uint64                `json:"exit_status"`
 	JournalState       string                 `json:"journal_state"`
 	JournalReason      string                 `json:"journal_reason,omitempty"`
 	Events             []ObservedSessionEvent `json:"events,omitempty"`

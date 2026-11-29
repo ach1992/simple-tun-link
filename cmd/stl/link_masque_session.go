@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
@@ -69,13 +70,20 @@ func linkMASQUEDiagnoseCommand(args []string, out, errOut io.Writer, opts *runti
 			return 1
 		}
 	} else {
-		fmt.Fprintf(out, "MASQUE Link %s (%s %s): unit loaded=%t active=%t state=%s local=%s restarts=%d result=%s exit status=%d\n",
+		fmt.Fprintf(out, "MASQUE Link %s (%s %s): unit loaded=%t active=%t state=%s local=%s restarts=%s result=%s exit status=%s\n",
 			report.LinkID, report.Role, report.Transport, report.UnitLoaded, report.UnitActive, report.UnitState, report.LocalRuntimeState,
-			report.RestartCount, report.UnitResult, report.ExitStatus)
+			masqueObservedUint(report.RestartCount), report.UnitResult, masqueObservedUint(report.ExitStatus))
 		fmt.Fprintf(out, "Current-invocation session history: %s (%s); private connectivity was not measured.\n", report.JournalState, report.JournalReason)
 		for _, e := range report.Events {
 			fmt.Fprintf(out, "%s attempt=%d %s reason=%s retry_ms=%d\n", time.UnixMicro(int64(e.TimestampUSec)).UTC().Format(time.RFC3339Nano), e.Attempt, e.Event, e.ReasonCode, e.RetryDelayMS)
 		}
 	}
 	return 0
+}
+
+func masqueObservedUint(value *uint64) string {
+	if value == nil {
+		return "unavailable"
+	}
+	return strconv.FormatUint(*value, 10)
 }

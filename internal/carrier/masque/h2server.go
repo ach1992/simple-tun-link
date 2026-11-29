@@ -627,8 +627,8 @@ func publicHTTPAuthorityMatches(name, listenAddress, authority string) bool {
 }
 
 func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr error) {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	closeOnCancel := make(chan struct{})
 	go func() {
 		select {
@@ -678,7 +678,6 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr err
 	var decoder capsuleStream
 	accepted := false
 	first := true
-	outErrors := make(chan error, 1)
 	for {
 		frame, err := h.fr.ReadFrame()
 		if err == nil {
@@ -784,18 +783,16 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr err
 			defer func() {
 				// Retain exclusive ownership until the previous reader
 				// cannot consume a packet intended for a new connection.
-				cancel()
+				// Whichever path first cancels the session records its cause.
+				// A read failure must be recorded before cancelling the idle
+				// packet reader; its secondary cancellation cannot replace it.
+				cancel(resultErr)
+				resultErr = context.Cause(ctx)
 				_ = conn.Close()
 				if outboundDone != nil {
 					<-outboundDone
 				}
-				reason := resultErr
-				select {
-				case outboundErr := <-outErrors:
-					reason = outboundErr
-				default:
-				}
-				s.cfg.events.finish(attempt, established, parent, reason)
+				s.cfg.events.finish(attempt, established, resultErr)
 				s.activeMu.Lock()
 				s.active = false
 				s.activeMu.Unlock()
@@ -827,11 +824,7 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr err
 				err := h.sendData(assignCtx, capsule)
 				stopAssign()
 				if err != nil {
-					select {
-					case outErrors <- fmt.Errorf("MASQUE private address assignment failed: %w", err):
-					default:
-					}
-					cancel()
+					cancel(fmt.Errorf("MASQUE private address assignment failed: %w", err))
 					return
 				}
 				established = true
@@ -846,11 +839,7 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr err
 						}
 					}
 					if err != nil {
-						select {
-						case outErrors <- err:
-						default:
-						}
-						cancel()
+						cancel(err)
 						return
 					}
 				}
@@ -898,10 +887,8 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr err
 		if err != nil {
 			return err
 		}
-		select {
-		case err := <-outErrors:
+		if err := context.Cause(ctx); err != nil {
 			return err
-		default:
 		}
 	}
 }
