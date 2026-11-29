@@ -392,6 +392,17 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 				safe.ReasonCode = "local_underlay_unverified"
 				safe.NextStep = "Inspect ip -json address show on THIS server. Choose a uniquely assigned local IPv4/interface in the menu or correct the request's local underlay IP. Creating or importing does not require peer reachability; no host Apply was invoked."
 			}
+		case observedPublic != nil && evidence.Stage == "validate" &&
+			evidence.HostMutation == "not_attempted" &&
+			(observedPublic.Backend == string(domain.BackendWireGuardWSS) ||
+				observedPublic.Backend == string(domain.BackendWireGuardQUIC)) &&
+			(observedPublic.ReasonCode == "wg_firewall_pre_guard_conflict" ||
+				observedPublic.ReasonCode == "wg_firewall_inventory_unverified"):
+			// These fields originate in the typed, sanitized shared firewall
+			// verifier. Preserve evidence and the legacy top-level category.
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.Detail = observedPublic.Detail
+			safe.NextStep = observedPublic.NextStep
 		case evidence.HostMutation == "not_attempted":
 			safe.ReasonCode = "rejected_before_host_apply"
 			safe.NextStep = "Correct prerequisites or conflicting intent, then inspect Link state read-only before retrying; Engine did not invoke host Apply."
