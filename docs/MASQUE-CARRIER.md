@@ -1,11 +1,11 @@
 # MASQUE CONNECT-IP Carrier (Stable v0.1.28+)
 
 
-## Development candidate: optional native HTTP/3
+## Optional native HTTP/3 (v0.1.37+)
 
-The #270 candidate adds an explicit H3 transport using quic-go's public HTTP/3
+Stable v0.1.37 adds an explicit H3 transport using quic-go's public HTTP/3
 and QUIC DATAGRAM APIs, with the same native MASQUE backend and Link Engine.
-This is not a claim that H3 has shipped in a Stable release.
+Publication does not establish paired WAN or complete installed-host acceptance.
 
 - Existing and default H2 Links retain their TCP port and original material.
   Create menu item 9 selects H2; item 11 explicitly selects H3. JSON create
@@ -56,6 +56,8 @@ This is not a claim that H3 has shipped in a Stable release.
 > HTTP/2 GET/HEAD shipped in `v0.1.29`. Stable `v0.1.30` added verification
 > of the original helper-owned TUN MTU without a second kernel MTU write;
 > `v0.1.31` added optional guided initial TUN MTU (1280-byte default).
+> Stable `v0.1.37` adds optional native H3, operator-managed trusted
+> server certificates, H3 first-party web origin and session diagnostics.
 > Mode availability does not prove WAN reachability, physical path MTU or
 > browser-identical TLS behavior. Consult the exact-host field receipts in
 > [product readiness #142](https://github.com/ach1992/simple-tun-link/issues/142)
@@ -68,7 +70,7 @@ This is not a claim that H3 has shipped in a Stable release.
 
 An **optional native STL Backend** for authenticated RFC 9484 CONNECT-IP
 transport over **HTTP/2 + TLS/TCP** by default, with optional native
-**HTTP/3 + QUIC/UDP** in the #270 development candidate. It carries
+**HTTP/3 + QUIC/UDP** since v0.1.37. It carries
 private IPv4 **L3 IP packets** over a point-to-point TUN, with independent, per-Link client/server TLS keys.
 A self-issued server CA and exact peer certificate identity are bound to the
 original protected receiver offer. The normal **single Engine** owns the
@@ -100,7 +102,7 @@ on the **same TLS port**. These ordinary unauthenticated requests cannot
 start CONNECT-IP or forward private packets. These responses are not third-party website impersonation or a CDN proxy,
 and are not proof of browser TLS fingerprint equivalence.
 
-### Operator-managed trusted server certificate (candidate, Issue #270)
+### Operator-managed trusted server certificate (v0.1.37+)
 
 Server certificate trust and private Link admission are independent.
 The existing JSON field `"public_tls": true` selects per-Link bearer

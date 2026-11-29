@@ -506,7 +506,7 @@ browser-fingerprint parity, website camouflage or censorship resistance.
 Both modes reuse the existing owner-scoped protected materials, State,
 Engine, receipt-bound retirement and no-silent-mode-transition guards.
 
-The #270 native H3 candidate uses the same admission policy over TLS 1.3
+The native H3 transport (v0.1.37+) uses the same admission policy over TLS 1.3
 and negotiated HTTP/3 DATAGRAM; no early-data tunnel admission. The
 pinned quic-go v0.66.0 extended CONNECT parser requires a nonempty scheme
 but does not expose the raw `:scheme` in the handler's request object.

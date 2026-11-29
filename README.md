@@ -36,7 +36,7 @@ transport you select.
 | **WireGuard over WSS** | Encrypted | WireGuard carried over WebSocket/TLS (TCP); requires the supported companion |
 | **WireGuard over QUIC** | Encrypted | WireGuard carried over QUIC/TLS (UDP); requires the supported companion |
 | **IPsec / IKEv2** | Encrypted | IPsec with separately confirmed host preparation and connection |
-| **MASQUE CONNECT-IP** | Encrypted | Private IP over authenticated HTTP/2/TLS (default); optional native HTTP/3/QUIC in the #270 development candidate |
+| **MASQUE CONNECT-IP** | Encrypted | Private IP over authenticated HTTP/2/TLS (default); optional native HTTP/3/QUIC (v0.1.37+) |
 | **Spoof Direct TUN** | Encrypted | Source/profile-based private IP transport when its actual network path permits it |
 
 The choice depends on kernel features, firewalls, the provider's network

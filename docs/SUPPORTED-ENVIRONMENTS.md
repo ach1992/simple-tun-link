@@ -156,7 +156,7 @@ specific supported capability policy and acceptance are added.
 Unsupported capability is a visible unsupported/unknown result, never
 a silent passed test or a reason to disable an unrelated backend.
 
-### MASQUE CONNECT-IP (HTTP/2/TLS since v0.1.28; optional H3 candidate #270)
+### MASQUE CONNECT-IP (HTTP/2/TLS since v0.1.28; optional H3 since v0.1.37)
 
 The released backend requires Linux TUN, iproute2, systemd transient-unit ownership,
 a trusted local IP source (IPv4 or IPv6), private IPv4 `/32` routing, and
@@ -165,7 +165,7 @@ TCP/TLS connectivity to an operator-selected HTTPS listener. It is native Go
 local resource ownership is not proof that TCP/443 or another configured port
 is reachable across a particular WAN; test the real two-host path.
 Local readiness is not evidence of peer reachability or path MTU.
-The optional H3 development candidate uses the same local prerequisites,
+The optional H3 transport uses the same local prerequisites,
 explicit UDP connectivity and TLS 1.3 instead of TCP. System-trust server
 certificates require operator-managed local certificate references and a
 matching trusted name; H2 remains the default. Isolated native H3 tests
