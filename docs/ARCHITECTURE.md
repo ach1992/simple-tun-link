@@ -369,6 +369,16 @@ effects, crash-staged credentials or uncertain host publication
 remain explicit recovery material; they are never conflated with a
 successfully committed Link.
 
+Explicit local Repair and MTU edit select the current committed Link under
+the same maintenance and per-Link locks and reuse the normal Ensure
+admission/transaction. The menu additionally binds a fresh confirmation to
+the previewed desired Link; a stale or missing record cannot be replayed as
+a new Link. Local-only changes do not redefine peer identity or bypass
+backend-specific generation/credential constraints. The machine result
+distinguishes a changed desired MTU policy from changed host resources.
+See [CLI](CLI.md#repair-and-endpoint-local-mtu-edit) for currently admitted
+transitions and operator semantics.
+
 The installed systemd restore unit runs `stl link restore --all`
 through **the same Engine**, reapplying the exact existing Link ID,
 credentials and local MTU after reboot. The Engine owns enabling

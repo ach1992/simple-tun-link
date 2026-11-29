@@ -559,6 +559,8 @@ CONFIG
       # Each connection has its own protected PSK and nonoverlapping /31.
       run_cross_ipsec_side a create d
       run_cross_ipsec_side b import d
+      run_cross_ipsec_side a saved-mtu-lifecycle d
+      cross_ipsec_traffic
       if ip netns exec "$ns_a" ping -n -q -c 1 -W 1 -I 10.84.20.0 10.84.20.1 >/dev/null 2>&1; then
         echo 'FAIL: NAT-T inner packets passed before IKEv2 negotiation' >&2; exit 1;
       fi

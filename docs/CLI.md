@@ -362,11 +362,54 @@ stl link reconcile-ipsec <link-id> --confirm <link-id> [--json]
 stl link reconcile-xfrm-ipsec <link-id> --confirm <link-id> [--json]
 
 stl link ensure --stdin [--json]
+stl link repair <link-id> --confirm <link-id> [--json]
+stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]
 stl link remove <link-id> --confirm <link-id> [--json]
 stl link restore --all
 stl doctor ipsec [--json]
 stl maintenance pre-uninstall --json
 ~~~
+
+### Repair and endpoint-local MTU edit
+
+Choose **My tunnels -> Repair tunnel** to reapply the selected saved local
+Link without constructing new pairing material. The equivalent machine
+command is:
+
+~~~sh
+sudo stl link repair YOUR_LINK_ID --confirm YOUR_LINK_ID --json
+sudo stl link set-mtu YOUR_LINK_ID 1300 --confirm YOUR_LINK_ID --json
+~~~
+
+Repair reuses the ordinary Engine Ensure admission and backend transaction
+on **fresh committed intent under the Link lock**. It is not a forced
+restart, peer connection test, installer, or authorization to bypass a
+backend-specific recovery journal. A healthy Link can return unchanged;
+a missing saved Link cannot be created or resurrected. IPsec peer initiation
+remains a separate explicit Connect operation.
+
+**Edit MTU** is available for GRE (Native/FOU/GUE), IPIP
+(Native/FOU/GUE), L2TPv3, native WireGuard and IPsec, whose current
+adapters and managed MTU writer admit this in-place transition. Set
+an explicit byte count, "auto" (local conservative estimate, not measured
+peer PMTU) or "unmanaged" (stop management without resetting the live
+MTU). Existing backend/route/capability validation remains authoritative.
+Other carriers currently bind topology/MTU to their original protected
+generation and need a separately implemented generation-aware transition;
+STL must not change those contracts by rewriting State. The menu rejects
+stale previews, and CLI operations target the currently committed intent.
+For IPsec, an actual change of saved MTU policy is admitted directly
+when the validated backend plan requires no XFRM/VICI reconstruction.
+If reconstruction is required, the Engine rejects the edit before
+host Apply or desired-state commit with reason
+`ipsec_mtu_repair_required`. Run Repair with the existing saved intent,
+then retry the MTU edit after successful local recovery. An unchanged
+MTU policy can still reapply the original committed intent. Uncertain
+or interrupted ownership journals retain their separate reconciliation
+requirements; Repair is not a bypass.
+
+These operations may restore missing owned resources or interrupt traffic;
+they do not re-pair the peer or verify delivered application traffic.
 
 Removal is **local, not a connection test**: it works with a dead peer,
 lost underlay route and previously lost STL-owned ingress firewall rule,
@@ -402,7 +445,7 @@ confirm `REMOVE`; a separate Link's resources are not selected.
 `throughput` explicitly generates TCP or UDP traffic. `export` deliberately
 discloses a plaintext Setup Link and must never be treated as an ordinary
 diagnostic result. **Host/credential mutation** is explicit in create,
-import, resume, activate/connect, ensure, remove, restore, retire or
+import, resume, activate/connect, ensure, repair, set-mtu, remove, restore, retire or
 reconciliation commands; recovery of an original private handoff
 mutates only its verified protected file, not network state.
 
@@ -424,7 +467,15 @@ exit codes, not the English text of the terminal menu.
 | `link preview` | Receiver-oriented nonsecret metadata and credential-presence flag; eligible payloads yield `import_confirmation` |
 | `link export` | Intentional `setup_link` disclosure plus pairing/CLI version and public metadata |
 | `link ensure`, `link import`, `link remove` | `operation`, `link_id`, `changed`, `removed` on confirmed local Engine success |
+| `link repair` | Same local lifecycle result; existing saved Link only |
+| `link set-mtu` | Same result plus `desired_changed`, independent of `changed` (local resource effects); an unmanaged opt-out may change only desired state |
 | IPsec doctor | Backend, `runtime_mode: "native_exclusive"`, classified checks and `activation_allowed`; successful admission is not peer traffic |
+
+The existing `changed` flag describes Link-resource effects (including
+managed MTU writes), not independent host restore-unit persistence
+publication. A successful operation can restore that persistence
+while returning `changed: false`. `desired_changed` on `link set-mtu`
+reports the saved policy transition separately.
 
 A lifecycle error is a redacted, nonzero, versioned result with stable
 `error.code`, `reason_code`, `next_step` and optionally safe

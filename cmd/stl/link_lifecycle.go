@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,11 +42,12 @@ const (
 )
 
 type lifecycleResultResponse struct {
-	SchemaVersion int           `json:"schema_version"`
-	Operation     string        `json:"operation"`
-	LinkID        domain.LinkID `json:"link_id"`
-	Changed       bool          `json:"changed"`
-	Removed       bool          `json:"removed"`
+	SchemaVersion  int           `json:"schema_version"`
+	Operation      string        `json:"operation"`
+	LinkID         domain.LinkID `json:"link_id"`
+	Changed        bool          `json:"changed"`
+	Removed        bool          `json:"removed"`
+	DesiredChanged *bool         `json:"desired_changed,omitempty"`
 }
 
 type lifecycleFailureResponse struct {
@@ -92,6 +94,31 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 			return readCommandError(stdout, stderr, jsonOutput, code, operation, "desired Link JSON is invalid or unsupported")
 		}
 		id = desired.ID
+	case "repair":
+		operation = "link_repair"
+		if !((len(args) == 4 && args[2] == "--confirm") ||
+			(len(args) == 5 && args[2] == "--confirm" && args[4] == "--json")) {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "usage: stl link repair <id> --confirm <id> [--json]")
+		}
+		id = domain.LinkID(args[1])
+		if err := id.Validate(); err != nil || args[1] != args[3] {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "Link ID and explicit confirmation must match")
+		}
+	case "set-mtu":
+		operation = "link_set_mtu"
+		if !((len(args) == 5 && args[3] == "--confirm") ||
+			(len(args) == 6 && args[3] == "--confirm" && args[5] == "--json")) {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "usage: stl link set-mtu <id> <auto|unmanaged|bytes> --confirm <id> [--json]")
+		}
+		id = domain.LinkID(args[1])
+		if err := id.Validate(); err != nil || args[1] != args[4] {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "Link ID and explicit confirmation must match")
+		}
+		var err error
+		desired.MTU, err = parseSavedMTUPolicy(args[2])
+		if err != nil {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "choose auto, unmanaged or a valid MTU byte count")
+		}
 	case "remove":
 		operation = "link_remove"
 		if !((len(args) == 4 && args[2] == "--confirm") ||
@@ -108,16 +135,31 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 	return executeLinkMutation(operation, desired, id, jsonOutput, stdout, stderr, options)
 }
 
-// executeLinkMutation is the sole CLI execution path for import, ensure and
-// remove. All three delegate actual mutations, ownership and rollback to the
-// same canonical Engine, without another pairing-specific lifecycle.
+func parseSavedMTUPolicy(raw string) (domain.MTUPolicy, error) {
+	var mtu domain.MTUPolicy
+	switch raw {
+	case "auto":
+		mtu.Mode = domain.MTUAuto
+	case "unmanaged":
+		mtu.Mode = domain.MTUUnmanagedExplicit
+	default:
+		bytes, err := strconv.Atoi(raw)
+		if err != nil {
+			return mtu, err
+		}
+		mtu = domain.MTUPolicy{Mode: domain.MTUManual, Bytes: bytes}
+	}
+	return mtu, mtu.Validate()
+}
+
+// All lifecycle mutations delegate ownership and rollback to the same Engine.
 func executeLinkMutation(operation string, desired domain.Link, id domain.LinkID,
 	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions) int {
 	return executeLinkMutationConditional(operation, desired, id, jsonOutput, stdout, stderr, options, nil)
 }
 
 // The menu alone can pass a previewed desired Link to the same mutation
-// executor. The direct versioned CLI continues to use unconditional Remove.
+// executor. Direct CLI operations select the current committed identity.
 func executeLinkMutationConditional(operation string, desired domain.Link, id domain.LinkID,
 	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link) int {
 	return executeLinkMutationControlled(operation, desired, id, jsonOutput, stdout, stderr, options, expected, nil)
@@ -133,18 +175,25 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 	if len(credential) != 0 && (operation != "link_import" || desired.Backend != domain.BackendWireGuard) {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid protected import operation")
 	}
-	if expected != nil && (operation != "link_remove" || expected.ID != id) {
+	savedOperation := operation == "link_remove" || operation == "link_repair" || operation == "link_set_mtu"
+	if expected != nil && (!savedOperation || expected.ID != id) {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation,
-			"conditional removal Link identity does not match")
+			"conditional saved Link identity does not match")
 	}
 	if options == nil {
 		var err error
-		if operation == "link_remove" {
-			options, err = productionRemovalRuntimeOptions(id)
+		if savedOperation {
+			options, err = productionSavedRuntimeOptions(id)
 		} else {
 			options, err = productionRuntimeOptions()
 		}
 		if err != nil {
+			if (operation == "link_repair" || operation == "link_set_mtu") && errors.Is(err, state.ErrNotFound) {
+				missing := stlerr.New(stlerr.CodeConflict, operation, string(id), "", "Link is not committed")
+				missing.ReasonCode = "saved_link_not_committed"
+				return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeConflict, operation, nil,
+					"Link is not committed; no new Link will be created", preflightEvidence(), missing)
+			}
 			return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeState, operation, nil,
 				"cannot initialize backend/runtime; no success is confirmed", preflightEvidence(), nil)
 		}
@@ -196,6 +245,10 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 		} else {
 			result, err = engine.EnsureImported(ctx, desired)
 		}
+	case "link_repair":
+		result, err = engine.Repair(ctx, id, expected)
+	case "link_set_mtu":
+		result, err = engine.SetMTU(ctx, id, expected, desired.MTU)
 	case "link_remove":
 		if expected != nil {
 			result, err = engine.RemoveIfUnchanged(ctx, *expected)
@@ -215,7 +268,7 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 		code := stlerr.CodeOf(err)
 		if expected != nil && code == stlerr.CodeConflict {
 			return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, code, operation, &result,
-				"Saved Link changed since preview or removal conflicted; review current Link state before retry",
+				"Saved Link changed since preview or operation conflicted; review current Link state before retry",
 				stlerr.EvidenceOf(err), err)
 		}
 		return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, code, operation, &result,
@@ -242,10 +295,26 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 	if jsonOutput {
 		resp := lifecycleResultResponse{SchemaVersion: jsonSchemaVersion, Operation: operation,
 			LinkID: id, Changed: result.Changed, Removed: result.Removed}
+		if operation == "link_set_mtu" {
+			resp.DesiredChanged = &result.DesiredChanged
+		}
 		if err := json.NewEncoder(stdout).Encode(resp); err != nil {
 			fmt.Fprintln(stderr, "Link operation may have completed but the machine result could not be written")
 			return 1
 		}
+		return 0
+	}
+	if operation == "link_repair" {
+		if result.Changed {
+			fmt.Fprintf(stdout, "Link %s repaired locally; owned resources verified. Peer traffic not tested.\n", id)
+		} else {
+			fmt.Fprintf(stdout, "Link %s already matches saved local intent; peer traffic not tested.\n", id)
+		}
+		return 0
+	}
+	if operation == "link_set_mtu" {
+		fmt.Fprintf(stdout, "Link %s local MTU policy: %s. Desired state changed: %t; local resources changed: %t. Peer traffic not tested.\n",
+			id, humanMTUPolicy(desired.MTU), result.DesiredChanged, result.Changed)
 		return 0
 	}
 	if operation != "link_remove" {
@@ -311,7 +380,7 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ObjectID = observedPublic.ObjectID
 		}
 		switch domain.Backend(observedPublic.Backend) {
-		case domain.BackendGRE, domain.BackendIPIP, domain.BackendL2TPv3, domain.BackendWireGuard, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC, domain.BackendIPsec, domain.BackendMASQUE:
+		case domain.BackendGRE, domain.BackendIPIP, domain.BackendL2TPv3, domain.BackendWireGuard, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC, domain.BackendIPsec, domain.BackendMASQUE, domain.BackendSpoof:
 			safe.Backend = observedPublic.Backend
 		}
 	}
@@ -380,6 +449,18 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			// Do not override real cancellation, rollback or post-Apply evidence.
 			safe.ReasonCode = "ipip_kernel_inventory_unverified"
 			safe.NextStep = "On THIS server inspect ip -details -json link show type ipip and the ipip module. Invalid/incomplete inventory is not a free interface or an empty Link list. Correct module/iproute2 readiness before retrying; do not erase State or other interfaces. Engine did not invoke host Apply."
+		case observedPublic != nil && observedPublic.Code == stlerr.CodeConflict &&
+			observedPublic.Backend == string(domain.BackendIPsec) &&
+			observedPublic.ReasonCode == "ipsec_mtu_repair_required" &&
+			(observedPublic.ObjectID != "" && domain.LinkID(observedPublic.ObjectID).Validate() == nil) &&
+			evidence.Stage == "validate" && evidence.HostMutation == "not_attempted" &&
+			evidence.DesiredState == "no_commit_attempted" && evidence.Rollback == "not_required" &&
+			evidence.CredentialProvision == "":
+			// Authored Engine guidance for a proven pre-effect transition
+			// boundary; never substitute this for failed journal recovery.
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.Detail = observedPublic.Detail
+			safe.NextStep = observedPublic.NextStep
 		case evidence.HostMutation == "not_attempted" && operation == "link_remove":
 			safe.ReasonCode = "rejected_before_host_apply"
 			safe.NextStep = "Inspect only this Link's saved owner identity, local kernel, firewall, helper and recovery journal. No remote connectivity or Create preparation is needed; reconcile uncertain resources before retrying removal. Engine did not invoke host Apply."
@@ -499,6 +580,21 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "The old original may remain active in another network namespace. Do not repeat blocked Ensure/Remove or erase the original State, journal, guard or credentials. Run stl link plan-wss-replacement " +
 				observedPublic.ObjectID + " --json for safe original reconciliation or a new independent WSS peer pair with disjoint resources; no reboot is required for that separate Link when host admission succeeds."
+		}
+	}
+	// Only these typed, pre-effect saved-lifecycle reasons carry dedicated
+	// guidance. Do not expose private desired State or infer a safe retry.
+	if observedPublic != nil && evidence != nil && evidence.Stage == "preflight" && evidence.HostMutation == "not_attempted" {
+		switch observedPublic.ReasonCode {
+		case "saved_link_not_committed":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = "Select an existing Link from stl link list --json. Repair and Edit never create a new saved Link."
+		case "saved_link_preview_changed":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = "Return to My tunnels and review the latest saved settings before confirming again."
+		case "local_mtu_edit_unsupported":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = "This backend binds MTU or configuration to its original protected generation. No in-place edit is implemented; preserve the original Link and plan a replacement or an explicit supported transition."
 		}
 	}
 	out := lifecycleFailureResponse{
@@ -965,30 +1061,30 @@ func restoreFailureGuidance(kind linux.RestoreFailureKind) string {
 	}
 }
 
-// productionRemovalRuntimeOptions is deliberately scoped to the saved
+// productionSavedRuntimeOptions is deliberately scoped to the saved
 // backend. The initial read selects construction only; the canonical
 // Engine re-loads State under its maintenance and Link locks before
 // any mutation, rejecting concurrent changes instead of adopting them.
-func productionRemovalRuntimeOptions(id domain.LinkID) (*runtimeOptions, error) {
-	return removalRuntimeOptionsForState(state.DefaultRoot, id)
+func productionSavedRuntimeOptions(id domain.LinkID) (*runtimeOptions, error) {
+	return savedRuntimeOptionsForState(state.DefaultRoot, id)
 }
 
 // This first State read selects only the backend constructor; it is never
-// used as removal authority and is always refreshed under Engine locks.
-func removalRuntimeOptionsForState(root string, id domain.LinkID) (*runtimeOptions, error) {
+// used as mutation authority and is always refreshed under Engine locks.
+func savedRuntimeOptionsForState(root string, id domain.LinkID) (*runtimeOptions, error) {
 	if err := id.Validate(); err != nil {
 		return nil, err
 	}
-	kind, err := savedBackendForRemoval(root, id)
+	kind, err := savedBackendForRuntime(root, id)
 	if err != nil {
 		return nil, err
 	}
 	return assembleRuntimeOptionsForBackend(root, kind)
 }
 
-// A saved backend is a construction hint, not deletion authority. The
+// A saved backend is a construction hint, not mutation authority. The
 // canonical Engine always reloads and validates State under its locks.
-func savedBackendForRemoval(root string, id domain.LinkID) (domain.Backend, error) {
+func savedBackendForRuntime(root string, id domain.LinkID) (domain.Backend, error) {
 	if err := id.Validate(); err != nil {
 		return "", err
 	}

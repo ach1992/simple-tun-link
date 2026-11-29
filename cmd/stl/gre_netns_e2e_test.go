@@ -159,8 +159,12 @@ func TestGRENetnsE2E(t *testing.T) {
 	}
 	var args []string
 	switch action {
-	case "ensure", "reensure", "conflict", "repair", "race", "mtu", "mtu-reapply":
+	case "ensure", "reensure", "conflict", "race":
 		args = []string{"link", "ensure", "--stdin", "--json"}
+	case "repair":
+		args = []string{"link", "repair", string(id), "--confirm", string(id), "--json"}
+	case "mtu", "mtu-reapply":
+		args = []string{"link", "set-mtu", string(id), "1300", "--confirm", string(id), "--json"}
 	case "status":
 		args = []string{"link", "status", string(id), "--json"}
 	case "diagnose":
@@ -237,7 +241,13 @@ func TestGRENetnsE2E(t *testing.T) {
 			result["changed"] != (action != "reensure" && action != "mtu-reapply") {
 			t.Fatalf("%s: wrong idempotent ensure outcome: %s", action, stdout.String())
 		}
+		if action == "repair" && result["operation"] != "link_repair" {
+			t.Fatalf("repair did not exercise the explicit local operation")
+		}
 		if action == "mtu" || action == "mtu-reapply" {
+			if result["operation"] != "link_set_mtu" || result["desired_changed"] != (action == "mtu") {
+				t.Fatalf("wrong saved MTU operation or desired-state result: %s", stdout.String())
+			}
 			// The real Linux device, NOT the desired-state JSON, proves that
 			// canonical Engine Apply updated the exact GRE interface.
 			name, err := grebackend.InterfaceName(id)

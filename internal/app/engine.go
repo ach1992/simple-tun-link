@@ -77,6 +77,9 @@ type Result struct {
 	LinkID  domain.LinkID
 	Changed bool
 	Removed bool
+	// DesiredChanged is set by saved-Link edits; it distinguishes an intent change
+	// from a host-resource change (for example MTU opt-out).
+	DesiredChanged bool
 
 	// Tracks whether this Engine invocation called backend Apply or host
 	// restore persistence. Internal-only, never part of CLI JSON.
@@ -526,6 +529,13 @@ func (e *Engine) executeEnsure(ctx context.Context, desired domain.Link, rejectR
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "ensure", string(desired.ID), string(desired.Backend), "cannot load local state", err)
 	}
+	return e.executeEnsureLocked(ctx, desired, snapshot, rejectReconfiguration, provision, admission)
+}
+
+// executeEnsureLocked is the single Ensure admission path. The caller holds
+// the maintenance lease and the exact Link lock, with a fresh State snapshot.
+func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
+	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission) (Result, error) {
 	if stored, exists := snapshot.Find(desired.ID); exists && stored.WSSSupersededBy != "" {
 		blocked := stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID),
 			string(desired.Backend), "superseded WSS original remains protected; ordinary Ensure cannot reactivate it")
@@ -1146,6 +1156,18 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				"IPsec reapply plan lacks durable VICI mutation description")
 		} else {
 			requiresVICILoad = specialized.NeedsIPsecVICILoad()
+		}
+		// The recovery journal is bound to the exact committed Link,
+		// whereas MTU editing submits a new desired policy. Do not stage
+		// an incompatible journal or combine two different transitions.
+		// An unchanged policy can still repair the committed Link.
+		if request.Prior != nil && request.Prior.MTU != link.MTU {
+			blocked := stlerr.New(stlerr.CodeConflict, "ipsec_reapply", string(link.ID), "ipsec",
+				"IPsec requires local resource reconstruction before changing its saved MTU policy; no changes made")
+			blocked.ReasonCode = "ipsec_mtu_repair_required"
+			blocked.NextStep = "Run stl link repair " + string(link.ID) + " --confirm " + string(link.ID) +
+				" (or My tunnels -> Repair tunnel). After successful local Repair, retry the MTU edit. If Repair fails, follow its recovery guidance."
+			return Result{}, blocked
 		}
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
