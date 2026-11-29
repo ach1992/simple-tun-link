@@ -385,14 +385,24 @@ func (c *H2Client) readLoop() {
 			c.signalFlowLocked()
 			c.mu.Unlock()
 		case *http2.MetaHeadersFrame:
-			if f.StreamID != 1 || f.Truncated || f.StreamEnded() || c.responseOK {
+			if f.StreamID != 1 || f.Truncated || c.responseOK {
 				err = errors.New("MASQUE HTTP/2 CONNECT-IP response malformed")
 				break
 			}
 			status := f.PseudoValue("status")
 			code, parseErr := strconv.Atoi(status)
-			if parseErr != nil || code < 200 || code >= 300 {
+			if parseErr != nil || len(status) != 3 || code < 100 || code > 599 {
+				err = errors.New("MASQUE HTTP/2 CONNECT-IP response status malformed")
+				break
+			}
+			// A rejection legitimately ends its stream in HEADERS. Only a
+			// successful CONNECT must retain an open stream for capsules.
+			if code < 200 || code >= 300 {
 				err = &rejectedConnect{message: fmt.Sprintf("MASQUE CONNECT-IP rejected (HTTP status %s)", status)}
+				break
+			}
+			if f.StreamEnded() {
+				err = errors.New("MASQUE HTTP/2 CONNECT-IP response malformed")
 				break
 			}
 			capsule := false

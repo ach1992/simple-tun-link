@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
 	"testing"
@@ -70,6 +71,19 @@ func TestMASQUESessionRetainsPacketOwnershipUntilReaderExits(t *testing.T) {
 	srv.activeMu.Unlock()
 	if !active {
 		t.Fatal("previous reader still owns TUN but active slot was released")
+	}
+	// Exercise the real rejection while the previous TUN reader is
+	// deliberately retained. A valid ended 409 must reach the caller as
+	// a peer rejection, never malformed successful CONNECT or a new owner.
+	next, err := DialH2(ctx, H2Config{Address: addr, ServerName: "masque-test.invalid", Roots: roots,
+		ClientCert: &clientCert, ExpectedIPv4: netip.MustParseAddr("10.251.95.2"), ConnectTimeout: time.Second})
+	if next != nil {
+		_ = next.Close()
+		t.Fatal("overlapping authenticated owner admitted")
+	}
+	var rejected *rejectedConnect
+	if !errors.As(err, &rejected) || !isH2NotYetReleased(err) {
+		t.Fatalf("expected classified HTTP 409 while reader retained, got %v", err)
 	}
 	release()
 	cancel()
