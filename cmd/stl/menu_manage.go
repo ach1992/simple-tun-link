@@ -66,6 +66,10 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		if selected.Backend == domain.BackendSpoof {
 			menuActionOption(out, "7", "Fix rp_filter", "Preview Loose/Off or restore previous host settings", "NETWORK")
 		}
+		menuActionOption(out, "8", "Repair tunnel", "Reapply saved local settings; confirm", "REPAIR")
+		if selected.Backend.SupportsLocalMTUEdit() {
+			menuActionOption(out, "9", "Edit MTU", "Change this server's MTU policy; confirm", "APPLY")
+		}
 		menuOption(out, "0", "Back", "Main menu")
 		fmt.Fprint(out, "Choose an action: ")
 		action, err := readMenuAnswer(reader)
@@ -144,6 +148,34 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				break
 			}
 			menuConnectIPsec(input, reader, out, errOut, options, selected)
+		case "8", "9":
+			editMTU := action == "9"
+			if editMTU && !selected.Backend.SupportsLocalMTUEdit() {
+				menuNotice(out, "WARNING", "In-place MTU editing is not implemented for this backend's original generation.")
+				break
+			}
+			code := menuSavedLifecycle(input, reader, out, errOut, options, selected, editMTU)
+			if code != 0 {
+				menuAcknowledge(input, reader, out)
+				return code
+			}
+			// Keep the operator on this Link after a completed or cancelled
+			// edit, but never reuse its pre-edit preview for a later action.
+			current, err := savedMenuLinks(options)
+			found := false
+			if err == nil {
+				for _, record := range current {
+					if record.Desired.ID == id {
+						selected, found = record.Desired, true
+						break
+					}
+				}
+			}
+			if !found {
+				menuNotice(out, "WARNING", "Selected Link could not be refreshed; return to My tunnels and select again.")
+				menuAcknowledge(input, reader, out)
+				return 0
+			}
 		default:
 			menuNotice(out, "WARNING", "Choose an available tunnel action.")
 		}

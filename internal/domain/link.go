@@ -37,6 +37,20 @@ const (
 	EncapTLS    Encapsulation = "tls"
 )
 
+// SupportsLocalMTUEdit describes the currently implemented in-place lifecycle,
+// not a protocol or host limitation. Native adapters admit endpoint-local MTU
+// changes through the shared manager. WSS/QUIC/MASQUE/Spoof bind their helper
+// or protected generation to original topology; they need an explicit
+// generation-aware transition before their MTU may be edited.
+func (b Backend) SupportsLocalMTUEdit() bool {
+	switch b {
+	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec:
+		return true
+	default:
+		return false
+	}
+}
+
 type Underlay struct {
 	Local netip.Addr `json:"local"`
 	Peer  netip.Addr `json:"peer"`

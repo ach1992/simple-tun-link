@@ -34,7 +34,7 @@ func TestRemovalRuntimeFindsSavedBackendWithoutInstallingPrerequisites(t *testin
 	// A real state-backed selection; no host command, network, or current
 	// gateway is consulted. It makes no decision about mutation authority.
 	opts, _, links := manageFixture(t, 1)
-	kind, err := savedBackendForRemoval(opts.stateRoot, links[0].ID)
+	kind, err := savedBackendForRuntime(opts.stateRoot, links[0].ID)
 	if err != nil || kind != links[0].Backend {
 		t.Fatalf("saved Link did not select its own backend: %v %v", err, kind)
 	}

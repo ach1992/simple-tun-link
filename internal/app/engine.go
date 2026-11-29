@@ -77,6 +77,9 @@ type Result struct {
 	LinkID  domain.LinkID
 	Changed bool
 	Removed bool
+	// DesiredChanged is set by saved-Link edits; it distinguishes an intent change
+	// from a host-resource change (for example MTU opt-out).
+	DesiredChanged bool
 
 	// Tracks whether this Engine invocation called backend Apply or host
 	// restore persistence. Internal-only, never part of CLI JSON.
@@ -526,6 +529,13 @@ func (e *Engine) executeEnsure(ctx context.Context, desired domain.Link, rejectR
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "ensure", string(desired.ID), string(desired.Backend), "cannot load local state", err)
 	}
+	return e.executeEnsureLocked(ctx, desired, snapshot, rejectReconfiguration, provision, admission)
+}
+
+// executeEnsureLocked is the single Ensure admission path. The caller holds
+// the maintenance lease and the exact Link lock, with a fresh State snapshot.
+func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
+	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission) (Result, error) {
 	if stored, exists := snapshot.Find(desired.ID); exists && stored.WSSSupersededBy != "" {
 		blocked := stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID),
 			string(desired.Backend), "superseded WSS original remains protected; ordinary Ensure cannot reactivate it")

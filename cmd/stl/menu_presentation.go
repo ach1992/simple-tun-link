@@ -73,7 +73,7 @@ func menuActionRole(action string) string {
 	switch action {
 	case "REMOVE", "DELETE", "UNINSTALL":
 		return menuRed
-	case "PREPARE", "INSTALL", "UPDATE":
+	case "PREPARE", "INSTALL", "UPDATE", "REPAIR", "APPLY":
 		return menuYellow
 	case "YES":
 		return menuGreen

@@ -125,6 +125,7 @@ func TestWSSSupersessionPersistsAcrossFreshEngineAndNewKernelWithoutOldRestore(t
 	for name, operation := range map[string]func() error{
 		"ordinary_ensure": func() error { _, err := before.Ensure(ctx, old); return err },
 		"imported_ensure": func() error { _, err := before.EnsureImported(ctx, old); return err },
+		"explicit_repair": func() error { _, err := before.Repair(ctx, old.ID, nil); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := operation()

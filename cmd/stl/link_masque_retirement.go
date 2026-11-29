@@ -15,7 +15,7 @@ import (
 )
 
 // Unlike Remove, retirement targets an already-removed Link. There is no
-// committed backend to select with productionRemovalRuntimeOptions, so
+// committed backend to select with productionSavedRuntimeOptions, so
 // assemble only MASQUE and the existing Engine's locked State authority.
 func linkMASQUERetirementCommand(args []string, out, errOut io.Writer, options *runtimeOptions) int {
 	jsonOutput := slices.Contains(args, "--json")
