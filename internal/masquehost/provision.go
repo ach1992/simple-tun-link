@@ -53,10 +53,10 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 	switch link.MASQUE.Role {
 	case "listen":
 		cfg := masque.ListenAgentConfig{
-			SchemaVersion: 1, LinkID: link.ID, Interface: name,
+			SchemaVersion: 1, LinkID: link.ID, Interface: name, Transport: link.MASQUE.Transport,
 			PrivateIPv4: link.Addresses.Local.Addr().String(),
 			PeerIPv4:    link.Addresses.Peer.Addr().String(),
-			MTU:         mtu, ListenAddress: net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.TCPPort))),
+			MTU:         mtu, ListenAddress: net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.Port()))),
 			TLSServerName:  link.MASQUE.TLSServerName,
 			ServerCertFile: filepath.Join(dir, "server-cert.pem"),
 			ServerKeyFile:  filepath.Join(dir, "server-key.pem"),
@@ -82,14 +82,17 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 		files["agent.json"] = raw
 	case "dial":
 		cfg := masque.DialAgentConfig{
-			SchemaVersion: 1, LinkID: link.ID, Interface: name,
+			SchemaVersion: 1, LinkID: link.ID, Interface: name, Transport: link.MASQUE.Transport,
 			PrivateIPv4: link.Addresses.Local.Addr().String(),
 			PeerIPv4:    link.Addresses.Peer.Addr().String(),
-			MTU:         mtu, Address: net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.TCPPort))),
+			MTU:         mtu, Address: net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.Port()))),
 			ServerName:     link.MASQUE.TLSServerName,
 			CACertFile:     filepath.Join(dir, "server-ca.pem"),
 			ClientCertFile: filepath.Join(dir, "client-cert.pem"),
 			ClientKeyFile:  filepath.Join(dir, "client-key.pem"),
+		}
+		if link.MASQUE.TransportName() == domain.MASQUETransportH3 {
+			cfg.LocalUnderlay = link.Underlay.Local.String()
 		}
 		if link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
 			cfg.SystemTrust = true
@@ -227,10 +230,10 @@ func verifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 		dec := json.NewDecoder(bytes.NewReader(files["agent.json"]))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&cfg) != nil || cfg.SchemaVersion != 1 ||
-			cfg.LinkID != link.ID || cfg.Interface != name ||
+			cfg.LinkID != link.ID || cfg.Interface != name || cfg.Transport != link.MASQUE.Transport ||
 			cfg.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			cfg.PeerIPv4 != link.Addresses.Peer.Addr().String() || cfg.MTU != mtu ||
-			cfg.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			cfg.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			cfg.TLSServerName != link.MASQUE.TLSServerName ||
 			cfg.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
 			(!cfg.SystemTrust && (cfg.ServerCertFile != filepath.Join(dir, "server-cert.pem") ||
@@ -267,10 +270,10 @@ func verifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 		dec := json.NewDecoder(bytes.NewReader(files["agent.json"]))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&cfg) != nil || cfg.SchemaVersion != 1 ||
-			cfg.LinkID != link.ID || cfg.Interface != name ||
+			cfg.LinkID != link.ID || cfg.Interface != name || cfg.Transport != link.MASQUE.Transport ||
 			cfg.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			cfg.PeerIPv4 != link.Addresses.Peer.Addr().String() || cfg.MTU != mtu ||
-			cfg.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			cfg.LocalUnderlay != masqueDialUnderlay(link) || cfg.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			cfg.ServerName != link.MASQUE.TLSServerName ||
 			cfg.PublicTLS != link.MASQUE.PublicTLS ||
 			cfg.ClientCertFile != credentialPath(link.MASQUE.PublicTLS, dir, "client-cert.pem") ||

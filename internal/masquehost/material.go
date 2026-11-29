@@ -140,9 +140,9 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 		if readErr != nil {
 			return "", "", readErr
 		}
-		if c.LinkID != link.ID || c.Interface != name || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
+		if c.LinkID != link.ID || c.Interface != name || c.Transport != link.MASQUE.Transport || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			c.PeerIPv4 != link.Addresses.Peer.Addr().String() || c.MTU != mtu ||
-			c.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			c.LocalUnderlay != masqueDialUnderlay(link) || c.Address != net.JoinHostPort(link.Underlay.Peer.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			c.ServerName != link.MASQUE.TLSServerName ||
 			(c.RequestPath != "" && c.RequestPath != "/.well-known/masque/ip/") ||
 			c.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
@@ -159,9 +159,9 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 		if readErr != nil {
 			return "", "", readErr
 		}
-		if c.LinkID != link.ID || c.Interface != name || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
+		if c.LinkID != link.ID || c.Interface != name || c.Transport != link.MASQUE.Transport || c.PrivateIPv4 != link.Addresses.Local.Addr().String() ||
 			c.PeerIPv4 != link.Addresses.Peer.Addr().String() || c.MTU != mtu ||
-			c.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.TCPPort))) ||
+			c.ListenAddress != net.JoinHostPort(link.Underlay.Local.String(), strconv.Itoa(int(link.MASQUE.Port()))) ||
 			c.TLSServerName != link.MASQUE.TLSServerName ||
 			c.SystemTrust != (link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem) ||
 			(!c.SystemTrust && (c.ServerCertFile != filepath.Join(d, "server-cert.pem") ||
@@ -175,4 +175,11 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 		return "", "", errors.New("MASQUE role invalid")
 	}
 	return agent, digest, nil
+}
+
+func masqueDialUnderlay(link domain.Link) string {
+	if link.MASQUE.TransportName() == domain.MASQUETransportH3 {
+		return link.Underlay.Local.String()
+	}
+	return ""
 }

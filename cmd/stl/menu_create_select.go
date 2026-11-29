@@ -376,8 +376,9 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		menuOption(out, "6", "WireGuard / WSS + TLS", "Encrypted WSS Carrier (optional pinned helper)")
 		menuOption(out, "7", "WireGuard / QUIC + TLS", "Encrypted UDP Carrier (optional pinned Hysteria)")
 		menuTunnelOption(out, "8", "L2TPv3 / Direct-IP", "IP protocol 115; plaintext private Ethernet", report, basicTunnelOptions["8"])
-		menuOption(out, "9", "MASQUE / CONNECT-IP", "Native private IPv4 over mTLS + HTTP/2 TCP")
+		menuOption(out, "9", "MASQUE / CONNECT-IP (HTTP/2)", "Native private IPv4 over authenticated TLS/TCP")
 		menuOption(out, "10", "Spoof / Direct TUN", "Encrypted private IPv4 over raw UDP or ICMP")
+		menuOption(out, "11", "MASQUE / CONNECT-IP (HTTP/3)", "Native private IPv4 over authenticated QUIC/UDP")
 		menuOption(out, "i", "Availability details", "Explain why a type is unavailable")
 		menuOption(out, "0", "Back", "Main menu")
 		fmt.Fprint(out, "Tunnel type [1]: ")
@@ -403,7 +404,7 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		if value == "10" {
 			return menuCreateSpoof(input, reader, out, errOut, options)
 		}
-		if value == "9" {
+		if value == "9" || value == "11" {
 			// MASQUE needs only iproute2, not WireGuard, nftables or an extra helper.
 			// Reuse the canonical consented package workflow before generating keys.
 			picked := tunnelOption{backend: domain.BackendMASQUE, mode: domain.EncapTLS}
@@ -412,6 +413,9 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				report = menuCapabilitySnapshot(options)
 				menuAcknowledge(input, reader, out)
 				continue
+			}
+			if value == "11" {
+				return menuCreateMASQUETransport(input, reader, out, errOut, options, domain.MASQUETransportH3)
 			}
 			return menuCreateMASQUE(input, reader, out, errOut, options)
 		}

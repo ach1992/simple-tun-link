@@ -22,7 +22,7 @@ import (
 // authenticates CONNECT-IP on the request. The default still requires mTLS.
 func askMASQUEPublicTLS(p createPrompts) (bool, error) {
 	menuSection(p.out, "MASQUE TLS authentication")
-	menuOption(p.out, "1", "Private mTLS", "client certificate verified before HTTP/2 (default)")
+	menuOption(p.out, "1", "Private mTLS", "client certificate verified by TLS (default)")
 	menuOption(p.out, "2", "Public TLS", "no TLS client certificate; CONNECT-IP requires a protected per-Link bearer; GET/HEAD serve a genuine endpoint")
 	for {
 		answer, err := p.ask("MASQUE TLS mode [1]: ")
@@ -203,10 +203,17 @@ func askMASQUEPrivatePair(p createPrompts, snapshot state.Snapshot) (domain.Link
 // The menu collects public topology only. Identity issuance, protected
 // handoff, owner checks, TUN, route and systemd are exclusively CLI/Engine.
 func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, opts *runtimeOptions) int {
+	return menuCreateMASQUETransport(input, reader, out, errOut, opts, "")
+}
+func menuCreateMASQUETransport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, opts *runtimeOptions, transport string) int {
 	p := createPrompts{reader: reader, out: out, errOut: errOut}
-	menuScreen(out, "Create / MASQUE CONNECT-IP over authenticated HTTP/2")
-	menuNotice(out, "INFO", "Native STL managed private IPv4 L3 over mTLS and HTTP/2 TCP; no external WireGuard or sidecar dependency.")
-	menuProse(out, "The other server must be able to reach the chosen public TCP listener. A local Link is NOT proof of remote connectivity.")
+	httpVersion, protocol := "HTTP/2", "TCP"
+	if transport == domain.MASQUETransportH3 {
+		httpVersion, protocol = "HTTP/3", "UDP"
+	}
+	menuScreen(out, "Create / MASQUE CONNECT-IP over authenticated "+httpVersion)
+	menuNotice(out, "INFO", "Native STL managed private IPv4 L3 over "+httpVersion+" "+protocol+"; no external WireGuard or sidecar dependency.")
+	menuProse(out, "The other server must be able to reach the chosen public "+protocol+" listener. A local Link is NOT proof of remote connectivity.")
 	peer, err := askMASQUEUnderlay(p, false, netip.Addr{})
 	if err != nil {
 		return p.failed(err)
@@ -230,7 +237,7 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	if err != nil {
 		return p.failed(err)
 	}
-	tcp, err := askPortDefault(p, "Public MASQUE HTTPS TCP port [443]: ", 443)
+	port, err := askPortDefault(p, "Public MASQUE HTTPS "+protocol+" port [443]: ", 443)
 	if err != nil {
 		return p.failed(err)
 	}
@@ -273,7 +280,12 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	req := masqueCreateRequestV1{SchemaVersion: 1, LinkID: id,
 		Underlay:  desiredUnderlayV1{Local: own, Peer: peer},
 		Addresses: desiredLinkAddressesV1{Local: addresses.Local, Peer: addresses.Peer},
-		Role:      role, TCPPort: tcp, TLSServerName: tlsName, PublicTLS: publicTLS, ServerTrust: trust, MTU: mtu}
+		Role:      role, Transport: transport, TLSServerName: tlsName, PublicTLS: publicTLS, ServerTrust: trust, MTU: mtu}
+	if transport == domain.MASQUETransportH3 {
+		req.UDPPort = port
+	} else {
+		req.TCPPort = port
+	}
 	if _, _, err := req.makePair(id); err != nil {
 		menuNotice(out, "WARNING", "MASQUE physical/private address or TLS name invalid; no credential or Link created.")
 		return 2
@@ -286,14 +298,14 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 		return 1
 	}
 	menuScreen(out, "Review / confirm MASQUE CONNECT-IP")
-	menuField(out, "Backend", "MASQUE / RFC 9484 CONNECT-IP over HTTP/2")
+	menuField(out, "Backend", "MASQUE / RFC 9484 CONNECT-IP over "+httpVersion)
 	if publicTLS {
-		menuField(out, "TLS authentication", "Public TLS; protected per-Link HTTP/2 CONNECT-IP bearer")
+		menuField(out, "TLS authentication", "Public TLS; protected per-Link "+httpVersion+" CONNECT-IP bearer")
 	} else {
 		menuField(out, "TLS authentication", "Private mTLS (default)")
 	}
 	showMASQUEServerTrust(out, trust, role, local)
-	showCarrierDirectionReview(out, own, peer, role, source, "TCP", tcp)
+	showCarrierDirectionReview(out, own, peer, role, source, protocol, port)
 	menuField(out, "TLS server name", safeMenuText(tlsName))
 	menuField(out, "Private IPv4 /32", addresses.Local.Addr().String()+" <-> "+addresses.Peer.Addr().String())
 	initialMTU := 1280

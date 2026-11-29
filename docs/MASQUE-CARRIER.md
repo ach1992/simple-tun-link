@@ -1,5 +1,41 @@
 # MASQUE CONNECT-IP Carrier (Stable v0.1.28+)
 
+
+## Development candidate: optional native HTTP/3
+
+The #270 candidate adds an explicit H3 transport using quic-go's public HTTP/3
+and QUIC DATAGRAM APIs, with the same native MASQUE backend and Link Engine.
+This is not a claim that H3 has shipped in a Stable release.
+
+- Existing and default H2 Links retain their TCP port and original material.
+  Create menu item 9 selects H2; item 11 explicitly selects H3. JSON create
+  and desired topology use `transport: "h3"`, `udp_port`, and no
+  `tcp_port`; both endpoints and protected configuration must agree.
+  No transport fallback or implicit conversion is performed.
+- H3 binds its exact UDP underlay, negotiates TLS 1.3 and HTTP/3 settings,
+  uses private mTLS or explicitly selected request bearer authentication,
+  and accepts only the paired private IPv4 /32 identities. Managed server
+  certificate trust/renewal is shared with H2. No unauthenticated 0-RTT
+  tunnel admission, general IP routing, or external QUIC helper.
+- Inner packets use context-zero HTTP Datagrams, not reliable data capsules.
+  QUIC congestion control, packet-size discovery and loss apply. An oversized
+  datagram may generate an ICMP fragmentation-needed response for the local
+  private source, derived from the current QUIC datagram budget. This is not
+  a measured outer PMTU, and neither MTU nor host tuning is changed
+  automatically.
+- Existing passive status and local readiness are not proof of active remote
+  delivery. Private ICMP, application TCP/UDP and explicit throughput tests
+  remain distinct. The simple public GET/HEAD status response is not an
+  integration with an existing web origin.
+- Opt-in isolated kernel lab:
+  `STL_MASQUE_PUBLIC_TLS_E2E=approved STL_MASQUE_LAB_TRANSPORT=h3 bash scripts/e2e/masque-public-h2-kernel.sh`.
+  Without the transport override the same lab exercises H2. No production
+  network or global host settings are changed.
+- H3 WAN performance, loss behavior, and complete systemd lifecycle remain
+  separate evidence gates. Do not infer 250 Mbps or field suitability from
+  local packet tests.
+
+
 > **Version availability:** Private mTLS first shipped in Stable `v0.1.28`.
 > Opt-in Public TLS with bearer-authorized CONNECT-IP and same-listener
 > HTTP/2 GET/HEAD shipped in `v0.1.29`. Stable `v0.1.30` added verification

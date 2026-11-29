@@ -32,7 +32,9 @@ type masqueCreateRequestV1 struct {
 	Underlay                desiredUnderlayV1      `json:"underlay"`
 	Addresses               desiredLinkAddressesV1 `json:"addresses"`
 	Role                    string                 `json:"role"`
-	TCPPort                 uint16                 `json:"tcp_port"`
+	TCPPort                 uint16                 `json:"tcp_port,omitempty"`
+	UDPPort                 uint16                 `json:"udp_port,omitempty"`
+	Transport               string                 `json:"transport,omitempty"`
 	TLSServerName           string                 `json:"tls_server_name"`
 	PublicTLS               bool                   `json:"public_tls,omitempty"`
 	ServerTrust             string                 `json:"server_trust,omitempty"`
@@ -50,7 +52,7 @@ func (r masqueCreateRequestV1) makePair(id domain.LinkID) (domain.Link, domain.L
 		Underlay:  domain.Underlay{Local: r.Underlay.Local, Peer: r.Underlay.Peer},
 		Addresses: domain.LinkAddresses{Local: r.Addresses.Local, Peer: r.Addresses.Peer},
 		MTU:       r.MTU,
-		MASQUE:    domain.MASQUEOptions{Role: r.Role, TCPPort: r.TCPPort, TLSServerName: r.TLSServerName, PublicTLS: r.PublicTLS, ServerTrust: r.ServerTrust},
+		MASQUE:    domain.MASQUEOptions{Role: r.Role, TCPPort: r.TCPPort, UDPPort: r.UDPPort, Transport: r.Transport, TLSServerName: r.TLSServerName, PublicTLS: r.PublicTLS, ServerTrust: r.ServerTrust},
 	}
 	receiver := sender
 	receiver.Underlay.Local, receiver.Underlay.Peer = sender.Underlay.Peer, sender.Underlay.Local
@@ -91,6 +93,8 @@ func (o masqueOfferV1) Validate(root string) error {
 		masquebackend.ValidateTopology(o.Receiver) != nil || o.Sender.ID != o.Receiver.ID ||
 		o.Sender.MASQUE.Role == o.Receiver.MASQUE.Role ||
 		o.Sender.MASQUE.TCPPort != o.Receiver.MASQUE.TCPPort ||
+		o.Sender.MASQUE.UDPPort != o.Receiver.MASQUE.UDPPort ||
+		o.Sender.MASQUE.Transport != o.Receiver.MASQUE.Transport ||
 		o.Sender.MASQUE.TLSServerName != o.Receiver.MASQUE.TLSServerName ||
 		o.Sender.MASQUE.PublicTLS != o.Receiver.MASQUE.PublicTLS ||
 		o.Sender.MASQUE.ServerTrust != o.Receiver.MASQUE.ServerTrust ||
@@ -399,7 +403,9 @@ func previewMASQUE(offer masqueOfferV1, digest string, jsonOutput bool, out io.W
 		LocalPrivate             string         `json:"local_private"`
 		PeerPrivate              string         `json:"peer_private"`
 		Role                     string         `json:"role"`
-		TCPPort                  uint16         `json:"tcp_port"`
+		TCPPort                  uint16         `json:"tcp_port,omitempty"`
+		UDPPort                  uint16         `json:"udp_port,omitempty"`
+		Transport                string         `json:"transport"`
 		TLSServerName            string         `json:"tls_server_name"`
 		PublicTLS                bool           `json:"public_tls"`
 		ServerTrust              string         `json:"server_trust"`
@@ -408,7 +414,7 @@ func previewMASQUE(offer masqueOfferV1, digest string, jsonOutput bool, out io.W
 		Sensitive                bool           `json:"sensitive"`
 	}{1, offer.Receiver.ID, offer.Receiver.Backend, offer.Receiver.Underlay.Local.String(),
 		offer.Receiver.Underlay.Peer.String(), offer.Receiver.Addresses.Local.String(),
-		offer.Receiver.Addresses.Peer.String(), offer.Receiver.MASQUE.Role, offer.Receiver.MASQUE.TCPPort,
+		offer.Receiver.Addresses.Peer.String(), offer.Receiver.MASQUE.Role, offer.Receiver.MASQUE.TCPPort, offer.Receiver.MASQUE.UDPPort, offer.Receiver.MASQUE.TransportName(),
 		offer.Receiver.MASQUE.TLSServerName, offer.Receiver.MASQUE.PublicTLS, offer.Receiver.MASQUE.ServerTrust,
 		offer.Receiver.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem && offer.Receiver.MASQUE.Role == "listen", digest, true}
 	if jsonOutput {
@@ -417,9 +423,9 @@ func previewMASQUE(offer masqueOfferV1, digest string, jsonOutput bool, out io.W
 		}
 		return 0
 	}
-	fmt.Fprintf(out, "SENSITIVE MASQUE receiver %s: %s %s -> %s, private %s -> %s, TLS name %s, TCP port %d\n",
+	fmt.Fprintf(out, "SENSITIVE MASQUE receiver %s: %s %s -> %s, private %s -> %s, TLS name %s, %s port %d (%s)\n",
 		resp.LinkID, resp.Role, resp.LocalUnderlay, resp.PeerUnderlay, resp.LocalPrivate, resp.PeerPrivate,
-		resp.TLSServerName, resp.TCPPort)
+		resp.TLSServerName, offer.Receiver.MASQUE.SocketProtocol(), offer.Receiver.MASQUE.Port(), resp.Transport)
 	mode := "private mTLS"
 	if resp.PublicTLS {
 		mode = "public TLS + per-Link request bearer"

@@ -354,3 +354,71 @@ func TestMASQUESystemTrustOfferAndLocalOptions(t *testing.T) {
 		t.Fatal("valid local paths rejected")
 	}
 }
+
+func TestMASQUEH3OfferAndDesiredTopology(t *testing.T) {
+	r := masqueInputTestRequest()
+	r.Transport = domain.MASQUETransportH3
+	r.TCPPort = 0
+	r.UDPPort = 443
+	sender, receiver, err := r.makePair(r.LinkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	pair, err := masque.GeneratePair(sender.ID, sender.MASQUE.TLSServerName, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair.Clear()
+	sender, own, err := masquehost.BuildMaterial(root, sender, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer masquehost.ClearFiles(own)
+	receiver, other, err := masquehost.BuildMaterial(root, receiver, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := masqueOfferV1{SchemaVersion: 1, Sender: sender, Receiver: receiver, ReceiverMaterial: other}
+	defer offer.Clear()
+	if err := offer.Validate(root); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if previewMASQUE(offer, "test", true, &out) != 0 {
+		t.Fatal("preview failed")
+	}
+	var summary struct {
+		Transport string
+		UDPPort   uint16 `json:"udp_port"`
+		TCPPort   uint16 `json:"tcp_port"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &summary); err != nil || summary.Transport != "h3" || summary.UDPPort != 443 || summary.TCPPort != 0 {
+		t.Fatalf("wrong H3 preview %s", out.String())
+	}
+	desiredJSON, err := json.Marshal(map[string]any{"schema_version": desiredMASQUESchemaVersion, "link": receiver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired, err := decodeDesiredLink(bytes.NewReader(desiredJSON))
+	if err != nil || desired != receiver {
+		t.Fatalf("H3 desired roundtrip: %v", err)
+	}
+	offer.Receiver.MASQUE.Transport = domain.MASQUETransportH2
+	offer.Receiver.MASQUE.TCPPort = 443
+	offer.Receiver.MASQUE.UDPPort = 0
+	if err := offer.Validate(root); err == nil {
+		t.Fatal("H3 receiver changed to H2 without rejection")
+	}
+	for _, mutate := range []func(*masqueCreateRequestV1){
+		func(v *masqueCreateRequestV1) { v.TCPPort = 443 },
+		func(v *masqueCreateRequestV1) { v.UDPPort = 0 },
+		func(v *masqueCreateRequestV1) { v.Transport = "auto" },
+	} {
+		v := r
+		mutate(&v)
+		if _, _, err := v.makePair(v.LinkID); err == nil {
+			t.Fatal("invalid transport/port pair accepted")
+		}
+	}
+}

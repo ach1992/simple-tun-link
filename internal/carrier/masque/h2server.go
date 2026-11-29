@@ -161,25 +161,29 @@ func newH2ServerWithLiveness(cfg H2ListenConfig, pipe PrivatePacketIO, idleLimit
 }
 
 func (s *H2Server) TLSConfig() *tls.Config {
+	return serverTLSConfig(s.cfg)
+}
+
+func serverTLSConfig(cfg H2ListenConfig) *tls.Config {
 	config := &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		NextProtos:     []string{"h2"},
-		GetCertificate: s.cfg.GetCertificate,
+		GetCertificate: cfg.GetCertificate,
 	}
-	if s.cfg.GetCertificate == nil {
-		config.Certificates = []tls.Certificate{s.cfg.ServerCert}
+	if cfg.GetCertificate == nil {
+		config.Certificates = []tls.Certificate{cfg.ServerCert}
 	} else {
 		// A resumed handshake could skip GetCertificate, including the
 		// expiration check. Every new managed-certificate session verifies
 		// the current generation and the independent client admission.
 		config.SessionTicketsDisabled = true
 	}
-	if s.cfg.PublicTLS {
+	if cfg.PublicTLS {
 		// The server certificate is always verified by the dialer; client
 		// admission moves from TLS to the authenticated CONNECT-IP request.
 		return config
 	}
-	expected := append([]byte(nil), s.cfg.PeerSPKI...)
+	expected := append([]byte(nil), cfg.PeerSPKI...)
 	config.ClientAuth = tls.RequireAnyClientCert
 	config.VerifyPeerCertificate = func(chain [][]byte, _ [][]*x509.Certificate) error {
 		if len(chain) == 0 {
