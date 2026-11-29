@@ -37,10 +37,10 @@ func TestNativeMASQUEBidirectionalFlowControlBeyondInitialWindow(t *testing.T) {
 
 	serverCert, roots := testTLS(t)
 	clientCert, peerSPKI := testClientIdentity(t)
-	pipe := &channelPrivatePipe{
-		toServer: make(chan []byte, 32),
-		toClient: make(chan []byte, 32),
-	}
+	pipe := &burstPrivatePipe{channelPrivatePipe: channelPrivatePipe{
+		toServer: make(chan []byte, 64),
+		toClient: make(chan []byte, 64),
+	}}
 	addr := availableListener(t)
 	srv, err := NewH2Server(H2ListenConfig{
 		ListenAddress: addr, TLSServerName: "masque-test.invalid",
@@ -78,6 +78,7 @@ func TestNativeMASQUEBidirectionalFlowControlBeyondInitialWindow(t *testing.T) {
 	}
 	defer client.Close()
 
+	dialStart := time.Now()
 	received := make(chan error, 1)
 	go func() {
 		for i := 0; i < packets; i++ {
@@ -108,6 +109,8 @@ func TestNativeMASQUEBidirectionalFlowControlBeyondInitialWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Logf("dial-to-listen payload MiB/s: %.2f", float64(packets*packetBytes)/(1<<20)/time.Since(dialStart).Seconds())
+	listenStart := time.Now()
 	delivered := make(chan error, 1)
 	go func() {
 		for i := 0; i < packets; i++ {
@@ -132,6 +135,7 @@ func TestNativeMASQUEBidirectionalFlowControlBeyondInitialWindow(t *testing.T) {
 	if err := <-delivered; err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("listen-to-dial payload MiB/s: %.2f", float64(packets*packetBytes)/(1<<20)/time.Since(listenStart).Seconds())
 	cancel()
 	_ = client.Close()
 	select {
@@ -142,4 +146,28 @@ func TestNativeMASQUEBidirectionalFlowControlBeyondInitialWindow(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("server did not stop after cancellation")
 	}
+}
+
+// A ready queue models nonblocking kernel burst reads. Both the old and new
+// implementations can run this workload; only the batch-aware listener
+// invokes ReadPackets. No throughput threshold depends on CI hardware.
+type burstPrivatePipe struct{ channelPrivatePipe }
+
+func (p *burstPrivatePipe) ReadPackets(ctx context.Context) ([][]byte, error) {
+	first, err := p.ReadPacket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	packets := [][]byte{first}
+	for len(packets) < 64 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case pkt := <-p.toClient:
+			packets = append(packets, pkt)
+		default:
+			return packets, nil
+		}
+	}
+	return packets, nil
 }

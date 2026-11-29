@@ -480,14 +480,9 @@ func (c *H2Client) SendPackets(ctx context.Context, packets [][]byte) error {
 	if len(packets) == 0 {
 		return nil
 	}
-	var bytesToSend []byte
-	for _, p := range packets {
-		var err error
-		encoded, err := datagramCapsule(p)
-		if err != nil {
-			return err
-		}
-		bytesToSend = append(bytesToSend, encoded...)
+	bytesToSend, err := encodeDatagramBatch(packets)
+	if err != nil {
+		return err
 	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()

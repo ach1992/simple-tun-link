@@ -246,12 +246,13 @@ func TestMASQUEListenerAddressAssignWithInitiallyZeroPeerStreamWindow(t *testing
 	addr := availableListener(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
+	pipe := &burstPrivatePipe{channelPrivatePipe: channelPrivatePipe{toClient: make(chan []byte, 64), toServer: make(chan []byte)}}
 	srv, err := NewH2Server(H2ListenConfig{
 		ListenAddress: addr, TLSServerName: "masque-test.invalid",
 		ServerCert: serverIdentity, PeerSPKI: clientSPKI,
 		LocalIPv4: netip.MustParseAddr("10.251.95.1"),
 		PeerIPv4:  netip.MustParseAddr("10.251.95.2"),
-	}, &channelPrivatePipe{toClient: make(chan []byte), toServer: make(chan []byte)})
+	}, pipe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,6 +346,18 @@ func TestMASQUEListenerAddressAssignWithInitiallyZeroPeerStreamWindow(t *testing
 			responded = true
 		}
 	}
+	// Queue a complete burst before the address assignment can be sent.
+	// The listener must preserve datagram order and combine it into one DATA
+	// frame when the peer's stream/connection credit permits it.
+	var expected [][]byte
+	for i := 0; i < 16; i++ {
+		p := testPacket()
+		copy(p[12:16], []byte{10, 251, 95, 1})
+		copy(p[16:20], []byte{10, 251, 95, 2})
+		p[len(p)-1] = byte(i)
+		expected = append(expected, p)
+		pipe.toClient <- p
+	}
 	// Credit arrives only AFTER 200; old synchronous reply code cannot read
 	// this frame while waiting for itself to gain credit.
 	if err := fr.WriteWindowUpdate(1, 2048); err != nil {
@@ -371,6 +384,19 @@ func TestMASQUEListenerAddressAssignWithInitiallyZeroPeerStreamWindow(t *testing
 				t.Fatal(err)
 			}
 		}
+	}
+	// All queued packets must be coalesced, not sixteen separate flushes.
+	want, err := encodeDatagramBatch(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, ok := frame.(*http2.DataFrame)
+	if !ok || !bytes.Equal(data.Data(), want) {
+		t.Fatalf("ready burst not coalesced in a single ordered DATA frame: %T", frame)
 	}
 	cancel()
 	_ = connection.Close()
