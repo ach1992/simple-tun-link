@@ -26,7 +26,7 @@ type linkDiagnostic struct {
 // inspectLinkDiagnostic has no mutation-capable backend method in its
 // interface. Backends must prove Link identity before the bounded probe
 // algorithm can emit traffic toward the requested peer Link Address.
-func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtimeOptions, manualMTU int) (linkDiagnostic, error) {
+func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtimeOptions, manualMTU int, sampleInner bool) (linkDiagnostic, error) {
 	if err := ctx.Err(); err != nil {
 		return linkDiagnostic{}, err
 	}
@@ -108,13 +108,13 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 			rx: m.State.RXBytes, tx: m.State.TXBytes, counterUnit: "bytes",
 			handshakeUTC: m.State.LatestHandshakeUnix}, nil
 	case domain.BackendSpoof:
-		return inspectSpoofQuality(ctx, link, options)
+		return inspectSpoofQuality(ctx, link, options, sampleInner)
 	case domain.BackendMASQUE:
-		return inspectMASQUEQuality(ctx, link, options)
+		return inspectMASQUEQuality(ctx, link, options, sampleInner)
 	case domain.BackendWireGuardWSS:
-		return inspectWSSQuality(ctx, link, options)
+		return inspectWSSQuality(ctx, link, options, sampleInner)
 	case domain.BackendWireGuardQUIC:
-		return inspectQUICQuality(ctx, link, options)
+		return inspectQUICQuality(ctx, link, options, sampleInner)
 	default:
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeUnsupported, "link_diagnose", string(link.ID), string(link.Backend),
 			"active diagnosis is not implemented for this backend")

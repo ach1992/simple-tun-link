@@ -78,7 +78,7 @@ func trustedWSSObservation(ctx context.Context, link domain.Link, options runtim
 	return observed, runner, nil
 }
 
-func inspectWSSQuality(ctx context.Context, link domain.Link, options runtimeOptions) (linkDiagnostic, error) {
+func inspectWSSQuality(ctx context.Context, link domain.Link, options runtimeOptions, sampleInner bool) (linkDiagnostic, error) {
 	observed, runner, err := trustedWSSObservation(ctx, link, options)
 	if err != nil {
 		return linkDiagnostic{}, err
@@ -92,7 +92,7 @@ func inspectWSSQuality(ctx context.Context, link domain.Link, options runtimeOpt
 	}
 	// The selected interface owns the expected local address and private
 	// route. No TCP/TLS/underlay path-MTU claim is made by these five echoes.
-	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner)
+	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner, sampleInner)
 	if err != nil {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "wss_health", string(link.ID), "", "WSS private peer quality observation unverified")
 	}

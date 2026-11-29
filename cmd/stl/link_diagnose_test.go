@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -72,8 +73,9 @@ func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string)
 			return linux.CommandResult{}, fmt.Errorf("probe was not Link-scoped")
 		}
 		peer := r.link.Addresses.Peer.Addr().String()
+		dataBytes, _ := strconv.Atoi(args[slices.Index(args, "-s")+1])
 		return linux.CommandResult{Stdout: []byte(
-			"64 bytes from " + peer + ": icmp_seq=1 ttl=64 time=0.050 ms\n" +
+			strconv.Itoa(dataBytes+8) + " bytes from " + peer + ": icmp_seq=1 ttl=64 time=0.050 ms\n" +
 				"1 packets transmitted, 1 received, 0% packet loss\n")}, nil
 	}
 }
@@ -226,5 +228,24 @@ func TestCLIDiagnoseDoesNotGuessMTU(t *testing.T) {
 		if code == 0 || strings.Contains(out, "private_key") {
 			t.Fatalf("invalid oversize MTU was accepted: %d %q", n, out)
 		}
+	}
+}
+
+func TestInnerMTUSampleCLIAdmission(t *testing.T) {
+	for _, args := range [][]string{
+		{"diagnose", "id", "--sample-inner-mtu", "--sample-inner-mtu"},
+		{"diagnose", "id", "--sample-inner-mtu", "--mtu", "1280"},
+		{"diagnose", "id", "--mtu", "1280", "--sample-inner-mtu"},
+	} {
+		if _, _, ok := parseDiagnoseOptions(args); ok {
+			t.Fatalf("invalid sample args accepted: %v", args)
+		}
+	}
+	if mtu, sample, ok := parseDiagnoseOptions([]string{"diagnose", "id", "--sample-inner-mtu", "--json"}); !ok || !sample || mtu != 0 {
+		t.Fatal("sample flag not accepted")
+	}
+	root, link, inspector, probe := fixtureDiagnose(t)
+	if code, _, _ := execDiagnose(t, root, inspector, probe, "link", "diagnose", string(link.ID), "--sample-inner-mtu", "--json"); code == 0 || probe.probes != 0 {
+		t.Fatal("native backend accepted unsupported sample mode")
 	}
 }
