@@ -82,6 +82,7 @@ func validateLinuxProbeOptions(link domain.Link, o LinuxProbeOptions) error {
 
 type linuxProbeInterfaceJSON struct {
 	IfIndex  int      `json:"ifindex"`
+	IfAlias  string   `json:"ifalias"`
 	IfName   string   `json:"ifname"`
 	MTU      int      `json:"mtu"`
 	Flags    []string `json:"flags"`
@@ -194,7 +195,7 @@ func NewLinuxDFProber(link domain.Link, o LinuxProbeOptions) (*LinuxDFProber, er
 	return &LinuxDFProber{runner: o.Runner, link: link, dev: o.Interface, ping: ping}, nil
 }
 
-var pingReply = regexp.MustCompile(`(?m)^\d+ bytes from ([0-9.]+): icmp_seq=1\b[^\n]*\btime=([0-9]+(?:\.[0-9]+)?) ms`)
+var pingReply = regexp.MustCompile(`(?m)^(\d+) bytes from ([0-9.]+): icmp_seq=1\b[^\n]*\btime=([0-9]+(?:\.[0-9]+)?) ms`)
 var pingStats = regexp.MustCompile(`(?m)^1 packets transmitted, ([01]) received,`)
 
 func pingTooLarge(output string) bool {
@@ -204,7 +205,7 @@ func pingTooLarge(output string) bool {
 		strings.Contains(lower, "packet too big") || strings.Contains(lower, "packet too large")
 }
 
-func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr) (ProbeSample, error) {
+func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr, packetBytes int) (ProbeSample, error) {
 	output := string(result.Stdout)
 	if pingTooLarge(output + "\n" + string(result.Stderr)) {
 		return ProbeSample{Outcome: ProbeTooLarge}, nil
@@ -245,10 +246,14 @@ func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr) 
 		return ProbeSample{}, fmt.Errorf("Linux ICMP probe reported a failed echo exchange")
 	}
 	match := pingReply.FindStringSubmatch(output)
-	if len(match) != 3 || match[1] != peer.String() {
+	if len(match) != 4 || match[2] != peer.String() {
 		return ProbeSample{}, fmt.Errorf("Linux ICMP probe reply was not attributable to the requested peer")
 	}
-	millis, err := strconv.ParseFloat(match[2], 64)
+	replyBytes, sizeErr := strconv.Atoi(match[1])
+	if sizeErr != nil || replyBytes != packetBytes-20 {
+		return ProbeSample{}, fmt.Errorf("Linux ICMP probe reply size did not match the requested datagram")
+	}
+	millis, err := strconv.ParseFloat(match[3], 64)
 	if err != nil || millis < 0 || millis > 1000 {
 		return ProbeSample{}, fmt.Errorf("Linux ICMP probe RTT was invalid")
 	}
@@ -279,7 +284,7 @@ func (p *LinuxDFProber) Probe(ctx context.Context, link domain.Link, packetBytes
 	if ctx.Err() != nil {
 		return ProbeSample{}, ctx.Err()
 	}
-	return parsePingSample(result, err, p.link.Addresses.Peer.Addr())
+	return parsePingSample(result, err, p.link.Addresses.Peer.Addr(), packetBytes)
 }
 
 // ObserveLinux composes the read-only OS adapter with the already accepted

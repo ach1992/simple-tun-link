@@ -80,6 +80,18 @@ remains committed if the physical peer is down. The listener records
 unexpected authenticated H2 session failures (including idle timeouts) in its
 local systemd journal, without logging private keys or capsule payloads.
 
+The native datapath uses the same bounded ready-packet burst in both
+directions. It waits only for the first packet, drains up to 64 already
+available TUN datagrams, validates each private address pair and combines
+capsules into DATA frames within the negotiated HTTP/2 flow windows.
+No artificial batching delay or unbounded intermediate packet queue is
+introduced. A single TUN write must consume exactly one complete datagram;
+a short write fails the session rather than injecting a second tail packet.
+The listener retains its exclusive TUN reader slot until the previous
+outbound worker has stopped, including on reconnect or cancellation.
+These are local implementation properties, not a WAN throughput guarantee;
+queue length, path MTU, TCP congestion and peer CPU remain distinct factors.
+
 **Local-ready ≠ authenticated remote connection ≠ measured private traffic.**
 `status` reports owner-verified systemd/TUN/route only. `diagnose` performs a
 bounded five-echo private IPv4 check; it does not certify sustained throughput,

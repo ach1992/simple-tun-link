@@ -119,6 +119,21 @@ type kernelTun struct {
 }
 
 func (t *kernelTun) ReadPacket(ctx context.Context) ([]byte, error) {
+	packets, err := t.readPackets(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	return packets[0], nil
+}
+
+// ReadPackets waits only for the first packet, then drains immediately
+// available complete datagrams. A bounded burst amortizes poll, H2 framing
+// and TLS writes without holding a low-rate packet to fill a batch.
+func (t *kernelTun) ReadPackets(ctx context.Context) ([][]byte, error) {
+	return t.readPackets(ctx, privatePacketBurst)
+}
+
+func (t *kernelTun) readPackets(ctx context.Context, limit int) ([][]byte, error) {
 	fds := []unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLIN}}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -140,15 +155,30 @@ func (t *kernelTun) ReadPacket(ctx context.Context) ([]byte, error) {
 		if fds[0].Revents&unix.POLLIN == 0 {
 			continue
 		}
-		p := make([]byte, t.mtu+64)
-		size, err := unix.Read(t.fd, p)
-		if err == unix.EAGAIN || err == unix.EINTR {
-			continue
+		packets := make([][]byte, 0, limit)
+		for len(packets) < limit {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			p := make([]byte, t.mtu+64)
+			size, err := unix.Read(t.fd, p)
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.EAGAIN {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("MASQUE TUN read failed: %w", err)
+			}
+			if size == 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			packets = append(packets, p[:size])
 		}
-		if err != nil {
-			return nil, fmt.Errorf("MASQUE TUN read failed: %w", err)
+		if len(packets) != 0 {
+			return packets, nil
 		}
-		return p[:size], nil
 	}
 }
 
@@ -170,8 +200,13 @@ func (t *kernelTun) WritePacket(ctx context.Context, packet []byte) error {
 		if err == unix.EINTR {
 			continue
 		}
-		if err != nil || n != len(packet) {
-			return fmt.Errorf("MASQUE TUN packet write incomplete: bytes=%d: %w", n, err)
+		if err != nil {
+			return fmt.Errorf("MASQUE TUN packet write failed: %w", err)
+		}
+		if n != len(packet) {
+			// TUN is packet-oriented: retrying a tail would inject a
+			// second invalid packet, not complete the first one.
+			return fmt.Errorf("MASQUE TUN packet write incomplete: bytes=%d expected=%d", n, len(packet))
 		}
 		return nil
 	}

@@ -20,6 +20,7 @@ type localWSSHealthRunner struct {
 	addr, peer, iface, pubkey string
 	listenPort                uint16
 	probes                    int
+	allowFullSample           bool
 }
 
 func (r *localWSSHealthRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
@@ -34,12 +35,17 @@ func (r *localWSSHealthRunner) Run(ctx context.Context, name string, args ...str
 	case cmd == "ip -4 -json route get "+r.peer:
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":%q,"dev":%q,"prefsrc":%q}]`, r.peer, r.iface, r.addr))}, nil
 	case name == "env":
-		if !strings.Contains(cmd, "-s 56") ||
+		full := strings.Contains(cmd, "-s 1392 ") && r.allowFullSample
+		if (!strings.Contains(cmd, "-s 56 ") && !full) ||
 			!strings.Contains(cmd, "-I "+r.iface+" -I "+r.addr+" "+r.peer) {
 			return linux.CommandResult{}, fmt.Errorf("unscoped or non-small WSS ping")
 		}
 		r.probes++
-		return linux.CommandResult{Stdout: []byte(fmt.Sprintf("64 bytes from %s: icmp_seq=1 ttl=64 time=86.5 ms\n1 packets transmitted, 1 received, 0%% packet loss\n", r.peer))}, nil
+		replyBytes := 64
+		if full {
+			replyBytes = 1400
+		}
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf("%d bytes from %s: icmp_seq=1 ttl=64 time=86.5 ms\n1 packets transmitted, 1 received, 0%% packet loss\n", replyBytes, r.peer))}, nil
 	default:
 		return linux.CommandResult{}, fmt.Errorf("unexpected command %s", cmd)
 	}
@@ -122,6 +128,14 @@ func TestWSSStatusAndMenuFivePingUseSameCanonicalActiveDiagnostics(t *testing.T)
 		!strings.Contains(all.Checks[0].NextStep, "PMTU was not measured") ||
 		r.probes != 15 {
 		t.Fatalf("WSS all-Link health incorrectly blocked: code=%d all=%+v stderr=%q probes=%d", code, all, errText, r.probes)
+	}
+	r.allowFullSample = true
+	code, raw, errText = run("link", "diagnose", string(sender.ID), "--sample-inner-mtu", "--json")
+	report = diagnostics.Report{}
+	if code != 0 || errText != "" || json.Unmarshal([]byte(raw), &report) != nil ||
+		report.InnerDatagramSample == nil || report.InnerDatagramSample.RequestedBytes != 1420 ||
+		report.InnerDatagramSample.Outcome != "reply" || report.MTU.Verified || report.Quality.PacketsReceived != 5 || r.probes != 21 {
+		t.Fatalf("WSS full sample CLI failed: code=%d report=%+v stderr=%q probes=%d", code, report, errText, r.probes)
 	}
 }
 func TestWSSHealthRefusesActivePingIfOriginalGuardNotReady(t *testing.T) {

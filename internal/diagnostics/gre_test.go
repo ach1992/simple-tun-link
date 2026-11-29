@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -54,8 +56,9 @@ func (r *fakeGREProbeRunner) Run(_ context.Context, name string, args ...string)
 		return linux.CommandResult{Stdout: []byte(row)}, nil
 	case name == "env":
 		r.probeCount++
+		dataBytes, _ := strconv.Atoi(args[slices.Index(args, "-s")+1])
 		return linux.CommandResult{Stdout: []byte(
-			"64 bytes from 10.80.20.1: icmp_seq=1 ttl=64 time=0.050 ms\n" +
+			strconv.Itoa(dataBytes+8) + " bytes from 10.80.20.1: icmp_seq=1 ttl=64 time=0.050 ms\n" +
 				"1 packets transmitted, 1 received, 0% packet loss\n")}, nil
 	default:
 		return linux.CommandResult{}, fmt.Errorf("unexpected read-only diagnostics invocation")

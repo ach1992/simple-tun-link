@@ -19,10 +19,11 @@ const DefaultDiagnosticProbeBudget = MaxMTUProbeAttempts*mtuProbeAttemptTimeout 
 // mutable host-state actions or backend-specific secret/counter payloads.
 // Concrete backend state/counter adapters will extend this in their own Issues.
 type Report struct {
-	SchemaVersion int           `json:"schema_version"`
-	LinkID        domain.LinkID `json:"link_id"`
-	MTU           MTUResult     `json:"mtu"`
-	Quality       QualityResult `json:"quality"`
+	SchemaVersion       int                  `json:"schema_version"`
+	LinkID              domain.LinkID        `json:"link_id"`
+	MTU                 MTUResult            `json:"mtu"`
+	Quality             QualityResult        `json:"quality"`
+	InnerDatagramSample *InnerDatagramSample `json:"inner_datagram_sample,omitempty"`
 }
 
 // Observe performs only read-only probe calls for exactly the supplied Link.
@@ -63,6 +64,9 @@ func (r Report) Summary() string {
 	}
 	if r.Quality.Status == QualityUnavailable && r.Quality.Reason != QualityReasonNone {
 		status += "; reason=" + string(r.Quality.Reason)
+	}
+	if r.InnerDatagramSample != nil {
+		status += fmt.Sprintf("; inner IPv4 DF echo at %d bytes: %s (not outer PMTU)", r.InnerDatagramSample.RequestedBytes, r.InnerDatagramSample.Outcome)
 	}
 	if r.MTU.SelectedMTU == 0 {
 		return fmt.Sprintf("Link %s: PMTU not measured (carrier-specific); %s", r.LinkID, status)

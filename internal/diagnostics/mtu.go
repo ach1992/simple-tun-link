@@ -88,13 +88,15 @@ const (
 // MTUResult separates confidence from the proposed MTU. A fallback is NOT
 // a verified path MTU. Callers must not advertise or apply it as measured.
 type MTUResult struct {
-	Mode        string    `json:"mode"`
-	Choice      MTUChoice `json:"choice"`
-	SelectedMTU int       `json:"selected_mtu"`
-	CeilingMTU  int       `json:"ceiling_mtu"`
-	Attempts    int       `json:"probe_attempts"`
-	Verified    bool      `json:"verified"`
-	Reason      MTUReason `json:"reason,omitempty"`
+	Mode               string    `json:"mode"`
+	Choice             MTUChoice `json:"choice"`
+	SelectedMTU        int       `json:"selected_mtu"`
+	EffectiveLinkMTU   int       `json:"effective_link_mtu,omitempty"`
+	UnderlayCeilingMTU int       `json:"observed_underlay_ceiling_mtu,omitempty"`
+	CeilingMTU         int       `json:"ceiling_mtu"`
+	Attempts           int       `json:"probe_attempts"`
+	Verified           bool      `json:"verified"`
+	Reason             MTUReason `json:"reason,omitempty"`
 }
 
 func mtuCeiling(c MTUConstraints) (int, error) {
@@ -135,7 +137,7 @@ func SelectMTU(ctx context.Context, link domain.Link, c MTUConstraints, prober D
 	if err != nil {
 		return MTUResult{}, err
 	}
-	r := MTUResult{Mode: "auto", Choice: MTUFallback, CeilingMTU: ceiling}
+	r := MTUResult{Mode: "auto", Choice: MTUFallback, CeilingMTU: ceiling, EffectiveLinkMTU: c.LinkMTU, UnderlayCeilingMTU: c.UnderlayMTU}
 	fallback := min(DefaultFallbackMTU, ceiling)
 	r.SelectedMTU = fallback
 	if c.ManualOverride != 0 {

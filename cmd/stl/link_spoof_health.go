@@ -16,7 +16,7 @@ import (
 // Spoof diagnose is an explicitly invoked active private-IP measurement,
 // never source scanning or Link modification. Reject unproven helper
 // ownership/liveness before sending diagnostic traffic.
-func inspectSpoofQuality(ctx context.Context, link domain.Link, opts runtimeOptions) (linkDiagnostic, error) {
+func inspectSpoofQuality(ctx context.Context, link domain.Link, opts runtimeOptions, sampleInner bool) (linkDiagnostic, error) {
 	snapshot, err := state.NewFileStore(opts.stateRoot).Load(ctx)
 	if err != nil {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "spoof_health", string(link.ID), "spoof", "cannot inspect committed Link State")
@@ -63,7 +63,7 @@ func inspectSpoofQuality(ctx context.Context, link domain.Link, opts runtimeOpti
 	if runner == nil {
 		runner = linux.ExecRunner{}
 	}
-	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, device, runner)
+	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, device, runner, sampleInner)
 	if err != nil {
 		failure := stlerr.New(stlerr.CodeInspect, "spoof_health", string(link.ID), "spoof",
 			"Spoof authenticated carrier was observed, but the private IPv4 ICMP quality probe was not verified")
