@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Real, opt-in two-peer MASQUE kernel test. No host network/systemd effects.
 set -euo pipefail
+transport=${STL_MASQUE_LAB_TRANSPORT:-h2}
+[[ $transport == h2 || $transport == h3 ]] || { echo "Unsupported lab transport" >&2; exit 2; }
+export STL_MASQUE_LAB_TRANSPORT="$transport"
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 if [[ $# -eq 0 ]]; then
   [[ $(id -u) != 0 && $(printenv STL_MASQUE_PUBLIC_TLS_E2E || :) == approved ]] || {
@@ -114,6 +117,10 @@ for side in alpha beta; do
 done
 echo 'PASS: bilateral 1280-byte inner IPv4 DF sample without outer PMTU claim'
 
+if [[ $transport == h3 ]]; then
+  ip netns exec beta "$lab/stl-stage" -test.run '^TestMASQUEKernelLabH3HTTP$' -test.v
+  echo 'PASS: genuine HTTP/3 GET/HEAD without client certificate'
+else
 # Stock curl negotiates H2 with no client certificate on the same listener.
 meta=$(ip netns exec beta curl --noproxy '*' --http2 -sS --max-time 5 \
   --cacert "$ca" --output "$lab/get.txt" --write-out '%{http_code}:%{http_version}' \
@@ -126,6 +133,8 @@ meta=$(ip netns exec beta curl --noproxy '*' --http2 --head -sS --max-time 5 \
   https://198.51.100.21:59443/)
 [[ $meta == 200:2 ]] || { echo "Anonymous first-party H2 HEAD failed: $meta" >&2; exit 1; }
 echo 'PASS: genuine HTTP/2 GET/HEAD without client certificate'
+
+fi
 
 ip netns exec alpha python3 -m http.server 38812 --bind 10.252.97.1 > "$lab/tcp.log" 2>&1 &
 http_pid=$!
@@ -166,7 +175,11 @@ wait "$udp_pid"
 udp_pid=
 echo 'PASS: private UDP request/ack over native MASQUE TUN'
 
-kill -9 "$dialer_pid" 2>/dev/null || :
+if [[ $transport == h3 ]]; then
+  kill -TERM "$dialer_pid" 2>/dev/null || :
+else
+  kill -9 "$dialer_pid" 2>/dev/null || :
+fi
 wait "$dialer_pid" 2>/dev/null || :
 dialer_pid=
 ip netns exec beta "$lab/stl" masque-helper dial --config "$cfg_b" > "$lab/dialer-restart.log" 2>&1 &

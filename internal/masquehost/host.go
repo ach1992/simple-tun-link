@@ -45,7 +45,7 @@ func (h *Host) run(ctx context.Context, tool string, args ...string) ([]byte, er
 	}
 	path := ""
 	switch tool {
-	case "systemctl", "systemd-run":
+	case "systemctl", "systemd-run", "journalctl":
 		path = "/usr/bin/" + tool
 	case "ip":
 		// On usrmerged Debian/Ubuntu, /usr/sbin/ip is a symlink to
@@ -125,18 +125,26 @@ func parseUnitProperties(raw []byte) (map[string]string, error) {
 	return v, nil
 }
 
-func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned, active bool, err error) {
-	name := unitName(link.ID)
-	raw, err := h.run(ctx, "systemctl", "--system", "show", name,
-		"--property=Id,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecStart,ControlGroup",
+func (h *Host) unitProperties(ctx context.Context, link domain.Link) (map[string]string, error) {
+	raw, err := h.run(ctx, "systemctl", "--system", "show", unitName(link.ID),
+		"--property=Id,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecStart,ControlGroup,InvocationID,NRestarts,Result,ExecMainCode,ExecMainStatus",
 		"--no-pager", "--all")
 	if err != nil {
-		return false, false, false, err
+		return nil, err
 	}
-	data, err := parseUnitProperties(raw)
+	return parseUnitProperties(raw)
+}
+
+func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned, active bool, err error) {
+	data, err := h.unitProperties(ctx, link)
 	if err != nil {
 		return false, false, false, err
 	}
+	return h.verifyUnitProperties(link, data)
+}
+
+func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (exists, owned, active bool, err error) {
+	name := unitName(link.ID)
 	if data["LoadState"] == "not-found" {
 		if data["ActiveState"] != "" && data["ActiveState"] != "inactive" {
 			return false, false, false, errors.New("MASQUE absent service has inconsistent active state")

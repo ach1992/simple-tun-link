@@ -35,10 +35,13 @@ type DialAgentConfig struct {
 	PrivateIPv4    string        `json:"private_ipv4"`
 	PeerIPv4       string        `json:"peer_ipv4"`
 	MTU            int           `json:"mtu"`
+	Transport      string        `json:"transport,omitempty"`
+	LocalUnderlay  string        `json:"local_underlay,omitempty"`
 	Address        string        `json:"server_address"`
 	ServerName     string        `json:"tls_server_name"`
 	RequestPath    string        `json:"request_path,omitempty"`
 	CACertFile     string        `json:"ca_file"`
+	SystemTrust    bool          `json:"system_trust,omitempty"`
 	ClientCertFile string        `json:"client_cert_file,omitempty"`
 	ClientKeyFile  string        `json:"client_key_file,omitempty"`
 	PublicTLS      bool          `json:"public_tls,omitempty"`
@@ -73,7 +76,22 @@ func (cfg DialAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
 	if cfg.MTU < 576 || cfg.MTU > 9000 {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE TUN MTU is outside kernel IPv4 range")
 	}
-	if cfg.CACertFile == "" || cfg.Address == "" || cfg.ServerName == "" {
+	if cfg.Transport != "" && cfg.Transport != domain.MASQUETransportH2 && cfg.Transport != domain.MASQUETransportH3 {
+		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE helper transport invalid")
+	}
+	if cfg.Transport == domain.MASQUETransportH3 {
+		local, e := netip.ParseAddr(cfg.LocalUnderlay)
+		host, _, addrErr := net.SplitHostPort(cfg.Address)
+		remote, remoteErr := netip.ParseAddr(host)
+		if e != nil || addrErr != nil || remoteErr != nil || local.BitLen() != remote.BitLen() || local.IsUnspecified() ||
+			local.IsMulticast() || local.Zone() != "" || local == remote ||
+			cfg.User != "" || cfg.PasswordFile != "" || (cfg.RequestPath != "" && cfg.RequestPath != connectIPPath) {
+			return netip.Addr{}, netip.Addr{}, errors.New("MASQUE H3 protected endpoint or authentication invalid")
+		}
+	} else if cfg.LocalUnderlay != "" {
+		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE H2 helper has unexpected UDP bind configuration")
+	}
+	if (cfg.CACertFile == "") != cfg.SystemTrust || cfg.Address == "" || cfg.ServerName == "" {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE helper TLS identity is incomplete")
 	}
 	if (cfg.ClientCertFile == "") != (cfg.ClientKeyFile == "") {
@@ -194,13 +212,21 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 	if err != nil {
 		return err
 	}
-	pemCA, err := readPrivateFile(cfg.CACertFile, 1<<20)
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pemCA) {
-		return errors.New("MASQUE server trust certificate is invalid")
+	var roots *x509.CertPool
+	if cfg.SystemTrust {
+		roots, err = x509.SystemCertPool()
+		if err != nil || roots == nil {
+			return errors.New("MASQUE system trust store unavailable")
+		}
+	} else {
+		pemCA, err := readPrivateFile(cfg.CACertFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pemCA) {
+			return errors.New("MASQUE server trust certificate is invalid")
+		}
 	}
 	var clientCert *tls.Certificate
 	if cfg.ClientCertFile != "" {
@@ -251,18 +277,41 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 	}
 	defer file.Close()
 	backoff := time.Second
+	events := newSessionEvents(cfg.LinkID, "dial", cfg.Transport)
 	for ctx.Err() == nil {
-		client, connectErr := DialH2(ctx, H2Config{
+		attempt := events.begin()
+		established := false
+		dialConfig := H2Config{
 			Address: cfg.Address, ServerName: cfg.ServerName, Roots: roots,
 			ClientCert: clientCert, Username: cfg.User, Password: secret,
 			BearerToken: bearer, ExpectedIPv4: own, Path: cfg.RequestPath,
-		})
-		if connectErr == nil {
-			backoff = time.Second
-			log.Printf("MASQUE Link %s authenticated CONNECT-IP stream established", cfg.LinkID)
-			connectErr = runDialSession(ctx, int(file.Fd()), cfg.MTU, own, peer, client)
-			_ = client.Close()
 		}
+		var connectErr error
+		if cfg.Transport == domain.MASQUETransportH3 {
+			var client *H3Client
+			local, _ := netip.ParseAddr(cfg.LocalUnderlay)
+			client, connectErr = DialH3(ctx, dialConfig, local)
+			if connectErr == nil {
+				backoff = time.Second
+				established = true
+				events.emit(attempt, "session_established", "", 0)
+				log.Printf("MASQUE Link %s authenticated H3 CONNECT-IP established", cfg.LinkID)
+				connectErr = client.Run(ctx, &kernelTun{fd: int(file.Fd()), mtu: cfg.MTU}, own, peer)
+				_ = client.Close()
+			}
+		} else {
+			var client *H2Client
+			client, connectErr = DialH2(ctx, dialConfig)
+			if connectErr == nil {
+				backoff = time.Second
+				established = true
+				events.emit(attempt, "session_established", "", 0)
+				log.Printf("MASQUE Link %s authenticated CONNECT-IP stream established", cfg.LinkID)
+				connectErr = runDialSession(ctx, int(file.Fd()), cfg.MTU, own, peer, client)
+				_ = client.Close()
+			}
+		}
+		events.finish(attempt, established, connectErr)
 		if ctx.Err() != nil {
 			break
 		}
@@ -270,6 +319,7 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 		// owned running TUN. systemd supervises local process health; this
 		// backoff handles peer loss without a new Link identity or route.
 		log.Printf("MASQUE Link %s disconnected: %v; reconnecting", cfg.LinkID, connectErr)
+		events.emit(attempt, "retry_scheduled", "", backoff)
 		select {
 		case <-ctx.Done():
 			return nil

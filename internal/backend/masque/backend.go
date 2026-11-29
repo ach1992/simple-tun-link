@@ -100,7 +100,11 @@ func expectedClaims(link domain.Link) ([]domain.ResourceClaim, error) {
 		{Kind: domain.ResourceBackendID, Key: "masque/material/" + string(link.ID) + "/" + link.MASQUE.MaterialSHA256},
 	}
 	if link.MASQUE.Role == "listen" {
-		r = append(r, domain.ResourceClaim{Kind: domain.ResourceTCPListenPort, Key: strconv.Itoa(int(link.MASQUE.TCPPort))})
+		kind := domain.ResourceTCPListenPort
+		if link.MASQUE.TransportName() == domain.MASQUETransportH3 {
+			kind = domain.ResourceUDPListenPort
+		}
+		r = append(r, domain.ResourceClaim{Kind: kind, Key: strconv.Itoa(int(link.MASQUE.Port()))})
 	}
 	for _, c := range r {
 		if err := c.Validate(); err != nil {

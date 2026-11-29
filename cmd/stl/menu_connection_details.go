@@ -126,8 +126,14 @@ func printManualConnectionDetails(out io.Writer, l domain.Link) {
 		menuProse(out, "  Run Check connection for peer ICMP; Connection details alone do not prove traffic.")
 	case domain.BackendMASQUE:
 		menuField(out, "MASQUE role", l.MASQUE.Role+" (this server)")
-		menuField(out, "MASQUE HTTPS TCP port", strconv.Itoa(int(l.MASQUE.TCPPort)))
+		menuField(out, "MASQUE transport", l.MASQUE.TransportName())
+		menuField(out, "MASQUE HTTPS "+l.MASQUE.SocketProtocol()+" port", strconv.Itoa(int(l.MASQUE.Port())))
 		menuField(out, "TLS server name", safeMenuText(l.MASQUE.TLSServerName))
+		if l.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+			menuField(out, "Server certificate trust", "System CA store")
+		} else {
+			menuField(out, "Server certificate trust", "Dedicated Link CA")
+		}
 		menuField(out, "Private L3 route", l.Addresses.Peer.String()+" over owned TUN")
 		menuProse(out, "Peer role is reversed; private mTLS handoff is required for the original peer. No public-only configuration can recreate private identity.")
 		menuProse(out, "Saved settings alone do not prove an authenticated CONNECT-IP session or successful private traffic.")

@@ -32,9 +32,12 @@ type masqueCreateRequestV1 struct {
 	Underlay                desiredUnderlayV1      `json:"underlay"`
 	Addresses               desiredLinkAddressesV1 `json:"addresses"`
 	Role                    string                 `json:"role"`
-	TCPPort                 uint16                 `json:"tcp_port"`
+	TCPPort                 uint16                 `json:"tcp_port,omitempty"`
+	UDPPort                 uint16                 `json:"udp_port,omitempty"`
+	Transport               string                 `json:"transport,omitempty"`
 	TLSServerName           string                 `json:"tls_server_name"`
 	PublicTLS               bool                   `json:"public_tls,omitempty"`
+	ServerTrust             string                 `json:"server_trust,omitempty"`
 	CertificateValidityDays int                    `json:"certificate_validity_days,omitempty"`
 	MTU                     domain.MTUPolicy       `json:"mtu,omitzero"`
 }
@@ -49,7 +52,7 @@ func (r masqueCreateRequestV1) makePair(id domain.LinkID) (domain.Link, domain.L
 		Underlay:  domain.Underlay{Local: r.Underlay.Local, Peer: r.Underlay.Peer},
 		Addresses: domain.LinkAddresses{Local: r.Addresses.Local, Peer: r.Addresses.Peer},
 		MTU:       r.MTU,
-		MASQUE:    domain.MASQUEOptions{Role: r.Role, TCPPort: r.TCPPort, TLSServerName: r.TLSServerName, PublicTLS: r.PublicTLS},
+		MASQUE:    domain.MASQUEOptions{Role: r.Role, TCPPort: r.TCPPort, UDPPort: r.UDPPort, Transport: r.Transport, TLSServerName: r.TLSServerName, PublicTLS: r.PublicTLS, ServerTrust: r.ServerTrust},
 	}
 	receiver := sender
 	receiver.Underlay.Local, receiver.Underlay.Peer = sender.Underlay.Peer, sender.Underlay.Local
@@ -90,8 +93,11 @@ func (o masqueOfferV1) Validate(root string) error {
 		masquebackend.ValidateTopology(o.Receiver) != nil || o.Sender.ID != o.Receiver.ID ||
 		o.Sender.MASQUE.Role == o.Receiver.MASQUE.Role ||
 		o.Sender.MASQUE.TCPPort != o.Receiver.MASQUE.TCPPort ||
+		o.Sender.MASQUE.UDPPort != o.Receiver.MASQUE.UDPPort ||
+		o.Sender.MASQUE.Transport != o.Receiver.MASQUE.Transport ||
 		o.Sender.MASQUE.TLSServerName != o.Receiver.MASQUE.TLSServerName ||
 		o.Sender.MASQUE.PublicTLS != o.Receiver.MASQUE.PublicTLS ||
+		o.Sender.MASQUE.ServerTrust != o.Receiver.MASQUE.ServerTrust ||
 		o.Sender.Underlay.Local != o.Receiver.Underlay.Peer ||
 		o.Sender.Underlay.Peer != o.Receiver.Underlay.Local ||
 		o.Sender.Addresses.Local != o.Receiver.Addresses.Peer ||
@@ -99,7 +105,7 @@ func (o masqueOfferV1) Validate(root string) error {
 		o.Sender.MASQUE.MaterialSHA256 == o.Receiver.MASQUE.MaterialSHA256 {
 		return fmt.Errorf("MASQUE peer handoff topology or original material identity invalid")
 	}
-	return masquehost.VerifyMaterialBundle(root, o.Receiver, o.ReceiverMaterial)
+	return masquehost.VerifyOfferMaterial(root, o.Receiver, o.ReceiverMaterial)
 }
 
 func decodeMASQUEOffer(in io.Reader, root string) (offer masqueOfferV1, raw []byte, err error) {
@@ -178,6 +184,82 @@ func masqueOperationContext() (context.Context, context.CancelFunc) {
 	return ctx, func() { cancel(); stop() }
 }
 
+// Local certificate paths are explicit operator input, never handoff data.
+type masqueLocalOptions struct {
+	cert, key, origin string
+}
+
+func (c masqueLocalOptions) flags() []string {
+	var args []string
+	if c.cert != "" || c.key != "" {
+		args = append(args, "--certificate-file", c.cert, "--private-key-file", c.key)
+	}
+	if c.origin != "" {
+		args = append(args, "--web-origin", c.origin)
+	}
+	return args
+}
+func parseMASQUELocalOptions(args []string) (masqueLocalOptions, bool) {
+	var c masqueLocalOptions
+	if len(args) > 0 && args[len(args)-1] == "--json" {
+		args = args[:len(args)-1]
+	}
+	if len(args)%2 != 0 {
+		return c, false
+	}
+	for i := 0; i < len(args); i += 2 {
+		value := args[i+1]
+		if value == "" {
+			return c, false
+		}
+		switch args[i] {
+		case "--certificate-file":
+			if c.cert != "" {
+				return c, false
+			}
+			c.cert = value
+		case "--private-key-file":
+			if c.key != "" {
+				return c, false
+			}
+			c.key = value
+		case "--web-origin":
+			if c.origin != "" || masque.ValidateWebOrigin(value) != nil {
+				return c, false
+			}
+			c.origin = value
+		default:
+			return c, false
+		}
+	}
+	if c.cert != "" || c.key != "" {
+		return c, masque.ValidateManagedCertificatePaths(c.cert, c.key) == nil
+	}
+	return c, true
+}
+func (c masqueLocalOptions) validateFor(link domain.Link) error {
+	if c.origin != "" && (link.MASQUE.Role != "listen" || !link.MASQUE.PublicTLS || link.MASQUE.TransportName() != domain.MASQUETransportH3) {
+		return fmt.Errorf("web origin is only accepted for a local public TLS HTTP/3 listener")
+	}
+	required := link.MASQUE.Role == "listen" && link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem
+	if !required {
+		if c.cert != "" || c.key != "" {
+			return fmt.Errorf("managed certificate files are only accepted for the local system-trust listener")
+		}
+		return nil
+	}
+	if c.cert == "" || c.key == "" {
+		return fmt.Errorf("local system-trust listener requires --certificate-file and --private-key-file")
+	}
+	return masque.VerifyManagedCertificateSource(c.cert, c.key, link.MASQUE.TLSServerName)
+}
+func (c masqueLocalOptions) bind(root string, link domain.Link, files map[string][]byte) (domain.Link, error) {
+	if c == (masqueLocalOptions{}) {
+		return link, nil
+	}
+	return masquehost.BindLocalListenerOptions(root, link, files, c.cert, c.key, c.origin)
+}
+
 // Only mutation commands enter the canonical Engine; preview is read-only.
 // Import receives a SHA256 of the exact sensitive file from an independent
 // trusted operator channel, not an unauthenticated remote "success" signal.
@@ -188,12 +270,15 @@ func linkMASQUECommand(args []string, in io.Reader, out, errOut io.Writer, optio
 	}
 	switch args[0] {
 	case "create-masque":
-		if !(len(args) == 4 || len(args) == 5 && args[4] == "--json") ||
-			args[1] != "--stdin" || args[2] != "--output" {
+		if len(args) < 4 || args[1] != "--stdin" || args[2] != "--output" {
 			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid,
-				"usage: stl link create-masque --stdin --output <private-file> [--json]", out, errOut)
+				"usage: stl link create-masque --stdin --output <private-file> [--certificate-file PATH --private-key-file PATH] [--web-origin URL] [--json]", out, errOut)
 		}
-		return createMASQUE(in, args[3], jsonOutput, out, errOut, options)
+		local, valid := parseMASQUELocalOptions(args[4:])
+		if !valid {
+			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "invalid local listener options; certificate paths must be paired and web origin must be an explicit loopback URL", out, errOut)
+		}
+		return createMASQUE(in, args[3], local, jsonOutput, out, errOut, options)
 	case "preview-masque":
 		if !((len(args) == 2 && args[1] == "--stdin") ||
 			(len(args) == 3 && args[1] == "--stdin" && args[2] == "--json")) {
@@ -208,12 +293,15 @@ func linkMASQUECommand(args []string, in io.Reader, out, errOut io.Writer, optio
 		defer offer.Clear()
 		return previewMASQUE(offer, setupLinkConfirmation(string(raw)), jsonOutput, out)
 	case "import-masque", "resume-masque":
-		if !((len(args) == 4) || (len(args) == 5 && args[4] == "--json")) ||
-			args[1] != "--stdin" || args[2] != "--confirm" || len(args[3]) != 64 {
+		if len(args) < 4 || args[1] != "--stdin" || args[2] != "--confirm" || len(args[3]) != 64 {
 			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid,
 				"usage: stl link "+args[0]+" --stdin --confirm <sha256> [--json]", out, errOut)
 		}
-		return importOrResumeMASQUE(args[0], in, args[3], jsonOutput, out, errOut, options)
+		local, valid := parseMASQUELocalOptions(args[4:])
+		if !valid || (args[0] == "resume-masque" && local != (masqueLocalOptions{})) {
+			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "invalid local listener options; resume uses the original protected configuration", out, errOut)
+		}
+		return importOrResumeMASQUE(args[0], in, args[3], local, jsonOutput, out, errOut, options)
 	default:
 		return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "unknown MASQUE operation", out, errOut)
 	}
@@ -226,7 +314,7 @@ func masqueDefaultRoot(options *runtimeOptions) string {
 	return state.DefaultRoot
 }
 
-func createMASQUE(in io.Reader, output string, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
+func createMASQUE(in io.Reader, output string, local masqueLocalOptions, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
 	const op = "create-masque"
 	raw, err := io.ReadAll(io.LimitReader(in, maxDesiredLinkBytes+1))
 	if err != nil || len(raw) == 0 || len(raw) > maxDesiredLinkBytes || ensureUnambiguousJSON(raw) != nil {
@@ -262,6 +350,9 @@ func createMASQUE(in io.Reader, output string, jsonOutput bool, out, errOut io.W
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodePlan,
 			"this host does not uniquely own the requested MASQUE physical source", out, errOut)
 	}
+	if err := local.validateFor(sender); err != nil {
+		return masqueCommandError(op, jsonOutput, id, stlerr.CodeInvalid, err.Error(), out, errOut)
+	}
 	validity := request.CertificateValidityDays
 	if validity == 0 {
 		validity = 365
@@ -277,6 +368,10 @@ func createMASQUE(in io.Reader, output string, jsonOutput bool, out, errOut io.W
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodeState, "cannot build sender identity", out, errOut)
 	}
 	defer masquehost.ClearFiles(ownFiles)
+	sender, err = local.bind(root, sender, ownFiles)
+	if err != nil {
+		return masqueCommandError(op, jsonOutput, id, stlerr.CodeInvalid, err.Error(), out, errOut)
+	}
 	receiver, receiverFiles, err := masquehost.BuildMaterial(root, receiver, issued)
 	if err != nil {
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodeState, "cannot build receiver identity", out, errOut)
@@ -313,42 +408,55 @@ func createMASQUE(in io.Reader, output string, jsonOutput bool, out, errOut io.W
 
 func previewMASQUE(offer masqueOfferV1, digest string, jsonOutput bool, out io.Writer) int {
 	resp := struct {
-		SchemaVersion      int            `json:"schema_version"`
-		LinkID             domain.LinkID  `json:"link_id"`
-		Backend            domain.Backend `json:"backend"`
-		LocalUnderlay      string         `json:"local_underlay"`
-		PeerUnderlay       string         `json:"peer_underlay"`
-		LocalPrivate       string         `json:"local_private"`
-		PeerPrivate        string         `json:"peer_private"`
-		Role               string         `json:"role"`
-		TCPPort            uint16         `json:"tcp_port"`
-		TLSServerName      string         `json:"tls_server_name"`
-		PublicTLS          bool           `json:"public_tls"`
-		ConfirmationSHA256 string         `json:"confirmation_sha256"`
-		Sensitive          bool           `json:"sensitive"`
+		SchemaVersion            int            `json:"schema_version"`
+		LinkID                   domain.LinkID  `json:"link_id"`
+		Backend                  domain.Backend `json:"backend"`
+		LocalUnderlay            string         `json:"local_underlay"`
+		PeerUnderlay             string         `json:"peer_underlay"`
+		LocalPrivate             string         `json:"local_private"`
+		PeerPrivate              string         `json:"peer_private"`
+		Role                     string         `json:"role"`
+		TCPPort                  uint16         `json:"tcp_port,omitempty"`
+		UDPPort                  uint16         `json:"udp_port,omitempty"`
+		Transport                string         `json:"transport"`
+		TLSServerName            string         `json:"tls_server_name"`
+		PublicTLS                bool           `json:"public_tls"`
+		ServerTrust              string         `json:"server_trust"`
+		LocalCertificateRequired bool           `json:"local_certificate_required"`
+		ConfirmationSHA256       string         `json:"confirmation_sha256"`
+		Sensitive                bool           `json:"sensitive"`
 	}{1, offer.Receiver.ID, offer.Receiver.Backend, offer.Receiver.Underlay.Local.String(),
 		offer.Receiver.Underlay.Peer.String(), offer.Receiver.Addresses.Local.String(),
-		offer.Receiver.Addresses.Peer.String(), offer.Receiver.MASQUE.Role, offer.Receiver.MASQUE.TCPPort,
-		offer.Receiver.MASQUE.TLSServerName, offer.Receiver.MASQUE.PublicTLS, digest, true}
+		offer.Receiver.Addresses.Peer.String(), offer.Receiver.MASQUE.Role, offer.Receiver.MASQUE.TCPPort, offer.Receiver.MASQUE.UDPPort, offer.Receiver.MASQUE.TransportName(),
+		offer.Receiver.MASQUE.TLSServerName, offer.Receiver.MASQUE.PublicTLS, offer.Receiver.MASQUE.ServerTrust,
+		offer.Receiver.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem && offer.Receiver.MASQUE.Role == "listen", digest, true}
 	if jsonOutput {
 		if json.NewEncoder(out).Encode(resp) != nil {
 			return 1
 		}
 		return 0
 	}
-	fmt.Fprintf(out, "SENSITIVE MASQUE receiver %s: %s %s -> %s, private %s -> %s, TLS name %s, TCP port %d\n",
+	fmt.Fprintf(out, "SENSITIVE MASQUE receiver %s: %s %s -> %s, private %s -> %s, TLS name %s, %s port %d (%s)\n",
 		resp.LinkID, resp.Role, resp.LocalUnderlay, resp.PeerUnderlay, resp.LocalPrivate, resp.PeerPrivate,
-		resp.TLSServerName, resp.TCPPort)
+		resp.TLSServerName, offer.Receiver.MASQUE.SocketProtocol(), offer.Receiver.MASQUE.Port(), resp.Transport)
 	mode := "private mTLS"
 	if resp.PublicTLS {
 		mode = "public TLS + per-Link request bearer"
 	}
 	fmt.Fprintf(out, "TLS authentication: %s\n", mode)
+	if resp.ServerTrust == domain.MASQUEServerTrustSystem {
+		fmt.Fprintln(out, "Server trust: system CA store")
+	} else {
+		fmt.Fprintln(out, "Server trust: dedicated Link CA")
+	}
+	if resp.LocalCertificateRequired {
+		fmt.Fprintln(out, "Import also requires local --certificate-file and --private-key-file options.")
+	}
 	fmt.Fprintf(out, "After independently checking this handoff, import with --confirm %s\n", digest)
 	return 0
 }
 
-func importOrResumeMASQUE(op string, in io.Reader, confirmation string, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
+func importOrResumeMASQUE(op string, in io.Reader, confirmation string, local masqueLocalOptions, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
 	root := masqueDefaultRoot(options)
 	offer, raw, err := decodeMASQUEOffer(in, root)
 	if err != nil {
@@ -359,6 +467,15 @@ func importOrResumeMASQUE(op string, in io.Reader, confirmation string, jsonOutp
 	if subtle.ConstantTimeCompare([]byte(actual), []byte(confirmation)) != 1 {
 		return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeInvalid,
 			"private MASQUE handoff confirmation hash mismatch", out, errOut)
+	}
+	if op == "import-masque" {
+		if err := local.validateFor(offer.Receiver); err != nil {
+			return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeInvalid, err.Error(), out, errOut)
+		}
+		offer.Receiver, err = local.bind(root, offer.Receiver, offer.ReceiverMaterial)
+		if err != nil {
+			return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeInvalid, err.Error(), out, errOut)
+		}
 	}
 	engine, runtime, err := masqueRuntime(options)
 	if err != nil {

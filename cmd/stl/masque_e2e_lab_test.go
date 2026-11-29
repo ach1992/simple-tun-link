@@ -4,7 +4,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -17,13 +21,14 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/masquehost"
+	"github.com/quic-go/quic-go/http3"
 )
 
 // This test-only stage entrypoint issues the SAME production per-Link
 // material and writes via the production protected StageFiles implementation.
 // A separate rootless namespace harness runs the actual production STL
 // helper on two kernel TUNs, without affecting any host systemd service.
-func verifiedMASQUEKernelLab(t *testing.T) string {
+func masqueKernelLabRoot(t *testing.T) string {
 	t.Helper()
 	root := os.Getenv("STL_MASQUE_LAB_ROOT")
 	if root == "" {
@@ -66,7 +71,7 @@ func verifiedMASQUEKernelLab(t *testing.T) string {
 }
 
 func TestMASQUEKernelLabStage(t *testing.T) {
-	root := verifiedMASQUEKernelLab(t)
+	root := masqueKernelLabRoot(t)
 	id := domain.LinkID("lnk_0123456789abcdef0123456789abcdef")
 	listener := domain.Link{
 		ID: id, Backend: domain.BackendMASQUE, Encapsulation: domain.EncapTLS,
@@ -76,6 +81,15 @@ func TestMASQUEKernelLabStage(t *testing.T) {
 			Peer: netip.MustParsePrefix("10.252.97.2/32")},
 		MASQUE: domain.MASQUEOptions{Role: "listen", TCPPort: 59443,
 			TLSServerName: "198.51.100.21", PublicTLS: true},
+	}
+	switch os.Getenv("STL_MASQUE_LAB_TRANSPORT") {
+	case "", "h2":
+	case "h3":
+		listener.MASQUE.Transport = domain.MASQUETransportH3
+		listener.MASQUE.UDPPort = listener.MASQUE.TCPPort
+		listener.MASQUE.TCPPort = 0
+	default:
+		t.Fatal("unsupported lab transport")
 	}
 	dialer := listener
 	dialer.MASQUE.Role = "dial"
@@ -113,11 +127,44 @@ func TestMASQUEKernelLabStage(t *testing.T) {
 	}
 }
 
+func TestMASQUEKernelLabH3HTTP(t *testing.T) {
+	root := masqueKernelLabRoot(t)
+	if os.Getenv("STL_MASQUE_LAB_TRANSPORT") != "h3" {
+		t.Skip("requires H3 lab")
+	}
+	pem, err := os.ReadFile(filepath.Join(root, "beta-state/masque/lnk_0123456789abcdef0123456789abcdef/server-ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		t.Fatal("invalid test CA")
+	}
+	tr := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}
+	defer tr.Close()
+	c := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req, err := http.NewRequest(method, "https://198.51.100.21:59443/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || resp.ProtoMajor != 3 || (method == http.MethodGet && string(b) != "STL MASQUE HTTP/3 endpoint\n") || (method == http.MethodHead && len(b) != 0) {
+			t.Fatalf("unexpected HTTP/3 %s response: status=%d proto=%s body=%q error=%v", method, resp.StatusCode, resp.Proto, b, err)
+		}
+	}
+}
+
 // The launcher checks that actual helpers on two isolated TUNs are ready.
 // Exercise the common diagnostic adapter on both directions of that real
 // private path; this is not a production systemd/Engine admission test.
 func TestMASQUEKernelLabInnerSample(t *testing.T) {
-	root := verifiedMASQUEKernelLab(t)
+	root := masqueKernelLabRoot(t)
 	side := os.Getenv("STL_MASQUE_SAMPLE_SIDE")
 	if side != "alpha" && side != "beta" {
 		t.Fatal("invalid lab side")

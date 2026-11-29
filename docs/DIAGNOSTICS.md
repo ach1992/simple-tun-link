@@ -69,6 +69,25 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   lifecycle's conservative auto MTU and pinned-helper capacity bound are
   separate configuration rules, described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+- Managed MASQUE H2/H3: `link diagnose-masque LINK_ID [--json]` reads
+  original committed local unit/material evidence and up to 64 current-boot,
+  current-invocation stdout journal records. The report exposes only matching
+  structured local attempt/established/ended/failure/retry events; raw journal
+  messages, HTTP credentials, and arbitrary error text are not copied. The
+  listener records a session only after authorized ownership and sending its
+  address assignment. Termination reasons preserve the initiating error or
+  external cancellation/deadline before teardown; secondary worker errors
+  do not overwrite that reason. `restart_count` and `exit_status` are
+  observed systemd numeric properties: JSON `null` (text `unavailable`)
+  denotes an absent unit or missing/invalid property; observed zero stays
+  zero. An exit-status property by itself does not prove that a process
+  exited successfully. The dialer records successful CONNECT-IP admission after
+  negotiation and address validation. Missing or unavailable history is not a
+  session failure or proof of connectivity. A historical established event is
+  not proof of a current usable session. Ordinary `link diagnose` and explicit
+  `link throughput` remain separate private-path measurements. A pending
+  MASQUE lifecycle operation blocks the observation.
+
 - `link diagnose <id> --sample-inner-mtu [--json]` adds one bounded
   DF echo at the observed local IPv4 interface MTU for MASQUE, WSS,
   QUIC and Spoof, after the same carrier ownership and private-route checks.

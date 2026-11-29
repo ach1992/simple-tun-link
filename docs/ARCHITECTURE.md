@@ -1473,14 +1473,23 @@ systemd **shim**, not real PID1 reboot or physical two-host recovery.
 The native MASQUE backend uses **the single Engine**, Link ID, State,
 resource locks, owned host-effect journal, rollback and restore.
 An opt-in `MASQUE.PublicTLS` mode (default false) authenticates
-extended CONNECT-IP at HTTP/2 request admission via a protected per-Link
+extended CONNECT-IP at request admission via a protected per-Link
 bearer and offers ordinary GET/HEAD on the same TLS listener. Existing
 private mTLS behavior is unchanged; the Engine rejects silent in-place
 authentication-mode changes. The original exact protected material and
-receipt-bound retirement lifecycle governs both modes. It accepts a
+receipt-bound retirement lifecycle governs both modes. The candidate
+`MASQUE.ServerTrust=system` mode is orthogonal to client admission:
+operator-owned certificate references are bound locally in the protected
+agent config; external chain/key contents are not part of the immutable
+generation or retirement inventory. An unbound listener offer cannot
+activate until the receiver operator supplies verified local paths.
+The existing helper refreshes a validated certificate pair for new TLS
+handshakes; no separate certificate issuance or Link controller is added. It accepts a
 versioned, explicit IPv4/IPv6 physical source/peer pair and private IPv4
 `/32` routes; a root-owned transient per-Link systemd helper runs authenticated
-RFC 9484 CONNECT-IP over HTTP/2/TLS/TCP. It does **not** add a second Engine
+RFC 9484 CONNECT-IP over HTTP/2/TLS/TCP by default; the #270 candidate
+adds explicit HTTP/3/TLS 1.3/QUIC DATAGRAM over UDP. Transport and socket
+protocol claims are bound to the original Link. It does **not** add a second Engine
 or replace the WSS/QUIC/WireGuard native pathways. Preview is read-only;
 private keys live only in protected materials/handoffs. State holds a digest,
 not the private key. The existing read-only Status and bounded private Ping

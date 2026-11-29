@@ -266,3 +266,159 @@ func TestPublicMASQUEDesiredV6RoundTripsMode(t *testing.T) {
 		t.Fatalf("MASQUE public TLS desired v6 roundtrip: %v actual=%+v", err, actual)
 	}
 }
+
+func TestMASQUESystemTrustOfferAndLocalOptions(t *testing.T) {
+	root := t.TempDir()
+	for _, role := range []string{"dial", "listen"} {
+		req := masqueInputTestRequest()
+		req.Role = role
+		req.ServerTrust = domain.MASQUEServerTrustSystem
+		sender, receiver, err := req.makePair(req.LinkID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued, err := masque.GeneratePair(req.LinkID, req.TLSServerName, 30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, own, err := masquehost.BuildMaterial(root, sender, issued)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiver, other, err := masquehost.BuildMaterial(root, receiver, issued)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued.Clear()
+		local := masqueLocalOptions{cert: "/etc/ssl/example/fullchain.pem", key: "/etc/ssl/example/privkey.pem"}
+		if role == "listen" {
+			sender, err = local.bind(root, sender, own)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		masquehost.ClearFiles(own)
+		offer := masqueOfferV1{SchemaVersion: 1, Sender: sender, Receiver: receiver, ReceiverMaterial: other}
+		if err := offer.Validate(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(offer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(local.key)) {
+			t.Fatal("local certificate path leaked into offer")
+		}
+		opts := &runtimeOptions{stateRoot: root}
+		var out, errOut bytes.Buffer
+		if code := linkMASQUECommand([]string{"preview-masque", "--stdin", "--json"}, bytes.NewReader(raw), &out, &errOut, opts); code != 0 {
+			t.Fatal("preview failed", code, errOut.String())
+		}
+		var view struct {
+			Trust         string `json:"server_trust"`
+			LocalRequired bool   `json:"local_certificate_required"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &view); err != nil || view.Trust != domain.MASQUEServerTrustSystem || view.LocalRequired != (role == "dial") {
+			t.Fatal("preview lost listener-local requirement", view, err)
+		}
+		if role == "dial" {
+			// Missing certificate source must fail before runtime initialization.
+			out.Reset()
+			errOut.Reset()
+			if code := linkMASQUECommand([]string{"import-masque", "--stdin", "--confirm", setupLinkConfirmation(string(raw))}, bytes.NewReader(raw), &out, &errOut, opts); code == 0 || !strings.Contains(errOut.String(), "requires --certificate-file and --private-key-file") {
+				t.Fatalf("unbound import error %d %s %s", code, out.String(), errOut.String())
+			}
+			receiver, err = local.bind(root, receiver, other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offer.Receiver = receiver
+			if err := offer.Validate(root); err == nil {
+				t.Fatal("received preselected external certificate references")
+			}
+		}
+		offer.Clear()
+	}
+	for _, args := range [][]string{
+		{"--certificate-file", "/cert"},
+		{"--certificate-file", "/cert", "--certificate-file", "/key"},
+		{"--certificate-file", "relative", "--private-key-file", "/key"},
+		{"--certificate-file", "/same", "--private-key-file", "/same"},
+		{"--json", "--certificate-file", "/cert", "--private-key-file", "/key"},
+	} {
+		if _, ok := parseMASQUELocalOptions(args); ok {
+			t.Fatal("accepted invalid flags", args)
+		}
+	}
+	if c, ok := parseMASQUELocalOptions([]string{"--private-key-file", "/key", "--certificate-file", "/cert", "--json"}); !ok || c.cert != "/cert" || c.key != "/key" {
+		t.Fatal("valid local paths rejected")
+	}
+}
+
+func TestMASQUEH3OfferAndDesiredTopology(t *testing.T) {
+	r := masqueInputTestRequest()
+	r.Transport = domain.MASQUETransportH3
+	r.TCPPort = 0
+	r.UDPPort = 443
+	sender, receiver, err := r.makePair(r.LinkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	pair, err := masque.GeneratePair(sender.ID, sender.MASQUE.TLSServerName, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair.Clear()
+	sender, own, err := masquehost.BuildMaterial(root, sender, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer masquehost.ClearFiles(own)
+	receiver, other, err := masquehost.BuildMaterial(root, receiver, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := masqueOfferV1{SchemaVersion: 1, Sender: sender, Receiver: receiver, ReceiverMaterial: other}
+	defer offer.Clear()
+	if err := offer.Validate(root); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if previewMASQUE(offer, "test", true, &out) != 0 {
+		t.Fatal("preview failed")
+	}
+	var summary struct {
+		Transport string
+		UDPPort   uint16 `json:"udp_port"`
+		TCPPort   uint16 `json:"tcp_port"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &summary); err != nil || summary.Transport != "h3" || summary.UDPPort != 443 || summary.TCPPort != 0 {
+		t.Fatalf("wrong H3 preview %s", out.String())
+	}
+	desiredJSON, err := json.Marshal(map[string]any{"schema_version": desiredMASQUESchemaVersion, "link": receiver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired, err := decodeDesiredLink(bytes.NewReader(desiredJSON))
+	if err != nil || desired != receiver {
+		t.Fatalf("H3 desired roundtrip: %v", err)
+	}
+	offer.Receiver.MASQUE.Transport = domain.MASQUETransportH2
+	offer.Receiver.MASQUE.TCPPort = 443
+	offer.Receiver.MASQUE.UDPPort = 0
+	if err := offer.Validate(root); err == nil {
+		t.Fatal("H3 receiver changed to H2 without rejection")
+	}
+	for _, mutate := range []func(*masqueCreateRequestV1){
+		func(v *masqueCreateRequestV1) { v.TCPPort = 443 },
+		func(v *masqueCreateRequestV1) { v.UDPPort = 0 },
+		func(v *masqueCreateRequestV1) { v.Transport = "auto" },
+	} {
+		v := r
+		mutate(&v)
+		if _, _, err := v.makePair(v.LinkID); err == nil {
+			t.Fatal("invalid transport/port pair accepted")
+		}
+	}
+}

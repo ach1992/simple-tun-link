@@ -594,9 +594,9 @@ func (e *Engine) executeEnsure(ctx context.Context, desired domain.Link, rejectR
 			"WSS TLS authentication mode changed; remove the original Link and create a fresh paired Link")
 	}
 	if exists && desired.Backend == domain.BackendMASQUE &&
-		record.Desired.MASQUE.PublicTLS != desired.MASQUE.PublicTLS {
+		(record.Desired.MASQUE.PublicTLS != desired.MASQUE.PublicTLS || record.Desired.MASQUE.ServerTrust != desired.MASQUE.ServerTrust) {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend),
-			"MASQUE TLS authentication mode changed; remove the original Link and create a fresh paired Link")
+			"MASQUE TLS authentication or server trust mode changed; remove the original Link and create a fresh paired Link")
 	}
 	// Do not persist an imported credential when the requested backend is
 	// unavailable. Credential activation remains inside the Engine Link lock.

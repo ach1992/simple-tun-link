@@ -1537,6 +1537,13 @@ only nonsecret `public_tls` while the token stays in the original
 protected receiver offer and per-Link credential files. Changing an
 existing committed Link mode requires Remove and fresh pairing.
 
+Candidate system-trust certificate support (#270) adds the independent
+`"server_trust": "system"` option to MASQUE creator/desired JSON.
+A local listener uses `--certificate-file PATH --private-key-file PATH`
+on create or confirmed import, never on a dialer or resume. Preview
+identifies whether local references are required. See [MASQUE Carrier](MASQUE-CARRIER.md#operator-managed-trusted-server-certificate-candidate-issue-270)
+for certificate trust, ACME-manager ownership, safe renewal and recovery.
+
 The native MASQUE backend adds typed `create-masque`, `preview-masque`,
 `import-masque`, `resume-masque`, `reconcile-masque` and `retire-masque`; normal
 `link list`, `link status`, `link diagnose`, `link restore --all` and `link remove`
@@ -1561,3 +1568,21 @@ is the SHA256 of the exact separately reviewed offer. Only verified local
 systemd/TUN/route ownership is asserted by status; private ICMP and sustained
 performance require independent testing. See [MASQUE Carrier](MASQUE-CARRIER.md)
 for commands, trusted handoff, input schema and recovery semantics.
+
+
+### MASQUE session diagnostics
+
+```sh
+sudo stl link diagnose-masque LINK_ID --json
+```
+
+Read-only original managed H2/H3 helper inspection and bounded attributed
+current-invocation session history. Reports local readiness, process restarts,
+exit status, admission attempts, session termination/failure categories and
+retry scheduling. The numeric `restart_count` and `exit_status` fields are
+JSON `null` when not observed (text `unavailable`); a measured zero remains
+numeric zero. The initiating failure is retained through worker cleanup.
+No private-path probe or configuration change is made.
+Use `stl link diagnose LINK_ID --json` separately to measure peer reachability.
+History may be absent or unavailable, and an earlier authenticated session is
+not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).

@@ -26,7 +26,15 @@ func TestNativeMASQUEH2QuietLinkAndSilentPeerRecovery(t *testing.T) {
 		toClient: make(chan []byte, 4),
 	}
 	addr := availableListener(t)
+	events := newSessionEvents("lnk_0123456789abcdef0123456789abcdef", "listen", "h2")
+	ended := make(chan SessionEvent, 4)
+	events.write = func(e SessionEvent) {
+		if e.Event == "session_ended" {
+			ended <- e
+		}
+	}
 	srv, err := newH2ServerWithLiveness(H2ListenConfig{
+		events:        events,
 		ListenAddress: addr, TLSServerName: "masque-test.invalid",
 		ServerCert: serverIdentity, PeerSPKI: peerSPKI,
 		LocalIPv4: netip.MustParseAddr("10.251.95.1"),
@@ -95,6 +103,16 @@ func TestNativeMASQUEH2QuietLinkAndSilentPeerRecovery(t *testing.T) {
 		t.Fatal("silent authenticated peer occupied server indefinitely")
 	}
 	_ = silent.Close()
+	for attempt := uint64(1); attempt <= 2; attempt++ {
+		select {
+		case event := <-ended:
+			if event.Attempt != attempt || (attempt == 2 && event.ReasonCode != "timeout") {
+				t.Fatalf("unexpected termination order or idle timeout lost: %+v", event)
+			}
+		case <-ctx.Done():
+			t.Fatal("session termination not observed")
+		}
+	}
 	reconnected := connect(30*time.Millisecond, 500*time.Millisecond)
 	if err := reconnected.SendPackets(ctx, [][]byte{req}); err != nil {
 		t.Fatal(err)
@@ -243,5 +261,89 @@ func TestMASQUEH2ClientExpiresNonresponsiveAuthenticatedServer(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("stalled server fixture did not exit")
+	}
+}
+
+func TestH2SessionExternalCancellationAndDeadline(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		name, want := "cancellation", "context_ended"
+		if deadline {
+			name, want = "deadline", "timeout"
+		}
+		t.Run(name, func(t *testing.T) {
+			cert, roots := testTLS(t)
+			identity, pin := testClientIdentity(t)
+			addr := availableListener(t)
+			pipe := &channelPrivatePipe{toClient: make(chan []byte, 4), toServer: make(chan []byte, 4)}
+			events := newSessionEvents("lnk_0123456789abcdef0123456789abcdef", "listen", "h2")
+			ended := make(chan SessionEvent, 1)
+			events.write = func(e SessionEvent) {
+				if e.Event == "session_ended" {
+					ended <- e
+				}
+			}
+			srv, err := NewH2Server(H2ListenConfig{events: events, ListenAddress: addr, TLSServerName: "masque-test.invalid", ServerCert: cert, PeerSPKI: pin, LocalIPv4: netip.MustParseAddr("10.251.95.1"), PeerIPv4: netip.MustParseAddr("10.251.95.2")}, pipe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var parent context.Context
+			var cancel context.CancelFunc
+			if deadline {
+				parent, cancel = context.WithTimeout(context.Background(), time.Second)
+			} else {
+				parent, cancel = context.WithCancel(context.Background())
+			}
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve(parent) }()
+			defer func() {
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Error("H2 listener did not retire")
+				}
+			}()
+			ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			var c *H2Client
+			for i := 0; i < 30; i++ {
+				c, err = DialH2(ctx, H2Config{Address: addr, ServerName: "masque-test.invalid", Roots: roots, ClientCert: &identity, ExpectedIPv4: netip.MustParseAddr("10.251.95.2"), ConnectTimeout: time.Second})
+				if err == nil {
+					break
+				}
+				if !isDialConnectRefused(err) {
+					t.Fatal(err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			// Prove the authorized session is established and packet I/O active
+			// before terminating the actual listener's parent context.
+			if err := c.SendPackets(ctx, [][]byte{testPacket()}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-pipe.toServer:
+			case <-ctx.Done():
+				t.Fatal("private packet not received")
+			}
+			if !deadline {
+				cancel()
+			}
+			select {
+			case event := <-ended:
+				if event.ReasonCode != want {
+					t.Fatalf("termination %s: %+v", want, event)
+				}
+			case <-ctx.Done():
+				t.Fatal("termination event unavailable")
+			}
+		})
 	}
 }
