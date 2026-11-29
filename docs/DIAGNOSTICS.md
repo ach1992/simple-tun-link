@@ -309,6 +309,30 @@ route and saved identity between the two sequential tests. SIGINT and
 SIGTERM cancel the command and its subprocess; a long test deliberately
 holds the Link lifecycle lease longer.
 
+The optional `--observe-load` flag reuses the private ICMP probe
+accounting during each client invocation (one start per second, no
+overlapping echoes; no background service). Nearest-rank p50/p95 are
+descriptive sample percentiles, not estimates of long-term tail latency.
+The window may include setup/shutdown; it is not a verified steady-state
+load interval. A canceled in-flight echo is not a proven lost packet.
+Report the earlier preflight observation separately (not necessarily idle).
+Read exact private address/device/route and kernel stats64 before and
+after the invocation; require matching ifindex, alias and MTU, and
+nondecreasing available counters. Deltas include unrelated traffic on
+the same Link and the probes. A missing field remains absent, a measured
+zero stays zero, and replacement/reset or unavailable readback is
+explicit. No remote counters or qdisc attribution are inferred.
+The extra observation budget is two seconds for each before/after
+snapshot per direction. The benchmark duration and pacing are unchanged.
+
+Diagnostic MTU JSON distinguishes `effective_link_mtu` (observed
+local interface), `observed_underlay_ceiling_mtu` where available
+(local link/route ceiling, not measured outer PMTU), and the existing
+selected inner MTU recommendation and its verification confidence.
+Stream carriers still report PMTU as not measured; an observed local
+interface MTU is not a sampled peer MTU. RTT p50/p95 are available
+when at least one verified echo replies.
+
 The single-direction operation reserves the bounded 35-second diagnostic
 preflight, five seconds for preparation, three seconds to verify
 iperf3, requested test duration plus six seconds of subprocess

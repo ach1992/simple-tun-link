@@ -358,17 +358,27 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			if !exists || current.Desired != record.Desired {
 				return fail(direction, stlerr.CodeConflict, "throughput_state_changed", "local Link changed between measurements", "Retry after the Link stabilizes.")
 			}
-			route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
-			if err != nil || route.Source != record.Desired.Addresses.Local.Addr() ||
-				route.Device != iface || route.Gateway.IsValid() || ctx.Err() != nil {
-				return fail(direction, stlerr.CodeInspect, "throughput_route_unverified", "peer Link route changed between measurements", "Check the owned Link route; no second test ran.")
-			}
+		}
+		var observer *throughputObserver
+		if o.observeLoad {
+			observer = prepareThroughputObserver(ctx, record.Desired, iface, runner, measurement.quality)
+		}
+		// Recheck after local tool inspection and optional statistics sampling.
+		route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
+		if err != nil || route.Device != iface || route.Source != record.Desired.Addresses.Local.Addr() || route.Gateway.IsValid() || ctx.Err() != nil {
+			return fail(direction, stlerr.CodeInspect, "throughput_route_unverified", "peer route changed before benchmark", "Check the owned Link route; no further test ran.")
 		}
 		benchCtx, finish := context.WithTimeout(ctx, time.Duration(seconds)*time.Second+throughputBenchmarkOverhead)
+		if observer != nil {
+			observer.begin(benchCtx)
+		}
 		result, err := tool.RunBounded(benchCtx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048},
 			"iperf3", o.clientArgs(record.Desired.Addresses.Local.Addr().String(),
 				record.Desired.Addresses.Peer.Addr().String(), iface, direction)...)
 		benchErr := benchCtx.Err()
+		if observer != nil {
+			observer.end()
+		}
 		finish()
 		if ctx.Err() != nil || benchErr != nil {
 			return fail(direction, stlerr.CodeInspect, "throughput_interrupted",
@@ -393,6 +403,12 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		if err != nil {
 			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
 				"Inspect the separately managed peer listener and explicitly retry.")
+		}
+		if observer != nil {
+			projected.Load = observer.finish(ctx)
+			if ctx.Err() != nil {
+				return fail(direction, stlerr.CodeInspect, "throughput_interrupted", "operation expired during final observation", "Explicitly retry after checking Link state.")
+			}
 		}
 		batch.Measurements = append(batch.Measurements, projected)
 	}

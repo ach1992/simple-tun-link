@@ -343,7 +343,7 @@ stl link list [--json]
 stl link status <link-id> [--json]
 stl link diagnose <link-id> [--mtu <bytes>] [--json]
 stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]
-stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--json]
+stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]
 
 stl link preview --stdin [--json]
 stl link import --stdin --confirm <preview-token> [--json]
@@ -751,6 +751,17 @@ With both directions, output contains `measurements` in requested order
 and `status: complete` or `partial`; a failed second direction retains the
 verified first result and exits nonzero with a reason and next step.
 No missing metric becomes a fabricated zero.
+
+Add `--observe-load` to measure private ICMP RTT/loss (including p50/p95)
+during each iperf client invocation, approximately one echo per second,
+and read local kernel interface packet/byte/drop/error counter deltas.
+The window includes connection setup and shutdown; it is not proof of
+steady-state saturation. Preflight RTT is reported separately and is
+not guaranteed idle. Interface deltas include all traffic on the Link,
+not just the benchmark; unavailable or reset counters are not zero.
+Only verified completed echoes count; an interrupted echo is not loss.
+The optional observer does not alter MTU, queues, pacing or routes.
+
 
 For detailed MTU/quality semantics see
 [DIAGNOSTICS.md](DIAGNOSTICS.md). For uncertain Engine outcomes

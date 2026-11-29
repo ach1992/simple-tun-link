@@ -233,3 +233,31 @@ if min(intended, sent["bytes"], received["bytes"]) < 128*1024 or decoy >= 8192:
 print(f"THROUGHPUT_{mode.upper()}_CONTROL_AND_DATA_DEVICE_BOUND=PASS receiver_bytes={received['bytes']} intended={intended} decoy={decoy}")
 PY
 done
+
+# The same fresh pair also verifies the actual Go observer against real
+# iperf3, iproute2 stats64 and ICMP. Reuse the source-bound test binary
+# built for the existing cross-backend guest.
+if [[ -n "${STL_E2E_PREBUILT_TEST:-}" ]]; then
+  [[ "${STL_E2E_PREBUILT_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+     -x "$STL_E2E_PREBUILT_TEST" &&
+     "$(sha256sum "$STL_E2E_PREBUILT_TEST" | awk '{print $1}')" == "$STL_E2E_PREBUILT_SHA256" ]] || {
+    echo 'REFUSED: unverified observation test executable' >&2
+    exit 2
+  }
+  ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2 --bind-dev stltdatab \
+    --port 5203 --one-off --json > "$temp/server.json" 2> "$temp/server.err" &
+  server_pid=$!
+  listening=0
+  for _ in $(seq 1 50); do
+    if ip netns exec "$ns_b" ss -Hltn 'sport = :5203' | grep -F '10.90.19.2' >/dev/null; then
+      listening=1
+      break
+    fi
+    sleep 0.1
+  done
+  ((listening)) || { echo 'THROUGHPUT_OBSERVATION_SERVER_UNAVAILABLE' >&2; exit 1; }
+  ip netns exec "$ns_a" env STL_LIVE_IPERF_NETNS=1 \
+    "$STL_E2E_PREBUILT_TEST" -test.run '^TestThroughputLiveObservation$' -test.v -test.count=1
+  wait "$server_pid"
+  server_pid=''
+fi

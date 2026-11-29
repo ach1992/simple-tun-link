@@ -71,6 +71,9 @@ func menuHealthMeasurements(out io.Writer, mtu diagnostics.MTUResult, quality di
 	if quality.PacketsSent == 0 || quality.Status != diagnostics.QualityMeasured {
 		menuField(out, "Probe reason", menuProbeReason(quality.Reason))
 	}
+	if mtu.EffectiveLinkMTU > 0 {
+		menuField(out, "Interface MTU", fmt.Sprintf("%d bytes (observed locally)", mtu.EffectiveLinkMTU))
+	}
 	if mtu.SelectedMTU > 0 {
 		switch mtu.Choice {
 		case diagnostics.MTUVerified:

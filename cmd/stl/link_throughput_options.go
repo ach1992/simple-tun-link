@@ -12,7 +12,7 @@ import (
 const (
 	maxThroughputSeconds = 86400
 	maxThroughputStreams = 128
-	throughputUsage      = "stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--json]"
+	throughputUsage      = "stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]"
 )
 
 type throughputOptions struct {
@@ -20,6 +20,7 @@ type throughputOptions struct {
 	seconds, parallel, port, payload int
 	protocol, direction              string
 	bitrate                          *uint64
+	observeLoad                      bool
 }
 
 func (o throughputOptions) directions() []string {
@@ -34,7 +35,11 @@ func (o throughputOptions) directions() []string {
 }
 
 func (o throughputOptions) budget() time.Duration {
-	return throughputOperationBudget(o.seconds) +
+	extra := time.Duration(0)
+	if o.observeLoad {
+		extra = time.Duration(len(o.directions())) * 2 * throughputObservationSnapshotBudget
+	}
+	return extra + throughputOperationBudget(o.seconds) +
 		time.Duration(len(o.directions())-1)*(time.Duration(o.seconds)*time.Second+throughputBenchmarkOverhead+throughputPreparationReserve)
 }
 
@@ -85,7 +90,16 @@ func parseThroughputArgs(args []string) (throughputOptions, bool, bool) {
 	}
 	seen := map[string]bool{}
 	for len(rest) != 0 {
-		if len(rest) < 2 || seen[rest[0]] {
+		if seen[rest[0]] {
+			return o, isJSON, false
+		}
+		if rest[0] == "--observe-load" {
+			seen[rest[0]] = true
+			o.observeLoad = true
+			rest = rest[1:]
+			continue
+		}
+		if len(rest) < 2 {
 			return o, isJSON, false
 		}
 		key, value := rest[0], rest[1]

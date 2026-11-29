@@ -24,22 +24,14 @@ func VerifyPrivateLinkIdentity(ctx context.Context, link domain.Link, iface stri
 	if err != nil {
 		return 0, err
 	}
-	owned := false
-	for _, addr := range tunnel.AddrInfo {
-		if addr.Family == "inet" && addr.Local == link.Addresses.Local.Addr().String() &&
-			addr.PrefixLen == link.Addresses.Local.Bits() {
-			owned = true
-			break
-		}
-	}
-	if !owned {
+	if !matchesPrivateInterface(tunnel, link, iface) {
 		return 0, fmt.Errorf("selected private interface address does not match saved Link")
 	}
 	route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, link.Addresses.Peer.Addr())
 	if err != nil {
 		return 0, err
 	}
-	if route.Device != iface || route.Source != link.Addresses.Local.Addr() {
+	if route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() {
 		return 0, fmt.Errorf("private peer route or source identity changed")
 	}
 	return tunnel.MTU, nil
@@ -59,5 +51,5 @@ func ObservePrivateLinkQuality(ctx context.Context, link domain.Link, iface stri
 		return Report{}, err
 	}
 	return Report{SchemaVersion: SchemaVersion, LinkID: link.ID,
-		MTU: MTUResult{Mode: "not_measured"}, Quality: quality}, nil
+		MTU: MTUResult{Mode: "not_measured", EffectiveLinkMTU: mtu}, Quality: quality}, nil
 }
