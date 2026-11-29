@@ -48,7 +48,9 @@ func TestThroughputLiveIperfLoopback(t *testing.T) {
 						t.Fatal("loopback listener not ready")
 					}
 					s, err := tool.Run(ctx, "ss", "-Hltn", "sport", "=", ":"+strconv.Itoa(port))
-					if err == nil && strings.Contains(string(s.Stdout), "127.0.0.1:"+strconv.Itoa(port)) {
+					// ss includes the device zone on some kernels/iproute2 versions.
+					if err == nil && (strings.Contains(string(s.Stdout), "127.0.0.1:"+strconv.Itoa(port)) ||
+						strings.Contains(string(s.Stdout), "127.0.0.1%lo:"+strconv.Itoa(port))) {
 						break
 					}
 					select {
