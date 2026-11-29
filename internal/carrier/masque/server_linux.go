@@ -318,6 +318,7 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 		ListenAddress: cfg.ListenAddress, TLSServerName: cfg.TLSServerName,
 		ServerCert: identity, GetCertificate: getCertificate, PeerSPKI: pin, PublicTLS: cfg.PublicTLS,
 		BearerToken: bearer, LocalIPv4: own, PeerIPv4: peer, WebOrigin: cfg.WebOrigin,
+		events: newSessionEvents(cfg.LinkID, "listen", cfg.Transport),
 	}
 	pipe := &kernelTun{fd: int(tun.Fd()), mtu: cfg.MTU}
 	if socket != nil {

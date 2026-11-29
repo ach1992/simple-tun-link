@@ -33,7 +33,10 @@ func TestNativeH3AuthenticatedDatagramsAndReconnect(t *testing.T) {
 			}
 			defer socket.Close()
 			serverPipe := &channelPrivatePipe{toClient: make(chan []byte, 8), toServer: make(chan []byte, 8)}
-			cfg := H2ListenConfig{ListenAddress: socket.LocalAddr().String(), TLSServerName: "masque-test.invalid", ServerCert: cert, PeerSPKI: pin, LocalIPv4: own, PeerIPv4: peer}
+			events := newSessionEvents("lnk_0123456789abcdef0123456789abcdef", "listen", "h3")
+			var observed []SessionEvent
+			events.write = func(e SessionEvent) { observed = append(observed, e) }
+			cfg := H2ListenConfig{events: events, ListenAddress: socket.LocalAddr().String(), TLSServerName: "masque-test.invalid", ServerCert: cert, PeerSPKI: pin, LocalIPv4: own, PeerIPv4: peer}
 			cc := H2Config{Address: cfg.ListenAddress, ServerName: cfg.TLSServerName, Roots: roots, ClientCert: &identity, ExpectedIPv4: peer, ConnectTimeout: 2 * time.Second}
 			if public {
 				cfg.PublicTLS = true
@@ -57,6 +60,11 @@ func TestNativeH3AuthenticatedDatagramsAndReconnect(t *testing.T) {
 					}
 				case <-time.After(3 * time.Second):
 					t.Error("server did not retire")
+				}
+				events.mu.Lock()
+				defer events.mu.Unlock()
+				if len(observed) < 5 || observed[0].Event != "attempt_started" || observed[1].Event != "session_established" || observed[2].Event != "session_ended" || observed[3].Attempt != 2 {
+					t.Errorf("H3 listener event/reconnect history incorrect: %+v", observed)
 				}
 			}()
 			local := netip.MustParseAddr("127.0.0.1")
@@ -152,6 +160,7 @@ func TestNativeH3AuthenticatedDatagramsAndReconnect(t *testing.T) {
 				t.Fatal("reconnect failed:", err)
 			}
 			next.Close()
+			cancel()
 		})
 	}
 }

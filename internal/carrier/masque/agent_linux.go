@@ -277,7 +277,10 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 	}
 	defer file.Close()
 	backoff := time.Second
+	events := newSessionEvents(cfg.LinkID, "dial", cfg.Transport)
 	for ctx.Err() == nil {
+		attempt := events.begin()
+		established := false
 		dialConfig := H2Config{
 			Address: cfg.Address, ServerName: cfg.ServerName, Roots: roots,
 			ClientCert: clientCert, Username: cfg.User, Password: secret,
@@ -290,6 +293,8 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 			client, connectErr = DialH3(ctx, dialConfig, local)
 			if connectErr == nil {
 				backoff = time.Second
+				established = true
+				events.emit(attempt, "session_established", "", 0)
 				log.Printf("MASQUE Link %s authenticated H3 CONNECT-IP established", cfg.LinkID)
 				connectErr = client.Run(ctx, &kernelTun{fd: int(file.Fd()), mtu: cfg.MTU}, own, peer)
 				_ = client.Close()
@@ -299,11 +304,14 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 			client, connectErr = DialH2(ctx, dialConfig)
 			if connectErr == nil {
 				backoff = time.Second
+				established = true
+				events.emit(attempt, "session_established", "", 0)
 				log.Printf("MASQUE Link %s authenticated CONNECT-IP stream established", cfg.LinkID)
 				connectErr = runDialSession(ctx, int(file.Fd()), cfg.MTU, own, peer, client)
 				_ = client.Close()
 			}
 		}
+		events.finish(attempt, established, ctx, connectErr)
 		if ctx.Err() != nil {
 			break
 		}
@@ -311,6 +319,7 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 		// owned running TUN. systemd supervises local process health; this
 		// backoff handles peer loss without a new Link identity or route.
 		log.Printf("MASQUE Link %s disconnected: %v; reconnecting", cfg.LinkID, connectErr)
+		events.emit(attempt, "retry_scheduled", "", backoff)
 		select {
 		case <-ctx.Done():
 			return nil

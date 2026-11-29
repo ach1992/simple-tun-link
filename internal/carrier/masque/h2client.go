@@ -392,7 +392,7 @@ func (c *H2Client) readLoop() {
 			status := f.PseudoValue("status")
 			code, parseErr := strconv.Atoi(status)
 			if parseErr != nil || code < 200 || code >= 300 {
-				err = fmt.Errorf("MASQUE CONNECT-IP rejected (HTTP status %s)", status)
+				err = &rejectedConnect{message: fmt.Sprintf("MASQUE CONNECT-IP rejected (HTTP status %s)", status)}
 				break
 			}
 			capsule := false

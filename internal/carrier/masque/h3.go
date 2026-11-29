@@ -163,7 +163,7 @@ func DialH3(ctx context.Context, cfg H2Config, local netip.Addr) (_ *H3Client, r
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MASQUE H3 CONNECT rejected: HTTP %d", res.StatusCode)
+		return nil, &rejectedConnect{message: fmt.Sprintf("MASQUE H3 CONNECT rejected: HTTP %d", res.StatusCode)}
 	}
 	capsule := res.Header.Values("Capsule-Protocol")
 	if len(capsule) != 1 || !capsuleProtocolTrue(capsule[0]) ||
@@ -379,26 +379,36 @@ func (s *H3Server) serveRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	s.active = true
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.active = false; s.mu.Unlock() }()
+	attempt := s.cfg.events.begin()
+	established := false
+	var sessionErr error
+	defer func() {
+		s.cfg.events.finish(attempt, established, r.Context(), sessionErr)
+		s.mu.Lock()
+		s.active = false
+		s.mu.Unlock()
+	}()
 	// Hold ownership until all previous private packet workers stop.
 	rc := http.NewResponseController(w)
-	if err := rc.SetWriteDeadline(time.Now().Add(12 * time.Second)); err != nil {
+	if sessionErr = rc.SetWriteDeadline(time.Now().Add(12 * time.Second)); sessionErr != nil {
 		return
 	}
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
-	if err := rc.Flush(); err != nil {
+	if sessionErr = rc.Flush(); sessionErr != nil {
 		return
 	}
 	stream := streamer.HTTPStream()
 	defer stopH3Stream(stream)
-	if _, err := stream.Write(h3AddressAssignment(s.cfg.PeerIPv4)); err != nil {
+	if _, sessionErr = stream.Write(h3AddressAssignment(s.cfg.PeerIPv4)); sessionErr != nil {
 		return
 	}
-	if err := stream.SetDeadline(time.Time{}); err != nil {
+	if sessionErr = stream.SetDeadline(time.Time{}); sessionErr != nil {
 		return
 	}
-	_ = runH3PacketSession(r.Context(), stream, s.pipe, s.cfg.LocalIPv4, s.cfg.PeerIPv4, func() { _ = conn.CloseWithError(0, "closed") })
+	established = true
+	s.cfg.events.emit(attempt, "session_established", "", 0)
+	sessionErr = runH3PacketSession(r.Context(), stream, s.pipe, s.cfg.LocalIPv4, s.cfg.PeerIPv4, func() { _ = conn.CloseWithError(0, "closed") })
 }
 
 // Run is blocking and returns only when all datapath workers have retired.

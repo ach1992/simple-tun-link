@@ -84,6 +84,7 @@ type H2ListenConfig struct {
 	PublicTLS   bool
 	BearerToken []byte
 	WebOrigin   string
+	events      *sessionEvents
 	LocalIPv4   netip.Addr
 	PeerIPv4    netip.Addr
 }
@@ -625,7 +626,7 @@ func publicHTTPAuthorityMatches(name, listenAddress, authority string) bool {
 	return port == "443" && strings.EqualFold(authority, strings.TrimSuffix(full, ":443"))
 }
 
-func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
+func (s *H2Server) serveH2(parent context.Context, conn net.Conn) (resultErr error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	closeOnCancel := make(chan struct{})
@@ -778,6 +779,8 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 			s.active = true
 			s.activeMu.Unlock()
 			var outboundDone chan struct{}
+			attempt := s.cfg.events.begin()
+			established := false
 			defer func() {
 				// Retain exclusive ownership until the previous reader
 				// cannot consume a packet intended for a new connection.
@@ -786,6 +789,13 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 				if outboundDone != nil {
 					<-outboundDone
 				}
+				reason := resultErr
+				select {
+				case outboundErr := <-outErrors:
+					reason = outboundErr
+				default:
+				}
+				s.cfg.events.finish(attempt, established, parent, reason)
 				s.activeMu.Lock()
 				s.active = false
 				s.activeMu.Unlock()
@@ -824,6 +834,8 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 					cancel()
 					return
 				}
+				established = true
+				s.cfg.events.emit(attempt, "session_established", "", 0)
 				for {
 					packets, err := readPrivateBurst(ctx, s.pipe, s.cfg.LocalIPv4, s.cfg.PeerIPv4)
 					if err == nil {

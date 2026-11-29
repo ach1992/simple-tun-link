@@ -1530,3 +1530,18 @@ is the SHA256 of the exact separately reviewed offer. Only verified local
 systemd/TUN/route ownership is asserted by status; private ICMP and sustained
 performance require independent testing. See [MASQUE Carrier](MASQUE-CARRIER.md)
 for commands, trusted handoff, input schema and recovery semantics.
+
+
+### MASQUE session diagnostics
+
+```sh
+sudo stl link diagnose-masque LINK_ID --json
+```
+
+Read-only original managed H2/H3 helper inspection and bounded attributed
+current-invocation session history. Reports local readiness, process restarts,
+exit status, admission attempts, session termination/failure categories and
+retry scheduling. No private-path probe or configuration change is made.
+Use `stl link diagnose LINK_ID --json` separately to measure peer reachability.
+History may be absent or unavailable, and an earlier authenticated session is
+not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
