@@ -744,7 +744,7 @@ A separate **non-runnable, read-only host coexistence probe** in
 `internal/linux/wss_wg_host_coexistence.go` uses bounded direct command
 readbacks (`nft -j list ruleset`, the IPv4/IPv6 iptables backend versions,
 and both legacy iptables-save inventories). It refuses same-name nft table
-collisions, nonempty foreign prerouting/ingress or equal/earlier input hooks,
+collisions, unverified foreign prerouting/ingress or equal/earlier input hooks,
 unknown nft objects/flowtables, active legacy chains/policies, mixed
 frontends and incomplete readbacks. It rejects duplicate ASCII JSON member
 names and ASCII case aliases at every nesting level, and non-ASCII member
@@ -752,6 +752,16 @@ identifiers fail closed before Go JSON decoding (Unicode-folded struct field
 aliases cannot conceal rule evidence). UTF-8 JSON *values* remain supported.
 It requires one valid nft metadata object (JSON schema version 1); a
 canonical metadata-only empty ruleset is valid.
+For IPv4/IPv6/inet accept-policy NAT prerouting, the shared WSS/QUIC
+verifier checks the entire reachable chain graph. It accepts understood
+read-only predicates, counters and control flow, and only destination NAT
+whose preceding protocol/port predicates exclude every protected listener
+UDP port (including attested siblings). This includes ordinary iptables-nft
+addrtype and DNAT compatibility expressions with independently disjoint
+predicates. Names such as DOCKER confer no trust. Cycles, unknown expressions,
+overlapping translations, and other active pre-guard hooks remain rejected.
+The non-loopback DROP is unchanged; this is snapshot compatibility, not a
+guarantee about future firewall changes or general Docker availability.
 Runner errors expose only fixed stages and recognized sanitized status
 categories, never arbitrary runner output. A conventional later-priority
 iptables-nft INPUT `ACCEPT` does not by itself override the earlier DROP.
