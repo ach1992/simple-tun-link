@@ -647,6 +647,7 @@ type desiredLinkV6 struct {
 	MASQUE desiredMASQUEOptionsV1 `json:"masque"`
 }
 type desiredMASQUEOptionsV1 struct {
+	ServerTrust    string `json:"server_trust,omitempty"`
 	Role           string `json:"role"`
 	TCPPort        uint16 `json:"tcp_port"`
 	TLSServerName  string `json:"tls_server_name"`
@@ -658,7 +659,7 @@ func (d desiredLinkV6) link() domain.Link {
 	result := d.desiredLinkV2.link()
 	result.MASQUE = domain.MASQUEOptions{Role: d.MASQUE.Role, TCPPort: d.MASQUE.TCPPort,
 		TLSServerName: d.MASQUE.TLSServerName, PublicTLS: d.MASQUE.PublicTLS,
-		MaterialSHA256: d.MASQUE.MaterialSHA256}
+		MaterialSHA256: d.MASQUE.MaterialSHA256, ServerTrust: d.MASQUE.ServerTrust}
 	return result
 }
 

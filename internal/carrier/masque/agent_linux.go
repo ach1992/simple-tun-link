@@ -39,6 +39,7 @@ type DialAgentConfig struct {
 	ServerName     string        `json:"tls_server_name"`
 	RequestPath    string        `json:"request_path,omitempty"`
 	CACertFile     string        `json:"ca_file"`
+	SystemTrust    bool          `json:"system_trust,omitempty"`
 	ClientCertFile string        `json:"client_cert_file,omitempty"`
 	ClientKeyFile  string        `json:"client_key_file,omitempty"`
 	PublicTLS      bool          `json:"public_tls,omitempty"`
@@ -73,7 +74,7 @@ func (cfg DialAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
 	if cfg.MTU < 576 || cfg.MTU > 9000 {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE TUN MTU is outside kernel IPv4 range")
 	}
-	if cfg.CACertFile == "" || cfg.Address == "" || cfg.ServerName == "" {
+	if (cfg.CACertFile == "") != cfg.SystemTrust || cfg.Address == "" || cfg.ServerName == "" {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE helper TLS identity is incomplete")
 	}
 	if (cfg.ClientCertFile == "") != (cfg.ClientKeyFile == "") {
@@ -194,13 +195,21 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 	if err != nil {
 		return err
 	}
-	pemCA, err := readPrivateFile(cfg.CACertFile, 1<<20)
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pemCA) {
-		return errors.New("MASQUE server trust certificate is invalid")
+	var roots *x509.CertPool
+	if cfg.SystemTrust {
+		roots, err = x509.SystemCertPool()
+		if err != nil || roots == nil {
+			return errors.New("MASQUE system trust store unavailable")
+		}
+	} else {
+		pemCA, err := readPrivateFile(cfg.CACertFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pemCA) {
+			return errors.New("MASQUE server trust certificate is invalid")
+		}
 	}
 	var clientCert *tls.Certificate
 	if cfg.ClientCertFile != "" {

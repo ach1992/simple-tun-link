@@ -45,9 +45,64 @@ pairing, not an in-place Ensure.
 An opt-in public-TLS listener offers a real first-party HTTP/2
 `GET /` and `HEAD /` response with HTTP 404 on unknown paths,
 on the **same TLS port**. These ordinary unauthenticated requests cannot
-start CONNECT-IP or forward private packets. This is not a third-party
-website impersonation, CDN proxy, public browser-trusted certificate or
-proof of browser TLS fingerprint equivalence.
+start CONNECT-IP or forward private packets. These responses are not third-party website impersonation or a CDN proxy,
+and are not proof of browser TLS fingerprint equivalence.
+
+### Operator-managed trusted server certificate (candidate, Issue #270)
+
+Server certificate trust and private Link admission are independent.
+The existing JSON field `"public_tls": true` selects per-Link bearer
+admission instead of pinned client mTLS; it does not select the CA.
+Omit `server_trust` for the existing dedicated Link CA, or set
+`"server_trust": "system"` to verify the intended TLS server name
+against the system CA store. Both authentication choices work with
+either trust mode. The listener uses an already-issued trusted
+certificate; STL does not issue ACME certificates or modify trust stores.
+
+If the creator is the listener, add the two flags when creating:
+
+```sh
+stl link create-masque --stdin --output /root/stl-masque-receiver.json \
+  --certificate-file /etc/letsencrypt/live/your-domain/fullchain.pem \
+  --private-key-file /etc/letsencrypt/live/your-domain/privkey.pem --json
+```
+
+The creator JSON must include `"server_trust": "system"` and the actual
+`tls_server_name` in the certificate SAN. If the creator is the dialer,
+do not supply the flags there; the receiver is the listener and adds
+the same two flags to its confirmed `import-masque` command. Guided
+Create/Import prompts for local references on the listener only.
+Preview reports `server_trust` and `local_certificate_required`.
+The exact original handoff is confirmed before binding the local
+listener paths. The receiver's local protected digest includes its
+selected paths, not the external PEM bytes. Retrying the same offer
+with the same local paths preserves the same generation.
+
+The certificate manager owns the chain and key files. STL follows
+root-owned, non-writable-by-others directory and symlink components,
+including ordinary Certbot live-to-archive symlinks. The key must not
+be world-readable or writable by group/others. Use a matching full
+chain and private key; the server verifies the SAN, validity and chain
+against its system trust store, and the dialer performs normal TLS
+verification independently. Both trust stores must trust the issuer.
+
+On incoming new handshakes, the helper refreshes the validated pair
+at most once per five seconds. A temporary mismatch or unsafe/missing
+source keeps the last still-valid chain; new sessions are rejected
+when that chain expires. Successful refresh and failure transitions
+are recorded without key contents or external paths. No background
+renewal daemon, service restart or Link identity change is required
+for ordinary certificate renewal at the selected paths. Existing
+authenticated connections are not interrupted. TLS session tickets
+are disabled in managed-certificate mode so new connections cannot
+skip the current certificate and client-admission checks. The process
+uses the normal Go system-root store; changing the system CA store may
+require restarting the helper. Removing or retiring a Link only
+removes its original STL material and never removes the external files.
+Changing trust mode, peer authentication or the bound paths requires
+a fresh, explicitly paired Link; renewing certificate contents does not.
+Status reports local owned runtime, not the live validity of the last
+remote handshake.
 
 The public HTTP/2 listener advertises and enforces a per-TLS-connection
 maximum of 64 concurrent active request streams. A new request at capacity

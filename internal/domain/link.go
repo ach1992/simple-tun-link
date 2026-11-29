@@ -166,11 +166,14 @@ type QUICOptions struct {
 // MASQUEOptions is endpoint-local public topology for a dedicated authenticated
 // RFC 9484 CONNECT-IP Link. No certificates, signing keys, passwords, arbitrary
 // executable paths or credentials belong in desired State.
+const MASQUEServerTrustSystem = "system"
+
 type MASQUEOptions struct {
 	Role           string `json:"role"`
 	TCPPort        uint16 `json:"tcp_port"`
 	TLSServerName  string `json:"tls_server_name"`
 	PublicTLS      bool   `json:"public_tls,omitempty"`
+	ServerTrust    string `json:"server_trust,omitempty"`
 	MaterialSHA256 string `json:"material_sha256"`
 }
 
@@ -490,6 +493,9 @@ func (l Link) Validate() error {
 			l.MASQUE.TLSServerName == "" || len(l.MASQUE.TLSServerName) > 253 ||
 			strings.ContainsAny(l.MASQUE.TLSServerName, "\x00\r\n\t /") {
 			return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "invalid MASQUE TLS role, port or server name")
+		}
+		if l.MASQUE.ServerTrust != "" && l.MASQUE.ServerTrust != MASQUEServerTrustSystem {
+			return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "unsupported MASQUE server trust mode")
 		}
 		if len(l.MASQUE.MaterialSHA256) != 64 {
 			return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "MASQUE original protected material identity is required")

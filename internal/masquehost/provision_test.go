@@ -2,7 +2,10 @@ package masquehost
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
@@ -152,4 +155,205 @@ func TestMASQUEPublicTLSMaterialIsModeAndLinkBound(t *testing.T) {
 	if err := VerifyMaterialBundle(root, dialer, dialFiles); err == nil {
 		t.Fatal("accepted original public bearer for a different Link")
 	}
+}
+
+func TestSystemTrustMaterialRequiresLocalBindingAndPreservesAuthentication(t *testing.T) {
+	for _, bearer := range []bool{false, true} {
+		t.Run(map[bool]string{false: "mtls", true: "bearer"}[bearer], func(t *testing.T) {
+			l, d := generateTestLinks(t)
+			l.MASQUE.ServerTrust = domain.MASQUEServerTrustSystem
+			d.MASQUE.ServerTrust = domain.MASQUEServerTrustSystem
+			l.MASQUE.PublicTLS = bearer
+			d.MASQUE.PublicTLS = bearer
+			pair, err := masque.GeneratePair(l.ID, l.MASQUE.TLSServerName, 30)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pair.Clear()
+			root := t.TempDir()
+			unbound, files, err := BuildMaterial(root, l, pair)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ClearFiles(files)
+			dial, dialFiles, err := BuildMaterial(root, d, pair)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ClearFiles(dialFiles)
+			if err := VerifyOfferMaterial(root, unbound, files); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyMaterialBundle(root, unbound, files); err == nil {
+				t.Fatal("unbound listener stage accepted")
+			}
+			if err := VerifyMaterialBundle(root, dial, dialFiles); err != nil {
+				t.Fatal(err)
+			}
+			for _, set := range []map[string][]byte{files, dialFiles} {
+				for _, n := range []string{"server-key.pem", "server-cert.pem", "server-ca.pem"} {
+					if _, ok := set[n]; ok {
+						t.Fatal("retained unnecessary server identity material:", n)
+					}
+				}
+			}
+			var lc masque.ListenAgentConfig
+			if err := json.Unmarshal(files["agent.json"], &lc); err != nil {
+				t.Fatal(err)
+			}
+			if !lc.SystemTrust || lc.ServerCertFile != "" || lc.ServerKeyFile != "" ||
+				(bearer && lc.PeerSPKIBase64 != "") || (!bearer && lc.PeerSPKIBase64 != pair.ClientSPKIBase64) {
+				t.Fatal("unbound receiver auth/trust mismatch")
+			}
+			// Repeat original import with identical local paths: exactly the
+			// same protected generation, independent of certificate bytes.
+			copyFiles := map[string][]byte{}
+			for n, v := range files {
+				copyFiles[n] = bytes.Clone(v)
+			}
+			defer ClearFiles(copyFiles)
+			cert, key := "/etc/letsencrypt/live/example/fullchain.pem", "/etc/letsencrypt/live/example/privkey.pem"
+			bound, err := BindLocalCertificateReference(root, unbound, files, cert, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry, err := BindLocalCertificateReference(root, unbound, copyFiles, cert, key)
+			if err != nil || retry != bound || !bytes.Equal(copyFiles["agent.json"], files["agent.json"]) {
+				t.Fatal("retry changed generation", err)
+			}
+			if bound.MASQUE.MaterialSHA256 == unbound.MASQUE.MaterialSHA256 {
+				t.Fatal("local certificate reference not identity bound")
+			}
+			if err := VerifyMaterialBundle(root, bound, files); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyOfferMaterial(root, bound, files); err == nil {
+				t.Fatal("peer-provided certificate file references accepted")
+			}
+			// Neither material inventory nor retirement may include an
+			// external certificate/key path. It owns only fixed file names.
+			for _, n := range materialNames(bound) {
+				if n != "agent.json" && n != "bearer-token" {
+					t.Fatal("unexpected owned file", n)
+				}
+			}
+			if err := json.Unmarshal(files["agent.json"], &lc); err != nil {
+				t.Fatal(err)
+			}
+			if lc.ServerCertFile != cert || lc.ServerKeyFile != key {
+				t.Fatal("local path binding lost")
+			}
+			if err := VerifyMaterialBundle(root, unbound, files); err == nil {
+				t.Fatal("bound config accepted under unbound digest")
+			}
+			if _, err := BindLocalCertificateReference(root, dial, dialFiles, cert, key); err == nil {
+				t.Fatal("dialer accepted listener-local references")
+			}
+		})
+	}
+}
+
+func TestManagedCertificateStagingSystemTrustLab(t *testing.T) {
+	if os.Getenv("STL_MANAGED_CERTIFICATE_FILE_LAB") != "approved" {
+		t.Skip("requires dedicated root-mapped disposable file root")
+	}
+	if os.Geteuid() != 0 {
+		t.Fatal("requires mapped root")
+	}
+	// Only the dedicated test process uses this CA store. The test neither
+	// changes host trust configuration nor connects to an external endpoint.
+	root := t.TempDir()
+	caDir := filepath.Join(root, "ca-dir")
+	stateDir := filepath.Join(root, "state")
+	archive := filepath.Join(root, "archive")
+	live := filepath.Join(root, "live")
+	for _, dir := range []string{caDir, stateDir, archive, live} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, _ := generateTestLinks(t)
+	l.MASQUE.ServerTrust = domain.MASQUEServerTrustSystem
+	l.MASQUE.PublicTLS = true
+	first, err := masque.GeneratePair(l.ID, l.MASQUE.TLSServerName, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Clear()
+	second, err := masque.GeneratePair(l.ID, l.MASQUE.TLSServerName, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Clear()
+	ca := filepath.Join(root, "ca.pem")
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(ca, append(bytes.Clone(first.ServerCA), second.ServerCA...))
+	t.Setenv("SSL_CERT_FILE", ca)
+	t.Setenv("SSL_CERT_DIR", caDir)
+	write(filepath.Join(archive, "cert1.pem"), first.ServerCertificate)
+	write(filepath.Join(archive, "key1.pem"), first.ServerPrivateKey)
+	write(filepath.Join(archive, "cert2.pem"), second.ServerCertificate)
+	write(filepath.Join(archive, "key2.pem"), second.ServerPrivateKey)
+	cert, key := filepath.Join(live, "fullchain.pem"), filepath.Join(live, "privkey.pem")
+	point := func(path, target string) {
+		t.Helper()
+		next := path + ".next"
+		if err := os.Symlink(target, next); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(next, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point(cert, "../archive/cert1.pem")
+	point(key, "../archive/key1.pem")
+	unbound, files, err := BuildMaterial(stateDir, l, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearFiles(files)
+	if err := StageFiles(stateDir, unbound, files); err == nil {
+		t.Fatal("unbound template staged")
+	}
+	bound, err := BindLocalCertificateReference(stateDir, unbound, files, cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StageFiles(stateDir, bound, files); err != nil {
+		t.Fatal("valid trusted pair failed stage:", err)
+	}
+	if err := VerifyStagedFiles(stateDir, bound); err != nil {
+		t.Fatal(err)
+	}
+	point(cert, "../archive/cert2.pem")
+	if err := masque.VerifyManagedCertificateSource(cert, key, l.MASQUE.TLSServerName); err == nil {
+		t.Fatal("inconsistent certificate/key accepted")
+	}
+	if err := VerifyStagedFiles(stateDir, bound); err != nil {
+		t.Fatal("external renewal broke exact material ownership:", err)
+	}
+	point(key, "../archive/key2.pem")
+	if err := StageFiles(stateDir, bound, files); err != nil {
+		t.Fatal("same generation retry after renewal failed:", err)
+	}
+	if err := VerifyStagedFiles(stateDir, bound); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cert); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyStagedFiles(stateDir, bound); err != nil {
+		t.Fatal("missing external certificate broke immutable material inspection:", err)
+	}
+	for _, name := range []string{"cert1.pem", "key1.pem", "cert2.pem", "key2.pem"} {
+		if _, err := os.Stat(filepath.Join(archive, name)); err != nil {
+			t.Fatal("external generation changed", name, err)
+		}
+	}
+	t.Log("PASS: real system trust + descriptor-safe ACME-style symlinks + staging/retry + ownership continuity")
 }

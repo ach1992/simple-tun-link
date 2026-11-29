@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/masquehost"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -36,6 +37,59 @@ func askMASQUEPublicTLS(p createPrompts) (bool, error) {
 		default:
 			menuProse(p.out, "Choose MASQUE TLS mode 1 or 2, or press q to go back.")
 		}
+	}
+}
+
+func askMASQUEServerTrust(p createPrompts) (string, error) {
+	menuSection(p.out, "TLS server certificate trust")
+	menuOption(p.out, "1", "Dedicated Link CA", "STL generates the certificate and binds trust to this Link (default)")
+	menuOption(p.out, "2", "System CA store", "use your existing trusted certificate and renewal manager on the listener")
+	for {
+		answer, err := p.ask("Server certificate trust [1]: ")
+		if err != nil {
+			return "", err
+		}
+		switch answer {
+		case "", "1":
+			return "", nil
+		case "2":
+			return domain.MASQUEServerTrustSystem, nil
+		default:
+			menuProse(p.out, "Choose 1 or 2, or press q to go back.")
+		}
+	}
+}
+
+func askMASQUELocalCertificate(p createPrompts, name string) (masqueLocalCertificate, error) {
+	menuProse(p.out, "Enter the listener's local full certificate chain and private key file paths. STL reads the files; your certificate manager continues to own and renew them.")
+	for {
+		cert, err := p.ask("Certificate chain file (absolute path; q=back): ")
+		if err != nil {
+			return masqueLocalCertificate{}, err
+		}
+		key, err := p.ask("Private key file (absolute path; q=back): ")
+		if err != nil {
+			return masqueLocalCertificate{}, err
+		}
+		if err := masque.VerifyManagedCertificateSource(cert, key, name); err != nil {
+			menuNotice(p.out, "WARNING", err.Error())
+			continue
+		}
+		return masqueLocalCertificate{cert: cert, key: key}, nil
+	}
+}
+
+func showMASQUEServerTrust(out io.Writer, trust, role string, local masqueLocalCertificate) {
+	if trust != domain.MASQUEServerTrustSystem {
+		menuField(out, "Server certificate trust", "Dedicated Link CA")
+		return
+	}
+	menuField(out, "Server certificate trust", "System CA store")
+	if role == "listen" {
+		menuField(out, "Certificate chain file", safeMenuText(local.cert))
+		menuField(out, "Private key file", safeMenuText(local.key))
+	} else {
+		menuProse(out, "The listener operator supplies and renews the trusted certificate locally; its key never enters the peer handoff.")
 	}
 }
 
@@ -192,6 +246,17 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	if err != nil {
 		return p.failed(err)
 	}
+	trust, err := askMASQUEServerTrust(p)
+	if err != nil {
+		return p.failed(err)
+	}
+	var local masqueLocalCertificate
+	if trust == domain.MASQUEServerTrustSystem && role == "listen" {
+		local, err = askMASQUELocalCertificate(p, tlsName)
+		if err != nil {
+			return p.failed(err)
+		}
+	}
 	mtu, err := askMASQUEInitialMTU(p)
 	if err != nil {
 		return p.failed(err)
@@ -208,7 +273,7 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	req := masqueCreateRequestV1{SchemaVersion: 1, LinkID: id,
 		Underlay:  desiredUnderlayV1{Local: own, Peer: peer},
 		Addresses: desiredLinkAddressesV1{Local: addresses.Local, Peer: addresses.Peer},
-		Role:      role, TCPPort: tcp, TLSServerName: tlsName, PublicTLS: publicTLS, MTU: mtu}
+		Role:      role, TCPPort: tcp, TLSServerName: tlsName, PublicTLS: publicTLS, ServerTrust: trust, MTU: mtu}
 	if _, _, err := req.makePair(id); err != nil {
 		menuNotice(out, "WARNING", "MASQUE physical/private address or TLS name invalid; no credential or Link created.")
 		return 2
@@ -227,6 +292,7 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	} else {
 		menuField(out, "TLS authentication", "Private mTLS (default)")
 	}
+	showMASQUEServerTrust(out, trust, role, local)
 	showCarrierDirectionReview(out, own, peer, role, source, "TCP", tcp)
 	menuField(out, "TLS server name", safeMenuText(tlsName))
 	menuField(out, "Private IPv4 /32", addresses.Local.Addr().String()+" <-> "+addresses.Peer.Addr().String())
@@ -260,7 +326,7 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 		return 1
 	}
 	menuScreen(out, "Applying / MASQUE managed Link")
-	code := linkMASQUECommand([]string{"create-masque", "--stdin", "--output", path}, bytes.NewReader(payload), out, errOut, createRuntime)
+	code := linkMASQUECommand(append([]string{"create-masque", "--stdin", "--output", path}, local.flags()...), bytes.NewReader(payload), out, errOut, createRuntime)
 	if code != 0 {
 		menuNotice(out, "WARNING", "Creation is not confirmed. Preserve the exact handoff, State and private files for inspection/reconciliation; do not regenerate an active identity.")
 		return code
@@ -269,5 +335,8 @@ func menuCreateMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 	menuNotice(out, "OK", "Owned local MASQUE helper and private TUN setup completed; authenticated peer stream and bidirectional private-IP traffic remain untested.")
 	menuShowNewProtectedHandoff(input, out, opts, id)
 	menuProse(out, "On the peer, privately transfer the original offer, preview it, then use stl link import-masque --stdin --confirm SHA256. Test both private IPs separately.")
+	if trust == domain.MASQUEServerTrustSystem && role == "dial" {
+		menuProse(out, "The receiver is the listener: provide its local certificate and key during Import.")
+	}
 	return 0
 }

@@ -1499,6 +1499,13 @@ only nonsecret `public_tls` while the token stays in the original
 protected receiver offer and per-Link credential files. Changing an
 existing committed Link mode requires Remove and fresh pairing.
 
+Candidate system-trust certificate support (#270) adds the independent
+`"server_trust": "system"` option to MASQUE creator/desired JSON.
+A local listener uses `--certificate-file PATH --private-key-file PATH`
+on create or confirmed import, never on a dialer or resume. Preview
+identifies whether local references are required. See [MASQUE Carrier](MASQUE-CARRIER.md#operator-managed-trusted-server-certificate-candidate-issue-270)
+for certificate trust, ACME-manager ownership, safe renewal and recovery.
+
 The native MASQUE backend adds typed `create-masque`, `preview-masque`,
 `import-masque`, `resume-masque`, `reconcile-masque` and `retire-masque`; normal
 `link list`, `link status`, `link diagnose`, `link restore --all` and `link remove`

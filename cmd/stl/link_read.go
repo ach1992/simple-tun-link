@@ -70,15 +70,17 @@ type linkStatusResponse struct {
 // An owned local interface and unit do NOT prove a live CONNECT-IP peer.
 // Only nonsecret, Link-scoped inventory is exposed in the public status API.
 type masqueLinkStatus struct {
-	UnitExists      bool   `json:"unit_exists"`
-	UnitOwned       bool   `json:"unit_owned"`
-	UnitActive      bool   `json:"unit_active"`
-	InterfaceExists bool   `json:"interface_exists"`
-	InterfaceOwned  bool   `json:"interface_owned"`
-	InterfaceIndex  int    `json:"interface_index"`
-	LocalAddress    string `json:"local_address,omitempty"`
-	PeerRoute       bool   `json:"peer_route"`
-	RuntimeReady    bool   `json:"runtime_ready"`
+	ServerTrust        string `json:"server_trust"`
+	PeerAuthentication string `json:"peer_authentication"`
+	UnitExists         bool   `json:"unit_exists"`
+	UnitOwned          bool   `json:"unit_owned"`
+	UnitActive         bool   `json:"unit_active"`
+	InterfaceExists    bool   `json:"interface_exists"`
+	InterfaceOwned     bool   `json:"interface_owned"`
+	InterfaceIndex     int    `json:"interface_index"`
+	LocalAddress       string `json:"local_address,omitempty"`
+	PeerRoute          bool   `json:"peer_route"`
+	RuntimeReady       bool   `json:"runtime_ready"`
 }
 
 // Spoof local readiness is strictly separate from authenticated bilateral
@@ -278,7 +280,15 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if observed.LocalAddress.IsValid() {
 			private = observed.LocalAddress.String()
 		}
-		projection := masqueLinkStatus{UnitExists: observed.UnitExists, UnitOwned: observed.UnitOwned,
+		trust := "link_ca"
+		if record.Desired.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+			trust = "system"
+		}
+		auth := "mtls"
+		if record.Desired.MASQUE.PublicTLS {
+			auth = "bearer"
+		}
+		projection := masqueLinkStatus{ServerTrust: trust, PeerAuthentication: auth, UnitExists: observed.UnitExists, UnitOwned: observed.UnitOwned,
 			UnitActive: observed.UnitActive, InterfaceExists: observed.InterfaceExists,
 			InterfaceOwned: observed.InterfaceOwned, InterfaceIndex: observed.InterfaceIndex,
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}

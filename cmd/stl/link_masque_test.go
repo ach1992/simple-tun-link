@@ -266,3 +266,91 @@ func TestPublicMASQUEDesiredV6RoundTripsMode(t *testing.T) {
 		t.Fatalf("MASQUE public TLS desired v6 roundtrip: %v actual=%+v", err, actual)
 	}
 }
+
+func TestMASQUESystemTrustOfferAndLocalOptions(t *testing.T) {
+	root := t.TempDir()
+	for _, role := range []string{"dial", "listen"} {
+		req := masqueInputTestRequest()
+		req.Role = role
+		req.ServerTrust = domain.MASQUEServerTrustSystem
+		sender, receiver, err := req.makePair(req.LinkID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued, err := masque.GeneratePair(req.LinkID, req.TLSServerName, 30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, own, err := masquehost.BuildMaterial(root, sender, issued)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiver, other, err := masquehost.BuildMaterial(root, receiver, issued)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued.Clear()
+		local := masqueLocalCertificate{cert: "/etc/ssl/example/fullchain.pem", key: "/etc/ssl/example/privkey.pem"}
+		if role == "listen" {
+			sender, err = local.bind(root, sender, own)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		masquehost.ClearFiles(own)
+		offer := masqueOfferV1{SchemaVersion: 1, Sender: sender, Receiver: receiver, ReceiverMaterial: other}
+		if err := offer.Validate(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(offer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(local.key)) {
+			t.Fatal("local certificate path leaked into offer")
+		}
+		opts := &runtimeOptions{stateRoot: root}
+		var out, errOut bytes.Buffer
+		if code := linkMASQUECommand([]string{"preview-masque", "--stdin", "--json"}, bytes.NewReader(raw), &out, &errOut, opts); code != 0 {
+			t.Fatal("preview failed", code, errOut.String())
+		}
+		var view struct {
+			Trust         string `json:"server_trust"`
+			LocalRequired bool   `json:"local_certificate_required"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &view); err != nil || view.Trust != domain.MASQUEServerTrustSystem || view.LocalRequired != (role == "dial") {
+			t.Fatal("preview lost listener-local requirement", view, err)
+		}
+		if role == "dial" {
+			// Missing certificate source must fail before runtime initialization.
+			out.Reset()
+			errOut.Reset()
+			if code := linkMASQUECommand([]string{"import-masque", "--stdin", "--confirm", setupLinkConfirmation(string(raw))}, bytes.NewReader(raw), &out, &errOut, opts); code == 0 || !strings.Contains(errOut.String(), "requires --certificate-file and --private-key-file") {
+				t.Fatalf("unbound import error %d %s %s", code, out.String(), errOut.String())
+			}
+			receiver, err = local.bind(root, receiver, other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offer.Receiver = receiver
+			if err := offer.Validate(root); err == nil {
+				t.Fatal("received preselected external certificate references")
+			}
+		}
+		offer.Clear()
+	}
+	for _, args := range [][]string{
+		{"--certificate-file", "/cert"},
+		{"--certificate-file", "/cert", "--certificate-file", "/key"},
+		{"--certificate-file", "relative", "--private-key-file", "/key"},
+		{"--certificate-file", "/same", "--private-key-file", "/same"},
+		{"--json", "--certificate-file", "/cert", "--private-key-file", "/key"},
+	} {
+		if _, ok := parseMASQUELocalCertificate(args); ok {
+			t.Fatal("accepted invalid flags", args)
+		}
+	}
+	if c, ok := parseMASQUELocalCertificate([]string{"--private-key-file", "/key", "--certificate-file", "/cert", "--json"}); !ok || c.cert != "/cert" || c.key != "/key" {
+		t.Fatal("valid local paths rejected")
+	}
+}

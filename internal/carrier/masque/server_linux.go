@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"golang.org/x/sys/unix"
@@ -35,12 +36,23 @@ type ListenAgentConfig struct {
 	TLSServerName  string        `json:"tls_server_name"`
 	ServerCertFile string        `json:"server_cert_file"`
 	ServerKeyFile  string        `json:"server_key_file"`
+	SystemTrust    bool          `json:"system_trust,omitempty"`
 	PeerSPKIBase64 string        `json:"peer_spki_base64,omitempty"`
 	PublicTLS      bool          `json:"public_tls,omitempty"`
 	BearerFile     string        `json:"bearer_file,omitempty"`
 }
 
 func (c ListenAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
+	return c.validate(false)
+}
+
+// ValidateOffer accepts only an unbound local certificate source in a
+// system-trust receiver offer; paths must be chosen on the receiving host.
+func (c ListenAgentConfig) ValidateOffer() (netip.Addr, netip.Addr, error) {
+	return c.validate(true)
+}
+
+func (c ListenAgentConfig) validate(offer bool) (netip.Addr, netip.Addr, error) {
 	if c.SchemaVersion != 1 || c.LinkID.Validate() != nil {
 		return netip.Addr{}, netip.Addr{}, errors.New("invalid MASQUE listener schema or owner Link")
 	}
@@ -59,7 +71,18 @@ func (c ListenAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
 	if c.MTU < 576 || c.MTU > 9000 {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TUN MTU is invalid")
 	}
-	if c.ListenAddress == "" || c.TLSServerName == "" || c.ServerCertFile == "" || c.ServerKeyFile == "" {
+	if c.ListenAddress == "" || c.TLSServerName == "" {
+		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TLS identity incomplete")
+	}
+	if c.SystemTrust {
+		if offer {
+			if c.ServerCertFile != "" || c.ServerKeyFile != "" {
+				return netip.Addr{}, netip.Addr{}, errors.New("MASQUE managed certificate references must be selected locally, not imported")
+			}
+		} else if err := ValidateManagedCertificatePaths(c.ServerCertFile, c.ServerKeyFile); err != nil {
+			return netip.Addr{}, netip.Addr{}, err
+		}
+	} else if c.ServerCertFile == "" || c.ServerKeyFile == "" {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TLS identity incomplete")
 	}
 	if c.PublicTLS {
@@ -220,22 +243,32 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 	if err != nil {
 		return err
 	}
-	cert, err := readPrivateFile(cfg.ServerCertFile, 1<<20)
-	if err != nil {
-		return err
-	}
-	key, err := readPrivateFile(cfg.ServerKeyFile, 1<<20)
-	if err != nil {
-		return err
-	}
-	identity, err := tls.X509KeyPair(cert, key)
-	clear(key)
-	if err != nil {
-		return errors.New("MASQUE listener protected TLS material invalid")
-	}
-	serverLeaf, err := x509.ParseCertificate(identity.Certificate[0])
-	if err != nil || serverLeaf.VerifyHostname(cfg.TLSServerName) != nil {
-		return errors.New("MASQUE listener certificate does not match configured TLS name")
+	var identity tls.Certificate
+	var getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if cfg.SystemTrust {
+		source, err := newManagedCertificateSource(cfg.ServerCertFile, cfg.ServerKeyFile, cfg.TLSServerName, nil, readManagedCertificateFile, time.Now)
+		if err != nil {
+			return err
+		}
+		getCertificate = source.getCertificate
+	} else {
+		cert, err := readPrivateFile(cfg.ServerCertFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		key, err := readPrivateFile(cfg.ServerKeyFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		identity, err = tls.X509KeyPair(cert, key)
+		clear(key)
+		if err != nil {
+			return errors.New("MASQUE listener protected TLS material invalid")
+		}
+		serverLeaf, err := x509.ParseCertificate(identity.Certificate[0])
+		if err != nil || serverLeaf.VerifyHostname(cfg.TLSServerName) != nil {
+			return errors.New("MASQUE listener certificate does not match configured TLS name")
+		}
 	}
 	pin, _ := base64.StdEncoding.DecodeString(cfg.PeerSPKIBase64)
 	var bearer []byte
@@ -256,7 +289,7 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 	defer tun.Close()
 	server, err := NewH2Server(H2ListenConfig{
 		ListenAddress: cfg.ListenAddress, TLSServerName: cfg.TLSServerName,
-		ServerCert: identity, PeerSPKI: pin, PublicTLS: cfg.PublicTLS,
+		ServerCert: identity, GetCertificate: getCertificate, PeerSPKI: pin, PublicTLS: cfg.PublicTLS,
 		BearerToken: bearer, LocalIPv4: own, PeerIPv4: peer,
 	}, &kernelTun{fd: int(tun.Fd()), mtu: cfg.MTU})
 	if err != nil {

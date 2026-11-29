@@ -74,9 +74,10 @@ func readPrivateBurst(ctx context.Context, pipe PrivatePacketIO, own, peer netip
 }
 
 type H2ListenConfig struct {
-	ListenAddress string
-	TLSServerName string
-	ServerCert    tls.Certificate
+	ListenAddress  string
+	TLSServerName  string
+	ServerCert     tls.Certificate
+	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	// Private default: exact mTLS peer SPKI. Public TLS: protected per-Link
 	// bearer checked on the CONNECT-IP request, never on ordinary HTTP GET.
 	PeerSPKI    []byte
@@ -132,8 +133,12 @@ func validateH2ListenConfig(c H2ListenConfig) error {
 	if err != nil || p < 1 || p > 65535 {
 		return errors.New("MASQUE listener port is invalid")
 	}
-	if len(c.ServerCert.Certificate) == 0 || c.ServerCert.PrivateKey == nil {
-		return errors.New("MASQUE server TLS certificate and protected key required")
+	if c.GetCertificate == nil {
+		if len(c.ServerCert.Certificate) == 0 || c.ServerCert.PrivateKey == nil {
+			return errors.New("MASQUE server TLS certificate and protected key required")
+		}
+	} else if len(c.ServerCert.Certificate) != 0 || c.ServerCert.PrivateKey != nil {
+		return errors.New("MASQUE listener requires exactly one certificate source")
 	}
 	return nil
 }
@@ -157,9 +162,17 @@ func newH2ServerWithLiveness(cfg H2ListenConfig, pipe PrivatePacketIO, idleLimit
 
 func (s *H2Server) TLSConfig() *tls.Config {
 	config := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2"},
-		Certificates: []tls.Certificate{s.cfg.ServerCert},
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"h2"},
+		GetCertificate: s.cfg.GetCertificate,
+	}
+	if s.cfg.GetCertificate == nil {
+		config.Certificates = []tls.Certificate{s.cfg.ServerCert}
+	} else {
+		// A resumed handshake could skip GetCertificate, including the
+		// expiration check. Every new managed-certificate session verifies
+		// the current generation and the independent client admission.
+		config.SessionTicketsDisabled = true
 	}
 	if s.cfg.PublicTLS {
 		// The server certificate is always verified by the dialer; client
