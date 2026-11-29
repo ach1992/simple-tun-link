@@ -16,6 +16,8 @@ import (
 type privateWSSQualityRunner struct {
 	*scriptedLinuxRunner
 	routeDevice, routeSource string
+	mutateAfterProbe         int
+	fullSizeReply            string
 }
 
 func newPrivateWSSQualityRunner() *privateWSSQualityRunner {
@@ -28,6 +30,13 @@ func (r *privateWSSQualityRunner) Run(ctx context.Context, name string, args ...
 	if name == "ip" && strings.Join(args, " ") == "-4 -json route get 10.80.20.1" {
 		r.calls = append(r.calls, "ip -4 -json route get 10.80.20.1")
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":"10.80.20.1","dev":%q,"prefsrc":%q}]`, r.routeDevice, r.routeSource))}, nil
+	}
+	if name == "env" && r.pingTotalRequests == r.mutateAfterProbe && r.mutateAfterProbe > 0 {
+		r.addressIndex++
+	}
+	if name == "env" && r.pingTotalRequests == DefaultQualitySamples && r.fullSizeReply != "" {
+		r.pingTotalRequests++
+		return linux.CommandResult{Stdout: []byte(r.fullSizeReply)}, nil
 	}
 	return r.scriptedLinuxRunner.Run(ctx, name, args...)
 }
@@ -42,7 +51,7 @@ func TestWSSPrivateQualityFiveRealBoundedEchoesWithoutInventingPMTU(t *testing.T
 		t.Fatal(err)
 	}
 	r := newPrivateWSSQualityRunner()
-	out, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r)
+	out, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,12 +95,51 @@ func TestWSSPrivateQualityRejectsChangedRouteAndLocalIdentityBeforeProbing(t *te
 		t.Run(tc.name, func(t *testing.T) {
 			r := newPrivateWSSQualityRunner()
 			tc.mutate(r)
-			if _, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r); err == nil {
+			if _, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r, false); err == nil {
 				t.Fatal("invalid owned Link admitted to ping")
 			}
 			if r.pingTotalRequests != 0 {
 				t.Fatal("probe escaped failed preflight")
 			}
 		})
+	}
+}
+
+func TestPrivateInnerDatagramSampleDoesNotInventOuterPMTU(t *testing.T) {
+	link := diagnosticLink()
+	link.Backend = domain.BackendWireGuardWSS
+	link.Encapsulation = domain.EncapUDP
+	link.WSS = domain.WSSOptions{Role: "listen", TCPPort: 443}
+	for _, tc := range []struct {
+		name        string
+		limit       int
+		reply, want string
+	}{
+		{"full echo", 1400, "", "reply"},
+		{"size rejection", 1280, "", "too_large"},
+		{"truncated echo", 1400, "64 bytes from 10.80.20.1: icmp_seq=1 ttl=64 time=0.045 ms\n1 packets transmitted, 1 received, 0% packet loss\n", "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newPrivateWSSQualityRunner()
+			r.pingMax, r.fullSizeReply = tc.limit, tc.reply
+			report, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r, true)
+			if err != nil || report.InnerDatagramSample == nil || report.InnerDatagramSample.RequestedBytes != 1400 || report.InnerDatagramSample.Outcome != tc.want ||
+				report.MTU.Verified || report.MTU.SelectedMTU != 0 || report.Quality.PacketsReceived != 5 || r.pingTotalRequests != 6 {
+				t.Fatalf("sample=%+v report=%+v err=%v calls=%d", report.InnerDatagramSample, report, err, r.pingTotalRequests)
+			}
+			if !strings.Contains(report.Summary(), "not outer PMTU") {
+				t.Fatal(report.Summary())
+			}
+		})
+	}
+	for _, after := range []int{4, 5} {
+		r := newPrivateWSSQualityRunner()
+		r.mutateAfterProbe = after
+		if _, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r, true); err == nil {
+			t.Fatalf("interface replacement after probe %d accepted", after)
+		}
+		if r.pingTotalRequests != after+1 {
+			t.Fatalf("unexpected extra probes: %d", r.pingTotalRequests)
+		}
 	}
 }

@@ -341,9 +341,9 @@ stl version [--json]
 
 stl link list [--json]
 stl link status <link-id> [--json]
-stl link diagnose <link-id> [--mtu <bytes>] [--json]
+stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]
 stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]
-stl link throughput <link-id> --confirm <link-id> [--seconds <1..10>] [--json]
+stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]
 
 stl link preview --stdin [--json]
 stl link import --stdin --confirm <preview-token> [--json]
@@ -399,7 +399,7 @@ confirm `REMOVE`; a separate Link's resources are not selected.
 **Read-only/local observation:** `list`, `status`, `preview`,
 `export`, `doctor`, `maintenance pre-uninstall` and `version`.
 `diagnose` is host-state read-only but can send bounded ICMP probes.
-`throughput` explicitly generates TCP traffic. `export` deliberately
+`throughput` explicitly generates TCP or UDP traffic. `export` deliberately
 discloses a plaintext Setup Link and must never be treated as an ordinary
 diagnostic result. **Host/credential mutation** is explicit in create,
 import, resume, activate/connect, ensure, remove, restore, retire or
@@ -714,16 +714,54 @@ On the **local client**, substitute the saved Link ID obtained from
 sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --seconds 3 --json
 ~~~
 
-The current short-test operation permits 1–10 seconds and sends one
-TCP stream only to the selected, interface-bound peer Link Address
-on TCP/5201, after exact ownership, route/source and installed
-iperf3 3.11+ (3.x) checks. No fallback to the physical
-underlay/default route, unbound socket, arbitrary destination,
-UDP or automatic peer listener setup is allowed. Output contains
-only bounded numeric bytes/rates and request metadata, not raw
-iperf output. Test duration bounds keep a diagnostic deliberate;
-they do not impose any ongoing packet forwarding or Link
-bandwidth quota.
+The default is a three-second, single-stream TCP send test, on port 5201.
+To measure both directions **sequentially**, select `--direction both`.
+Use `--direction receive` to ask the peer to send back. You can choose
+duration, parallel streams, port, and a per-stream bitrate in decimal
+bits/s. The remote listener must use the chosen port and private Link
+Address; for both directions it must accept two sequential tests (not
+exit after a single one). For example:
+
+~~~sh
+sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --direction both --seconds 30 --parallel 4 --json
+sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --protocol udp --direction receive --seconds 10 --parallel 2 --bitrate 125000000 --payload 1200 --json
+~~~
+
+The second example requests 125 Mbit/s **per stream** (250 Mbit/s total
+offered load), not guaranteed delivered throughput. UDP requires explicit
+`--bitrate`; `0` means unlimited test pacing. Without an explicit payload,
+iperf3 selects its UDP datagram size. For an intentionally fragmented
+payload, the result is not an outer-path PMTU measurement. Duration is
+per direction, 1–86400 seconds, and stream count 1–128: the actual
+iperf3 upstream bounds, not ongoing STL throughput or Link quotas.
+Long or unlimited-rate tests can consume Link capacity and keep the
+selected Link lifecycle lease busy until completion or interruption.
+
+Both control and data sockets stay bound to the verified local private
+Link address and interface. STL checks exact committed ownership,
+route/source and compatible iperf3 3.11+ (3.x); no fallback to the physical
+underlay or arbitrary destination, no automatic peer listener or background
+test. The remote operator should bind its server to its private Link
+interface too, and use an updated iperf3 build on both hosts.
+
+JSON distinguishes sender and receiver rates and actual measurement
+durations; TCP retransmits are included when supplied. UDP exposes
+the receiver's loss, jitter, packet count and actual selected payload.
+With both directions, output contains `measurements` in requested order
+and `status: complete` or `partial`; a failed second direction retains the
+verified first result and exits nonzero with a reason and next step.
+No missing metric becomes a fabricated zero.
+
+Add `--observe-load` to measure private ICMP RTT/loss (including p50/p95)
+during each iperf client invocation, approximately one echo per second,
+and read local kernel interface packet/byte/drop/error counter deltas.
+The window includes connection setup and shutdown; it is not proof of
+steady-state saturation. Preflight RTT is reported separately and is
+not guaranteed idle. Interface deltas include all traffic on the Link,
+not just the benchmark; unavailable or reset counters are not zero.
+Only verified completed echoes count; an interrupted echo is not loss.
+The optional observer does not alter MTU, queues, pacing or routes.
+
 
 For detailed MTU/quality semantics see
 [DIAGNOSTICS.md](DIAGNOSTICS.md). For uncertain Engine outcomes

@@ -204,7 +204,7 @@ func linkDiagnoseAllWithServices(args []string, stdout, stderr io.Writer, option
 	}
 	if services.observe == nil {
 		services.observe = func(ctx context.Context, link domain.Link, options runtimeOptions) (linkDiagnostic, error) {
-			return inspectLinkDiagnostic(ctx, link, options, 0)
+			return inspectLinkDiagnostic(ctx, link, options, 0, false)
 		}
 	}
 	// Avoid even attempting a peer probe on a durably superseded original.

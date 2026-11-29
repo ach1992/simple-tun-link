@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -52,7 +54,8 @@ func (r *healthRunner) Run(_ context.Context, name string, args ...string) (linu
 				strings.HasSuffix(call, " "+link.Addresses.Peer.Addr().String()) {
 				r.probes[iface]++
 				peer := link.Addresses.Peer.Addr().String()
-				return linux.CommandResult{Stdout: []byte("64 bytes from " + peer + ": icmp_seq=1 ttl=64 time=0.050 ms\n1 packets transmitted, 1 received, 0% packet loss\n")}, nil
+				dataBytes, _ := strconv.Atoi(args[slices.Index(args, "-s")+1])
+				return linux.CommandResult{Stdout: []byte(strconv.Itoa(dataBytes+8) + " bytes from " + peer + ": icmp_seq=1 ttl=64 time=0.050 ms\n1 packets transmitted, 1 received, 0% packet loss\n")}, nil
 			}
 		}
 	}

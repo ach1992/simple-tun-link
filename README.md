@@ -157,7 +157,7 @@ For an **optional throughput test**, first run an `iperf3` listener
 on the peer's actual private address; then use the confirmed
 `stl link throughput` operation described in
 [connectivity diagnostics](docs/CLI.md#diagnostics-and-explicit-traffic).
-This generates test traffic and is not required for normal use.
+Choose TCP/UDP, direction, duration, streams and offered rate as needed. Add `--observe-load` for concurrent private RTT/loss samples and local counter deltas. This generates deliberate test traffic and is not required for normal use.
 
 To remove **one** saved tunnel, choose
 **My tunnels → Remove this tunnel** and confirm. The equivalent

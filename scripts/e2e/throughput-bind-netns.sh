@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Privileged real TCP data-socket device-bind evidence, entirely inside a
+# Privileged real TCP/UDP data-socket device-bind evidence, entirely inside a
 # fresh, --network none disposable Docker guest on native AMD64/ARM64.
 # Never execute on an agent, production machine, or external WAN peer.
 set -Eeuo pipefail
@@ -124,7 +124,7 @@ done
 # Exactly the same client argv contract used by the STL command after
 # exact-owner/route/explicit-consent checks. strace observes *both* TCP
 # control and DATA socket calls rather than relying on iperf3 exit alone.
-timeout --signal=TERM 15s ip netns exec "$ns_a"   strace -f -qq -s 100 -e trace=setsockopt,connect   -o "$temp/client.trace"   iperf3 --client 10.90.19.2     --bind 10.90.19.1 --bind-dev stltdataa     --port 5201 --time 2 --connect-timeout 2000 --json     > "$temp/client.json" 2> "$temp/client.err"
+timeout --signal=TERM 15s ip netns exec "$ns_a"   strace -f -qq -s 100 -e trace=setsockopt,connect   -o "$temp/client.trace"   iperf3 --client 10.90.19.2     --bind 10.90.19.1 --bind-dev stltdataa     --port 5201 --time 2 --connect-timeout 2000 --interval 0 --json     > "$temp/client.json" 2> "$temp/client.err"
 wait "$server_pid"
 server_pid=''
 ip -n "$ns_a" -j -s link show dev stltdataa > "$temp/intended_after.json"
@@ -168,3 +168,96 @@ print(f"THROUGHPUT_INTENDED_TX_BYTES={intended}")
 print(f"THROUGHPUT_DECOY_TX_BYTES={decoy}")
 print("THROUGHPUT_DATA_PATH_LOCAL_NETNS=PASS")
 PY
+
+# Exercise the new operator-selected reverse, parallel, rate, UDP payload,
+# and port settings. Keep the same two isolated private paths. The
+# receiver's measured bytes, not a sender-only result, must be nonzero.
+for mode in tcp_reverse udp_send udp_reverse; do
+  case "$mode" in
+    tcp_reverse) extra=(--reverse); direction=rx ;;
+    udp_send) extra=(--udp --udp-counters-64bit --length 1200); direction=tx ;;
+    udp_reverse) extra=(--udp --udp-counters-64bit --length 1200 --reverse); direction=rx ;;
+  esac
+  ip -n "$ns_a" -j -s link show dev stltdataa > "$temp/intended_before.json"
+  ip -n "$ns_a" -j -s link show dev stltdecoya > "$temp/decoy_before.json"
+  ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2 --bind-dev stltdatab \
+    --port 5202 --one-off --json > "$temp/server.json" 2> "$temp/server.err" &
+  server_pid=$!
+  listening=0
+  for _ in $(seq 1 50); do
+    if ip netns exec "$ns_b" ss -Hltn 'sport = :5202' | grep -F '10.90.19.2' >/dev/null; then
+      listening=1
+      break
+    fi
+    sleep 0.1
+  done
+  ((listening)) || { echo "THROUGHPUT_BIND_SERVER_UNAVAILABLE=$mode" >&2; exit 1; }
+  timeout --signal=TERM 15s ip netns exec "$ns_a" \
+    strace -f -qq -s 100 -e trace=setsockopt,connect -o "$temp/client.trace" \
+    iperf3 --client 10.90.19.2 --bind 10.90.19.1 --bind-dev stltdataa \
+      --port 5202 --time 2 --connect-timeout 2000 --interval 0 --json \
+      --parallel 2 --bitrate 5000000 "${extra[@]}" \
+      > "$temp/client.json" 2> "$temp/client.err"
+  wait "$server_pid"
+  server_pid=''
+  ip -n "$ns_a" -j -s link show dev stltdataa > "$temp/intended_after.json"
+  ip -n "$ns_a" -j -s link show dev stltdecoya > "$temp/decoy_after.json"
+  python3 - "$temp" "$mode" "$direction" <<'PY'
+import json, pathlib, re, sys
+base, mode, direction = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+trace = (base/"client.trace").read_text()
+bound = set(re.findall(r'setsockopt\((\d+), SOL_SOCKET, SO_BINDTODEVICE, "stltdataa[^"]*", \d+\)\s*=\s*0', trace))
+connected = set(re.findall(r'connect\((\d+), \{sa_family=AF_INET, sin_port=htons\(5202\), sin_addr=inet_addr\("10\.90\.19\.2"\)\}, \d+\)\s*=\s*(?:0|-1 EINPROGRESS)', trace))
+if len(bound & connected) < 3:
+    raise SystemExit(f"FAILED: {mode} control and two data sockets not bound; found {len(bound & connected)}")
+def count(path, direction):
+    rows = json.loads((base/path).read_text())
+    if len(rows) != 1:
+        raise SystemExit("FAILED: ambiguous kernel interface")
+    stats = rows[0].get("stats64") or rows[0].get("stats")
+    return int(stats[direction]["bytes"])
+def delta(prefix, direction):
+    return count(prefix+"_after.json", direction) - count(prefix+"_before.json", direction)
+d = json.loads((base/"client.json").read_text())
+test = d["start"]["test_start"]
+sent, received = d["end"]["sum_sent"], d["end"]["sum_received"]
+expected_proto = "UDP" if mode.startswith("udp") else "TCP"
+if test["protocol"] != expected_proto or test["reverse"] != int(direction=="rx") or test["num_streams"] != 2 or test["target_bitrate"] != 5000000:
+    raise SystemExit(f"FAILED: {mode} result metadata disagrees with request")
+if expected_proto == "UDP" and (test["blksize"] != 1200 or not all(k in received for k in ("jitter_ms","lost_percent","lost_packets"))):
+    raise SystemExit(f"FAILED: {mode} UDP payload/loss/jitter missing")
+intended = delta("intended", direction)
+decoy = delta("decoy", "tx") + delta("decoy", "rx")
+if min(intended, sent["bytes"], received["bytes"]) < 128*1024 or decoy >= 8192:
+    raise SystemExit(f"FAILED: {mode} incomplete or wrong device: intended={intended} decoy={decoy} received={received['bytes']}")
+print(f"THROUGHPUT_{mode.upper()}_CONTROL_AND_DATA_DEVICE_BOUND=PASS receiver_bytes={received['bytes']} intended={intended} decoy={decoy}")
+PY
+done
+
+# The same fresh pair also verifies the actual Go observer against real
+# iperf3, iproute2 stats64 and ICMP. Reuse the source-bound test binary
+# built for the existing cross-backend guest.
+if [[ -n "${STL_E2E_PREBUILT_TEST:-}" ]]; then
+  [[ "${STL_E2E_PREBUILT_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+     -x "$STL_E2E_PREBUILT_TEST" &&
+     "$(sha256sum "$STL_E2E_PREBUILT_TEST" | awk '{print $1}')" == "$STL_E2E_PREBUILT_SHA256" ]] || {
+    echo 'REFUSED: unverified observation test executable' >&2
+    exit 2
+  }
+  ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2 --bind-dev stltdatab \
+    --port 5203 --one-off --json > "$temp/server.json" 2> "$temp/server.err" &
+  server_pid=$!
+  listening=0
+  for _ in $(seq 1 50); do
+    if ip netns exec "$ns_b" ss -Hltn 'sport = :5203' | grep -F '10.90.19.2' >/dev/null; then
+      listening=1
+      break
+    fi
+    sleep 0.1
+  done
+  ((listening)) || { echo 'THROUGHPUT_OBSERVATION_SERVER_UNAVAILABLE' >&2; exit 1; }
+  ip netns exec "$ns_a" env STL_LIVE_IPERF_NETNS=1 \
+    "$STL_E2E_PREBUILT_TEST" -test.run '^TestThroughputLiveObservation$' -test.v -test.count=1
+  wait "$server_pid"
+  server_pid=''
+fi

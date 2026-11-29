@@ -111,6 +111,12 @@ if [[ $ready != 1 ]]; then
 fi
 echo 'PASS: native MASQUE public TLS TUN and bilateral private ICMP'
 
+# Run the real shared diagnostic adapter, including the full-size DF echo.
+for side in alpha beta; do
+  STL_MASQUE_SAMPLE_SIDE="$side" ip netns exec "$side" "$lab/stl-stage" -test.run '^TestMASQUEKernelLabInnerSample$' -test.v
+done
+echo 'PASS: bilateral 1280-byte inner IPv4 DF sample without outer PMTU claim'
+
 if [[ $transport == h3 ]]; then
   ip netns exec beta "$lab/stl-stage" -test.run '^TestMASQUEKernelLabH3HTTP$' -test.v
   echo 'PASS: genuine HTTP/3 GET/HEAD without client certificate'

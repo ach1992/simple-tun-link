@@ -2,7 +2,7 @@ package diagnostics
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -35,6 +35,7 @@ const (
 	QualityReasonUnsupported QualityReason = "probe_unsupported"
 	QualityReasonProbeError  QualityReason = "probe_error"
 	QualityReasonTooLarge    QualityReason = "small_packet_too_large"
+	QualityReasonWindowEnded QualityReason = "observation_window_ended"
 )
 
 // QualityResult is intentionally secret-free and distinguishes "no valid RTT"
@@ -53,6 +54,8 @@ type QualityResult struct {
 	MinRTTMs        *float64      `json:"min_rtt_ms"`
 	AvgRTTMs        *float64      `json:"avg_rtt_ms"`
 	MaxRTTMs        *float64      `json:"max_rtt_ms"`
+	P50RTTMs        *float64      `json:"p50_rtt_ms,omitempty"`
+	P95RTTMs        *float64      `json:"p95_rtt_ms,omitempty"`
 	JitterMs        *float64      `json:"jitter_ms"`
 	Reason          QualityReason `json:"reason,omitempty"`
 }
@@ -86,81 +89,83 @@ func MeasureQuality(ctx context.Context, link domain.Link, selectedMTU, count in
 		return out, nil
 	}
 	packetSize := min(normalProbePacketSize, selectedMTU)
-	var sumRTT time.Duration
-	var minRTT, maxRTT time.Duration
-	var previous time.Duration
-	var hasPrevious bool
-	var jitterSum time.Duration
-	var jitterPairs int
-
+	series := qualitySeries{out: out}
 	for i := 0; i < count; i++ {
 		if err := ctx.Err(); err != nil {
 			return QualityResult{}, err
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, qualityProbeAttemptTimeout)
-		sample, callErr := prober.Probe(probeCtx, link, packetSize)
-		exceeded := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
-		cancel()
-		out.ProbeCalls++
+		sample, failed := qualityAttempt(ctx, link, packetSize, prober)
 		if err := ctx.Err(); err != nil {
 			return QualityResult{}, err
 		}
-		if callErr != nil || exceeded {
-			// A tool/context failure is NOT evidence that an ICMP echo was
-			// transmitted and lost. Only an explicit adapter ProbeTimeout
-			// outcome is counted as packet loss.
-			if out.PacketsSent != 0 {
-				out.Status = QualityPartial
-			}
-			out.Reason = QualityReasonProbeError
+		if !series.record(sample, failed) {
 			break
-		}
-		if sample.Outcome == ProbeUnsupported || (sample.Outcome != ProbeReply &&
-			sample.Outcome != ProbeTimeout && sample.Outcome != ProbeTooLarge) ||
-			(sample.Outcome == ProbeReply && (sample.RTT < 0 || sample.RTT > qualityProbeAttemptTimeout)) {
-			if out.PacketsSent != 0 {
-				out.Status = QualityPartial
-			}
-			if sample.Outcome == ProbeUnsupported {
-				out.Reason = QualityReasonUnsupported
-			} else {
-				out.Reason = QualityReasonProbeError
-			}
-			break
-		}
-		if sample.Outcome == ProbeTooLarge {
-			// A local fragmentation rejection is a diagnostic failure,
-			// not a transmitted packet, and cannot become packet loss.
-			if out.PacketsSent != 0 {
-				out.Status = QualityPartial
-			}
-			out.Reason = QualityReasonTooLarge
-			break
-		}
-		out.PacketsSent++
-		switch sample.Outcome {
-		case ProbeReply:
-			out.PacketsReceived++
-			if out.PacketsReceived == 1 || sample.RTT < minRTT {
-				minRTT = sample.RTT
-			}
-			if sample.RTT > maxRTT {
-				maxRTT = sample.RTT
-			}
-			sumRTT += sample.RTT
-			if hasPrevious {
-				delta := sample.RTT - previous
-				if delta < 0 {
-					delta = -delta
-				}
-				jitterSum += delta
-				jitterPairs++
-			}
-			previous, hasPrevious = sample.RTT, true
-		case ProbeTimeout:
-			hasPrevious = false
 		}
 	}
+	return series.result(), nil
+}
+
+// qualitySeries is shared by short diagnosis and the explicitly requested
+// concurrent benchmark observer. Only completed, attributable probes count.
+type qualitySeries struct {
+	out                      QualityResult
+	rtts                     []time.Duration
+	sum, jitterSum, previous time.Duration
+	hasPrevious              bool
+	jitterPairs              int
+}
+
+func qualityAttempt(ctx context.Context, link domain.Link, size int, prober DFProber) (ProbeSample, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, qualityProbeAttemptTimeout)
+	defer cancel()
+	sample, err := prober.Probe(probeCtx, link, size)
+	return sample, err != nil || probeCtx.Err() != nil
+}
+
+func (s *qualitySeries) record(sample ProbeSample, failed bool) bool {
+	s.out.ProbeCalls++
+	reason := QualityReasonNone
+	switch {
+	case failed:
+		reason = QualityReasonProbeError
+	case sample.Outcome == ProbeUnsupported:
+		reason = QualityReasonUnsupported
+	case sample.Outcome == ProbeTooLarge:
+		reason = QualityReasonTooLarge
+	case sample.Outcome != ProbeReply && sample.Outcome != ProbeTimeout:
+		reason = QualityReasonProbeError
+	case sample.Outcome == ProbeReply && (sample.RTT < 0 || sample.RTT > qualityProbeAttemptTimeout):
+		reason = QualityReasonProbeError
+	}
+	if reason != QualityReasonNone {
+		s.out.Reason = reason
+		if s.out.PacketsSent != 0 {
+			s.out.Status = QualityPartial
+		}
+		return false
+	}
+	s.out.PacketsSent++
+	if sample.Outcome == ProbeTimeout {
+		s.hasPrevious = false
+		return true
+	}
+	s.out.PacketsReceived++
+	s.rtts = append(s.rtts, sample.RTT)
+	s.sum += sample.RTT
+	if s.hasPrevious {
+		delta := sample.RTT - s.previous
+		if delta < 0 {
+			delta = -delta
+		}
+		s.jitterSum += delta
+		s.jitterPairs++
+	}
+	s.previous, s.hasPrevious = sample.RTT, true
+	return true
+}
+
+func (s *qualitySeries) result() QualityResult {
+	out := s.out
 	if out.PacketsSent > 0 {
 		if out.Status != QualityPartial {
 			out.Status = QualityMeasured
@@ -168,18 +173,55 @@ func MeasureQuality(ctx context.Context, link domain.Link, selectedMTU, count in
 		loss := float64(out.PacketsSent-out.PacketsReceived) * 100 / float64(out.PacketsSent)
 		out.PacketLossPct = &loss
 	}
-	if out.PacketsReceived > 0 {
+	if len(s.rtts) > 0 {
 		out.Reachable = true
-		minMS := durationMilliseconds(minRTT)
-		maxMS := durationMilliseconds(maxRTT)
-		avgMS := durationMilliseconds(sumRTT) / float64(out.PacketsReceived)
-		out.MinRTTMs, out.MaxRTTMs, out.AvgRTTMs = &minMS, &maxMS, &avgMS
+		slices.Sort(s.rtts)
+		n := len(s.rtts)
+		low, high := durationMilliseconds(s.rtts[0]), durationMilliseconds(s.rtts[n-1])
+		avg := durationMilliseconds(s.sum) / float64(n)
+		// Nearest rank; disclose sample count rather than pretending a
+		// small sample gives a stable tail percentile.
+		p50, p95 := durationMilliseconds(s.rtts[(n*50+99)/100-1]), durationMilliseconds(s.rtts[(n*95+99)/100-1])
+		out.MinRTTMs, out.MaxRTTMs, out.AvgRTTMs = &low, &high, &avg
+		out.P50RTTMs, out.P95RTTMs = &p50, &p95
 	}
-	if jitterPairs != 0 {
-		jitterMS := durationMilliseconds(jitterSum) / float64(jitterPairs)
-		out.JitterMs = &jitterMS
+	if s.jitterPairs != 0 {
+		jitter := durationMilliseconds(s.jitterSum) / float64(s.jitterPairs)
+		out.JitterMs = &jitter
 	}
-	return out, nil
+	return out
+}
+
+// MeasureQualityDuring samples until the caller closes the observation
+// window. Each completed sample uses the existing DF probe and accounting.
+// Cancellation of an in-flight sample is not a lost packet. Probe starts
+// are separated by at least one second; no backlog or background service.
+func MeasureQualityDuring(ctx context.Context, link domain.Link, mtu int, prober DFProber) QualityResult {
+	series := qualitySeries{out: QualityResult{Status: QualityUnavailable}}
+	if prober == nil || mtu < MinIPv4MTU || mtu > MaxIPv4MTU || link.Validate() != nil {
+		series.out.Reason = QualityReasonNoProbe
+		return series.result()
+	}
+	for ctx.Err() == nil {
+		start := time.Now()
+		sample, failed := qualityAttempt(ctx, link, min(normalProbePacketSize, mtu), prober)
+		if ctx.Err() != nil {
+			break
+		}
+		if !series.record(sample, failed) {
+			return series.result()
+		}
+		wait := time.NewTimer(max(0, time.Second-time.Since(start)))
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+		case <-wait.C:
+		}
+	}
+	if series.out.PacketsSent == 0 {
+		series.out.Reason = QualityReasonWindowEnded
+	}
+	return series.result()
 }
 
 func durationMilliseconds(d time.Duration) float64 {
