@@ -31,6 +31,48 @@ type PrivatePacketIO interface {
 	WritePacket(context.Context, []byte) error
 }
 
+// Both directions use the same bounded burst and per-packet private route
+// checks. An in-memory or other packet source may expose only single reads.
+const privatePacketBurst = 64
+
+type privatePacketBatchReader interface {
+	ReadPackets(context.Context) ([][]byte, error)
+}
+
+func readPrivateBurst(ctx context.Context, pipe PrivatePacketIO, own, peer netip.Addr) ([][]byte, error) {
+	var packets [][]byte
+	if batch, ok := pipe.(privatePacketBatchReader); ok {
+		var err error
+		packets, err = batch.ReadPackets(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(packets) == 0 || len(packets) > privatePacketBurst {
+			return nil, errors.New("MASQUE invalid private packet burst")
+		}
+	} else {
+		p, err := pipe.ReadPacket(ctx)
+		if err != nil {
+			return nil, err
+		}
+		packets = [][]byte{p}
+	}
+	accepted := packets[:0]
+	for _, p := range packets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		allow, err := validateLocalTunIPv4Packet(p, own, peer)
+		if err != nil {
+			return nil, err
+		}
+		if allow {
+			accepted = append(accepted, p)
+		}
+	}
+	return accepted, nil
+}
+
 type H2ListenConfig struct {
 	ListenAddress string
 	TLSServerName string
@@ -252,6 +294,9 @@ func (h *h2ServerConn) sendData(ctx context.Context, data []byte) error {
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
 	for len(data) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		h.flowMu.Lock()
 		n := min(int64(len(data)), h.peerFrameSize, h.connWindow, h.streamWindow)
 		if n > 0 {
@@ -711,7 +756,15 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 			}
 			s.active = true
 			s.activeMu.Unlock()
+			var outboundDone chan struct{}
 			defer func() {
+				// Retain exclusive ownership until the previous reader
+				// cannot consume a packet intended for a new connection.
+				cancel()
+				_ = conn.Close()
+				if outboundDone != nil {
+					<-outboundDone
+				}
 				s.activeMu.Lock()
 				s.active = false
 				s.activeMu.Unlock()
@@ -736,7 +789,9 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 			// The H2 reader therefore stays active while the single ordered
 			// outbound worker sends the assignment. Never wait for flow-control
 			// updates on the same goroutine that must read those updates.
+			outboundDone = make(chan struct{})
 			go func() {
+				defer close(outboundDone)
 				assignCtx, stopAssign := context.WithTimeout(ctx, 12*time.Second)
 				err := h.sendData(assignCtx, capsule)
 				stopAssign()
@@ -749,30 +804,13 @@ func (s *H2Server) serveH2(parent context.Context, conn net.Conn) error {
 					return
 				}
 				for {
-					packet, err := s.pipe.ReadPacket(ctx)
-					if err != nil {
-						select {
-						case outErrors <- err:
-						default:
-						}
-						cancel()
-						return
-					}
-					allow, err := validateLocalTunIPv4Packet(packet, s.cfg.LocalIPv4, s.cfg.PeerIPv4)
-					if err != nil {
-						select {
-						case outErrors <- err:
-						default:
-						}
-						cancel()
-						return
-					}
-					if !allow {
-						continue
-					}
-					wire, err := datagramCapsule(packet)
+					packets, err := readPrivateBurst(ctx, s.pipe, s.cfg.LocalIPv4, s.cfg.PeerIPv4)
 					if err == nil {
-						err = h.sendData(ctx, wire)
+						var wire []byte
+						wire, err = encodeDatagramBatch(packets)
+						if err == nil {
+							err = h.sendData(ctx, wire)
+						}
 					}
 					if err != nil {
 						select {

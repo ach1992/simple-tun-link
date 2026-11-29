@@ -287,10 +287,11 @@ func runDialSession(ctx context.Context, fd, mtu int, own, peer netip.Addr, clie
 	defer cancel()
 	failures := make(chan error, 2)
 	var workers sync.WaitGroup
+	tun := &kernelTun{fd: fd, mtu: mtu}
 	workers.Add(2)
 	go func() {
 		defer workers.Done()
-		failures <- forwardTunToH2(session, fd, mtu, own, peer, client)
+		failures <- forwardTunToH2(session, tun, own, peer, client)
 	}()
 	go func() {
 		defer workers.Done()
@@ -310,25 +311,9 @@ func runDialSession(ctx context.Context, fd, mtu int, own, peer netip.Addr, clie
 				failures <- errors.New("MASQUE private peer source mismatch")
 				return
 			}
-			for len(pkt) != 0 {
-				n, err := unix.Write(fd, pkt)
-				if err == unix.EINTR {
-					continue
-				}
-				if err == unix.EAGAIN {
-					select {
-					case <-session.Done():
-						failures <- session.Err()
-						return
-					case <-time.After(time.Millisecond):
-					}
-					continue
-				}
-				if err != nil || n == 0 {
-					failures <- fmt.Errorf("MASQUE private TUN write failed: %w", err)
-					return
-				}
-				pkt = pkt[n:]
+			if err := tun.WritePacket(session, pkt); err != nil {
+				failures <- err
+				return
 			}
 		}
 	}()
@@ -346,54 +331,11 @@ func runDialSession(ctx context.Context, fd, mtu int, own, peer netip.Addr, clie
 	return result
 }
 
-func forwardTunToH2(ctx context.Context, fd, mtu int, own, peer netip.Addr, client *H2Client) error {
-	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+func forwardTunToH2(ctx context.Context, tun *kernelTun, own, peer netip.Addr, client *H2Client) error {
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-client.Done():
-			return client.Err()
-		default:
-		}
-		n, err := unix.Poll(fds, 25)
-		if err == unix.EINTR {
-			continue
-		}
+		packets, err := readPrivateBurst(ctx, tun, own, peer)
 		if err != nil {
 			return err
-		}
-		if n == 0 {
-			continue
-		}
-		if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
-			return errors.New("MASQUE private TUN poll failed")
-		}
-		if fds[0].Revents&unix.POLLIN == 0 {
-			continue
-		}
-		packets := make([][]byte, 0, 64)
-		for i := 0; i < cap(packets); i++ {
-			p := make([]byte, mtu+64)
-			read, err := unix.Read(fd, p)
-			if err == unix.EAGAIN {
-				break
-			}
-			if err == unix.EINTR {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("MASQUE TUN read failed: %w", err)
-			}
-			p = p[:read]
-			accept, err := validateLocalTunIPv4Packet(p, own, peer)
-			if err != nil {
-				return err
-			}
-			if !accept {
-				continue // Kernel may originate IPv6 router solicitations on an IPv4-only TUN.
-			}
-			packets = append(packets, p)
 		}
 		if err := client.SendPackets(ctx, packets); err != nil {
 			return err

@@ -59,6 +59,12 @@ func readVarint(data []byte) (uint64, int, error) {
 }
 
 func datagramCapsule(ip []byte) ([]byte, error) {
+	return appendDatagramCapsule(nil, ip)
+}
+
+// Append directly into a batch buffer rather than allocating a separate
+// capsule and then copying it again.
+func appendDatagramCapsule(dst, ip []byte) ([]byte, error) {
 	if len(ip) < 20 || len(ip) > maxIPv4Packet || ip[0]>>4 != 4 {
 		return nil, errors.New("MASQUE IPv4 datagram is invalid")
 	}
@@ -66,9 +72,33 @@ func datagramCapsule(ip []byte) ([]byte, error) {
 	if total != len(ip) || total < int(ip[0]&0x0f)*4 || ip[0]&0x0f < 5 {
 		return nil, errors.New("MASQUE IPv4 datagram length is inconsistent")
 	}
-	out, _ := appendVarint(make([]byte, 0, len(ip)+10), capsuleDatagram)
+	out, _ := appendVarint(dst, capsuleDatagram)
 	out, _ = appendVarint(out, uint64(len(ip)+1)) // Context ID is zero
 	return append(append(out, 0), ip...), nil
+}
+
+func encodeDatagramBatch(packets [][]byte) ([]byte, error) {
+	if len(packets) == 0 {
+		return nil, nil
+	}
+	// The normal kernel path supplies at most one small bounded burst.
+	// Pre-size once for that burst; keep validation in appendDatagramCapsule.
+	total := 0
+	for _, p := range packets {
+		if len(p) < 20 || len(p) > maxIPv4Packet {
+			return nil, errors.New("MASQUE IPv4 datagram is invalid")
+		}
+		total += len(p) + 10
+	}
+	out := make([]byte, 0, total)
+	for _, p := range packets {
+		var err error
+		out, err = appendDatagramCapsule(out, p)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 type capsuleStream struct {
