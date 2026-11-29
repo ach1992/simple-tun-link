@@ -90,7 +90,7 @@ func menuImportMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 		menuNotice(out, "INFO", "MASQUE import stopped before any receiver credential or Link change. Complete the selected prerequisites, then import the same original offer.")
 		return 0
 	}
-	var local masqueLocalCertificate
+	var local masqueLocalOptions
 	if details.ServerTrust == domain.MASQUEServerTrustSystem && details.Role == "listen" {
 		p := createPrompts{reader: reader, out: out, errOut: errOut}
 		local, err = askMASQUELocalCertificate(p, offer.Receiver.MASQUE.TLSServerName)
@@ -98,7 +98,17 @@ func menuImportMASQUE(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 			return p.failed(err)
 		}
 	}
+	if details.Transport == domain.MASQUETransportH3 && details.PublicTLS && details.Role == "listen" {
+		p := createPrompts{reader: reader, out: out, errOut: errOut}
+		local.origin, err = askMASQUEWebOrigin(p)
+		if err != nil {
+			return p.failed(err)
+		}
+	}
 	showMASQUEServerTrust(out, details.ServerTrust, details.Role, local)
+	if local.origin != "" {
+		menuField(out, "Authorized local web origin", safeMenuText(local.origin))
+	}
 	if err := clearQueuedMenuConfirmation(input, reader); err != nil {
 		return 2
 	}

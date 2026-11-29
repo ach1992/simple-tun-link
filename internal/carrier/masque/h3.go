@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -253,6 +255,7 @@ type H3Server struct {
 	pipe   PrivatePacketIO
 	mu     sync.Mutex
 	active bool
+	origin *webOriginProxy
 }
 
 func NewH3Server(cfg H2ListenConfig, pipe PrivatePacketIO) (*H3Server, error) {
@@ -262,12 +265,26 @@ func NewH3Server(cfg H2ListenConfig, pipe PrivatePacketIO) (*H3Server, error) {
 	if pipe == nil {
 		return nil, errors.New("MASQUE H3 private packet interface unavailable")
 	}
-	return &H3Server{cfg: cfg, pipe: pipe}, nil
+	s := &H3Server{cfg: cfg, pipe: pipe}
+	if cfg.WebOrigin != "" {
+		if !cfg.PublicTLS {
+			return nil, errors.New("operator web origin requires public TLS with independent tunnel bearer authentication")
+		}
+		origin, err := newWebOriginProxy(cfg.WebOrigin)
+		if err != nil {
+			return nil, err
+		}
+		s.origin = origin
+	}
+	return s, nil
 }
 
 // ServePacketConn borrows an already-bound UDP socket. Binding before
 // starting the owned TUN avoids reporting readiness for an occupied port.
 func (s *H3Server) ServePacketConn(ctx context.Context, socket net.PacketConn) error {
+	if s.origin != nil {
+		defer s.origin.transport.CloseIdleConnections()
+	}
 	tc := serverTLSConfig(s.cfg)
 	tc.MinVersion = tls.VersionTLS13
 	tc.NextProtos = []string{http3.NextProtoH3}
@@ -299,19 +316,26 @@ func (s *H3Server) ServePacketConn(ctx context.Context, socket net.PacketConn) e
 
 func (s *H3Server) serveRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect {
-		// The existing H2 endpoint's genuine local status resource also
-		// works on H3; externally managed web origin integration is separate.
 		if !s.cfg.PublicTLS || !publicHTTPAuthorityMatches(s.cfg.TLSServerName, s.cfg.ListenAddress, r.Host) ||
-			(r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			r.Method == http.MethodTrace || r.Header.Get("Upgrade") != "" ||
+			containsTunnelBearer(r.Header, s.cfg.BearerToken) ||
+			path.Clean(r.URL.Path) == strings.TrimSuffix(connectIPPath, "/") {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		if r.URL.Path != "/" {
+		if s.origin != nil {
+			s.origin.handler.ServeHTTP(w, r)
+			return
+		}
+		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = io.WriteString(w, "STL MASQUE HTTP/3 endpoint\n")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "STL MASQUE HTTP/3 endpoint\n")
+		}
 		return
 	}
 	_, port, _ := net.SplitHostPort(s.cfg.ListenAddress)

@@ -60,26 +60,41 @@ func askMASQUEServerTrust(p createPrompts) (string, error) {
 	}
 }
 
-func askMASQUELocalCertificate(p createPrompts, name string) (masqueLocalCertificate, error) {
+func askMASQUELocalCertificate(p createPrompts, name string) (masqueLocalOptions, error) {
 	menuProse(p.out, "Enter the listener's local full certificate chain and private key file paths. STL reads the files; your certificate manager continues to own and renew them.")
 	for {
 		cert, err := p.ask("Certificate chain file (absolute path; q=back): ")
 		if err != nil {
-			return masqueLocalCertificate{}, err
+			return masqueLocalOptions{}, err
 		}
 		key, err := p.ask("Private key file (absolute path; q=back): ")
 		if err != nil {
-			return masqueLocalCertificate{}, err
+			return masqueLocalOptions{}, err
 		}
 		if err := masque.VerifyManagedCertificateSource(cert, key, name); err != nil {
 			menuNotice(p.out, "WARNING", err.Error())
 			continue
 		}
-		return masqueLocalCertificate{cert: cert, key: key}, nil
+		return masqueLocalOptions{cert: cert, key: key}, nil
 	}
 }
 
-func showMASQUEServerTrust(out io.Writer, trust, role string, local masqueLocalCertificate) {
+func askMASQUEWebOrigin(p createPrompts) (string, error) {
+	menuProse(p.out, "Optional: expose an existing web service you operate on this same host via the HTTP/3 listener. Tunnel credentials are not forwarded. Leave blank for the built-in status endpoint.")
+	for {
+		raw, err := p.ask("Local web origin (example http://127.0.0.1:8080; Enter=none): ")
+		if err != nil || raw == "" {
+			return raw, err
+		}
+		if err := masque.ValidateWebOrigin(raw); err != nil {
+			menuNotice(p.out, "WARNING", err.Error())
+			continue
+		}
+		return raw, nil
+	}
+}
+
+func showMASQUEServerTrust(out io.Writer, trust, role string, local masqueLocalOptions) {
 	if trust != domain.MASQUEServerTrustSystem {
 		menuField(out, "Server certificate trust", "Dedicated Link CA")
 		return
@@ -257,9 +272,15 @@ func menuCreateMASQUETransport(input io.Reader, reader *bufio.Reader, out, errOu
 	if err != nil {
 		return p.failed(err)
 	}
-	var local masqueLocalCertificate
+	var local masqueLocalOptions
 	if trust == domain.MASQUEServerTrustSystem && role == "listen" {
 		local, err = askMASQUELocalCertificate(p, tlsName)
+		if err != nil {
+			return p.failed(err)
+		}
+	}
+	if transport == domain.MASQUETransportH3 && publicTLS && role == "listen" {
+		local.origin, err = askMASQUEWebOrigin(p)
 		if err != nil {
 			return p.failed(err)
 		}
@@ -305,6 +326,9 @@ func menuCreateMASQUETransport(input io.Reader, reader *bufio.Reader, out, errOu
 		menuField(out, "TLS authentication", "Private mTLS (default)")
 	}
 	showMASQUEServerTrust(out, trust, role, local)
+	if local.origin != "" {
+		menuField(out, "Authorized local web origin", safeMenuText(local.origin))
+	}
 	showCarrierDirectionReview(out, own, peer, role, source, protocol, port)
 	menuField(out, "TLS server name", safeMenuText(tlsName))
 	menuField(out, "Private IPv4 /32", addresses.Local.Addr().String()+" <-> "+addresses.Peer.Addr().String())

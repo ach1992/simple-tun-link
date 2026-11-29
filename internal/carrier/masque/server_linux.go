@@ -41,6 +41,7 @@ type ListenAgentConfig struct {
 	PeerSPKIBase64 string        `json:"peer_spki_base64,omitempty"`
 	PublicTLS      bool          `json:"public_tls,omitempty"`
 	BearerFile     string        `json:"bearer_file,omitempty"`
+	WebOrigin      string        `json:"web_origin,omitempty"`
 }
 
 func (c ListenAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
@@ -88,6 +89,14 @@ func (c ListenAgentConfig) validate(offer bool) (netip.Addr, netip.Addr, error) 
 		}
 	} else if c.ServerCertFile == "" || c.ServerKeyFile == "" {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TLS identity incomplete")
+	}
+	if c.WebOrigin != "" {
+		if offer || c.Transport != domain.MASQUETransportH3 || !c.PublicTLS {
+			return netip.Addr{}, netip.Addr{}, errors.New("web origin must be selected locally for a public TLS HTTP/3 listener")
+		}
+		if err := ValidateWebOrigin(c.WebOrigin); err != nil {
+			return netip.Addr{}, netip.Addr{}, err
+		}
 	}
 	if c.PublicTLS {
 		if c.BearerFile == "" || c.PeerSPKIBase64 != "" {
@@ -308,7 +317,7 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 	listenConfig := H2ListenConfig{
 		ListenAddress: cfg.ListenAddress, TLSServerName: cfg.TLSServerName,
 		ServerCert: identity, GetCertificate: getCertificate, PeerSPKI: pin, PublicTLS: cfg.PublicTLS,
-		BearerToken: bearer, LocalIPv4: own, PeerIPv4: peer,
+		BearerToken: bearer, LocalIPv4: own, PeerIPv4: peer, WebOrigin: cfg.WebOrigin,
 	}
 	pipe := &kernelTun{fd: int(tun.Fd()), mtu: cfg.MTU}
 	if socket != nil {

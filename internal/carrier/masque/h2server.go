@@ -83,6 +83,7 @@ type H2ListenConfig struct {
 	PeerSPKI    []byte
 	PublicTLS   bool
 	BearerToken []byte
+	WebOrigin   string
 	LocalIPv4   netip.Addr
 	PeerIPv4    netip.Addr
 }
@@ -148,6 +149,9 @@ func NewH2Server(cfg H2ListenConfig, pipe PrivatePacketIO) (*H2Server, error) {
 }
 
 func newH2ServerWithLiveness(cfg H2ListenConfig, pipe PrivatePacketIO, idleLimit time.Duration) (*H2Server, error) {
+	if cfg.WebOrigin != "" {
+		return nil, errors.New("operator web origin is currently supported by the native HTTP/3 listener")
+	}
 	if idleLimit <= 0 {
 		return nil, errors.New("MASQUE H2 peer idle limit must be positive")
 	}

@@ -185,66 +185,79 @@ func masqueOperationContext() (context.Context, context.CancelFunc) {
 }
 
 // Local certificate paths are explicit operator input, never handoff data.
-type masqueLocalCertificate struct {
-	cert, key string
+type masqueLocalOptions struct {
+	cert, key, origin string
 }
 
-func (c masqueLocalCertificate) flags() []string {
-	if c == (masqueLocalCertificate{}) {
-		return nil
+func (c masqueLocalOptions) flags() []string {
+	var args []string
+	if c.cert != "" || c.key != "" {
+		args = append(args, "--certificate-file", c.cert, "--private-key-file", c.key)
 	}
-	return []string{"--certificate-file", c.cert, "--private-key-file", c.key}
+	if c.origin != "" {
+		args = append(args, "--web-origin", c.origin)
+	}
+	return args
 }
-
-func parseMASQUELocalCertificate(args []string) (masqueLocalCertificate, bool) {
-	var c masqueLocalCertificate
+func parseMASQUELocalOptions(args []string) (masqueLocalOptions, bool) {
+	var c masqueLocalOptions
 	if len(args) > 0 && args[len(args)-1] == "--json" {
 		args = args[:len(args)-1]
 	}
-	if len(args) == 0 {
-		return c, true
-	}
-	if len(args) != 4 {
+	if len(args)%2 != 0 {
 		return c, false
 	}
 	for i := 0; i < len(args); i += 2 {
+		value := args[i+1]
+		if value == "" {
+			return c, false
+		}
 		switch args[i] {
 		case "--certificate-file":
 			if c.cert != "" {
 				return c, false
 			}
-			c.cert = args[i+1]
+			c.cert = value
 		case "--private-key-file":
 			if c.key != "" {
 				return c, false
 			}
-			c.key = args[i+1]
+			c.key = value
+		case "--web-origin":
+			if c.origin != "" || masque.ValidateWebOrigin(value) != nil {
+				return c, false
+			}
+			c.origin = value
 		default:
 			return c, false
 		}
 	}
-	return c, masque.ValidateManagedCertificatePaths(c.cert, c.key) == nil
+	if c.cert != "" || c.key != "" {
+		return c, masque.ValidateManagedCertificatePaths(c.cert, c.key) == nil
+	}
+	return c, true
 }
-
-func (c masqueLocalCertificate) validateFor(link domain.Link) error {
+func (c masqueLocalOptions) validateFor(link domain.Link) error {
+	if c.origin != "" && (link.MASQUE.Role != "listen" || !link.MASQUE.PublicTLS || link.MASQUE.TransportName() != domain.MASQUETransportH3) {
+		return fmt.Errorf("web origin is only accepted for a local public TLS HTTP/3 listener")
+	}
 	required := link.MASQUE.Role == "listen" && link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem
 	if !required {
-		if c != (masqueLocalCertificate{}) {
+		if c.cert != "" || c.key != "" {
 			return fmt.Errorf("managed certificate files are only accepted for the local system-trust listener")
 		}
 		return nil
 	}
-	if c == (masqueLocalCertificate{}) {
+	if c.cert == "" || c.key == "" {
 		return fmt.Errorf("local system-trust listener requires --certificate-file and --private-key-file")
 	}
 	return masque.VerifyManagedCertificateSource(c.cert, c.key, link.MASQUE.TLSServerName)
 }
-
-func (c masqueLocalCertificate) bind(root string, link domain.Link, files map[string][]byte) (domain.Link, error) {
-	if c == (masqueLocalCertificate{}) {
+func (c masqueLocalOptions) bind(root string, link domain.Link, files map[string][]byte) (domain.Link, error) {
+	if c == (masqueLocalOptions{}) {
 		return link, nil
 	}
-	return masquehost.BindLocalCertificateReference(root, link, files, c.cert, c.key)
+	return masquehost.BindLocalListenerOptions(root, link, files, c.cert, c.key, c.origin)
 }
 
 // Only mutation commands enter the canonical Engine; preview is read-only.
@@ -259,11 +272,11 @@ func linkMASQUECommand(args []string, in io.Reader, out, errOut io.Writer, optio
 	case "create-masque":
 		if len(args) < 4 || args[1] != "--stdin" || args[2] != "--output" {
 			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid,
-				"usage: stl link create-masque --stdin --output <private-file> [--certificate-file PATH --private-key-file PATH] [--json]", out, errOut)
+				"usage: stl link create-masque --stdin --output <private-file> [--certificate-file PATH --private-key-file PATH] [--web-origin URL] [--json]", out, errOut)
 		}
-		local, valid := parseMASQUELocalCertificate(args[4:])
+		local, valid := parseMASQUELocalOptions(args[4:])
 		if !valid {
-			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "invalid local certificate options; specify both absolute file paths", out, errOut)
+			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "invalid local listener options; certificate paths must be paired and web origin must be an explicit loopback URL", out, errOut)
 		}
 		return createMASQUE(in, args[3], local, jsonOutput, out, errOut, options)
 	case "preview-masque":
@@ -284,9 +297,9 @@ func linkMASQUECommand(args []string, in io.Reader, out, errOut io.Writer, optio
 			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid,
 				"usage: stl link "+args[0]+" --stdin --confirm <sha256> [--json]", out, errOut)
 		}
-		local, valid := parseMASQUELocalCertificate(args[4:])
-		if !valid || (args[0] == "resume-masque" && local != (masqueLocalCertificate{})) {
-			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "invalid local certificate options; resume uses the original protected configuration", out, errOut)
+		local, valid := parseMASQUELocalOptions(args[4:])
+		if !valid || (args[0] == "resume-masque" && local != (masqueLocalOptions{})) {
+			return masqueCommandError(args[0], jsonOutput, "", stlerr.CodeInvalid, "invalid local listener options; resume uses the original protected configuration", out, errOut)
 		}
 		return importOrResumeMASQUE(args[0], in, args[3], local, jsonOutput, out, errOut, options)
 	default:
@@ -301,7 +314,7 @@ func masqueDefaultRoot(options *runtimeOptions) string {
 	return state.DefaultRoot
 }
 
-func createMASQUE(in io.Reader, output string, local masqueLocalCertificate, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
+func createMASQUE(in io.Reader, output string, local masqueLocalOptions, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
 	const op = "create-masque"
 	raw, err := io.ReadAll(io.LimitReader(in, maxDesiredLinkBytes+1))
 	if err != nil || len(raw) == 0 || len(raw) > maxDesiredLinkBytes || ensureUnambiguousJSON(raw) != nil {
@@ -443,7 +456,7 @@ func previewMASQUE(offer masqueOfferV1, digest string, jsonOutput bool, out io.W
 	return 0
 }
 
-func importOrResumeMASQUE(op string, in io.Reader, confirmation string, local masqueLocalCertificate, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
+func importOrResumeMASQUE(op string, in io.Reader, confirmation string, local masqueLocalOptions, jsonOutput bool, out, errOut io.Writer, options *runtimeOptions) int {
 	root := masqueDefaultRoot(options)
 	offer, raw, err := decodeMASQUEOffer(in, root)
 	if err != nil {

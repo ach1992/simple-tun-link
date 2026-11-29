@@ -139,24 +139,40 @@ func materialDigest(files map[string][]byte) string {
 	return hex.EncodeToString(hasher.Sum(nil))
 }
 
-// BindLocalCertificateReference finalizes an unbound listener template after
+// BindLocalListenerOptions finalizes local listener options after
 // the operator has verified the original handoff. It is pure: only the exact
-// local protected config changes, never the externally managed certificate.
-func BindLocalCertificateReference(root string, link domain.Link, files map[string][]byte, cert, key string) (domain.Link, error) {
-	if link.MASQUE.Role != "listen" || link.MASQUE.ServerTrust != domain.MASQUEServerTrustSystem {
-		return link, errors.New("MASQUE managed certificate references are only valid on the system-trust listener")
+// local protected config changes, never the externally managed certificate or web origin.
+func BindLocalListenerOptions(root string, link domain.Link, files map[string][]byte, cert, key, origin string) (domain.Link, error) {
+	if link.MASQUE.Role != "listen" {
+		return link, errors.New("MASQUE local listener options require the listener role")
 	}
+	if origin != "" {
+		if !link.MASQUE.PublicTLS || link.MASQUE.TransportName() != domain.MASQUETransportH3 {
+			return link, errors.New("web origin requires public TLS HTTP/3")
+		}
+		if err := masque.ValidateWebOrigin(origin); err != nil {
+			return link, err
+		}
+	}
+
 	if err := VerifyOfferMaterial(root, link, files); err != nil {
 		return link, err
 	}
-	if err := masque.ValidateManagedCertificatePaths(cert, key); err != nil {
-		return link, err
+	if link.MASQUE.ServerTrust == domain.MASQUEServerTrustSystem {
+		if err := masque.ValidateManagedCertificatePaths(cert, key); err != nil {
+			return link, err
+		}
+	} else if cert != "" || key != "" {
+		return link, errors.New("managed certificate references require system trust")
 	}
 	var cfg masque.ListenAgentConfig
 	if err := json.Unmarshal(files["agent.json"], &cfg); err != nil {
 		return link, errors.New("invalid MASQUE unbound listener template")
 	}
-	cfg.ServerCertFile, cfg.ServerKeyFile = cert, key
+	if cfg.SystemTrust {
+		cfg.ServerCertFile, cfg.ServerKeyFile = cert, key
+	}
+	cfg.WebOrigin = origin
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return link, err

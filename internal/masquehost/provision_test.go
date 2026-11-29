@@ -213,11 +213,11 @@ func TestSystemTrustMaterialRequiresLocalBindingAndPreservesAuthentication(t *te
 			}
 			defer ClearFiles(copyFiles)
 			cert, key := "/etc/letsencrypt/live/example/fullchain.pem", "/etc/letsencrypt/live/example/privkey.pem"
-			bound, err := BindLocalCertificateReference(root, unbound, files, cert, key)
+			bound, err := BindLocalListenerOptions(root, unbound, files, cert, key, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			retry, err := BindLocalCertificateReference(root, unbound, copyFiles, cert, key)
+			retry, err := BindLocalListenerOptions(root, unbound, copyFiles, cert, key, "")
 			if err != nil || retry != bound || !bytes.Equal(copyFiles["agent.json"], files["agent.json"]) {
 				t.Fatal("retry changed generation", err)
 			}
@@ -246,7 +246,7 @@ func TestSystemTrustMaterialRequiresLocalBindingAndPreservesAuthentication(t *te
 			if err := VerifyMaterialBundle(root, unbound, files); err == nil {
 				t.Fatal("bound config accepted under unbound digest")
 			}
-			if _, err := BindLocalCertificateReference(root, dial, dialFiles, cert, key); err == nil {
+			if _, err := BindLocalListenerOptions(root, dial, dialFiles, cert, key, ""); err == nil {
 				t.Fatal("dialer accepted listener-local references")
 			}
 		})
@@ -320,7 +320,7 @@ func TestManagedCertificateStagingSystemTrustLab(t *testing.T) {
 	if err := StageFiles(stateDir, unbound, files); err == nil {
 		t.Fatal("unbound template staged")
 	}
-	bound, err := BindLocalCertificateReference(stateDir, unbound, files, cert, key)
+	bound, err := BindLocalListenerOptions(stateDir, unbound, files, cert, key, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,4 +356,48 @@ func TestManagedCertificateStagingSystemTrustLab(t *testing.T) {
 		}
 	}
 	t.Log("PASS: real system trust + descriptor-safe ACME-style symlinks + staging/retry + ownership continuity")
+}
+
+func TestMASQUEH3WebOriginBoundLocallyAndRetryStable(t *testing.T) {
+	root := t.TempDir()
+	link, _ := generateTestLinks(t)
+	link.MASQUE.Transport = domain.MASQUETransportH3
+	link.MASQUE.UDPPort = link.MASQUE.TCPPort
+	link.MASQUE.TCPPort = 0
+	link.MASQUE.PublicTLS = true
+	pair, err := masque.GeneratePair(link.ID, link.MASQUE.TLSServerName, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair.Clear()
+	unbound, files, err := BuildMaterial(root, link, pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearFiles(files)
+	duplicate := make(map[string][]byte, len(files))
+	for k, v := range files {
+		duplicate[k] = bytes.Clone(v)
+	}
+	defer ClearFiles(duplicate)
+	bound, err := BindLocalListenerOptions(root, unbound, files, "", "", "http://127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := BindLocalListenerOptions(root, unbound, duplicate, "", "", "http://127.0.0.1:8080")
+	if err != nil || retry != bound || !bytes.Equal(duplicate["agent.json"], files["agent.json"]) {
+		t.Fatal("local retry changed identity", err)
+	}
+	if bound.MASQUE.MaterialSHA256 == unbound.MASQUE.MaterialSHA256 {
+		t.Fatal("local web origin not material bound")
+	}
+	if VerifyOfferMaterial(root, bound, files) == nil {
+		t.Fatal("peer-origin configuration was accepted")
+	}
+	if err := VerifyMaterialBundle(root, bound, files); err != nil {
+		t.Fatal(err)
+	}
+	if VerifyMaterialBundle(root, unbound, files) == nil {
+		t.Fatal("changed config used old digest")
+	}
 }

@@ -290,7 +290,7 @@ func TestMASQUESystemTrustOfferAndLocalOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 		issued.Clear()
-		local := masqueLocalCertificate{cert: "/etc/ssl/example/fullchain.pem", key: "/etc/ssl/example/privkey.pem"}
+		local := masqueLocalOptions{cert: "/etc/ssl/example/fullchain.pem", key: "/etc/ssl/example/privkey.pem"}
 		if role == "listen" {
 			sender, err = local.bind(root, sender, own)
 			if err != nil {
@@ -346,11 +346,11 @@ func TestMASQUESystemTrustOfferAndLocalOptions(t *testing.T) {
 		{"--certificate-file", "/same", "--private-key-file", "/same"},
 		{"--json", "--certificate-file", "/cert", "--private-key-file", "/key"},
 	} {
-		if _, ok := parseMASQUELocalCertificate(args); ok {
+		if _, ok := parseMASQUELocalOptions(args); ok {
 			t.Fatal("accepted invalid flags", args)
 		}
 	}
-	if c, ok := parseMASQUELocalCertificate([]string{"--private-key-file", "/key", "--certificate-file", "/cert", "--json"}); !ok || c.cert != "/cert" || c.key != "/key" {
+	if c, ok := parseMASQUELocalOptions([]string{"--private-key-file", "/key", "--certificate-file", "/cert", "--json"}); !ok || c.cert != "/cert" || c.key != "/key" {
 		t.Fatal("valid local paths rejected")
 	}
 }

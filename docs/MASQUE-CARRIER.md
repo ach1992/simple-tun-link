@@ -25,8 +25,23 @@ This is not a claim that H3 has shipped in a Stable release.
   automatically.
 - Existing passive status and local readiness are not proof of active remote
   delivery. Private ICMP, application TCP/UDP and explicit throughput tests
-  remain distinct. The simple public GET/HEAD status response is not an
+  remain distinct. The simple public GET/HEAD status response is not by itself an
   integration with an existing web origin.
+- On a **public TLS H3 listener only**, the listener operator may explicitly
+  select an existing first-party HTTP(S) service running on the same host,
+  e.g. `--web-origin http://127.0.0.1:8080` during Create or Import
+  (also available in the guided review). The loopback address and explicit
+  port are fixed in protected local material, never imported from a peer.
+  Existing ordinary request methods, query, headers and streaming content
+  use Go's standard reverse proxy. CONNECT is exclusively handled by the
+  tunnel admission path, not the origin. The reserved tunnel resource,
+  tunnel bearer, foreign authority, TRACE and protocol upgrades are rejected.
+  Origin transport failures return HTTP 502 without retiring the private
+  session; no environment proxy or user-selected destination is used.
+  The origin remains externally owned. HTTPS origin TLS uses normal system
+  verification. This slice does not replace the H2 datapath or implement
+  H2 web-origin forwarding.
+
 - Opt-in isolated kernel lab:
   `STL_MASQUE_PUBLIC_TLS_E2E=approved STL_MASQUE_LAB_TRANSPORT=h3 bash scripts/e2e/masque-public-h2-kernel.sh`.
   Without the transport override the same lab exercises H2. No production
