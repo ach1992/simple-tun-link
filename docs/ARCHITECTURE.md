@@ -1265,7 +1265,7 @@ claims. This is a **reservation/quarantine**, not proof of nft/kernel/systemd
 ownership and not authorization to delete a named object.
 
 Journal publication and fsync must succeed before the first host effect.
-In the current development candidate, the WSS journal writer also takes
+Since v0.1.13, the WSS journal writer also takes
 the existing shared restore-persistence lock **after** maintenance, Link
 and resource locks and holds it through durable State publication, just
 like the source-only QUIC journal. This prevents last-Link Remove or
@@ -1477,7 +1477,7 @@ extended CONNECT-IP at request admission via a protected per-Link
 bearer and offers ordinary GET/HEAD on the same TLS listener. Existing
 private mTLS behavior is unchanged; the Engine rejects silent in-place
 authentication-mode changes. The original exact protected material and
-receipt-bound retirement lifecycle governs both modes. The candidate
+receipt-bound retirement lifecycle governs both modes. The v0.1.37+
 `MASQUE.ServerTrust=system` mode is orthogonal to client admission:
 operator-owned certificate references are bound locally in the protected
 agent config; external chain/key contents are not part of the immutable
@@ -1487,7 +1487,7 @@ The existing helper refreshes a validated certificate pair for new TLS
 handshakes; no separate certificate issuance or Link controller is added. It accepts a
 versioned, explicit IPv4/IPv6 physical source/peer pair and private IPv4
 `/32` routes; a root-owned transient per-Link systemd helper runs authenticated
-RFC 9484 CONNECT-IP over HTTP/2/TLS/TCP by default; the #270 candidate
+RFC 9484 CONNECT-IP over HTTP/2/TLS/TCP by default; v0.1.37
 adds explicit HTTP/3/TLS 1.3/QUIC DATAGRAM over UDP. Transport and socket
 protocol claims are bound to the original Link. It does **not** add a second Engine
 or replace the WSS/QUIC/WireGuard native pathways. Preview is read-only;
