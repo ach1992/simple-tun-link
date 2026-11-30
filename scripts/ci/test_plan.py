@@ -24,6 +24,7 @@ class PlanTests(unittest.TestCase):
             (["internal/backend/ipsec/native.go"], {"cross_backend", "ipsec", "package"}),
             (["internal/carrier/quic/helper_pin.go"], {"managed_wg", "package"}),
             (["scripts/install.sh"], {"package", "ipsec"}),
+            (["scripts/build-artifacts.sh"], {"package", "ipsec"}),
             (["scripts/e2e/cross-backend-docker.sh"], {"cross_backend"}),
             (["scripts/e2e/l2tpv3-netns.sh"], {"l2tpv3"}),
             (["cmd/stl/menu_presentation.go"], {"package", "ipsec"}),

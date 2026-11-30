@@ -56,12 +56,13 @@ EXACT = {
     # the canonical installer; the latter also drives the actual menu.
     **dict.fromkeys((
         "scripts/install.sh", "cmd/stl/canonical-installer.sh",
+        "scripts/build-artifacts.sh",
         "cmd/stl/menu_presentation.go",
         "cmd/stl/menu_presentation_test.go",
     ), ("package", "ipsec")),
     **dict.fromkeys((
         "README.md", "docs/INSTALL.md", "LICENSE", "THIRD-PARTY-NOTICES.txt",
-        "scripts/build-artifacts.sh", "scripts/local-install-entrypoint.sh",
+        "scripts/local-install-entrypoint.sh",
         "scripts/quick-install.sh", "scripts/render-stable-bootstrap.sh",
         "scripts/prepare-mirror.sh", "scripts/test-install.sh",
         "scripts/test-install-requirements.sh", "scripts/test-quick-install.sh",
