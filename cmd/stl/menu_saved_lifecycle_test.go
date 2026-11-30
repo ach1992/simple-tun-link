@@ -131,3 +131,77 @@ func TestMenuLocalActivationPTY(t *testing.T) {
 		t.Fatalf("unexpected local lifecycle: %v", err)
 	}
 }
+
+func TestMenuDependentActivationConfirmationPTY(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	for _, stale := range []bool{false, true} {
+		name := "fresh"
+		if stale {
+			name = "stale"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("NO_COLOR", "1")
+			opts, fake, links := manageFixture(t, 2)
+			parent, child := links[0], links[1]
+			child.Underlay.Local = parent.Addresses.Local.Addr()
+			store := state.NewFileStore(opts.stateRoot)
+			if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+				record, _ := s.Find(child.ID)
+				record.Desired = child
+				s.Upsert(record)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tty, done := startManageTTY(t, opts)
+			tty.expect("Choose a task: ")
+			tty.send("3")
+			tty.expect("Choose tunnel number: ")
+			tty.send("1")
+			tty.expect("Choose an action: ")
+			tty.send("10")
+			tty.expect("Known configured dependent Links")
+			tty.expect(string(child.ID))
+			tty.expect("To confirm, type")
+			tty.expect("PAUSE DEPENDENTS")
+			if stale {
+				grandchild, _ := makeLifecycleDesired(t, "c", "10.70.22.0/31")
+				grandchild.Underlay.Local = child.Addresses.Local.Addr()
+				if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+					s.Upsert(state.LinkRecord{Desired: grandchild})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				tty.send("PAUSE DEPENDENTS")
+				tty.expect("Known dependent Link")
+				tty.expect(string(child.ID))
+				tty.expect(string(grandchild.ID))
+				tty.expect("saved_link_preview_changed")
+				tty.expect("Press Enter to continue... ")
+				tty.send("")
+			} else {
+				tty.send("PAUSE DEPENDENTS")
+				tty.expect("Verified local interface state: down")
+				tty.expect("Press Enter to continue... ")
+				tty.send("")
+				tty.expect("Choose an action: ")
+				tty.send("0")
+			}
+			tty.expect("Choose a task: ")
+			tty.send("8")
+			manageTTYDone(t, done, 0)
+			snapshot, err := store.Load(context.Background())
+			record, ok := snapshot.Find(parent.ID)
+			dependent, depOK := snapshot.Find(child.ID)
+			wantApplies := 3
+			if stale {
+				wantApplies = 2
+			}
+			if err != nil || !ok || !depOK || record.Paused == stale || fake.down[parent.ID] == stale ||
+				dependent.Paused || fake.down[child.ID] || len(fake.applies) != wantApplies {
+				t.Fatalf("unexpected dependent confirmation result: %v", err)
+			}
+		})
+	}
+}

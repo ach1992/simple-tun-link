@@ -159,12 +159,16 @@ func menuReadVerifiedStatus(id domain.LinkID, options *runtimeOptions) (linkStat
 func menuReadLocalStatus(id domain.LinkID, options *runtimeOptions) (linkStatusResponse, []byte, int) {
 	var raw bytes.Buffer
 	code := linkReadCommand([]string{"status", string(id), "--json"}, &raw, io.Discard, options)
+	var result linkStatusResponse
+	valid := json.Unmarshal(raw.Bytes(), &result) == nil &&
+		result.SchemaVersion == jsonSchemaVersion && result.Link.ID == id
 	if code != 0 {
+		if valid && result.Error != nil && !result.InterfaceVerified && result.LocalActivation != nil {
+			return result, raw.Bytes(), code
+		}
 		return linkStatusResponse{}, raw.Bytes(), code
 	}
-	var result linkStatusResponse
-	if err := json.Unmarshal(raw.Bytes(), &result); err != nil ||
-		result.SchemaVersion != jsonSchemaVersion || result.Link.ID != id {
+	if !valid || result.Error != nil {
 		return linkStatusResponse{}, nil, 1
 	}
 	return result, nil, 0
@@ -405,6 +409,11 @@ func menuShowLocalStatus(id domain.LinkID, out, errOut io.Writer, options *runti
 	result, raw, code := menuReadLocalStatus(id, options)
 	menuSection(out, "Local status / not a peer ping")
 	if code != 0 {
+		if result.LocalActivation != nil {
+			menuField(out, "Desired lifecycle", result.Link.DesiredLifecycle)
+			menuField(out, "Local interface state", result.LocalActivation.State)
+			menuProse(out, "Peer traffic not tested. Operational interface verification did not pass.")
+		}
 		menuPublicDiagnosticFailure(out, raw)
 		return code
 	}

@@ -654,7 +654,7 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.NextStep = "No qualified local lifecycle transition for this backend. Use supported operations only."
 		case "local_activation_dependents":
 			safe.ReasonCode = observedPublic.ReasonCode
-			safe.NextStep = "Review known_dependent_links and other consumers. Repeat with --allow-dependent only if disruption is intended."
+			safe.NextStep = "Review the reported dependent Links and other consumers. Repeat with --allow-dependent only if disruption is intended."
 
 		case "saved_link_not_committed":
 			safe.ReasonCode = observedPublic.ReasonCode
@@ -698,10 +698,13 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			return 1
 		}
 	} else if menuSessionErrorTTY(stdout, stderr) {
-		renderTerminalLifecycleFailure(stderr, safe, evidence)
+		renderTerminalLifecycleFailure(stderr, safe, evidence, out.DependentLinks...)
 	} else {
 		fmt.Fprintln(stderr, safe.Error())
 		fmt.Fprintf(stderr, "Reason: %s\nNext: %s\n", safe.ReasonCode, safe.NextStep)
+		for _, dependent := range out.DependentLinks {
+			fmt.Fprintf(stderr, "Known dependent Link: %s\n", dependent)
+		}
 		if evidence != nil {
 			fmt.Fprintf(stderr, "Evidence: stage=%s host_mutation=%s desired_state=%s rollback=%s\n",
 				evidence.Stage, evidence.HostMutation, evidence.DesiredState, evidence.Rollback)

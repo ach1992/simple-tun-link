@@ -733,3 +733,59 @@ func TestLocalActivationMachineContract(t *testing.T) {
 		t.Fatal("invalid command mutated backend")
 	}
 }
+
+func TestDependencyDenialHumanMachineParity(t *testing.T) {
+	root := t.TempDir()
+	b := newLifecycleFake()
+	parent, raw := makeLifecycleDesired(t, "a", "10.70.20.0/31")
+	if code, out, errText := runLifecycleTest(t, root, b, []string{"link", "ensure", "--stdin", "--json"}, raw); code != 0 {
+		t.Fatalf("%s %s", out, errText)
+	}
+	child, _ := makeLifecycleDesired(t, "b", "10.70.21.0/31")
+	child.Underlay.Local = parent.Addresses.Local.Addr()
+	grandchild, _ := makeLifecycleDesired(t, "c", "10.70.22.0/31")
+	grandchild.Underlay.Local = child.Addresses.Local.Addr()
+	store := state.NewFileStore(root)
+	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+		s.Upsert(state.LinkRecord{Desired: child})
+		s.Upsert(state.LinkRecord{Desired: grandchild})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []domain.LinkID{child.ID, grandchild.ID}
+	before := len(b.applies)
+	for _, op := range []string{"pause", "restart"} {
+		args := []string{"link", op, string(parent.ID), "--confirm", string(parent.ID)}
+		code, out, errText := runLifecycleTest(t, root, b, append(slices.Clone(args), "--json"), "")
+		var failure lifecycleFailureResponse
+		if code != 1 || errText != "" || json.Unmarshal([]byte(out), &failure) != nil || failure.Error == nil ||
+			failure.Error.Code != stlerr.CodeConflict || failure.Error.ReasonCode != "local_activation_dependents" ||
+			!slices.Equal(failure.DependentLinks, want) || failure.Error.Evidence == nil ||
+			failure.Error.Evidence.HostMutation != "not_attempted" {
+			t.Fatalf("machine denial: %d %s %s", code, out, errText)
+		}
+		code, out, errText = runLifecycleTest(t, root, b, args, "")
+		if code != 1 || out != "" || !strings.Contains(errText, "local_activation_dependents") ||
+			!strings.Contains(errText, "host_mutation=not_attempted") {
+			t.Fatalf("human denial: %d %s %s", code, out, errText)
+		}
+		var terminal bytes.Buffer
+		renderTerminalLifecycleFailure(&terminal, failure.Error, failure.Error.Evidence, failure.DependentLinks...)
+		for _, id := range want {
+			if !strings.Contains(errText, string(id)) || !strings.Contains(terminal.String(), string(id)) {
+				t.Fatalf("missing actual dependent %s: %s %s", id, errText, terminal.String())
+			}
+		}
+	}
+	// A confirmation that named only the first dependent cannot authorize
+	// the newly discovered transitive dependency.
+	stale := []domain.LinkID{child.ID}
+	choice := app.ActivationRequest{Action: "pause", Expected: &parent, AllowDependent: true, ExpectedDependents: &stale}
+	var out, errOut bytes.Buffer
+	code := executeLinkMutationWithActivation("link_pause", domain.Link{}, parent.ID, true, &out, &errOut,
+		&runtimeOptions{stateRoot: root, backends: []backend.Backend{b}}, &parent, nil, &choice)
+	if code != 1 || !strings.Contains(out.String(), "saved_link_preview_changed") || len(b.applies) != before || b.down[parent.ID] {
+		t.Fatalf("stale consent or denial mutated host: %d %s %s", code, out.String(), errOut.String())
+	}
+}

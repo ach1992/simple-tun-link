@@ -105,13 +105,19 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	}
 	runner := linux.ExecRunner{}
 	locks := state.NewLockManager(root)
+	var effects nativeCompensationEffects
 	adapter, err := ipipbackend.New(ipipbackend.Options{
 		Runner: runner, Routes: linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
 		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+		SetUp:      effects.setUp, SetAdmin: effects.setAdmin, DeleteLink: effects.deleteLink,
 	})
 	if err != nil {
 		t.Fatal("initialize production IPIP backend", err)
+	}
+	if action == "paused-remove-commit-fail" {
+		verifyNativePausedRemoveCompensation(t, root, id, adapter, locks, &effects)
+		return
 	}
 	options := &runtimeOptions{
 		stateRoot: root, backends: []backend.Backend{adapter}, probeRunner: runner,
@@ -130,7 +136,7 @@ func TestIPIPNetnsE2E(t *testing.T) {
 			op = "pause"
 		}
 		args = []string{"link", op, string(id), "--confirm", string(id), "--json"}
-	case "paused-status":
+	case "paused-status", "active-down-status", "active-absent-status":
 		args = []string{"link", "status", string(id), "--json"}
 	case "status":
 		args = []string{"link", "status", string(id), "--json"}
@@ -145,6 +151,10 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	exit := runWithRuntimeInput(args, bytes.NewReader(desired), &stdout, &stderr, options)
+	if action == "active-down-status" || action == "active-absent-status" {
+		verifyNativeActiveDriftStatus(t, root, id, action, exit, stdout.String(), stderr.String())
+		return
+	}
 	var result map[string]any
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		t.Fatalf("invalid IPIP machine JSON action=%s exit=%d stdout=%q stderr=%q: %v",

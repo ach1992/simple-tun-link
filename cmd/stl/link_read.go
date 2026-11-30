@@ -68,6 +68,7 @@ type linkListResponse struct {
 // InterfaceVerified is true only after a live identity/counter check.
 // It does not assert Link Address reachability or firewall effectiveness.
 type linkStatusResponse struct {
+	Error             *stlerr.Error                 `json:"error,omitempty"`
 	SchemaVersion     int                           `json:"schema_version"`
 	Link              linkSummary                   `json:"link"`
 	InterfaceVerified bool                          `json:"interface_verified"`
@@ -124,14 +125,28 @@ func readCommandError(stdout, stderr io.Writer, jsonOutput bool, code stlerr.Cod
 // readCommandPublicError preserves the versioned error envelope and exit
 // semantics for ordinary errors and for errors with additional safe context.
 func readCommandPublicError(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.Error) int {
+	return writeReadFailure(stdout, stderr, jsonOutput, public, nil)
+}
+
+// Preserve the existing top-level typed error/exit contract. A known saved
+// native Link may additionally carry its partial local status, never success.
+func writeReadFailure(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.Error, status *linkStatusResponse) int {
 	public = stlerr.WithGuidance(public)
 	if jsonOutput {
-		if err := json.NewEncoder(stdout).Encode(linkReadErrorResponse{SchemaVersion: jsonSchemaVersion, Error: public}); err != nil {
+		var payload any = linkReadErrorResponse{SchemaVersion: jsonSchemaVersion, Error: public}
+		if status != nil {
+			status.Error = public
+			payload = status
+		}
+		if err := json.NewEncoder(stdout).Encode(payload); err != nil {
 			fmt.Fprintln(stderr, "cannot encode error response")
 			return 1
 		}
 	} else {
 		fmt.Fprintln(stderr, public.Error())
+		if status != nil && status.LocalActivation != nil {
+			writeLocalActivationSummary(stderr, *status)
+		}
 		fmt.Fprintf(stderr, "Reason: %s\nNext: %s\n", public.ReasonCode, public.NextStep)
 	}
 	switch public.Code {
@@ -214,30 +229,21 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
 	}
 	if record.Paused {
-		observation := backend.LocalActivation{State: "unknown"}
 		if options == nil {
 			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
 		}
-		if options != nil && err == nil {
-			for _, candidate := range options.backends {
-				if candidate == nil || candidate.Kind() != record.Desired.Backend {
-					continue
-				}
-				if observer, ok := candidate.(backend.LocalActivationObserver); ok {
-					if seen, observeErr := observer.ObserveLocalActivation(ctx, record.Desired, record.OwnedResources); observeErr == nil {
-						observation = seen
-					}
-				}
-				break
-			}
+		var selected backend.Backend
+		if err == nil {
+			selected = selectReadBackend(options, record.Desired.Backend)
 		}
+		observation := observeSavedLocalActivation(ctx, record, selected)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &observation}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
 				return 1
 			}
 		} else {
-			fmt.Fprintf(stdout, "Link %s: desired paused; local interface state: %s. Peer traffic not tested.\n", id, observation.State)
+			writeLocalActivationSummary(stdout, response)
 			if observation.State == "up" {
 				fmt.Fprintln(stdout, "WARNING: local state differs from paused intent; inspect and explicitly pause again.")
 			}
@@ -259,6 +265,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	if options == nil {
 		options, err = productionRuntimeOptions()
 		if err != nil {
+			if record.Desired.Backend.SupportsLocalActivation() {
+				return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, nil,
+					stlerr.New(stlerr.CodeState, "link_status", "", "", "cannot initialize read-only backend inspection"))
+			}
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeState, "link_status", "cannot initialize read-only backend inspection")
 		}
 	}
@@ -403,16 +413,14 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		}
 		return 0
 	}
-	var selected backend.Backend
-	for _, item := range options.backends {
-		if item != nil && item.Kind() == record.Desired.Backend {
-			selected = item
-			break
-		}
-	}
+	selected := selectReadBackend(options, record.Desired.Backend)
 	if selected == nil {
 		if record.Desired.Backend == domain.BackendIPsec {
 			return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_status", id)
+		}
+		if record.Desired.Backend.SupportsLocalActivation() {
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, nil,
+				stlerr.New(stlerr.CodeUnsupported, "link_status", "", "", "live status is unavailable for this backend"))
 		}
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "live status is unavailable for this backend")
 	}
@@ -446,16 +454,18 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			DiagnosticState(context.Context, domain.Link) (grebackend.DiagnosticState, error)
 		})
 		if !ok {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "backend has no live diagnostic adapter")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected,
+				stlerr.New(stlerr.CodeUnsupported, "link_status", "", "", "backend has no live diagnostic adapter"))
 		}
 		observed, err := inspector.DiagnosticState(ctx, record.Desired)
 		if err != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, statusInspectionPublicError(ctx, err))
 		}
 		expectedName, nameErr := grebackend.InterfaceName(id)
 		if nameErr != nil || observed.Interface != expectedName || observed.IfIndex <= 0 ||
 			observed.Encapsulation != record.Desired.Encapsulation {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "backend returned inconsistent Link identity")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected,
+				stlerr.New(stlerr.CodeInspect, "link_status", "", "", "backend returned inconsistent Link identity"))
 		}
 		response.GREState = &observed
 		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
@@ -466,16 +476,18 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			DiagnosticState(context.Context, domain.Link) (ipipbackend.DiagnosticState, error)
 		})
 		if !ok {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "backend has no live diagnostic adapter")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected,
+				stlerr.New(stlerr.CodeUnsupported, "link_status", "", "", "backend has no live diagnostic adapter"))
 		}
 		observed, err := inspector.DiagnosticState(ctx, record.Desired)
 		if err != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, statusInspectionPublicError(ctx, err))
 		}
 		expectedName, nameErr := ipipbackend.InterfaceName(id)
 		if nameErr != nil || observed.Interface != expectedName || observed.IfIndex <= 0 ||
 			observed.Encapsulation != record.Desired.Encapsulation {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "backend returned inconsistent Link identity")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected,
+				stlerr.New(stlerr.CodeInspect, "link_status", "", "", "backend returned inconsistent Link identity"))
 		}
 		response.IPIPState = &observed
 		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
@@ -544,18 +556,76 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 }
 
 func readStatusInspectionError(ctx context.Context, stdout, stderr io.Writer, jsonOutput bool, observed error) int {
+	return readCommandPublicError(stdout, stderr, jsonOutput, statusInspectionPublicError(ctx, observed))
+}
+
+func statusInspectionPublicError(ctx context.Context, observed error) *stlerr.Error {
 	if stlerr.Public(observed).ReasonCode == "kernel_module_not_loaded" && ctx.Err() == nil {
 		public := stlerr.New(stlerr.CodeInspect, "link_status", "", "",
 			"required kernel module is available on disk but not loaded; Link state was not verified")
 		public.ReasonCode = "kernel_module_not_loaded"
 		public.NextStep = "Check installed kernel module and host policy; load only with authorization, then retry status."
-		return readCommandPublicError(stdout, stderr, jsonOutput, public)
+		return public
 	}
 	if ctx.Err() != nil || errors.Is(observed, context.Canceled) || errors.Is(observed, context.DeadlineExceeded) {
-		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "live diagnostic inspection was interrupted")
+		return stlerr.WithGuidance(stlerr.New(stlerr.CodeInspect, "link_status", "", "", "live diagnostic inspection was interrupted"))
 	}
 	if isIPIPInventoryUnverified(observed) {
-		return readCommandPublicError(stdout, stderr, jsonOutput, ipipInventoryReadPublicError("link_status", ""))
+		return ipipInventoryReadPublicError("link_status", "")
 	}
-	return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "live diagnostic state could not be verified")
+	return stlerr.New(stlerr.CodeInspect, "link_status", "", "", "live diagnostic state could not be verified")
+}
+
+func selectReadBackend(options *runtimeOptions, kind domain.Backend) backend.Backend {
+	if options != nil {
+		for _, item := range options.backends {
+			if item != nil && item.Kind() == kind {
+				return item
+			}
+		}
+	}
+	return nil
+}
+
+// Use the same committed-ownership witness for paused status and active-intent
+// drift. Do not infer absence from failed inspection, or trust a bare name.
+func observeSavedLocalActivation(ctx context.Context, record state.LinkRecord, selected backend.Backend) backend.LocalActivation {
+	unknown := backend.LocalActivation{State: "unknown"}
+	if ctx.Err() != nil || selected == nil || selected.Kind() != record.Desired.Backend {
+		return unknown
+	}
+	observer, ok := selected.(backend.LocalActivationObserver)
+	if !ok {
+		return unknown
+	}
+	seen, err := observer.ObserveLocalActivation(ctx, record.Desired, record.OwnedResources)
+	if err != nil || ctx.Err() != nil {
+		return unknown
+	}
+	if (seen.State == "up" || seen.State == "down") && seen.IfIndex > 0 ||
+		seen.State == "absent" && seen.IfIndex == 0 {
+		return seen
+	}
+	return unknown
+}
+
+func writeLocalActivationSummary(out io.Writer, status linkStatusResponse) {
+	fmt.Fprintf(out, "Link %s: desired %s; local interface state: %s. Peer traffic not tested.\n",
+		status.Link.ID, status.Link.DesiredLifecycle, status.LocalActivation.State)
+}
+
+func writeNativeStatusFailure(ctx context.Context, stdout, stderr io.Writer, jsonOutput bool,
+	record state.LinkRecord, selected backend.Backend, public *stlerr.Error) int {
+	observed := observeSavedLocalActivation(ctx, record, selected)
+	// Preserve specific inventory/module/interruption reasons. A positive
+	// local witness can clarify generic verification failure without
+	// promoting this incomplete diagnostic to operational health.
+	if public.Code == stlerr.CodeInspect && public.ReasonCode == "" &&
+		ctx.Err() == nil && (observed.State == "down" || observed.State == "absent") {
+		public.ReasonCode = "local_activation_drift"
+		public.NextStep = "Saved intent is active but the owned interface is down or absent. Inspect local prerequisites, then use Repair or explicit Resume to reconcile this Link. No peer traffic was tested."
+	}
+	status := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
+		Connectivity: "not_measured", LocalActivation: &observed}
+	return writeReadFailure(stdout, stderr, jsonOutput, public, &status)
 }

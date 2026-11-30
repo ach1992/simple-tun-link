@@ -436,9 +436,11 @@ commands. The menu exposes actions only where the adapter implements them.
 
 Restore skips paused Links, including after reboot; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
-works for a paused Link using exact ownership. An interruption before
-a durable commit can leave the previous saved intent and a different
-local state; inspect status and reconcile explicitly. External host
+works for a paused Link using exact ownership. Failed Remove compensation
+reconstructs the original administrative state without bringing an
+originally down interface up. An interruption before a durable commit can
+leave the previous saved intent and a different local state; inspect status
+and reconcile explicitly. External host
 changes are not continuously supervised. State v8 adds endpoint-local
 pause intent; older saved State migrates as active, not paused. The
 pairing format and desired-link request format do not acquire pause
@@ -527,10 +529,19 @@ superseded) and `local_activation_supported` (implemented adapter
 capability, not host readiness). Paused status reports the observation
 `local_activation.state` as down, absent, up (drift), or unknown. It
 never claims a verified operational interface or measured connectivity.
+For active GRE/IPIP intent, failed live verification is still a nonzero
+status with the top-level typed `error`. When the committed Link is known,
+the error response also includes its `link` summary, `interface_verified:
+false`, `connectivity: "not_measured"`, and ownership-verified
+`local_activation` (down, absent, up, or unknown). Unknown is not evidence
+of absence; an observed administrative-up interface alone is not operational
+verification. This allows consumers to recognize interrupted transitions
+without treating a failed status as healthy or launching peer probes.
 Single-Link diagnose and throughput reject paused intent with
 `link_paused`; all-Link diagnostics report blocked paused entries
 without initiating their peer probes. A blocked dependency transition
-includes `known_dependent_links` in the failure envelope.
+includes `known_dependent_links` in the failure envelope and the same
+actual IDs in human/terminal denial output.
 
 A lifecycle error is a redacted, nonzero, versioned result with stable
 `error.code`, `reason_code`, `next_step` and optionally safe

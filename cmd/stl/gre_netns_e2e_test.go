@@ -128,14 +128,20 @@ func TestGRENetnsE2E(t *testing.T) {
 
 	runner := linux.ExecRunner{}
 	locks := state.NewLockManager(root)
+	var effects nativeCompensationEffects
 	gre, err := grebackend.New(grebackend.Options{
 		Runner:     runner,
 		Routes:     linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
 		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+		SetUp:      effects.setUp, SetAdmin: effects.setAdmin, DeleteLink: effects.deleteLink,
 	})
 	if err != nil {
 		t.Fatal("initialize production GRE backend", err)
+	}
+	if action == "paused-remove-commit-fail" {
+		verifyNativePausedRemoveCompensation(t, root, id, gre, locks, &effects)
+		return
 	}
 	options := &runtimeOptions{
 		stateRoot: root, backends: []backend.Backend{gre}, probeRunner: runner,
@@ -172,7 +178,7 @@ func TestGRENetnsE2E(t *testing.T) {
 			op = "pause"
 		}
 		args = []string{"link", op, string(id), "--confirm", string(id), "--json"}
-	case "paused-status":
+	case "paused-status", "active-down-status", "active-absent-status":
 		args = []string{"link", "status", string(id), "--json"}
 	case "status":
 		args = []string{"link", "status", string(id), "--json"}
@@ -195,6 +201,10 @@ func TestGRENetnsE2E(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	exit := runWithRuntimeInput(args, bytes.NewReader(desired), &stdout, &stderr, options)
+	if action == "active-down-status" || action == "active-absent-status" {
+		verifyNativeActiveDriftStatus(t, root, id, action, exit, stdout.String(), stderr.String())
+		return
+	}
 	if action == "race" {
 		if exit == 0 {
 			var result map[string]any

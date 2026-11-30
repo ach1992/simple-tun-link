@@ -88,7 +88,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 			return rollback, fmt.Errorf("IPIP repair requires explicit reconciliation")
 		}
 		var err error
-		progress, err = b.createOwnedInterface(ctx, req.Link, p.name)
+		progress, err = b.createOwnedInterface(ctx, req.Link, p.name, true)
 		if err != nil {
 			return rollback, err
 		}
@@ -121,12 +121,11 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 			errs = append(errs, err)
 		}
 		if interfaceRemoved {
-			progress, err := b.createOwnedInterface(undoCtx, req.Link, p.name)
+			// Reconstruct the observed administrative state, not the active
+			// Ensure default. Paused/down Links must never briefly carry traffic
+			// during compensation, including when reconstruction fails.
+			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name, original.Target.Up)
 			errs = append(errs, err)
-			if err == nil && !original.Target.Up {
-				_, err = b.changeLocalActivation(undoCtx, req, core.LocalActivation{State: "up", IfIndex: progress.IfIndex}, false, false)
-				errs = append(errs, err)
-			}
 		}
 		if firewallRemoved {
 			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
@@ -176,7 +175,7 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 	return rollback, nil
 }
 
-func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string) (creationProgress, error) {
+func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string, up bool) (creationProgress, error) {
 	progress := creationProgress{}
 	args := []string{"link", "add", name}
 	typeArgs, err := ipipTypeArgs(link)
@@ -235,17 +234,21 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		return progress, fmt.Errorf("verify IPIP Link Address: created interface address state changed or is ambiguous")
 	}
 
-	progress.UpAttempted = true
-	if err := b.setUp(ctx, index); err != nil {
-		return progress, fmt.Errorf("activate IPIP interface: %w", err)
+	if up {
+		progress.UpAttempted = true
+		if err := b.setUp(ctx, index); err != nil {
+			return progress, fmt.Errorf("activate IPIP interface: %w", err)
+		}
+		progress.UpConfirmed = true
+		state, err = b.verifyCreatedInterface(ctx, link, name, index, link.ID)
+		if err != nil {
+			return progress, err
+		}
 	}
-	progress.UpConfirmed = true
-	state, err = b.verifyCreatedInterface(ctx, link, name, index, link.ID)
-	if err != nil {
-		return progress, err
-	}
-	if !state.matches(link, name) || !rollbackStateMatchesCreationProgress(state, link, name, progress) {
-		return progress, fmt.Errorf("verify activated IPIP interface: final state changed or is incomplete")
+	// For down reconstruction the preceding exact address/owner/index
+	// readback is already the final observation; no administrative write.
+	if !state.matchesOwnedConfig(link, name) || state.Up != up || !rollbackStateMatchesCreationProgress(state, link, name, progress) {
+		return progress, fmt.Errorf("verify reconstructed IPIP interface: final state changed or is incomplete")
 	}
 	return progress, nil
 }

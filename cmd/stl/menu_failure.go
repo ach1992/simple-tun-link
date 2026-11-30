@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -11,7 +12,7 @@ import (
 // redirected stdout/stderr and schema-versioned JSON remain byte compatible.
 // The error values are already canonical, reviewed, secret-safe fields; this
 // renderer never unwraps OS/subprocess errors or displays arbitrary payloads.
-func renderTerminalLifecycleFailure(out io.Writer, issue *stlerr.Error, evidence *stlerr.OperationEvidence) {
+func renderTerminalLifecycleFailure(out io.Writer, issue *stlerr.Error, evidence *stlerr.OperationEvidence, dependents ...domain.LinkID) {
 	committedRemoval := evidence != nil && evidence.DesiredState == "committed" &&
 		(evidence.Stage == "protected_handoff_cleanup" && issue.ReasonCode == "protected_handoff_cleanup_incomplete" ||
 			evidence.Stage == "credential_retirement" && issue.ReasonCode == "masque_material_retirement_incomplete")
@@ -58,6 +59,9 @@ func renderTerminalLifecycleFailure(out io.Writer, issue *stlerr.Error, evidence
 		menuNotice(out, kind, "A required kernel module was not loaded; nothing should be enabled automatically.")
 	default:
 		menuNotice(out, kind, issue.Detail)
+	}
+	for _, dependent := range dependents {
+		menuCopyLine(out, "Known dependent Link", string(dependent))
 	}
 	menuSection(out, "Next step / no automatic retry")
 	// Human guidance follows the actual terminal width. Exact commands and
