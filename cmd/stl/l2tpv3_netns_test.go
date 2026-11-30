@@ -3,11 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	l2tp "github.com/ach1992/simple-tun-link/internal/backend/l2tpv3"
+	"github.com/ach1992/simple-tun-link/internal/backendtest"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/managedmtu"
@@ -30,10 +33,14 @@ type l2tpPostEffectRunner struct {
 	linux.Runner
 	command  string
 	injected bool
+	effects  *nativeCompensationEffects
 }
 
 func (r *l2tpPostEffectRunner) Run(ctx context.Context, binary string, args ...string) (linux.CommandResult, error) {
 	out, err := r.Runner.Run(ctx, binary, args...)
+	if err == nil && r.effects != nil && strings.HasPrefix(strings.Join(args, " "), "l2tp del session") {
+		r.effects.deletes++
+	}
 	if err == nil && r.command != "" && !r.injected &&
 		strings.HasPrefix(strings.Join(args, " "), r.command) {
 		r.injected = true
@@ -105,12 +112,27 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 	if action == "compensate-session" || action == "compensate-tunnel" {
 		link.MTU = domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1300}
 	}
-	faultRunner := &l2tpPostEffectRunner{Runner: linux.ExecRunner{}}
+	var effects nativeCompensationEffects
+	faultRunner := &l2tpPostEffectRunner{Runner: linux.ExecRunner{}, effects: &effects}
+	upFault := action == "absent-resume-ack-before" || action == "absent-resume-ack-after"
+	setUp := func(ctx context.Context, ix int) error {
+		if upFault && action == "absent-resume-ack-before" {
+			return errors.New("injected pre-effect up ACK")
+		}
+		if err := effects.setUp(ctx, ix); err != nil {
+			return err
+		}
+		if upFault {
+			return errors.New("injected post-effect up ACK")
+		}
+		return nil
+	}
 	var runner linux.Runner = faultRunner
 	locks := state.NewLockManager(root)
 	b, err := l2tp.New(l2tp.Options{Runner: runner, Routes: linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
-		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}}})
+		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+		SetUp:      setUp, SetAdmin: effects.setAdmin})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +144,8 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine.SetMTUManager(managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex})
+	manager := managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}
+	engine.SetMTUManager(manager)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	switch action {
@@ -167,6 +190,171 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 			t.Fatalf("real kernel L2TPv3 Remove: %+v %v", res, err)
 		}
 		t.Logf("L2TPV3_NETNS_REMOVE_OK role=%s", role)
+	case "pause", "pause-again", "resume", "restart", "resume-absent":
+		store := state.NewFileStore(root)
+		before, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, found := before.Find(link.ID)
+		if !found {
+			t.Fatal("missing committed lifecycle fixture")
+		}
+		seen, err := b.ObserveLocalActivation(ctx, original.Desired, original.OwnedResources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := action
+		if action == "pause-again" {
+			op = "pause"
+		}
+		if action == "resume-absent" {
+			op = "resume"
+		}
+		wantState, wantDesired := "up", "active"
+		if op == "pause" {
+			wantState, wantDesired = "down", "paused"
+		}
+		opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{b}, mtuManager: manager}
+		var out, errOut bytes.Buffer
+		code := runWithRuntimeInput([]string{"link", op, string(link.ID), "--confirm", string(link.ID), "--json"}, bytes.NewReader(nil), &out, &errOut, opts)
+		var response map[string]any
+		if code != 0 || json.Unmarshal(out.Bytes(), &response) != nil {
+			t.Fatalf("lifecycle failed: %d %s %s", code, out.String(), errOut.String())
+		}
+		a, ok := response["local_activation"].(map[string]any)
+		if !ok || a["state"] != wantState || response["desired_lifecycle"] != wantDesired || response["changed"] != (action != "pause-again") || response["desired_changed"] != (original.Paused != (op == "pause")) {
+			t.Fatalf("wrong lifecycle result: %s", out.String())
+		}
+		after, err := store.Load(ctx)
+		saved, found := after.Find(link.ID)
+		if err != nil || !found || saved.Paused != (op == "pause") || saved.Desired != original.Desired || !slices.Equal(saved.OwnedResources, original.OwnedResources) {
+			t.Fatal("durable intent/claims changed unexpectedly")
+		}
+		now, err := b.ObserveLocalActivation(ctx, saved.Desired, saved.OwnedResources)
+		if err != nil || now.State != wantState || now.IfIndex <= 0 || (action != "resume-absent" && now.IfIndex != seen.IfIndex) || (action == "resume-absent" && seen.State != "absent") {
+			t.Fatalf("generation/state: prior=%+v after=%+v err=%v", seen, now, err)
+		}
+		t.Logf("L2TPV3_LIFECYCLE_PASS action=%s prior=%s/%d after=%s/%d", action, seen.State, seen.IfIndex, now.State, now.IfIndex)
+	case "paused-status", "paused-absent-status":
+		want := "down"
+		if action == "paused-absent-status" {
+			want = "absent"
+		}
+		code, out, errText := readCLI(t, root, []backend.Backend{b}, "link", "status", string(link.ID), "--json")
+		var status linkStatusResponse
+		if code != 0 || errText != "" || json.Unmarshal([]byte(out), &status) != nil || status.Link.DesiredLifecycle != "paused" || status.InterfaceVerified || status.Connectivity != "not_measured" || status.LocalActivation == nil || status.LocalActivation.State != want {
+			t.Fatalf("paused status: %d %s %s", code, out, errText)
+		}
+	case "active-down-status", "active-absent-status":
+		code, out, errText := readCLI(t, root, []backend.Backend{b}, "link", "status", string(link.ID), "--json")
+		verifyNativeActiveDriftStatus(t, root, link.ID, action, code, out, errText)
+	case "restore-skip":
+		store := state.NewFileStore(root)
+		before, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, found := before.Find(link.ID)
+		if !found || !rec.Paused {
+			t.Fatal("missing paused intent")
+		}
+		prior, err := b.ObserveLocalActivation(ctx, rec.Desired, rec.OwnedResources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = engine.RestoreAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = engine.Ensure(ctx, rec.Desired); err == nil {
+			t.Fatal("ordinary Ensure activated paused link")
+		}
+		if _, err = engine.Repair(ctx, link.ID, nil); err == nil {
+			t.Fatal("ordinary Repair activated paused link")
+		}
+		if _, err = engine.SetMTU(ctx, link.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1300}); err == nil {
+			t.Fatal("ordinary MTU activated paused link")
+		}
+		if _, err = engine.ActivateSaved(ctx, link.ID, app.ActivationRequest{Action: "restart"}); err == nil {
+			t.Fatal("restart activated paused link")
+		}
+		after, err := b.ObserveLocalActivation(ctx, rec.Desired, rec.OwnedResources)
+		if err != nil || after != prior {
+			t.Fatalf("paused restore changed generation/state: %+v -> %+v %v", prior, after, err)
+		}
+	case "paused-remove-commit-fail":
+		name, err := l2tp.InterfaceName(link.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ix, _, err := realL2TPInterfaceMTU(ctx, runner, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = linux.SetLinkMTUByIndex(ctx, ix, 1337); err != nil {
+			t.Fatal(err)
+		}
+		verifyNativePausedRemoveCompensation(t, root, link.ID, b, locks, &effects)
+	case "absent-resume-ack-before", "absent-resume-ack-after", "pause-commit-fail", "resume-commit-fail":
+		store := state.NewFileStore(root)
+		before, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, found := before.Find(link.ID)
+		if !found {
+			t.Fatal("missing committed fixture")
+		}
+		prior, err := b.ObserveLocalActivation(ctx, original.Desired, original.OwnedResources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := "resume"
+		if action == "pause-commit-fail" {
+			op = "pause"
+		}
+		if upFault {
+			if prior.State != "absent" || !original.Paused {
+				t.Fatal("missing absent paused fixture")
+			}
+		} else {
+			engine, err = app.New(reg, &backendtest.PrePublicationFailureStore{Store: store, Reject: true}, locks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine.SetMTUManager(manager)
+		}
+		_, err = engine.ActivateSaved(ctx, link.ID, app.ActivationRequest{Action: op})
+		proof := stlerr.EvidenceOf(err)
+		stage, desired := "state_commit", "prior_verified"
+		if upFault {
+			stage, desired = "apply", "no_commit_attempted"
+		}
+		if err == nil || proof == nil || proof.Stage != stage || proof.Rollback != "completed_unverified" || proof.DesiredState != desired {
+			t.Fatalf("unexpected fault outcome: %v %+v", err, proof)
+		}
+		after, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, found := after.Find(link.ID)
+		if !found || saved.Paused != original.Paused || saved.Desired != original.Desired || !slices.Equal(saved.OwnedResources, original.OwnedResources) {
+			t.Fatal("fault changed committed intent")
+		}
+		seen, err := b.ObserveLocalActivation(ctx, saved.Desired, saved.OwnedResources)
+		if err != nil || seen != prior {
+			t.Fatalf("fault compensation changed generation/state: %+v -> %+v %v", prior, seen, err)
+		}
+		if upFault {
+			wantWrites := 0
+			if action == "absent-resume-ack-after" {
+				wantWrites = 1
+			}
+			if effects.deletes != 1 || effects.upWrites != wantWrites {
+				t.Fatalf("unexpected actual kernel mutations: %+v", effects)
+			}
+		}
+		t.Logf("L2TPV3_LIFECYCLE_COMPENSATION_PASS action=%s state=%s", action, seen.State)
 	case "compensate-session", "compensate-tunnel":
 		// A fresh committed manual-MTU Link in this isolated namespace.
 		// The injected error happens AFTER the actual destructive kernel

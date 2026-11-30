@@ -157,6 +157,54 @@ run_engine a check secondary
 run_engine b check secondary
 ip netns exec "$ns_a" ping -n -q -I 10.253.116.1 -c 3 -i 0.2 -W 2 10.253.116.2
 ip netns exec "$ns_b" ping -n -q -I 10.253.116.2 -c 3 -i 0.2 -W 2 10.253.116.1
+echo "L2TPV3_LOCAL_ACTIVATION_AND_SIBLING_ISOLATION"
+sibling_ping() {
+  ip netns exec "$ns_a" ping -n -q -I 10.253.116.1 -c 2 -W 2 10.253.116.2
+  ip netns exec "$ns_b" ping -n -q -I 10.253.116.2 -c 2 -W 2 10.253.116.1
+}
+primary_ping() {
+  ip netns exec "$ns_a" ping -n -q -I 10.253.115.1 -c 2 -W 2 10.253.115.2
+  ip netns exec "$ns_b" ping -n -q -I 10.253.115.2 -c 2 -W 2 10.253.115.1
+}
+run_engine a pause-commit-fail
+primary_ping
+run_engine a pause
+run_engine a pause-again
+run_engine a paused-status
+run_engine a restore-skip
+if ip netns exec "$ns_a" ping -n -q -I 10.253.115.1 -c 1 -W 1 10.253.115.2; then
+  echo "PAUSED_LINK_UNEXPECTEDLY_DELIVERS_TRAFFIC" >&2; exit 1
+fi
+sibling_ping
+run_engine a resume-commit-fail
+run_engine a paused-status
+run_engine a paused-remove-commit-fail
+run_engine a paused-status
+sibling_ping
+run_engine a resume
+primary_ping
+run_engine a restart
+primary_ping
+# External down is drift, not paused intent. Restore exact peer neighbor.
+ip -n "$ns_a" link set sl21234567890ab down
+run_engine a active-down-status
+run_engine a restart
+primary_ping
+run_engine a pause
+# Destroy only the selected owned test session and tunnel while paused.
+read -r tunnel_id session_id < <(ip netns exec "$ns_a" ip -json l2tp show session | python3 -c 'import json,sys; d=[r for r in json.load(sys.stdin) if r["interface"]=="sl21234567890ab"]; assert len(d)==1; print(d[0]["tunnel_id"],d[0]["session_id"])')
+ip netns exec "$ns_a" ip l2tp del session tunnel_id "$tunnel_id" session_id "$session_id"
+ip netns exec "$ns_a" ip l2tp del tunnel tunnel_id "$tunnel_id"
+run_engine a paused-absent-status
+run_engine a restore-skip
+run_engine a absent-resume-ack-before
+run_engine a absent-resume-ack-after
+run_engine a paused-absent-status
+sibling_ping
+run_engine a resume-absent
+primary_ping
+sibling_ping
+echo "L2TPV3_LOCAL_ACTIVATION_AND_SIBLING_ISOLATION_PASS"
 echo "L2TPV3_REMOVE_FIRST_LINK_SECOND_MUST_SURVIVE"
 run_engine a remove
 run_engine b remove

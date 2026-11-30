@@ -416,7 +416,7 @@ they do not re-pair the peer or verify delivered application traffic.
 
 ### Pause, resume and restart (local activation)
 
-The GRE and IPIP adapters (Native, FOU and GUE) and native WireGuard implement this
+The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP and native WireGuard implement this
 transition. Other backends currently expose `local_activation_supported:
 false`; do not emulate the transition with arbitrary interface or service
 commands. The menu exposes actions only where the adapter implements them.
@@ -445,6 +445,15 @@ the exact newly created generation and observed state before deleting it.
 A failed Resume does not clear paused intent; uncertain or changed ownership
 is reported for reconciliation rather than deleting a possible replacement.
 WSS and QUIC require their own lifecycle transitions.
+
+Native L2TPv3 retains the exact tunnel, session, Ethernet identity, address
+and firewall claim when paused. Linux may flush the permanent peer neighbor
+on interface down. Resume/restart prepares the exact derived permanent entry
+using exclusive ifindex-bound creation before enabling the interface. Down
+state permits an empty peer slot or that exact dormant entry (including
+after a failed pre-up Resume); neither implies peer connectivity. Foreign
+entries or ambiguous session/owner identity block mutation. Pause needs no
+working peer route; a fully absent committed Link can be resumed explicitly.
 
 Restore skips paused Links, including after reboot; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
@@ -544,7 +553,7 @@ superseded) and `local_activation_supported` (implemented adapter
 capability, not host readiness). Paused status reports the observation
 `local_activation.state` as down, absent, up (drift), or unknown. It
 never claims a verified operational interface or measured connectivity.
-For active GRE/IPIP/native WireGuard intent, failed live verification is still a nonzero
+For active GRE/IPIP/L2TPv3/native WireGuard intent, failed live verification is still a nonzero
 status with the top-level typed `error`. When the committed Link is known,
 the error response also includes its `link` summary, `interface_verified:
 false`, `connectivity: "not_measured"`, and ownership-verified

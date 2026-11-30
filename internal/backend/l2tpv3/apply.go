@@ -67,7 +67,8 @@ func (b *Backend) createdState(ctx context.Context, l domain.Link, p progress) (
 		return observation{}, err
 	}
 	o := raw.(observation)
-	if !o.tunnelMatches(l) || p.sessionCreated && !o.sessionMatches() {
+	if !o.tunnelMatches(l) || !noForeignL2TPSessions(o) || !o.uniqueOwner() ||
+		p.sessionCreated && !o.sessionMatches() || !p.sessionCreated && (o.session != nil || o.iface != nil) {
 		return observation{}, fmt.Errorf("created L2TPv3 tunnel/session identity changed; preserving host state")
 	}
 	if p.sessionCreated {
@@ -94,10 +95,10 @@ func (b *Backend) createdState(ctx context.Context, l domain.Link, p progress) (
 		if !p.addressWritten && len(o.addresses) != 0 {
 			return observation{}, fmt.Errorf("unexpected address appeared during L2TPv3 creation")
 		}
-		if p.upWritten && !slicesUp(o.iface.Flags) {
-			return observation{}, fmt.Errorf("created L2TPv3 link went down")
+		if p.upWritten != slicesUp(o.iface.Flags) {
+			return observation{}, fmt.Errorf("created L2TPv3 administrative state changed")
 		}
-		if p.neighborWritten && !onlyManagedNeighbor(o, l) {
+		if p.neighborWritten && !onlyManagedNeighbor(o, l) || !p.neighborAttempted && len(o.neighbors) != 0 {
 			return observation{}, fmt.Errorf("L2TPv3 permanent neighbor changed during creation")
 		}
 	}
@@ -126,7 +127,7 @@ func correctNeighbor(o observation, l domain.Link) bool {
 func onlyManagedNeighbor(o observation, l domain.Link) bool {
 	return len(o.neighbors) == 1 && correctNeighbor(o, l)
 }
-func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, existingTunnel bool) (p progress, err error) {
+func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, existingTunnel, up, neighborWanted bool) (p progress, err error) {
 	if !existingTunnel {
 		p.tunnelAttempted = true
 		if err = b.addTunnel(ctx, l, id); err != nil {
@@ -175,25 +176,33 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	if _, err = b.createdState(ctx, l, p); err != nil {
 		return p, err
 	}
-	p.upAttempted = true
-	if err = b.setUp(ctx, p.ifindex); err != nil {
-		return p, err
+	// Linux permits an exclusive permanent peer neighbor on an
+	// administratively down interface. Install it before any activation.
+	// Reconstruction of an originally down Link never writes IFF_UP.
+	if up || neighborWanted {
+		p.neighborAttempted = true
+		if err = b.setPermanentNeighbor(ctx, l, id, p.ifindex); err != nil {
+			return p, err
+		}
+		p.neighborWritten = true
+		if _, err = b.createdState(ctx, l, p); err != nil {
+			return p, err
+		}
 	}
-	p.upWritten = true
-	if _, err = b.createdState(ctx, l, p); err != nil {
-		return p, err
+	if up {
+		p.upAttempted = true
+		if err = b.setUp(ctx, p.ifindex); err != nil {
+			return p, err
+		}
+		p.upWritten = true
 	}
-	p.neighborAttempted = true
-	if err = b.setPermanentNeighbor(ctx, l, id, p.ifindex); err != nil {
-		return p, err
-	}
-	p.neighborWritten = true
 	o, err = b.createdState(ctx, l, p)
 	if err != nil {
 		return p, err
 	}
-	if !o.matches(l) {
-		return p, fmt.Errorf("created L2TPv3 pseudowire is not in complete owned operational state")
+	if !o.exactRuntime(l) || slicesUp(o.iface.Flags) != up ||
+		onlyManagedNeighbor(o, l) != (up || neighborWanted) {
+		return p, fmt.Errorf("created L2TPv3 pseudowire is not in complete owned requested state")
 	}
 	return p, nil
 }
@@ -211,7 +220,7 @@ func uncertainKernelEffect(reason string, cause error) error {
 // An unrelated tunnel may own the same globally indexed session identity.
 // Exact vacancy cannot be asserted from the absence of only OUR interface.
 func kernelIdentityVacant(o observation) bool {
-	if o.present() {
+	if o.present() || !o.uniqueOwner() {
 		return false
 	}
 	for _, s := range o.sessions {
@@ -231,6 +240,10 @@ func (b *Backend) undoCreated(ctx context.Context, l domain.Link, p progress) er
 		return uncertainKernelEffect("cannot re-observe L2TPv3 creation result", err)
 	}
 	o := raw.(observation)
+	if !o.uniqueOwner() || !noForeignL2TPSessions(o) ||
+		p.ifindex > 0 && o.iface == nil && o.indexOccupied(p.ifindex) {
+		return uncertainKernelEffect("L2TPv3 creation generation or sibling ownership changed", nil)
+	}
 
 	// The add-tunnel command may have created a kernel tunnel and then
 	// returned an error. There is NO owner alias before add-session:
@@ -262,7 +275,12 @@ func (b *Backend) undoCreated(ctx context.Context, l domain.Link, p progress) er
 			!p.addressAttempted && len(o.addresses) != 0 {
 			return uncertainKernelEffect("L2TPv3 address effect or foreign address cannot be safely attributed", nil)
 		}
-		if p.neighborAttempted && !p.neighborWritten && len(o.neighbors) != 0 ||
+		// An ambiguous final neighbor ACK on an already marked, fully
+		// configured NEW session can leave only its exact derived peer.
+		// Do not delete a foreign entry, and do not extend this reasoning
+		// to unmarked tunnel/session/address effects.
+		if p.neighborAttempted && !p.neighborWritten && len(o.neighbors) != 0 &&
+			(!p.aliasWritten || !p.macWritten || !p.addressWritten || !onlyManagedNeighbor(o, l)) ||
 			p.neighborWritten && !onlyManagedNeighbor(o, l) ||
 			!p.neighborAttempted && len(o.neighbors) != 0 {
 			return uncertainKernelEffect("L2TPv3 neighbor effect or foreign neighbor cannot be safely attributed", nil)
@@ -280,9 +298,14 @@ func (b *Backend) undoCreated(ctx context.Context, l domain.Link, p progress) er
 		if p.macWritten && !strings.EqualFold(o.iface.Address, pExpectedMAC(l)) {
 			return uncertainKernelEffect("L2TPv3 device MAC changed during rollback", nil)
 		}
-		if p.macAttempted && !p.macWritten && strings.EqualFold(o.iface.Address, pExpectedMAC(l)) ||
-			p.upAttempted && !p.upWritten && slicesUp(o.iface.Flags) {
-			return uncertainKernelEffect("L2TPv3 partially applied device mutation is unverified", nil)
+		if p.macAttempted && !p.macWritten && strings.EqualFold(o.iface.Address, pExpectedMAC(l)) {
+			return uncertainKernelEffect("L2TPv3 partially applied MAC mutation is unverified", nil)
+		}
+		up := slicesUp(o.iface.Flags)
+		if !p.upAttempted && up || p.upWritten && !up ||
+			p.upAttempted && !p.upWritten && up && (!p.aliasWritten || !p.macWritten ||
+				!p.addressWritten || !p.neighborWritten || !o.exactRuntime(l)) {
+			return uncertainKernelEffect("L2TPv3 partially applied activation or unexpected state is unverified", nil)
 		}
 		// The netlink command can succeed at deleting and still return error.
 		// Re-observe the exact tunnel/session pair before declaring failure.
@@ -292,7 +315,8 @@ func (b *Backend) undoCreated(ctx context.Context, l domain.Link, p progress) er
 				return uncertainKernelEffect("cannot verify delete-session after error", errors.Join(err, observeErr))
 			}
 			now := fresh.(observation)
-			if !now.tunnelMatches(l) || now.session != nil || now.iface != nil {
+			if !now.tunnelMatches(l) || now.session != nil || now.iface != nil ||
+				!now.uniqueOwner() || now.indexOccupied(p.ifindex) || !noForeignL2TPSessions(now) {
 				return uncertainKernelEffect("delete-session outcome was not confirmed absent", err)
 			}
 		}
@@ -303,10 +327,11 @@ func (b *Backend) undoCreated(ctx context.Context, l domain.Link, p progress) er
 			return uncertainKernelEffect("cannot inspect L2TPv3 tunnel before deletion", err)
 		}
 		now := fresh.(observation)
-		if kernelIdentityVacant(now) {
+		if kernelIdentityVacant(now) && (p.ifindex == 0 || !now.indexOccupied(p.ifindex)) {
 			return nil
 		}
-		if !now.tunnelMatches(l) || now.session != nil || now.iface != nil {
+		if !now.tunnelMatches(l) || now.session != nil || now.iface != nil ||
+			!now.uniqueOwner() || p.ifindex > 0 && now.indexOccupied(p.ifindex) {
 			return uncertainKernelEffect("cannot undo L2TPv3 tunnel: unexpected kernel resource", nil)
 		}
 		for _, other := range now.sessions {
@@ -314,14 +339,14 @@ func (b *Backend) undoCreated(ctx context.Context, l domain.Link, p progress) er
 				return uncertainKernelEffect("L2TPv3 tunnel/session ID has a foreign occupant; preserve", nil)
 			}
 		}
-		if err := b.deleteTunnel(ctx, now.id); err != nil {
-			check, inspectErr := b.Inspect(ctx, l)
-			if inspectErr != nil || !kernelIdentityVacant(check.(observation)) {
-				if inspectErr != nil {
-					return uncertainKernelEffect("cannot establish vacancy after delete-tunnel error", errors.Join(err, inspectErr))
-				}
-				return uncertainKernelEffect("delete-tunnel outcome was not confirmed absent", err)
-			}
+		deleteErr := b.deleteTunnel(ctx, now.id)
+		check, inspectErr := b.Inspect(ctx, l)
+		if inspectErr != nil {
+			return uncertainKernelEffect("cannot establish vacancy after delete-tunnel", errors.Join(deleteErr, inspectErr))
+		}
+		verified := check.(observation)
+		if !kernelIdentityVacant(verified) || p.ifindex > 0 && verified.indexOccupied(p.ifindex) {
+			return uncertainKernelEffect("delete-tunnel outcome was not confirmed absent", deleteErr)
 		}
 	}
 	return nil
@@ -340,6 +365,8 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 	switch req.Operation {
 	case core.OperationEnsure:
 		return b.applyEnsure(ctx, req, o, p)
+	case core.OperationPause:
+		return b.changeLocalActivation(ctx, req, p.activationBefore, false, false)
 	case core.OperationRemove:
 		return b.applyRemove(ctx, req, o, p)
 	default:
@@ -349,8 +376,12 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 func (b *Backend) applyEnsure(ctx context.Context, req core.Request, o observation, p plan) (core.Rollback, error) {
 	var progress progress
 	var fwUndo func(context.Context) error
+	var activationUndo core.Rollback
 	undo := func(undoCtx context.Context) error {
 		var errs []error
+		if activationUndo != nil {
+			errs = append(errs, activationUndo(undoCtx))
+		}
 		if fwUndo != nil {
 			errs = append(errs, fwUndo(undoCtx))
 		}
@@ -363,18 +394,34 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, o observati
 		if o.present() {
 			return undo, fmt.Errorf("L2TPv3 cannot recreate occupied or altered state")
 		}
-		var err error
-		progress, err = b.createKernel(ctx, req.Link, p.id, false)
+		fresh, err := b.Inspect(ctx, req.Link)
+		if err != nil {
+			return undo, err
+		}
+		if !kernelIdentityVacant(fresh.(observation)) {
+			return undo, fmt.Errorf("L2TPv3 kernel resource vacancy changed before create")
+		}
+		if err := b.requireVacantPrivateResources(ctx, req.Link, p.id); err != nil {
+			return undo, err
+		}
+		progress, err = b.createKernel(ctx, req.Link, p.id, false, true, true)
 		if err != nil {
 			return undo, err
 		}
 	}
 	if p.firewallChange {
 		cb, _, err := b.firewall.EnsureInboundLocked(ctx, req.Link.ID, p.firewallRule)
+		fwUndo = cb
 		if err != nil {
 			return undo, err
 		}
-		fwUndo = cb
+	}
+	if p.activationChange {
+		var err error
+		activationUndo, err = b.changeLocalActivation(ctx, req, p.activationBefore, true, req.RestartLocal)
+		if err != nil {
+			return undo, err
+		}
 	}
 	return undo, nil
 }
@@ -397,46 +444,59 @@ func noForeignL2TPSessions(o observation) bool {
 // A committed Remove can fail after either iproute2 delete has already
 // effected the kernel. Restore only a positively identified prior Link or
 // an independently verified empty slot; do not adopt someone else's object.
-func (b *Backend) restoreAfterRemove(ctx context.Context, link domain.Link, id identity) error {
+func (b *Backend) restoreAfterRemove(ctx context.Context, link domain.Link, original observation) error {
 	raw, err := b.Inspect(ctx, link)
 	if err != nil {
 		return uncertainKernelEffect("cannot inspect L2TPv3 after attempted Remove", err)
 	}
 	o := raw.(observation)
-	if !noForeignL2TPSessions(o) {
-		return uncertainKernelEffect("foreign session appeared while reconciling failed L2TPv3 Remove", nil)
+	if !original.exactRuntime(link) || !o.uniqueOwner() || !noForeignL2TPSessions(o) {
+		return uncertainKernelEffect("foreign or unverified session appeared while reconciling failed L2TPv3 Remove", nil)
 	}
-	switch {
-	case o.matches(link) && onlyManagedNeighbor(o, link):
-		// The delete returned an error before affecting kernel state, or
-		// a previous compensation already reconstructed the exact Link.
-	case kernelIdentityVacant(o):
-		if _, err = b.createKernel(ctx, link, id, false); err != nil {
-			return uncertainKernelEffect("L2TPv3 full recreation after Remove was not verified", err)
+	want := original.LocalActivation()
+	wantNeighbor := onlyManagedNeighbor(original, link)
+	if o.exactRuntime(link) {
+		// A failed deletion ACK may have left the original untouched.
+		// Never adopt a different ifindex as the original surviving object.
+		if o.LocalActivation() == want && onlyManagedNeighbor(o, link) == wantNeighbor {
+			return nil
 		}
-	case o.tunnelMatches(link) && o.session == nil && o.iface == nil:
-		if _, err = b.createKernel(ctx, link, id, true); err != nil {
-			return uncertainKernelEffect("L2TPv3 session recreation after Remove was not verified", err)
-		}
-	default:
+		return uncertainKernelEffect("L2TPv3 original generation or state changed during Remove", nil)
+	}
+	if o.indexOccupied(want.IfIndex) {
+		return uncertainKernelEffect("original L2TPv3 interface index is occupied", nil)
+	}
+	retainedTunnel := o.tunnelMatches(link) && o.session == nil && o.iface == nil
+	if !retainedTunnel && !kernelIdentityVacant(o) {
 		return uncertainKernelEffect("L2TPv3 Remove left ambiguous or foreign kernel state; preserve", nil)
 	}
+	if err := b.requireVacantPrivateResources(ctx, link, original.id); err != nil {
+		return uncertainKernelEffect("L2TPv3 Remove reconstruction vacancy unverified", err)
+	}
+	progress, err := b.createKernel(ctx, link, original.id, retainedTunnel, want.State == "up", wantNeighbor)
+	if err != nil {
+		return uncertainKernelEffect("L2TPv3 recreation after Remove was not verified", err)
+	}
 	restored, err := b.Inspect(ctx, link)
-	if err != nil || !restored.(observation).matches(link) || !onlyManagedNeighbor(restored.(observation), link) ||
-		!noForeignL2TPSessions(restored.(observation)) {
+	if err != nil {
 		return uncertainKernelEffect("L2TPv3 Remove compensation has no exact owner verification", err)
+	}
+	after := restored.(observation)
+	if !after.exactRuntime(link) || after.LocalActivation().State != want.State ||
+		after.iface.IfIndex != progress.ifindex || onlyManagedNeighbor(after, link) != wantNeighbor {
+		return uncertainKernelEffect("L2TPv3 Remove compensation has no exact owner verification", nil)
 	}
 	return nil
 }
 
-func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observation, p plan) (core.Rollback, error) {
+func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
 	firewallRemoved := false
 	sessionDeleteAttempted := false
 	tunnelDeleteAttempted := false
 	undo := func(undoCtx context.Context) error {
 		var errs []error
 		if sessionDeleteAttempted || tunnelDeleteAttempted {
-			errs = append(errs, b.restoreAfterRemove(undoCtx, req.Link, p.id))
+			errs = append(errs, b.restoreAfterRemove(undoCtx, req.Link, original))
 		}
 		if firewallRemoved {
 			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
@@ -446,10 +506,10 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 	}
 	if p.firewallChange {
 		removed, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
+		firewallRemoved = removed
 		if err != nil {
 			return undo, err
 		}
-		firewallRemoved = removed
 	}
 	if p.remove {
 		raw, err := b.Inspect(ctx, req.Link)
@@ -460,8 +520,9 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 		// Validate ran earlier under the Engine lock; the kernel, unlike
 		// STL's State, can also be changed by unrelated host actors.
 		// Recheck complete address+neighbor and session ownership NOW.
-		if !current.matches(req.Link) || !current.interfaceOwned(req.Link) ||
-			!onlyManagedNeighbor(current, req.Link) || !noForeignL2TPSessions(current) {
+		if !current.exactRuntime(req.Link) || !original.exactRuntime(req.Link) ||
+			current.LocalActivation() != original.LocalActivation() ||
+			onlyManagedNeighbor(current, req.Link) != onlyManagedNeighbor(original, req.Link) {
 			return undo, fmt.Errorf("L2TPv3 delete requires exact current session, address, neighbor and interface ownership")
 		}
 		sessionDeleteAttempted = true
@@ -475,7 +536,7 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 		}
 		current = raw.(observation)
 		if !current.tunnelMatches(req.Link) || current.session != nil || current.iface != nil ||
-			!noForeignL2TPSessions(current) {
+			!current.uniqueOwner() || current.indexOccupied(original.iface.IfIndex) || !noForeignL2TPSessions(current) {
 			return undo, uncertainKernelEffect("L2TPv3 session deletion did not release only the owned resources", nil)
 		}
 		tunnelDeleteAttempted = true
