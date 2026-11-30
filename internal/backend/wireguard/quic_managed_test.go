@@ -19,6 +19,10 @@ func (h *ordinaryQUICHost) Attest(context.Context, domain.Link) (state.QUICGener
 	return state.QUICGeneration{}, nil
 }
 
+func (h *ordinaryQUICHost) AttestPaused(context.Context, domain.Link) (state.QUICGeneration, error) {
+	return state.QUICGeneration{}, nil
+}
+
 func ordinaryQUICFixture(t *testing.T) (*Backend, domain.Link, *fakeKernel, context.Context) {
 	t.Helper()
 	b, link, k, _, _ := ordinaryWSSFixture(t)

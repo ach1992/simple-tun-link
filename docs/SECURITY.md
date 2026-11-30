@@ -334,11 +334,14 @@ separate manual identity-attestation gate; never delete on heuristic
 name/configuration evidence. This ordering is exercised by the rootless
 kernel-creation-then-lost-ACK test.
 
-Retained WSS local activation and its recovery never use deletion as an
+Retained WSS and QUIC local activation and recovery never use deletion as an
 administrative transition. The existing journal must bind original ifindex,
 nonce and prior committed intent; helper collection and guarded index-pinned
-WG changes retain the ingress guard and protected material. A superseded
-original is not reactivated by recovery. A successful retained-activation
+WG changes retain the ingress guard and protected material. QUIC also
+requires the same boot/namespace, exact guard-handle evidence, and original
+material/executable pins; missing protection can be recreated only through
+the existing journal-bound guard admission. A superseded WSS original
+is not reactivated by recovery. A successful retained-activation
 reconciliation is not proof of kernel termination or permission to retire
 credentials.
 

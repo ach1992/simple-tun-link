@@ -20,6 +20,16 @@ import (
 // material evidence jointly permit one atomic terminal State transition.
 // Same-kernel absence and a successful unverified rollback cannot authorize it.
 func (e *Engine) ReconcileQUICAfterKernelExtinction(ctx context.Context, id domain.LinkID) (Result, error) {
+	return e.reconcileQUIC(ctx, id, false)
+}
+
+// ReconcileQUICOriginal recovers only the retained same-kernel transaction,
+// to the prior committed lifecycle. It does not replay the attempted intent.
+func (e *Engine) ReconcileQUICOriginal(ctx context.Context, id domain.LinkID) (Result, error) {
+	return e.reconcileQUIC(ctx, id, true)
+}
+
+func (e *Engine) reconcileQUIC(ctx context.Context, id domain.LinkID, retained bool) (Result, error) {
 	result := Result{LinkID: id}
 	if ctx == nil || id.Validate() != nil || e.kernelBootID == nil {
 		return result, fmt.Errorf("invalid managed QUIC recovery request")
@@ -66,6 +76,9 @@ func (e *Engine) ReconcileQUICAfterKernelExtinction(ctx context.Context, id doma
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if retained {
+		return e.reconcileQUICRetained(ctx, op, prior)
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -181,7 +194,7 @@ func quicRecoveryOwner(op state.QUICCrashOperation, r state.LinkRecord, present 
 	if op.Managed == nil || present != op.Managed.HadCommittedLink {
 		return fmt.Errorf("QUIC recovery committed presence differs from its journal")
 	}
-	if present && (r.Desired != op.Managed.Intent || r.QUICGeneration != op.Managed.OriginalGeneration || !slices.Equal(r.OwnedResources, op.Resources)) {
+	if present && (r.Paused != op.Managed.PriorPaused || r.Desired != op.Managed.Intent || r.QUICGeneration != op.Managed.OriginalGeneration || !slices.Equal(r.OwnedResources, op.Resources)) {
 		return fmt.Errorf("QUIC recovery exact committed owner differs")
 	}
 	return nil

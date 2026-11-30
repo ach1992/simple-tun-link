@@ -101,6 +101,9 @@ func (e *Engine) withSavedLink(ctx context.Context, id domain.LinkID, operation 
 			return Result{}, pending
 		}
 	}
+	if pending := QUICActivationRecoveryRequired(snapshot, id, operation); pending != nil {
+		return Result{}, pending
+	}
 	if pending := WSSRecoveryRequired(snapshot, id, operation); pending != nil {
 		return Result{}, pending
 	}

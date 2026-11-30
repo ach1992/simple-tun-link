@@ -110,6 +110,10 @@ type QUICManagedOperation struct {
 	Operation          string         `json:"operation"`
 	HadCommittedLink   bool           `json:"had_committed_link"`
 	OriginalGeneration QUICGeneration `json:"original_generation,omitzero"`
+	// Retained activation never replaces the indexed provider. Its journal
+	// also binds the prior saved lifecycle, not just the public Link config.
+	RetainedActivation bool `json:"retained_activation,omitempty"`
+	PriorPaused        bool `json:"prior_paused,omitempty"`
 }
 
 func (op QUICCrashOperation) ValidateManaged() error {
@@ -118,8 +122,14 @@ func (op QUICCrashOperation) ValidateManaged() error {
 		return fmt.Errorf("managed QUIC requires the canonical approved executable path")
 	}
 	if m == nil || m.Version != 1 || !hostidentity.ValidBootID(m.KernelBootID) || m.KernelBootSource != hostidentity.VerifiedHostBootSourceV1 || m.Intent.Backend != domain.BackendWireGuardQUIC || m.Intent.Validate() != nil ||
-		(m.Operation != "ensure" && m.Operation != "remove") {
+		(m.Operation != "ensure" && m.Operation != "remove" && m.Operation != "pause") {
 		return fmt.Errorf("invalid managed QUIC operation")
+	}
+	if m.RetainedActivation && (!m.HadCommittedLink || m.Operation == "remove" ||
+		m.OriginalGeneration.KernelBootID != m.KernelBootID) ||
+		m.Operation == "pause" && !m.RetainedActivation ||
+		m.PriorPaused && !m.HadCommittedLink {
+		return fmt.Errorf("invalid managed QUIC retained lifecycle intent")
 	}
 	host, err := composition.QUICHostPlanForLink(m.Intent)
 	if err != nil || host != op.Plan || m.Intent.Addresses != op.Addresses || m.Intent.WireGuard != op.WireGuard {
@@ -136,6 +146,15 @@ func (op QUICCrashOperation) ValidateManaged() error {
 		return fmt.Errorf("managed QUIC operation lacks original committed owner")
 	}
 	return nil
+}
+
+// SameRetainedProvider allows only guard handles to change after a
+// journal-bound, independently verified guard recreation. The kernel
+// interface, host namespace, executable and protected material stay exact.
+func (g QUICGeneration) SameRetainedProvider(other QUICGeneration) bool {
+	g.GuardTableHandle, g.GuardChainHandle, g.GuardRuleHandle = 0, 0, 0
+	other.GuardTableHandle, other.GuardChainHandle, other.GuardRuleHandle = 0, 0, 0
+	return g == other
 }
 
 func (op QUICCrashOperation) MatchesGenerationMaterial(g QUICGeneration) bool {
@@ -221,6 +240,13 @@ func validQUICManagedCompletion(op QUICCrashOperation, s Snapshot) bool {
 		return false
 	}
 	m := op.Managed
+	if m.RetainedActivation {
+		r, ok := s.Find(m.Intent.ID)
+		return ok && r.Desired == m.Intent && slices.Equal(r.OwnedResources, op.Resources) &&
+			r.QUICGeneration.Validate(r.Desired) == nil &&
+			r.QUICGeneration.SameRetainedProvider(m.OriginalGeneration) &&
+			(r.Paused == m.PriorPaused || r.Paused == (m.Operation == "pause"))
+	}
 	if m.Operation == "ensure" {
 		if !m.HadCommittedLink {
 			if receipt, ok := s.FindQUICAbandonmentReceipt(m.Intent.ID); ok {

@@ -37,6 +37,9 @@ func (e *Engine) InspectQUIC(ctx context.Context, id domain.LinkID) (QUICInspect
 	if !ok || r.Desired.Backend != domain.BackendWireGuardQUIC || r.QUICGeneration.Validate(r.Desired) != nil {
 		return QUICInspection{}, fmt.Errorf("committed managed QUIC owner unavailable")
 	}
+	if blocked := QUICActivationRecoveryRequired(s, id, "quic_inspect"); blocked != nil {
+		return QUICInspection{}, blocked
+	}
 	if _, pending := s.FindQUICCrashOperation(id); pending {
 		return QUICInspection{}, stlerr.New(stlerr.CodeConflict, "quic_inspect", string(id), "wireguard-quic", "QUIC operation is quarantined; no managed readiness claim")
 	}
@@ -83,5 +86,16 @@ func (e *Engine) InspectQUIC(ctx context.Context, id domain.LinkID) (QUICInspect
 		return QUICInspection{}, fmt.Errorf("QUIC observation scope unavailable")
 	}
 	defer close()
-	return observer.QUICDiagnostic(ctx, r.Desired)
+	d, err := observer.QUICDiagnostic(ctx, r.Desired)
+	if err != nil {
+		return QUICInspection{}, err
+	}
+	if local, ok := impl.(backend.LocalActivationObserver); ok {
+		value, err := local.ObserveLocalActivation(ctx, r.Desired, r.OwnedResources)
+		if err != nil {
+			value = backend.LocalActivation{State: "unknown"}
+		}
+		d.LocalActivation = &value
+	}
+	return d, nil
 }

@@ -422,6 +422,11 @@ def outer(repo, helper, wg_binary, launcher):
             # Build diagnostics contain source/API names, never staged secrets.
             print(pathlib.Path(root, "build.log").read_text(errors="replace")[-16000:], file=sys.stderr)
             reject("managed CLI test executable did not compile")
+        with open(data / "stl-lab", "rb") as executable:
+            digest = hashlib.sha256(executable.read()).hexdigest()
+        (data / "stl-lab.sha256").write_text(digest + "\n", encoding="ascii")
+        os.chmod(data / "stl-lab.sha256", 0o600)
+        print("QUIC_MANAGED_BUILD_SHA256=" + digest, flush=True)
         argv = ["unshare", "--user", "--map-root-user", "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
                 "bash", str(staged_launcher), "--isolated"]
         # The mapped root cannot traverse runner-private checkout ancestors.
@@ -639,6 +644,11 @@ def run_lab():
     if os.getpid() != 1:
         reject("only the disposable namespace PID 1 may control this fixture")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    expected_binary = pathlib.Path("/lab/stl-lab.sha256").read_text(encoding="ascii").strip()
+    actual_binary = hashlib.sha256(pathlib.Path("/lab/stl-lab").read_bytes()).hexdigest()
+    if not re.fullmatch(r"[a-f0-9]{64}", expected_binary) or actual_binary != expected_binary:
+        reject("managed test executable differs from staged build")
+    print("QUIC_MANAGED_EXECUTED_BINARY_SHA256=" + actual_binary, flush=True)
     print("QUIC_MANAGED_NAMESPACE_MODE=" + namespace_mode, flush=True)
     print("QUIC_MANAGED_EVIDENCE=public-CLI+Engine+real-kernel-WG+nft+official-Hysteria; systemd-and-boot-source=TEST-SHIM", flush=True)
     for peer in ("alpha", "beta"):
@@ -686,12 +696,15 @@ def run_lab():
         reject("private test process supervisor did not become ready")
     sequence = 0
 
-    def cli(peer, args, contents=b"", succeeds=True, interrupted=False, timeout=70):
+    def cli(peer, args, contents=b"", succeeds=True, interrupted=False, timeout=70, activation_failure=False):
         nonlocal sequence
         sequence += 1
         env = os.environ.copy()
         env.update({"STL_QUIC_LAB_PEER": peer, "STL_QUIC_LAB_ARGS": json.dumps(["link"] + args)})
         env.pop("STL_QUIC_LAB_FAIL_AFTER_HANDOFF", None)
+        env.pop("STL_QUIC_LAB_FAIL_AFTER_ACTIVATION_START", None)
+        if activation_failure:
+            env["STL_QUIC_LAB_FAIL_AFTER_ACTIVATION_START"] = "1"
         if interrupted:
             env["STL_QUIC_LAB_FAIL_AFTER_HANDOFF"] = "1"
         if isinstance(contents, dict):
@@ -950,6 +963,94 @@ def run_lab():
     print("QUIC_MANAGED_HELPER_FAILURE_BLOCKS_TRAFFIC_AND_CANONICAL_RESTORE_REPAIRS=PASS", flush=True)
     print("QUIC_MANAGED_REBOOT_PROOF=NOT_RUN; restore above reconciles the same kernel generation", flush=True)
 
+    # Retained lifecycle uses the same canonical CLI, Engine, real indexed
+    # provider and real helper as the earlier creation/repair acceptance.
+    # Keep both independent QUIC and native siblings carrying traffic.
+    def retained(peer, paused, expected_mtu):
+        r = record(peer, first_id)
+        generation = r["quic_generation"]
+        name = initial_diagnostics[peer]["interface"]
+        iface = json.loads(command(peer, ["ip", "-j", "link", "show", "dev", name]).stdout)[0]
+        status = cli(peer, ["status", first_id, "--json"])
+        activation = status.get("local_activation", {})
+        if (identity(peer, first_id) != original[peer] or r.get("paused", False) != paused or
+                iface["ifindex"] != generation["wg_ifindex"] or iface["mtu"] != expected_mtu or
+                ("UP" in iface["flags"]) == paused or
+                activation.get("state") != ("down" if paused else "up") or
+                activation.get("ifindex") != generation["wg_ifindex"] or
+                (active_helper_identity(test_rpc(peer, r, "observe")) is None) != paused):
+            reject("retained QUIC activation or generation evidence differs")
+        if any(identity(peer, link) != siblings[(peer, link)] for link in (second_id, native_id)):
+            reject("retained activation changed a sibling")
+
+    mtu = 1337
+    for peer in ("alpha", "beta"):
+        name = initial_diagnostics[peer]["interface"]
+        command(peer, ["ip", "link", "set", "dev", name, "mtu", str(mtu)])
+        cli(peer, ["pause", first_id, "--confirm", first_id, "--json"])
+        retained(peer, True, mtu)
+        repeated = cli(peer, ["pause", first_id, "--confirm", first_id, "--json"])
+        if repeated.get("changed") is not False:
+            reject("idempotent retained Pause dispatched changes")
+        cli(peer, ["restore", "--all"])
+        retained(peer, True, mtu)
+        if ping("alpha", "10.246.1.1", "10.246.1.2", False) or ping("beta", "10.246.1.2", "10.246.1.1", False):
+            reject("paused selected original still passed private traffic")
+        applications("10.246.2")
+        ping("alpha", "10.246.3.1", "10.246.3.2")
+        print("QUIC_MANAGED_RETAINED_PAUSE_SIBLINGS=PASS peer=" + peer, flush=True)
+
+    # A real connected socket at the released helper endpoint must block
+    # retained Resume before a new journal or host effect, for both roles.
+    for peer, address, port in (("alpha", "172.31.246.1", 29443), ("beta", "127.0.0.1", 53001)):
+        code = "import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((" + repr(address) + "," + str(port) + ")); s.connect(('127.0.0.1',9)); print('ready',flush=True); time.sleep(30)"
+        occupant = subprocess.Popen(prefix(peer) + ["python3", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            if occupant.stdout.readline() != b"ready\n":
+                reject("disposable connected UDP occupant unavailable")
+            before = pathlib.Path("/lab/" + peer + "-state/state.json").read_bytes()
+            failure = cli(peer, ["resume", first_id, "--confirm", first_id, "--json"], succeeds=False)
+            if (failure is None or failure.get("error", {}).get("reason_code") != "quic_helper_udp_occupied" or
+                    pathlib.Path("/lab/" + peer + "-state/state.json").read_bytes() != before or occupant.poll() is not None):
+                reject("foreign helper UDP conflict was not rejected before publication/effect")
+            retained(peer, True, mtu)
+        finally:
+            occupant.terminate()
+            occupant.wait(timeout=5)
+        # Lose the start acknowledgement, with a real helper already active.
+        cli(peer, ["resume", first_id, "--confirm", first_id, "--json"], succeeds=False, activation_failure=True)
+        pending = snapshot(peer).get("quic_crash_operations", [])
+        if (len(pending) != 1 or not pending[0].get("managed", {}).get("retained_activation") or
+                not pending[0]["managed"].get("prior_paused") or not record(peer, first_id).get("paused")):
+            reject("interrupted retained Resume lost its prior paused intent")
+        cli(peer, ["restore", "--all"], succeeds=False)
+        applications("10.246.2")
+        cli(peer, ["reconcile-quic-original", first_id, "--confirm", first_id, "--json"])
+        if snapshot(peer).get("quic_crash_operations"):
+            reject("exact original recovery did not consume its journal")
+        retained(peer, True, mtu)
+        cli(peer, ["resume", first_id, "--confirm", first_id, "--json"])
+        retained(peer, False, mtu)
+        print("QUIC_MANAGED_RETAINED_CONFLICT_AND_RECOVERY=PASS peer=" + peer, flush=True)
+
+    recovered, _ = wait_for_recovery(recovery_ping, time.monotonic() + RECOVERY_WAIT_SECONDS)
+    if not recovered:
+        reject("retained Resume did not recover actual private traffic")
+    applications("10.246.1")
+    for peer in ("alpha", "beta"):
+        before = active_helper_identity(test_rpc(peer, record(peer, first_id), "observe"))
+        cli(peer, ["restart", first_id, "--confirm", first_id, "--json"])
+        retained(peer, False, mtu)
+        after = active_helper_identity(test_rpc(peer, record(peer, first_id), "observe"))
+        if before is None or after is None or before == after:
+            reject("retained Restart did not replace the collected helper")
+    recovered, _ = wait_for_recovery(recovery_ping, time.monotonic() + RECOVERY_WAIT_SECONDS)
+    if not recovered:
+        reject("retained Restart did not recover actual private traffic")
+    applications("10.246.1")
+    applications("10.246.2")
+    print("QUIC_MANAGED_RETAINED_RESUME_RESTART_TRAFFIC=PASS", flush=True)
+
     for suffix, value in (("port", request("lnk_" + "74" * 16, "10.246.4", 51831, 51842, 29445, 53004)),
                           ("subnet", request("lnk_" + "75" * 16, "10.246.2", 51851, 51852, 29446, 53005))):
         previous = pathlib.Path("/lab/alpha-state/state.json").read_bytes()
@@ -960,6 +1061,8 @@ def run_lab():
     print("QUIC_MANAGED_PORT_AND_SUBNET_CONFLICTS_FAIL_BEFORE_MUTATION=PASS", flush=True)
 
     for peer in ("alpha", "beta"):
+        cli(peer, ["pause", first_id, "--confirm", first_id, "--json"])
+        retained(peer, True, mtu)
         cli(peer, ["remove", first_id, "--confirm", first_id, "--json"])
         if any(item["desired"]["id"] == first_id for item in snapshot(peer)["links"]):
             reject("managed Remove retained desired owner")

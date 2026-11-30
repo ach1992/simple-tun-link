@@ -146,6 +146,10 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 			// kernel generation or a manual cold-boot witness.
 			continue
 		}
+		if blocked := QUICActivationRecoveryRequired(snapshot, record.Desired.ID, "restore"); blocked != nil {
+			perLinkFailures = append(perLinkFailures, blocked)
+			continue
+		}
 		if _, unresolved := snapshot.FindQUICCrashOperation(record.Desired.ID); unresolved {
 			perLinkFailures = append(perLinkFailures, stlerr.New(stlerr.CodeConflict,
 				"restore", string(record.Desired.ID), "quic", "unresolved QUIC pre-effect journal blocks automatic Link replay"))
@@ -301,6 +305,9 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 			return Result{}, true, stlerr.WithEvidence(pending, stlerr.OperationEvidence{
 				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
 		}
+	}
+	if blocked := QUICActivationRecoveryRequired(fresh, id, "restore"); exists && blocked != nil {
+		return Result{}, true, blocked
 	}
 	if blocked := WSSRecoveryRequired(fresh, id, "restore"); exists && blocked != nil {
 		return Result{}, true, blocked

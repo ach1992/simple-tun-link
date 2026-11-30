@@ -12,6 +12,7 @@ import (
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
+	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/linux"
@@ -61,6 +62,7 @@ type managedHostOps struct {
 	executable        func(string, string) (*os.File, pinnedexec.Identity, error)
 	inspectExecutable func(string) (pinnedexec.Identity, error)
 	events            func(context.Context, string, string, string) ([]HelperEvent, error)
+	udpVacant         func(context.Context, uint16) (bool, error)
 }
 
 func NewHost(root string, store state.Store) (*Host, error) {
@@ -91,6 +93,9 @@ func NewHost(root string, store state.Store) (*Host, error) {
 			return quic.OpenPinnedGeneration(ctx, root, p, port, binary, nonce, want)
 		},
 		executable: pinnedexec.Open, inspectExecutable: quic.InspectPinnedHysteria, events: readHelperEvents,
+		udpVacant: func(ctx context.Context, port uint16) (bool, error) {
+			return linux.AllStateUDPPortVacant(ctx, linux.ExecRunner{}, port)
+		},
 	}}, nil
 }
 
@@ -205,7 +210,8 @@ func (h *Host) Begin(ctx context.Context, link domain.Link, prior *state.QUICGen
 		_ = closeScope()
 		return nil, nil, managedError(link, "material", "executable_drift", "original QUIC executable could not be retained", err, false)
 	}
-	removing := !s.hasOperation || s.operation.Managed.Operation == "remove"
+	removing := !s.hasOperation || s.operation.Managed.Operation == "remove" ||
+		s.operation.Managed.RetainedActivation
 	s.material, err = h.ops.material(ctx, h.root, plan, link.WireGuard.ListenPort, quic.DefaultExecutable, s.materialNonce, s.expected, removing)
 	if err != nil {
 		_ = closeScope()
@@ -252,7 +258,8 @@ func (h *Host) verifyStoredAdmission(ctx context.Context, s *managedScope) error
 	}
 	if s.prior.Version != 0 {
 		record, ok := snapshot.Find(s.link.ID)
-		if !ok || record.Desired != s.link || record.QUICGeneration != s.prior {
+		if !ok || record.Desired != s.link || record.QUICGeneration != s.prior ||
+			s.hasOperation && record.Paused != s.operation.Managed.PriorPaused {
 			return fmt.Errorf("managed QUIC committed owner changed")
 		}
 	} else if _, exists := snapshot.Find(s.link.ID); exists {
@@ -404,10 +411,42 @@ func (h *Host) Preflight(ctx context.Context, link domain.Link, guardPresent boo
 	if _, err := h.scope(ctx, link, false); err != nil {
 		return err
 	}
-	if _, err := h.inspect(ctx, link); err != nil {
+	obs, err := h.inspect(ctx, link)
+	if err != nil {
 		return err
 	}
-	return h.guard.Preflight(ctx, link, guardPresent)
+	if err := h.guard.Preflight(ctx, link, guardPresent); err != nil {
+		return err
+	}
+	return requireHelperSocket(ctx, link, obs.Active, h.ops.udpVacant)
+}
+
+// Exact active owned helpers may hold their own endpoint. For either role,
+// a released endpoint must be truly vacant before acquisition. Connected
+// sockets are included by the same bounded probe used by WSS and QUIC guard
+// admission; an unknown inventory never proves vacancy.
+func requireHelperSocket(ctx context.Context, link domain.Link, active bool, probe func(context.Context, uint16) (bool, error)) error {
+	if active {
+		return nil
+	}
+	p, err := composition.QUICHostPlanForLink(link)
+	if err != nil {
+		return err
+	}
+	if probe == nil {
+		return fmt.Errorf("managed QUIC UDP inventory unavailable")
+	}
+	vacant, err := probe(ctx, p.Local.LocalHelperUDPPort)
+	if err != nil {
+		return managedError(link, "helper_admission", "helper_udp_unverified", "QUIC helper UDP occupancy unverified", err, false)
+	}
+	if !vacant {
+		blocked := stlerr.New(stlerr.CodeConflict, "quic_helper_admission", string(link.ID), string(link.Backend), "QUIC helper UDP endpoint is occupied")
+		blocked.ReasonCode = "quic_helper_udp_occupied"
+		blocked.NextStep = "Inspect actual local UDP socket ownership for this Link's reserved helper port. Resolve the conflict without stopping unrelated processes, then retry."
+		return blocked
+	}
+	return nil
 }
 func (h *Host) EnsureGuard(ctx context.Context, link domain.Link) (core.Rollback, error) {
 	if _, err := h.scope(ctx, link, true); err != nil {
@@ -465,6 +504,9 @@ func (h *Host) StartHelper(ctx context.Context, link domain.Link) (core.Rollback
 		if err != nil || obs.Loaded {
 			return nil, h.startFailure(ctx, s, spec, "start_after_reset_unverified", "QUIC helper vacancy changed after terminal reset; preserve the operation journal", err)
 		}
+	}
+	if err := requireHelperSocket(ctx, link, obs.Active, h.ops.udpVacant); err != nil {
+		return nil, err
 	}
 	if obs.Loaded {
 		err = h.ops.action(ctx, "start", spec.Name)
@@ -629,6 +671,14 @@ func (h *Host) waitUnit(ctx context.Context, link domain.Link, active bool) erro
 }
 
 func (h *Host) Attest(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
+	return h.attest(ctx, link, false)
+}
+
+func (h *Host) AttestPaused(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
+	return h.attest(ctx, link, true)
+}
+
+func (h *Host) attest(ctx context.Context, link domain.Link, paused bool) (state.QUICGeneration, error) {
 	s, err := h.scope(ctx, link, false)
 	if err != nil {
 		return state.QUICGeneration{}, err
@@ -637,8 +687,11 @@ func (h *Host) Attest(ctx context.Context, link domain.Link) (state.QUICGenerati
 		return state.QUICGeneration{}, err
 	}
 	obs, err := h.inspect(ctx, link)
-	if err != nil || !obs.Active {
+	if !paused && (err != nil || !obs.Active) {
 		return state.QUICGeneration{}, managedError(link, "verify", "helper_inactive", "managed QUIC helper is not independently verified as running", err, false)
+	}
+	if paused && (err != nil || obs.Loaded || obs.Active || obs.Process != nil) {
+		return state.QUICGeneration{}, managedError(link, "verify", "helper_activation_unverified", "managed QUIC helper collection is unverified", err, false)
 	}
 	handles, err := h.guard.Attest(ctx, link)
 	if err != nil {
@@ -647,7 +700,12 @@ func (h *Host) Attest(ctx context.Context, link domain.Link) (state.QUICGenerati
 	if err := h.verifyPins(ctx, s); err != nil {
 		return state.QUICGeneration{}, err
 	}
-	if obs.Process == nil || obs.Process.alive() != nil {
+	if paused {
+		after, err := h.inspect(ctx, link)
+		if err != nil || after.Loaded || after.Active || after.Process != nil {
+			return state.QUICGeneration{}, fmt.Errorf("managed QUIC helper collection changed before State attestation")
+		}
+	} else if obs.Process == nil || obs.Process.alive() != nil {
 		return state.QUICGeneration{}, fmt.Errorf("managed QUIC process exited before State attestation")
 	}
 	return state.QUICGeneration{Version: 1, OriginNonce: s.origin, MaterialNonce: s.materialNonce,

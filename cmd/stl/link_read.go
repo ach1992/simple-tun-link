@@ -230,6 +230,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			string(record.WSSSupersededBy) + " on both peers. Do not treat this original as active or reuse its reserved resources."
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
 	}
+	if blocked := app.QUICActivationRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
+		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
+	}
 	if blocked := app.WSSRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
 	}
@@ -237,11 +240,17 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if options == nil {
 			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
 		}
-		var selected backend.Backend
-		if err == nil {
-			selected = selectReadBackend(options, record.Desired.Backend)
+		observation := backend.LocalActivation{State: "unknown"}
+		if record.Desired.Backend == domain.BackendWireGuardQUIC {
+			if err == nil && options != nil {
+				inspected, inspectErr := inspectQUICFromOptions(ctx, id, *options)
+				if inspectErr == nil && inspected.LocalActivation != nil {
+					observation = *inspected.LocalActivation
+				}
+			}
+		} else if err == nil {
+			observation = observeSavedLocalActivation(ctx, record, selectReadBackend(options, record.Desired.Backend))
 		}
-		observation := observeSavedLocalActivation(ctx, record, selected)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &observation}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
@@ -383,7 +392,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			}
 		}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", QUICState: &observed}
+			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", QUICState: &observed, LocalActivation: observed.localActivation}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				return 1
@@ -392,6 +401,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			fmt.Fprintf(stdout, "Link %s: managed QUIC helper=%t guard=%t kernel=%t WG-handshake=%t, RX=%d TX=%d bytes (connectivity not measured)\n",
 				id, observed.QUICHelperActive, observed.WGIngressGuardActive, observed.KernelWireGuardPresent,
 				observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
+			writeLocalActivationSummary(stdout, response)
 		}
 		return 0
 	}

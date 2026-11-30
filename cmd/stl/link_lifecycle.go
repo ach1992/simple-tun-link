@@ -662,6 +662,20 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			}
 		}
 	}
+	if observedPublic != nil && observedPublic.Backend == string(domain.BackendWireGuardQUIC) &&
+		domain.LinkID(observedPublic.ObjectID).Validate() == nil && observedPublic.NextStep != "" {
+		switch observedPublic.ReasonCode {
+		case "quic_activation_recovery_required":
+			safe.ReasonCode, safe.NextStep = observedPublic.ReasonCode, observedPublic.NextStep
+			if evidence != nil && evidence.DesiredState == "visible_unconfirmed" {
+				safe.ReasonCode = "state_publication_uncertain"
+			}
+		case "quic_activation_journal_not_published", "quic_activation_journal_publication_unverified", "quic_helper_udp_occupied":
+			if evidence != nil && evidence.HostMutation == "not_attempted" {
+				safe.ReasonCode, safe.NextStep = observedPublic.ReasonCode, observedPublic.NextStep
+			}
+		}
+	}
 	// Only these typed, pre-effect saved-lifecycle reasons carry dedicated
 	// guidance. Do not expose private desired State or infer a safe retry.
 	if observedPublic != nil && evidence != nil && evidence.HostMutation == "not_attempted" {

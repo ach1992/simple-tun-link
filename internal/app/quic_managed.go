@@ -110,7 +110,7 @@ func quicPlanForManagedLink(link domain.Link) (quic.Plan, error) {
 	return quic.PlanFromLink(link)
 }
 
-func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, prior state.LinkRecord, resources []domain.ResourceClaim, changed bool) (context.Context, state.QUICCrashOperation, error) {
+func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, prior state.LinkRecord, resources []domain.ResourceClaim, changed bool, retainedIndex int) (context.Context, state.QUICCrashOperation, error) {
 	root, err := e.managedQUICRoot()
 	if err != nil {
 		return nil, state.QUICCrashOperation{}, err
@@ -130,7 +130,7 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 		g := prior.QUICGeneration
 		expected = quicExpectedMaterialIdentity(state.QUICCrashOperation{CertificateSHA256: g.Files.Certificate, TrustCASHA256: g.Files.TrustCA, AuthorizationSHA256: g.Files.Authorization, ObfuscationSHA256: g.Files.ObfuscationSHA256, HelperConfigSHA256: g.Files.HelperConfig,
 			ExecutablePath: g.ExecutablePath, ExecutableSHA256: g.ExecutableSHA256, ExecutableDevice: g.ExecutableDevice, ExecutableInode: g.ExecutableInode})
-		if req.Operation == backend.OperationRemove {
+		if req.Operation == backend.OperationRemove || req.Operation == backend.OperationPause {
 			// Removal requires exact recorded bytes/inodes, not present-day TLS
 			// validity. A certificate expiring cannot strand its owned resources.
 			files, err := e.quicRecordedMaterial(ctx, root, p, req.Link.WireGuard.ListenPort, g.MaterialNonce, expected)
@@ -167,7 +167,7 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 	} else if !committed {
 		return nil, state.QUICCrashOperation{}, fmt.Errorf("fresh QUIC credential generation unavailable")
 	}
-	if !changed && req.Operation == backend.OperationEnsure {
+	if !changed && req.Operation != backend.OperationRemove {
 		return ctx, state.QUICCrashOperation{}, nil
 	}
 	nonce := backend.QUICOrigin(ctx)
@@ -185,10 +185,13 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 	if err != nil || !hostidentity.ValidBootID(boot) {
 		return nil, state.QUICCrashOperation{}, fmt.Errorf("trusted QUIC attempt kernel generation unavailable")
 	}
+	if retainedIndex > 0 && (!committed || retainedIndex != prior.QUICGeneration.WGIfIndex || prior.QUICGeneration.KernelBootID != boot) {
+		return nil, state.QUICCrashOperation{}, fmt.Errorf("QUIC retained provider differs before journal publication")
+	}
 	op := state.QUICCrashOperation{Plan: host, Addresses: req.Link.Addresses, WireGuard: req.Link.WireGuard, Nonce: nonce, Resources: claims,
 		CertificateSHA256: expected.Credentials.CertificateSHA256, TrustCASHA256: expected.Credentials.TrustCASHA256, AuthorizationSHA256: expected.Credentials.AuthorizationSHA256, ObfuscationSHA256: expected.Credentials.ObfuscationSHA256, HelperConfigSHA256: expected.ConfigSHA256,
 		ExecutablePath: quic.DefaultExecutable, ExecutableSHA256: expected.Executable.SHA256, ExecutableDevice: expected.Executable.Device, ExecutableInode: expected.Executable.Inode,
-		Managed: &state.QUICManagedOperation{Version: 1, KernelBootID: boot, KernelBootSource: hostidentity.VerifiedHostBootSourceV1, Intent: req.Link, Operation: string(req.Operation), HadCommittedLink: committed, OriginalGeneration: prior.QUICGeneration}}
+		Managed: &state.QUICManagedOperation{Version: 1, KernelBootID: boot, KernelBootSource: hostidentity.VerifiedHostBootSourceV1, Intent: req.Link, Operation: string(req.Operation), HadCommittedLink: committed, OriginalGeneration: prior.QUICGeneration, RetainedActivation: retainedIndex > 0, PriorPaused: prior.Paused}}
 	if err := op.Validate(); err != nil {
 		return nil, state.QUICCrashOperation{}, err
 	}
@@ -223,7 +226,7 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 	})
 	release()
 	if err != nil {
-		return nil, state.QUICCrashOperation{}, stlerr.Wrap(stlerr.CodeState, "quic_prepare", string(req.Link.ID), string(req.Link.Backend), "managed QUIC journal durability unverified; no host effect attempted", err)
+		return nil, op, stlerr.Wrap(stlerr.CodeState, "quic_prepare", string(req.Link.ID), string(req.Link.Backend), "managed QUIC journal durability unverified; no host effect attempted", err)
 	}
 	ctx, err = backend.WithQUICManagedOperation(ctx, op)
 	if err != nil {
@@ -301,16 +304,16 @@ func consumeManagedQUIC(s *state.Snapshot, expected state.QUICCrashOperation) er
 }
 
 func sameQUICRecord(a, b state.LinkRecord) bool {
-	return a.Desired == b.Desired && a.QUICGeneration == b.QUICGeneration && slices.Equal(a.OwnedResources, b.OwnedResources)
+	return a.Desired == b.Desired && a.Paused == b.Paused && a.QUICGeneration == b.QUICGeneration && slices.Equal(a.OwnedResources, b.OwnedResources)
 }
 
 func quicPublished(s state.Snapshot, req backend.Request, resources []domain.ResourceClaim, generation state.QUICGeneration, prior state.LinkRecord, termination string) bool {
 	if _, pending := s.FindQUICCrashOperation(req.Link.ID); pending {
 		return false
 	}
-	if req.Operation == backend.OperationEnsure {
+	if req.Operation == backend.OperationEnsure || req.Operation == backend.OperationPause {
 		r, ok := s.Find(req.Link.ID)
-		return ok && r.Desired == req.Link && r.QUICGeneration == generation && slices.Equal(r.OwnedResources, resources)
+		return ok && r.Paused == (req.Operation == backend.OperationPause) && r.Desired == req.Link && r.QUICGeneration == generation && slices.Equal(r.OwnedResources, resources)
 	}
 	if _, present := s.Find(req.Link.ID); present {
 		return false

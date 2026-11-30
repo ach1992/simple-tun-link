@@ -112,6 +112,7 @@ func newManagedHostFixture(t *testing.T) *managedHostFixture {
 		AuthorizationSHA256: f.op.AuthorizationSHA256, HelperConfigSHA256: f.op.HelperConfigSHA256, DirectoryDevice: 1, DirectoryInode: 2, ReceiptDevice: 3, ReceiptInode: 4}}
 	f.host = &Host{root: old.root, store: f.store, guard: &fakeManagedGuard{present: true}}
 	f.host.ops = managedHostOps{
+		udpVacant:         func(context.Context, uint16) (bool, error) { return true, nil },
 		host:              func() (hostIdentity, error) { return f.identity, nil },
 		inspectExecutable: func(string) (pinnedexec.Identity, error) { return expectedMaterial(f.op).Executable, nil },
 		executable: func(_ string, digest string) (*os.File, pinnedexec.Identity, error) {
@@ -201,6 +202,7 @@ func (f *managedHostFixture) beginCommitted(t *testing.T, operation string) (con
 		t.Fatal(err)
 	}
 	f.op.Managed.Operation, f.op.Managed.HadCommittedLink, f.op.Managed.OriginalGeneration = operation, true, g
+	f.op.Managed.RetainedActivation = operation == "pause"
 	f.store.snapshot.Links = []state.LinkRecord{{Desired: f.link, QUICGeneration: g}}
 	f.store.snapshot.QUICCrashOperations = []state.QUICCrashOperation{f.op}
 	ctx := core.WithQUICGeneration(f.context(t), g)
@@ -574,5 +576,61 @@ func TestManagedTerminalResetUncertaintyNeverClearsJournalOrGuard(t *testing.T) 
 				t.Fatal("reset failure exposed private command output")
 			}
 		})
+	}
+}
+
+func TestManagedQUICPausedAttestationRequiresCollectedHelperAndGuard(t *testing.T) {
+	f := newManagedHostFixture(t)
+	f.loaded, f.active = true, true
+	f.material.launchErr = errors.New("expired fixture TLS")
+	ctx, release := f.beginCommitted(t, "pause")
+	defer release()
+	if _, err := f.host.AttestPaused(ctx, f.link); err == nil {
+		t.Fatal("running helper attested as paused")
+	}
+	if _, err := f.host.StopHelper(ctx, f.link); err != nil {
+		t.Fatal(err)
+	}
+	if !f.materialForRemoval || f.loaded || f.starts != 0 {
+		t.Fatal("pause failed to collect original with recorded-only material")
+	}
+	if _, err := f.host.AttestPaused(ctx, f.link); err != nil {
+		t.Fatal(err)
+	}
+	f.host.guard.(*fakeManagedGuard).present = false
+	if _, err := f.host.AttestPaused(ctx, f.link); err == nil {
+		t.Fatal("missing guard attested as paused")
+	}
+	f.host.guard.(*fakeManagedGuard).present = true
+	f.loaded = true
+	if _, err := f.host.AttestPaused(ctx, f.link); err == nil {
+		t.Fatal("loaded inactive definition attested as collected")
+	}
+}
+
+func TestManagedQUICHelperAdmissionChecksReleasedSocket(t *testing.T) {
+	f := newManagedHostFixture(t)
+	calls := 0
+	f.host.ops.udpVacant = func(_ context.Context, port uint16) (bool, error) {
+		calls++
+		if port != 443 {
+			t.Fatalf("unexpected reserved port %d", port)
+		}
+		return false, nil
+	}
+	f.loaded, f.active = true, true
+	ctx, release := f.beginCommitted(t, "ensure")
+	defer release()
+	if err := f.host.Preflight(ctx, f.link, true); err != nil || calls != 0 {
+		t.Fatalf("exact active helper not admitted: %v", err)
+	}
+	if _, err := f.host.StopHelper(ctx, f.link); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.host.Preflight(ctx, f.link, true); err == nil || calls != 1 {
+		t.Fatal("released occupied helper socket admitted")
+	}
+	if _, err := f.host.StartHelper(ctx, f.link); err == nil || calls != 2 || f.starts != 0 {
+		t.Fatal("start did not independently check socket")
 	}
 }

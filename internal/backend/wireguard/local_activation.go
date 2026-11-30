@@ -22,11 +22,11 @@ func (o observation) NativeRemoveOwnedIndex(l domain.Link) int {
 	return o.Target.IfIndex
 }
 
-// Managed WSS activation includes both its helper and guarded kernel
+// Managed carrier activation includes both its helper and guarded kernel
 // interface. Native WireGuard has only the administrative transition.
 func (o observation) LocalActivation() core.LocalActivation {
 	a := o.kernelActivation()
-	if o.WSSLink.Backend == domain.BackendWireGuardWSS {
+	if o.WSSLink.Backend == domain.BackendWireGuardWSS || o.WSSLink.Backend == domain.BackendWireGuardQUIC {
 		if (a.State != "absent" && !o.GuardPresent) ||
 			(a.State == "up" && (!o.HelperPresent || !o.HelperLoaded)) ||
 			(a.State != "up" && (o.HelperPresent || o.HelperLoaded)) ||
@@ -49,7 +49,7 @@ func (o observation) kernelActivation() core.LocalActivation {
 }
 
 func (b *Backend) ObserveLocalActivation(ctx context.Context, l domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
-	if b.Kind() == domain.BackendWireGuardWSS && l.Backend == b.Kind() {
+	if (b.Kind() == domain.BackendWireGuardWSS || b.Kind() == domain.BackendWireGuardQUIC) && l.Backend == b.Kind() {
 		raw, err := b.Inspect(ctx, l)
 		if err != nil {
 			return core.LocalActivation{}, err

@@ -285,8 +285,13 @@ The sequence covers a Salamander pair created through schema 2, an
 independent Plain pair created through frozen schema 1, and a native
 WireGuard sibling; bilateral ICMP, 64 KiB TCP and sixteen 1200-byte UDP echoes in each
 direction; physical WG DROP counters; helper interruption and retained-owner
-Restore; port/subnet collision refusal; Remove/retire isolation; and pending
-first-creation/same-boot reconciliation refusal. The independent janitor and
+Restore; retained Pause/Resume/Restart for both roles with stable provider
+identity, live MTU, exact helper collection, independent sibling traffic,
+connected foreign UDP conflict refusal, paused Restore behavior and
+interrupted Resume recovery to prior intent; port/subnet collision refusal;
+paused Remove/retire isolation; and pending first-creation/same-boot
+reconciliation refusal. Persistent CI output includes staged and executed
+test-binary SHA-256 digests and distinct retained-lifecycle markers. The independent janitor and
 retained pidfds bound cleanup to the created namespace lifetime and exact
 private directory. No name-only host cleanup is permitted.
 
