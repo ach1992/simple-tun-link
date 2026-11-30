@@ -323,7 +323,11 @@ shared terminal transcripts, Issues or logs.
 - A pre-effect operation journal is durably published before starting or
   stopping any systemd/TUN service; uncertain effects block blind automatic
   retry. For a committed Link, the journal binds its exact saved resource
-  claims and prior effect nonce. Commit readback distinguishes the unchanged
+  claims and prior effect nonce from the already persisted owner; the new
+  effect nonce must differ. A pending v8 journal written before this field
+  existed remains readable and eligible for verified-absence recovery, not
+  insertion of a new unbound journal or rewriting its loaded generation.
+  Commit readback distinguishes the unchanged
   original Link from a newly published operation by the new effect nonce and
   consumption of the journal. A definitive pre-publication failure may
   compensate owned host effects; an uncertain publication must preserve them.

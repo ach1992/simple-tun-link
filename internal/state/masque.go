@@ -26,8 +26,9 @@ type MASQUEOperation struct {
 }
 
 // MatchesPrior binds a pending journal to the original committed Link and
-// claims. The optional prior nonce also pins the generation for new journals;
-// existing pending v8 records remain recoverable without inventing that proof.
+// claims. The optional prior nonce permits reading existing pending v8
+// records; the Store transition boundary requires it for new committed
+// operations and preserves the loaded generation during legacy recovery.
 func (op MASQUEOperation) MatchesPrior(rec LinkRecord, present bool) bool {
 	return present == op.HadCommittedLink && (!present ||
 		rec.Desired == op.Intent && slices.Equal(rec.OwnedResources, op.Resources) &&
@@ -248,23 +249,35 @@ func rejectLegacyMASQUEFields(raw []byte) error {
 // permits journal consumption ONLY with the exact desired-state publication
 // or removal receipt in that same atomic update. A later manual recovery
 // requires a separate reviewed transition proof, not a nil/empty overwrite.
-func (op MASQUEOperation) recoveryMatches(next Snapshot, receipt MASQUERecoveryReceipt) bool {
+func (op MASQUEOperation) recoveryMatches(next Snapshot, receipt MASQUERecoveryReceipt, prior LinkRecord) bool {
 	record, present := next.Find(op.Intent.ID)
 	return op.Operation == "ensure" && op.HadCommittedLink && op.MatchesPrior(record, present) &&
+		record.MASQUELastEffectNonce == prior.MASQUELastEffectNonce &&
 		receipt.LinkID == op.Intent.ID && receipt.OriginalNonce == op.Nonce &&
 		receipt.Outcome == "ensure_host_absent" && receipt.MaterialSHA256 == op.Intent.MASQUE.MaterialSHA256
 }
 
-func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQUERemovalReceipt, recoveries []MASQUERecoveryReceipt, next Snapshot) error {
+func validateMASQUEStateTransition(previousOwners map[domain.LinkID]LinkRecord, operations []MASQUEOperation, receipts []MASQUERemovalReceipt, recoveries []MASQUERecoveryReceipt, next Snapshot) error {
+	previousOperations := make(map[domain.LinkID]struct{}, len(operations))
 	for _, old := range operations {
-		current, exists := next.FindMASQUEOperation(old.Intent.ID)
+		id := old.Intent.ID
+		previousOperations[id] = struct{}{}
+		prior := previousOwners[id]
+		current, exists := next.FindMASQUEOperation(id)
 		if exists && reflect.DeepEqual(current, old) {
+			// Legacy journals carry no historical nonce. Preserve the
+			// actual loaded owner while the journal remains unresolved.
+			record, _ := next.Find(id)
+			if record.MASQUELastEffectNonce != prior.MASQUELastEffectNonce {
+				return errors.New("MASQUE pending original committed generation cannot be changed")
+			}
 			continue
 		}
 		if !exists {
 			if old.Operation == "ensure" {
 				record, found := next.Find(old.Intent.ID)
 				if found && record.Desired == old.Intent &&
+					old.Nonce != prior.MASQUELastEffectNonce &&
 					record.MASQUELastEffectNonce == old.Nonce &&
 					slices.Equal(record.OwnedResources, old.Resources) {
 					// Standard original Ensure/Restore commit.
@@ -276,7 +289,7 @@ func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQ
 					continue
 				}
 				recovery, recovered := next.FindMASQUERecoveryReceipt(old.Intent.ID)
-				if recovered && old.recoveryMatches(next, recovery) {
+				if recovered && old.recoveryMatches(next, recovery, prior) {
 					continue
 				}
 			} else if old.Operation == "remove" {
@@ -291,6 +304,19 @@ func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQ
 		}
 		return fmt.Errorf("MASQUE pre-effect journal cannot be changed without exact Engine commit")
 	}
+	// Only an unchanged journal loaded from disk is eligible for the
+	// missing-prior-nonce compatibility exception. A newly introduced
+	// reservation must describe the owner as it existed before mutation.
+	for _, op := range next.MASQUEOperations {
+		if _, existed := previousOperations[op.Intent.ID]; existed {
+			continue
+		}
+		prior, present := previousOwners[op.Intent.ID]
+		if !op.MatchesPrior(prior, present) || present &&
+			(op.PriorEffectNonce != prior.MASQUELastEffectNonce || op.Nonce == prior.MASQUELastEffectNonce) {
+			return errors.New("new MASQUE pre-effect journal does not bind the exact prior committed generation")
+		}
+	}
 	for _, old := range recoveries {
 		current, found := next.FindMASQUERecoveryReceipt(old.LinkID)
 		if !found {
@@ -302,7 +328,7 @@ func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQ
 		replaced := false
 		for _, op := range operations {
 			_, pending := next.FindMASQUEOperation(op.Intent.ID)
-			if !pending && op.Intent.ID == old.LinkID && op.recoveryMatches(next, current) {
+			if !pending && op.Intent.ID == old.LinkID && op.recoveryMatches(next, current, previousOwners[op.Intent.ID]) {
 				replaced = true
 				break
 			}
