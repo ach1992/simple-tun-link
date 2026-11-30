@@ -46,8 +46,9 @@ Publication does not establish paired WAN or complete installed-host acceptance.
   `STL_MASQUE_PUBLIC_TLS_E2E=approved STL_MASQUE_LAB_TRANSPORT=h3 bash scripts/e2e/masque-public-h2-kernel.sh`.
   Without the transport override the same lab exercises H2. No production
   network or global host settings are changed.
-- H3 WAN performance, loss behavior, and complete systemd lifecycle remain
-  separate evidence gates. Do not infer 250 Mbps or field suitability from
+- Managed local lifecycle acceptance uses real systemd and TUN on disposable
+  hosted CI for H2 and H3. H3 WAN performance, loss behavior and field/reboot
+  acceptance remain separate evidence gates. Do not infer 250 Mbps or field suitability from
   local packet tests.
 
 
@@ -323,7 +324,8 @@ shared terminal transcripts, Issues or logs.
 - A pre-effect operation journal is durably published before starting or
   stopping any systemd/TUN service; uncertain effects block blind automatic
   retry. For a committed Link, the journal binds its exact saved resource
-  claims and prior effect nonce from the already persisted owner; the new
+  claims, prior paused intent and prior effect nonce from the already persisted
+  owner; the new
   effect nonce must differ. A pending v8 journal written before this field
   existed remains readable and eligible for verified-absence recovery, not
   insertion of a new unbound journal or rewriting its loaded generation.
@@ -331,21 +333,30 @@ shared terminal transcripts, Issues or logs.
   original Link from a newly published operation by the new effect nonce and
   consumption of the journal. A definitive pre-publication failure may
   compensate owned host effects; an uncertain publication must preserve them.
-- Explicit absence reconciliation of an interrupted committed Ensure/Repair
-  retains the original Link, claims and protected material. Repeated recovery
+- Explicit absence reconciliation of an interrupted committed Ensure, Repair,
+  Resume or Restart retains the previous saved intent, claims and protected
+  material. Interrupted Pause commits paused intent only after proving absence. Repeated recovery
   is supported: a new exact journal and fresh verified absence replace the
   previous recovery receipt atomically, never using an old receipt as authority
   for a new effect. No live or foreign resource is adopted or stopped by
-  reconciliation. After recovery, repair the same saved Link if desired.
+  reconciliation. After recovery, repair an active Link or explicitly resume a
+  paused Link if desired.
 - Staged credential files are exact Link/role/digest-bound and no-clobber.
   After a pre-host interruption, an **identical, complete** staged generation
   may be reused; incomplete, altered or foreign material is **not repaired**
   or deleted implicitly. Inspect and reconcile such a generation before
   deciding what to do. This remains a specific failure-recovery acceptance
   item for Issue #142.
-- Owner checks verify the existing transient service, executable identity,
-  protected material directory, TUN alias, interface address and private
-  route. Another service, file or Link is never adopted by filename alone.
+- Owner checks verify the exact transient service command, invocation, process
+  executable and cgroup, protected material, nonpersistent TUN descriptor,
+  alias, interface address and private route. Stop retains the exact process
+  identity until both its exit and service/TUN absence are verified. Another
+  service, file or Link is never adopted by filename alone.
+- Pause, Resume and Restart reuse the Engine's local-activation contract.
+  Pause stops the verified original helper and retains pairing, claims and
+  protected material. Resume/Restart start a new verified invocation from
+  that material without requiring a live peer. Ordinary Restore does not
+  reactivate paused Links. See [CLI](CLI.md#pause-resume-and-restart-local-activation).
 - Default private TUN MTU is 1280 bytes; physical-path PMTU is not
   established by local setup. A manually selected MASQUE MTU is embedded
   in the original protected helper configuration. The helper creates its

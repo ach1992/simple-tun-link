@@ -25,8 +25,14 @@ type HostObservation struct {
 	InterfaceExists bool
 	InterfaceOwned  bool
 	InterfaceIndex  int
-	LocalAddress    netip.Prefix
-	PeerRoute       bool
+	// Invocation and process start identify the observed service generation,
+	// not a historical credential or a proof of remote connectivity.
+	InvocationID   string
+	ProcessID      int
+	StartMonotonic uint64
+	UnitState      string
+	LocalAddress   netip.Prefix
+	PeerRoute      bool
 	// RuntimeReady denotes an active original per-Link helper, exact
 	// protected credential identity and the expected owned TUN/route.
 	RuntimeReady bool
@@ -38,8 +44,8 @@ type HostObservation struct {
 type Host interface {
 	Inspect(context.Context, domain.Link) (HostObservation, error)
 	Preflight(context.Context, domain.Link, bool) error
-	Start(context.Context, domain.Link) (core.Rollback, error)
-	Stop(context.Context, domain.Link) (core.Rollback, error)
+	Start(context.Context, domain.Link, HostObservation) (core.Rollback, error)
+	Stop(context.Context, domain.Link, HostObservation) (core.Rollback, error)
 }
 
 type Backend struct{ host Host }
@@ -76,7 +82,44 @@ func (o observation) ObservedResources() []domain.ResourceClaim {
 	return r
 }
 
+func (h HostObservation) absent() bool {
+	return !h.UnitExists && !h.UnitActive && !h.InterfaceExists
+}
+
+func (h HostObservation) localActivation() core.LocalActivation {
+	if h.RuntimeReady && h.UnitOwned && h.InterfaceOwned && h.InterfaceIndex > 0 {
+		return core.LocalActivation{State: "up", IfIndex: h.InterfaceIndex}
+	}
+	if h.absent() {
+		return core.LocalActivation{State: "absent"}
+	}
+	return core.LocalActivation{State: "unknown"}
+}
+
+func (o observation) LocalActivation() core.LocalActivation {
+	return o.host.localActivation()
+}
+
+// LocalActivationForClaims projects an already obtained Host observation
+// without another host query or an inference from a name alone.
+func LocalActivationForClaims(link domain.Link, claims []domain.ResourceClaim, observed HostObservation) core.LocalActivation {
+	expected, err := expectedClaims(link)
+	if err != nil || !exactCommittedClaims(core.Request{Link: link, Prior: &link, OwnedResources: claims}, expected) {
+		return core.LocalActivation{State: "unknown"}
+	}
+	return observed.localActivation()
+}
+
+func (b *Backend) ObserveLocalActivation(ctx context.Context, link domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
+	o, err := b.Inspect(ctx, link)
+	if err != nil {
+		return core.LocalActivation{State: "unknown"}, err
+	}
+	return LocalActivationForClaims(link, claims, o.(observation).host), nil
+}
+
 type plan struct {
+	before    HostObservation
 	link      domain.Link
 	resources []domain.ResourceClaim
 	start     bool
@@ -169,10 +212,13 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 	if err != nil {
 		return nil, err
 	}
-	p := plan{link: req.Link, resources: claims}
+	p := plan{link: req.Link, resources: claims, before: o.host}
 	switch req.Operation {
 	case core.OperationEnsure:
-		p.start = !o.host.RuntimeReady
+		p.start = !o.host.RuntimeReady || req.RestartLocal
+		p.stop = req.RestartLocal && o.host.RuntimeReady
+	case core.OperationPause:
+		p.stop = !o.host.absent()
 	case core.OperationRemove:
 		p.stop = o.host.UnitExists || o.host.InterfaceExists
 	default:
@@ -203,6 +249,18 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		return errors.New("MASQUE resource claims differ from intended Link")
 	}
 	h := o.host
+	if p.before != h {
+		return errors.New("MASQUE host generation changed since planning")
+	}
+	local := req.Operation == core.OperationPause || req.ResumePaused || req.RestartLocal
+	if local {
+		if !exactCommittedClaims(req, expected) {
+			return errors.New("MASQUE local activation requires exact committed owner claims")
+		}
+		if !h.RuntimeReady && !h.absent() {
+			return errors.New("MASQUE partial runtime requires exact-owner reconciliation")
+		}
+	}
 	if h.UnitExists && !h.UnitOwned {
 		return errors.New("MASQUE service exists without original Link ownership")
 	}
@@ -219,6 +277,14 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		return errors.New("MASQUE orphan or unrelated TUN requires exact-owner recovery")
 	}
 	switch req.Operation {
+	case core.OperationPause:
+		if p.stop != !h.absent() || p.start {
+			return errors.New("MASQUE Pause plan stale")
+		}
+		if p.stop {
+			return b.host.Preflight(ctx, req.Link, true)
+		}
+		return nil
 	case core.OperationEnsure:
 		if req.Prior != nil && !exactCommittedClaims(req, expected) {
 			return errors.New("MASQUE committed owner claims changed")
@@ -229,7 +295,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		if h.UnitActive && !h.RuntimeReady {
 			return errors.New("MASQUE partial active runtime requires reconciliation")
 		}
-		if h.RuntimeReady != !p.start {
+		if p.start != (!h.RuntimeReady || req.RestartLocal) || p.stop != (req.RestartLocal && h.RuntimeReady) {
 			return errors.New("MASQUE start plan stale")
 		}
 		return b.host.Preflight(ctx, req.Link, false)
@@ -258,11 +324,42 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 	if p.Empty() {
 		return nil, errors.New("MASQUE Apply invoked with empty plan")
 	}
-	if req.Operation == core.OperationEnsure && p.start {
-		return b.host.Start(ctx, req.Link)
+	if p.before != o.host {
+		return nil, errors.New("MASQUE stale Apply generation")
 	}
-	if req.Operation == core.OperationRemove && p.stop {
-		return b.host.Stop(ctx, req.Link)
+	if p.stop && p.start && req.Operation == core.OperationEnsure && req.RestartLocal {
+		restore, err := b.host.Stop(ctx, req.Link, o.host)
+		if err != nil {
+			return restore, err
+		}
+		if restore == nil {
+			return nil, core.ErrIndeterminateHostEffect
+		}
+		absent, err := b.host.Inspect(ctx, req.Link)
+		if err != nil || !absent.absent() {
+			return nil, errors.Join(core.ErrIndeterminateHostEffect, err)
+		}
+		stopNew, err := b.host.Start(ctx, req.Link, absent)
+		if errors.Is(err, core.ErrIndeterminateHostEffect) {
+			return nil, err // Do not restore over an unknown new generation.
+		}
+		if err == nil && stopNew == nil {
+			return nil, core.ErrIndeterminateHostEffect
+		}
+		return func(c context.Context) error {
+			if stopNew != nil {
+				if e := stopNew(c); e != nil {
+					return e
+				}
+			}
+			return restore(c)
+		}, err
+	}
+	if req.Operation == core.OperationEnsure && p.start {
+		return b.host.Start(ctx, req.Link, o.host)
+	}
+	if (req.Operation == core.OperationRemove || req.Operation == core.OperationPause) && p.stop {
+		return b.host.Stop(ctx, req.Link, o.host)
 	}
 	return nil, errors.New("invalid MASQUE lifecycle Apply")
 }
@@ -279,8 +376,8 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 			!h.InterfaceExists || !h.PeerRoute || h.LocalAddress != req.Link.Addresses.Local {
 			return nil, errors.New("MASQUE owned service/TUN/route not fully ready")
 		}
-	case core.OperationRemove:
-		if h.UnitExists || h.InterfaceExists || h.UnitActive {
+	case core.OperationRemove, core.OperationPause:
+		if !h.absent() {
 			return nil, errors.New("MASQUE stopped service/TUN still observed")
 		}
 	default:
@@ -290,6 +387,7 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 }
 
 var _ core.Backend = (*Backend)(nil)
+var _ core.LocalActivationObserver = (*Backend)(nil)
 
 // MASQUEHostAbsent is a read-only proof for explicit owner-initiated crash
 // recovery. A similarly named but foreign/ambiguous object is NOT absence.

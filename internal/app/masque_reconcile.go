@@ -109,6 +109,13 @@ func (e *Engine) ReconcileMASQUE(ctx context.Context, id domain.LinkID) (result 
 			snapshot.UpsertMASQUERecoveryReceipt(state.MASQUERecoveryReceipt{
 				LinkID: id, OriginalNonce: pending.Nonce, Outcome: "ensure_host_absent",
 				MaterialSHA256: pending.Intent.MASQUE.MaterialSHA256})
+		case pending.Operation == "pause" && pending.HadCommittedLink:
+			// The intended local stop is now independently verified absent.
+			// Publish paused intent, never retire its protected credentials.
+			result.Recovery = "paused_after_verified_absence"
+			stored.Paused = true
+			stored.MASQUELastEffectNonce = pending.Nonce
+			snapshot.Upsert(stored)
 		case pending.Operation == "remove" && pending.HadCommittedLink:
 			if !snapshot.Delete(id) {
 				return errors.New("MASQUE committed Link vanished during recovery")

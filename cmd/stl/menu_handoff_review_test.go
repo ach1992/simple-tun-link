@@ -273,14 +273,14 @@ func (h *interruptedMenuMASQUEHost) Inspect(context.Context, domain.Link) (masqu
 	return h.observed, nil
 }
 func (*interruptedMenuMASQUEHost) Preflight(context.Context, domain.Link, bool) error { return nil }
-func (h *interruptedMenuMASQUEHost) Start(_ context.Context, link domain.Link) (core.Rollback, error) {
+func (h *interruptedMenuMASQUEHost) Start(_ context.Context, link domain.Link, _ masquebackend.HostObservation) (core.Rollback, error) {
 	before := h.observed
 	h.observed = masquebackend.HostObservation{UnitExists: true, UnitOwned: true,
 		UnitActive: true, InterfaceExists: true, InterfaceOwned: true, InterfaceIndex: 29,
 		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true}
 	return func(context.Context) error { h.observed = before; return nil }, nil
 }
-func (h *interruptedMenuMASQUEHost) Stop(context.Context, domain.Link) (core.Rollback, error) {
+func (h *interruptedMenuMASQUEHost) Stop(context.Context, domain.Link, masquebackend.HostObservation) (core.Rollback, error) {
 	before := h.observed
 	h.observed = masquebackend.HostObservation{}
 	if h.cleanStop {

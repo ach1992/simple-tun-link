@@ -1510,6 +1510,12 @@ private keys live only in protected materials/handoffs. State holds a digest,
 not the private key. The existing read-only Status and bounded private Ping
 reuse the canonical reporting and diagnostic contracts, never reporting
 verified remote connectivity merely from local service readiness.
+The same Engine local-activation transaction stops the exact owned MASQUE
+invocation for Pause and verifies process, service and nonpersistent TUN
+absence. Resume and Restart establish a new verified invocation from the
+saved claims and protected configuration. The journal binds the prior
+paused intent and generation; ambiguous effects require explicit
+reconciliation. No second supervisor or peer-side operation is introduced.
 
 See [MASQUE Carrier](MASQUE-CARRIER.md) and
 [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142) for

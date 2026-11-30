@@ -1,0 +1,377 @@
+//go:build stl_e2e_lab
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ach1992/simple-tun-link/internal/backend"
+	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
+	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
+	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/managedmtu"
+	"github.com/ach1992/simple-tun-link/internal/masquehost"
+	"github.com/ach1992/simple-tun-link/internal/state"
+)
+
+// This fixture owns a disposable hosted PR runner's veth pair, peer network
+// namespace, synthetic credentials and per-Link systemd transient services.
+// No installed STL binary, restore unit, host route policy or real peer is
+// modified. The actual Engine owns both local MASQUE Links.
+func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
+	root := os.Getenv("STL_MASQUE_MANAGED_LAB")
+	if root == "" {
+		t.Skip("requires disposable hosted PR runner")
+	}
+	if os.Geteuid() != 0 || os.Getenv("GITHUB_ACTIONS") != "true" ||
+		os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
+		os.Getenv("GITHUB_REPOSITORY") != "ach1992/simple-tun-link" ||
+		os.Getenv("GITHUB_EVENT_NAME") != "pull_request" ||
+		!filepath.IsAbs(root) || filepath.Clean(root) != root {
+		t.Fatal("MASQUE managed lab is restricted to its disposable hosted PR fixture")
+	}
+	var event struct {
+		Repository struct {
+			FullName string `json:"full_name"`
+		}
+		PullRequest struct {
+			Head struct {
+				Repo struct {
+					FullName string `json:"full_name"`
+				}
+			}
+			Base struct {
+				Repo struct {
+					FullName string `json:"full_name"`
+				}
+			}
+		} `json:"pull_request"`
+	}
+	raw, err := os.ReadFile(os.Getenv("GITHUB_EVENT_PATH"))
+	if err != nil || json.Unmarshal(raw, &event) != nil ||
+		event.Repository.FullName != "ach1992/simple-tun-link" ||
+		event.PullRequest.Head.Repo.FullName != event.Repository.FullName ||
+		event.PullRequest.Base.Repo.FullName != event.Repository.FullName {
+		t.Fatal("MASQUE managed lab requires actual same-repository event")
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		t.Fatal("MASQUE managed lab root unavailable or not private")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
+		t.Fatal("MASQUE managed lab root must be root-owned")
+	}
+	pid1, err := os.ReadFile("/proc/1/comm")
+	if err != nil || string(pid1) != "systemd\n" {
+		t.Fatal("requires real systemd PID1")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := func(args ...string) {
+		t.Helper()
+		if out, err := exec.CommandContext(ctx, "/usr/bin/ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("isolated ip %v: %v: %s", args, err, out)
+		}
+	}
+	token, err := domain.NewLinkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := string(token)[4:12]
+	ns := "stl-masque-" + suffix
+	localIF, peerIF := "stma"+suffix, "stmb"+suffix
+	cmd("netns", "add", ns)
+	t.Cleanup(func() {
+		if out, err := exec.Command("/usr/bin/ip", "netns", "delete", ns).CombinedOutput(); err != nil {
+			t.Errorf("owned peer namespace cleanup: %v: %s", err, out)
+		}
+	})
+	cmd("link", "add", localIF, "type", "veth", "peer", "name", peerIF)
+	t.Cleanup(func() {
+		if out, err := exec.Command("/usr/bin/ip", "link", "delete", localIF).CombinedOutput(); err != nil {
+			t.Errorf("owned veth cleanup: %v: %s", err, out)
+		}
+	})
+	cmd("link", "set", peerIF, "netns", ns)
+	cmd("addr", "add", "198.51.100.21/30", "dev", localIF)
+	cmd("link", "set", localIF, "up")
+	cmd("-n", ns, "link", "set", "lo", "up")
+	cmd("-n", ns, "addr", "add", "198.51.100.22/30", "dev", peerIF)
+	cmd("-n", ns, "link", "set", peerIF, "up")
+
+	executable := filepath.Join(root, "stl")
+	localRoot := filepath.Join(root, "local")
+	if err := os.Mkdir(localRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	host, err := masquehost.New(localRoot, executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl, err := masquebackend.New(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: localRoot, backends: []backend.Backend{impl},
+		masqueRetirementHost: host, mtuManager: managedmtu.HostMTUManager{Runner: linux.ExecRunner{}}}
+	engine, err := buildRuntimeEngine(*opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := state.NewFileStore(localRoot)
+
+	type fixture struct {
+		link     domain.Link
+		peer     domain.Link
+		peerRoot string
+		proc     *exec.Cmd
+	}
+	var links []*fixture
+	// Retire only successfully committed originals through the actual Engine.
+	// If a pending effect is left by failure, preserve its evidence rather
+	// than deleting protected material or blindly stopping a name. The
+	// disposable runner is discarded by GitHub, never a connected host.
+	t.Cleanup(func() {
+		for _, f := range links {
+			if f.proc != nil && f.proc.Process != nil {
+				_ = f.proc.Process.Kill()
+				_ = f.proc.Wait()
+				f.proc = nil
+			}
+			c, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			doc, err := store.Load(c)
+			if err == nil {
+				if _, present := doc.Find(f.link.ID); present {
+					_, err = engine.Remove(c, f.link.ID)
+				} else if _, pending := doc.FindMASQUEOperation(f.link.ID); pending {
+					err = fmt.Errorf("pending fixture original retained for diagnosis")
+				}
+			}
+			cancel()
+			if err != nil {
+				t.Errorf("fixture cleanup %s: %v", f.link.ID, err)
+			}
+		}
+	})
+
+	startPeer := func(f *fixture) {
+		t.Helper()
+		config := filepath.Join(f.peerRoot, "masque", string(f.peer.ID), "agent.json")
+		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", "dial", "--config", config)
+		f.proc.Stdout, f.proc.Stderr = os.Stdout, os.Stderr
+		if err := f.proc.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopPeer := func(f *fixture) {
+		t.Helper()
+		if err := f.proc.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.proc.Wait()
+		f.proc = nil
+	}
+	traffic := func(f *fixture) {
+		t.Helper()
+		deadline := time.Now().Add(18 * time.Second)
+		for time.Now().Before(deadline) {
+			peer := f.link.Addresses.Peer.Addr().String()
+			own := f.link.Addresses.Local.Addr().String()
+			if exec.CommandContext(ctx, "ping", "-q", "-c", "1", "-W", "1", "-I", own, peer).Run() == nil &&
+				exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, "ping", "-q", "-c", "1", "-W", "1", "-I", peer, own).Run() == nil {
+				return
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		t.Fatalf("bilateral private traffic not recovered for %s", f.link.MASQUE.TransportName())
+	}
+	observe := func(f *fixture) masquebackend.HostObservation {
+		t.Helper()
+		o, e := host.Inspect(ctx, f.link)
+		if e != nil {
+			t.Fatalf("actual runtime observation: %v", e)
+		}
+		return o
+	}
+	saved := func(f *fixture) state.LinkRecord {
+		t.Helper()
+		doc, e := store.Load(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r, found := doc.Find(f.link.ID)
+		if !found || len(doc.MASQUEOperations) != 0 {
+			t.Fatal("committed fixture lost or pending effect remains")
+		}
+		return r
+	}
+	action := func(f *fixture, name, want string, changed bool) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		id := string(f.link.ID)
+		if code := linkLifecycleCommand([]string{name, id, "--confirm", id, "--json"}, nil, &out, &errOut, opts); code != 0 {
+			t.Fatalf("%s failed: %s %s", name, out.String(), errOut.String())
+		}
+		var result lifecycleResultResponse
+		if json.Unmarshal(out.Bytes(), &result) != nil || result.Changed != changed || result.LocalActivation == nil || result.LocalActivation.State != want {
+			t.Fatalf("%s bad CLI result: %s", name, out.String())
+		}
+		out.Reset()
+		errOut.Reset()
+		if code := linkReadCommand([]string{"status", id, "--json"}, &out, &errOut, opts); code != 0 {
+			t.Fatalf("status: %s", errOut.String())
+		}
+		var status linkStatusResponse
+		if json.Unmarshal(out.Bytes(), &status) != nil || status.LocalActivation == nil || status.LocalActivation.State != want ||
+			!status.Link.LocalActivationSupported || status.Connectivity != "not_measured" {
+			t.Fatalf("invalid local status: %s", out.String())
+		}
+	}
+	for i, transport := range []string{"h2", "h3"} {
+		id, err := domain.NewLinkID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := domain.Link{ID: id, Backend: domain.BackendMASQUE, Encapsulation: domain.EncapTLS,
+			Underlay:  domain.Underlay{Local: netip.MustParseAddr("198.51.100.21"), Peer: netip.MustParseAddr("198.51.100.22")},
+			Addresses: domain.LinkAddresses{Local: netip.MustParsePrefix(fmt.Sprintf("10.252.%d.1/32", 97+i)), Peer: netip.MustParsePrefix(fmt.Sprintf("10.252.%d.2/32", 97+i))},
+			MASQUE:    domain.MASQUEOptions{Role: "listen", TCPPort: 59443, TLSServerName: "198.51.100.21", PublicTLS: true},
+			MTU:       domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1280},
+		}
+		if transport == "h3" {
+			link.MASQUE.Transport = domain.MASQUETransportH3
+			link.MASQUE.TCPPort = 0
+			link.MASQUE.UDPPort = 59443
+		}
+		peer := link
+		peer.MASQUE.Role = "dial"
+		peer.Underlay.Local, peer.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
+		peer.Addresses.Local, peer.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
+		pair, err := masque.GeneratePair(id, link.MASQUE.TLSServerName, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerRoot := filepath.Join(root, "peer-"+transport)
+		if err := os.Mkdir(peerRoot, 0700); err != nil {
+			t.Fatal(err)
+		}
+		link, own, err := masquehost.BuildMaterial(localRoot, link, pair)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, files, err := masquehost.BuildMaterial(peerRoot, peer, pair)
+		pair.Clear()
+		if err != nil {
+			masquehost.ClearFiles(own)
+			t.Fatal(err)
+		}
+		err = masquehost.StageFiles(peerRoot, peer, files)
+		masquehost.ClearFiles(files)
+		if err != nil {
+			masquehost.ClearFiles(own)
+			t.Fatal(err)
+		}
+		f := &fixture{link: link, peer: peer, peerRoot: peerRoot}
+		links = append(links, f)
+		_, err = engine.EnsureWithMASQUEProvision(ctx, link, func() error { return masquehost.StageFiles(localRoot, link, own) }, nil)
+		masquehost.ClearFiles(own)
+		if err != nil {
+			t.Fatalf("actual managed Ensure without running peer: %v", err)
+		}
+		if !observe(f).RuntimeReady {
+			t.Fatal("original systemd invocation/TUN not ready")
+		}
+		startPeer(f)
+		traffic(f)
+	}
+	// Simulate the installer's atomic executable swap with identical
+	// fixture bytes. Existing invocations retain the now-unlinked inode;
+	// the lifecycle must still identify them and create a new incarnation.
+	if out, err := exec.Command("/usr/bin/cp", "-p", executable, executable+".next").CombinedOutput(); err != nil {
+		t.Fatalf("stage executable update: %v: %s", err, out)
+	}
+	if err := os.Rename(executable+".next", executable); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range links {
+		if !observe(f).RuntimeReady {
+			t.Fatal("canonical executable update stranded original invocation")
+		}
+	}
+	for i, f := range links {
+		sibling := links[1-i]
+		original := observe(f)
+		siblingRuntime, siblingState := observe(sibling), saved(sibling)
+		before := saved(f)
+		if i == 1 {
+			stopPeer(f)
+		} // H3 explicitly pauses/resumes without a peer.
+		action(f, "pause", "absent", true)
+		paused := saved(f)
+		if !paused.Paused || paused.Desired != before.Desired || paused.MASQUELastEffectNonce == before.MASQUELastEffectNonce {
+			t.Fatal("paused state not committed")
+		}
+		action(f, "pause", "absent", false)
+		if _, err := engine.Repair(ctx, f.link.ID, nil); err == nil {
+			t.Fatal("ordinary repair resumed paused Link")
+		}
+		if _, err := engine.RestoreAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := observe(f); got.UnitExists || got.InterfaceExists {
+			t.Fatal("restore revived paused Link")
+		}
+		traffic(sibling)
+		action(f, "resume", "up", true)
+		resumed := observe(f)
+		if resumed.InvocationID == original.InvocationID || resumed.InvocationID == "" {
+			t.Fatal("Resume did not establish a new exact systemd invocation")
+		}
+		if i == 1 {
+			startPeer(f)
+		}
+		traffic(f)
+		action(f, "resume", "up", false)
+		action(f, "restart", "up", true)
+		restarted := observe(f)
+		if restarted.InvocationID == resumed.InvocationID || restarted.InvocationID == "" {
+			t.Fatal("Restart did not establish a new exact systemd invocation")
+		}
+		traffic(f)
+		if after := observe(sibling); after != siblingRuntime || saved(sibling).MASQUELastEffectNonce != siblingState.MASQUELastEffectNonce {
+			t.Fatal("independent sibling generation changed")
+		}
+		traffic(sibling)
+		t.Logf("MASQUE_MANAGED_%s_PAUSE_RESUME_RESTART_TRAFFIC_SIBLING=PASS", strings.ToUpper(string(f.link.MASQUE.TransportName())))
+	}
+	for _, f := range links {
+		action(f, "pause", "absent", true)
+		if _, err := engine.Remove(ctx, f.link.ID); err != nil {
+			t.Fatal(err)
+		}
+		after, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, ok := after.FindMASQUERemovalReceipt(f.link.ID)
+		if !ok || !receipt.Retired {
+			t.Fatal("paused Remove did not retire exact original material")
+		}
+		if got := observe(f); got.UnitExists || got.InterfaceExists {
+			t.Fatal("paused Remove revived host")
+		}
+	}
+	t.Log("STL_MASQUE_MANAGED_LIFECYCLE_REAL_SYSTEMD_TUN_PASS")
+}

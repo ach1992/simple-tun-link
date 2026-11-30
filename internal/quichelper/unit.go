@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 type unitSpec struct {
@@ -166,26 +167,7 @@ func matchesCommand(value string, s unitSpec, extended bool) bool {
 			return false
 		}
 	}
-	flags := "ignore_errors=no"
-	if extended {
-		flags = "flags="
-	}
-	prefix := "{ path=" + s.Binary + " ; argv[]=" + strings.Join(append([]string{s.Binary}, s.Args...), " ") + " ; " + flags + " ; "
-	if !strings.HasPrefix(value, prefix) || !strings.HasSuffix(value, " }") || strings.Count(value, "{") != 1 || strings.Count(value, "}") != 1 || strings.Count(value, "argv[]=") != 1 {
-		return false
-	}
-	// Only the fixed runtime observation fields may follow argv/flags.
-	rest := strings.TrimSuffix(strings.TrimPrefix(value, prefix), " }")
-	fields := strings.Split(rest, " ; ")
-	if len(fields) != 5 {
-		return false
-	}
-	for i, key := range []string{"start_time=", "stop_time=", "pid=", "code=", "status="} {
-		if !strings.HasPrefix(fields[i], key) {
-			return false
-		}
-	}
-	return true
+	return systemdunit.MatchesExecStart(value, s.Binary, s.Args, extended)
 }
 
 func verifyUnitProperties(v map[string]string, s unitSpec) error {

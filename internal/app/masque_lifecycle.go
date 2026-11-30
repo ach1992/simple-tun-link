@@ -22,7 +22,7 @@ import (
 func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Request,
 	prior state.LinkRecord, resources []domain.ResourceClaim) (state.MASQUEOperation, error) {
 	if request.Link.Backend != domain.BackendMASQUE ||
-		(request.Operation != backend.OperationEnsure && request.Operation != backend.OperationRemove) {
+		(request.Operation != backend.OperationEnsure && request.Operation != backend.OperationRemove && request.Operation != backend.OperationPause) {
 		return state.MASQUEOperation{}, errors.New("MASQUE pre-effect operation invalid")
 	}
 	var random [32]byte
@@ -33,7 +33,7 @@ func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Req
 		Intent: request.Link, Operation: string(request.Operation),
 		HadCommittedLink: prior.Desired.ID == request.Link.ID,
 		Nonce:            hex.EncodeToString(random[:]), Resources: slices.Clone(resources),
-		PriorEffectNonce: prior.MASQUELastEffectNonce,
+		PriorEffectNonce: prior.MASQUELastEffectNonce, PriorPaused: prior.Paused,
 	}
 	// Resource claims are already sorted/validated by the one Engine.
 	if err := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
@@ -47,8 +47,8 @@ func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Req
 		if !op.MatchesPrior(existing, found) {
 			return errors.New("MASQUE committed owner changed before preparing host effects")
 		}
-		if !found && request.Operation == backend.OperationRemove {
-			return errors.New("MASQUE cannot remove without a committed Link")
+		if !found && request.Operation != backend.OperationEnsure {
+			return errors.New("MASQUE saved operation requires a committed Link")
 		}
 		snapshot.MASQUEOperations = append(snapshot.MASQUEOperations, op)
 		return nil
@@ -86,7 +86,7 @@ func masquePublished(snapshot state.Snapshot, request backend.Request, prior sta
 	if prepared.Nonce != "" {
 		nonce = prepared.Nonce
 	}
-	return request.Operation == backend.OperationEnsure && present && nonce != "" &&
-		record.Desired == request.Link && !record.Paused && record.MASQUELastEffectNonce == nonce &&
+	return (request.Operation == backend.OperationEnsure || request.Operation == backend.OperationPause) && present && nonce != "" &&
+		record.Desired == request.Link && record.Paused == (request.Operation == backend.OperationPause) && record.MASQUELastEffectNonce == nonce &&
 		slices.Equal(record.OwnedResources, resources)
 }

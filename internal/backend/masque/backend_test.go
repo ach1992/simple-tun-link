@@ -46,7 +46,7 @@ func (f *fakeHost) Preflight(_ context.Context, _ domain.Link, _ bool) error {
 	}
 	return nil
 }
-func (f *fakeHost) Start(_ context.Context, link domain.Link) (core.Rollback, error) {
+func (f *fakeHost) Start(_ context.Context, link domain.Link, _ HostObservation) (core.Rollback, error) {
 	f.starts++
 	f.value = HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true, InterfaceExists: true, InterfaceOwned: true,
 		InterfaceIndex: 11, LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true}
@@ -56,7 +56,7 @@ func (f *fakeHost) Start(_ context.Context, link domain.Link) (core.Rollback, er
 	}
 	return undo, nil
 }
-func (f *fakeHost) Stop(_ context.Context, link domain.Link) (core.Rollback, error) {
+func (f *fakeHost) Stop(_ context.Context, link domain.Link, _ HostObservation) (core.Rollback, error) {
 	f.stops++
 	f.value = HostObservation{}
 	return func(context.Context) error {

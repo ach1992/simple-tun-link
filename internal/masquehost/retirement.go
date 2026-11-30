@@ -38,13 +38,9 @@ func (h *Host) RetireMatching(ctx context.Context, link domain.Link) error {
 		return errors.New("MASQUE incomplete host effect blocks credential retirement")
 	}
 	// Even a stopped-but-loaded owned service is an uncleared host resource.
-	unitExists, _, _, err := h.unitStatus(ctx, link)
-	if err != nil || unitExists {
-		return errors.New("MASQUE original service must be verified absent before retiring credentials")
-	}
-	tunExists, _, _, _, _, err := h.inspectTun(ctx, link)
-	if err != nil || tunExists {
-		return errors.New("MASQUE original TUN must be verified absent before retiring credentials")
+	observed, err := h.Inspect(ctx, link)
+	if err != nil || !vacant(observed) {
+		return errors.New("MASQUE original service and TUN must be verified absent before retiring credentials")
 	}
 	parent := filepath.Join(h.root, materialDir)
 	for _, dir := range []string{h.root, parent} {

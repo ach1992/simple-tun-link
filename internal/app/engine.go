@@ -1603,6 +1603,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 			paused := prior
 			paused.Paused = true
+			if preparedMASQUE.Nonce != "" {
+				paused.MASQUELastEffectNonce = preparedMASQUE.Nonce
+			}
 			snapshot.Upsert(paused)
 		case backend.OperationEnsure:
 			if requiresIPsecDevice {
