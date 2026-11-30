@@ -29,7 +29,7 @@ func (h *managedMASQUEFakeHost) Inspect(context.Context, domain.Link) (masqueb.H
 	return h.value, nil
 }
 func (h *managedMASQUEFakeHost) Preflight(context.Context, domain.Link, bool) error { return nil }
-func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ masqueb.HostObservation) (core.Rollback, error) {
+func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
 	h.starts++
 	before := h.value
 	h.value = masqueb.HostObservation{
@@ -39,9 +39,9 @@ func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ mas
 	}
 	undo := func(context.Context) error { h.value = before; return nil }
 	if h.failStart {
-		return undo, errors.New("simulated failure after exact unit was started")
+		return h.value, undo, errors.New("simulated failure after exact unit was started")
 	}
-	return undo, nil
+	return h.value, undo, nil
 }
 func (h *managedMASQUEFakeHost) Stop(context.Context, domain.Link, masqueb.HostObservation) (core.Rollback, error) {
 	h.stops++
@@ -281,7 +281,7 @@ func (h independentMASQUEFakeHost) Inspect(ctx context.Context, link domain.Link
 func (h independentMASQUEFakeHost) Preflight(ctx context.Context, link domain.Link, existing bool) error {
 	return h.forLink(link).Preflight(ctx, link, existing)
 }
-func (h independentMASQUEFakeHost) Start(ctx context.Context, link domain.Link, before masqueb.HostObservation) (core.Rollback, error) {
+func (h independentMASQUEFakeHost) Start(ctx context.Context, link domain.Link, before masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
 	return h.forLink(link).Start(ctx, link, before)
 }
 func (h independentMASQUEFakeHost) Stop(ctx context.Context, link domain.Link, before masqueb.HostObservation) (core.Rollback, error) {
@@ -764,5 +764,86 @@ func TestMASQUELocalActivationPublicationAndRecovery(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The host returns the definition observed under its manager reference.
+// Simulate the exact Apply-to-Verify boundary: the runtime subsequently
+// reincarnates within that definition, or is replaced by another owner.
+type generationMASQUEFakeHost struct {
+	managedMASQUEFakeHost
+	replace     bool
+	reincarnate bool
+	undos       int
+}
+
+func (h *generationMASQUEFakeHost) Start(ctx context.Context, link domain.Link, before masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
+	o, undo, err := h.managedMASQUEFakeHost.Start(ctx, link, before)
+	if err != nil {
+		return o, undo, err
+	}
+	o.UnitGeneration = fmt.Sprintf("%032x", h.starts)
+	o.InvocationID = fmt.Sprintf("%032x", 10+h.starts)
+	o.ProcessID = 100 + h.starts
+	h.value = o
+	if h.replace {
+		h.value.UnitGeneration = strings.Repeat("f", 32)
+		h.value.InvocationID = strings.Repeat("e", 32)
+		h.value.ProcessID += 100
+	} else if h.reincarnate {
+		h.value.InvocationID = strings.Repeat("d", 32)
+		h.value.ProcessID += 100
+		h.value.InterfaceIndex += 100
+	}
+	return o, func(c context.Context) error { h.undos++; return undo(c) }, nil
+}
+
+func TestMASQUEAppliedDefinitionMustSurviveVerification(t *testing.T) {
+	ctx := context.Background()
+	for _, action := range []string{"create", "restart", "same-unit-reincarnation"} {
+		t.Run(action, func(t *testing.T) {
+			host := &generationMASQUEFakeHost{}
+			retirer := &managedMASQUERetirer{}
+			engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+			link := testMASQUEDesired()
+			var prior state.LinkRecord
+			if action == "restart" {
+				if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+					t.Fatal(err)
+				}
+				s, err := store.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior, _ = s.Find(link.ID)
+			}
+			host.replace = action != "same-unit-reincarnation"
+			host.reincarnate = !host.replace
+			var err error
+			if action == "restart" {
+				_, err = engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "restart"})
+			} else {
+				_, err = engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil)
+			}
+			doc, loadErr := store.Load(ctx)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			rec, present := doc.Find(link.ID)
+			pending, reserved := doc.FindMASQUEOperation(link.ID)
+			if host.reincarnate {
+				if err != nil || !present || reserved || rec.Paused || !host.value.RuntimeReady {
+					t.Fatalf("same referenced unit owner auto-reincarnation rejected: %v", err)
+				}
+			} else {
+				ev := stlerr.EvidenceOf(err)
+				if err == nil || ev == nil || ev.Stage != "verify" || !reserved || pending.Intent != link ||
+					present != (action == "restart") || present && !reflect.DeepEqual(prior, rec) ||
+					host.value.UnitGeneration != strings.Repeat("f", 32) || host.undos != 0 ||
+					!host.value.RuntimeReady || retirer.calls != 0 {
+					t.Fatalf("replacement definition admitted or compensated: %+v %+v %v", doc, ev, err)
+				}
+			}
+		})
 	}
 }

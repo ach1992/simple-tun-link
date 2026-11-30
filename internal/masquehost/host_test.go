@@ -56,6 +56,18 @@ func TestMASQUEUnitExactCommandAndVacancy(t *testing.T) {
 	if exists, owned, active, err := h.verifyUnitProperties(link, v); err != nil || !exists || !owned || active {
 		t.Fatalf("exact unit rejected: %v", err)
 	}
+	current := maps.Clone(v)
+	current["Description"] += " " + strings.Repeat("a", 32)
+	if _, owned, _, err := h.verifyUnitProperties(link, current); err != nil || !owned {
+		t.Fatal("valid generated transient definition rejected")
+	}
+	for _, suffix := range []string{" foreign", " " + strings.Repeat("0", 32), " " + strings.Repeat("a", 32) + " extra"} {
+		foreign := maps.Clone(v)
+		foreign["Description"] += suffix
+		if _, owned, _, _ := h.verifyUnitProperties(link, foreign); owned {
+			t.Fatal("foreign definition description accepted")
+		}
+	}
 	for _, key := range []string{"ExecStart", "ExecStartEx", "ExecStop", "DropInPaths", "Names", "FragmentPath"} {
 		bad := maps.Clone(v)
 		bad[key] += " foreign"

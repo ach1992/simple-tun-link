@@ -220,8 +220,8 @@ prerequisite is `iproute2`; it does not require WireGuard, strongSwan, nftables,
 iptables, kmod, or an external MASQUE helper package. If `iproute2` is missing,
 the interactive installed root terminal offers a separate **PREPARE** step
 with an exact signed-APT preview and a fresh confirmation; Create asks for a
-separate YES afterward. A running host `systemd` manager, TUN device, and
-privileged service access are runtime capabilities, not permission to replace
+separate YES afterward. A running host `systemd` manager, its standard D-Bus system service, TUN
+device, and privileged service access are runtime capabilities, not permission to replace
 the OS init system or perform global firewall/routing changes. Existing CLI
 `create-masque` remains a noninteractive entrypoint and **does not silently
 install packages**. A failed package preview should retain its real reason
@@ -347,14 +347,25 @@ shared terminal transcripts, Issues or logs.
   or deleted implicitly. Inspect and reconcile such a generation before
   deciding what to do. This remains a specific failure-recovery acceptance
   item for Issue #142.
-- Owner checks verify the exact transient service command, invocation, process
-  executable and cgroup, protected material, nonpersistent TUN descriptor,
-  alias, interface address and private route. Stop retains the exact process
-  identity until both its exit and service/TUN absence are verified. Another
-  service, file or Link is never adopted by filename alone.
+- Owner checks verify the transient definition generation, exact service
+  command, invocation, process executable and cgroup, protected material,
+  nonpersistent TUN descriptor, alias, interface address and private route.
+  The system manager's `RefUnit` (or atomic `AddRef` on
+  `StartTransientUnit`) holds that definition across the scoped Start/Stop
+  job and its verified result. The reference prevents ordinary collection
+  and same-name replacement; automatic process reincarnation in the same
+  owned unit remains supported. Systemd Stop is unit-scoped, not an atomic
+  invocation compare-and-stop. Verify the original process exit, quiescence
+  and TUN absence before releasing the reference for collection. After Start,
+  the Engine checks the actual applied definition generation again before
+  State publication. Lost references, unverified jobs and changed owners
+  preserve the journal; stale compensation must not act on a successor.
+  Concurrent privileged reconfiguration is not prevented by this protocol.
+  See [systemd manager API](https://www.freedesktop.org/software/systemd/man/org.freedesktop.systemd1.html)
+  and [unit garbage collection](https://www.freedesktop.org/software/systemd/man/systemd.unit.html#Unit%20Garbage%20Collection).
 - Pause, Resume and Restart reuse the Engine's local-activation contract.
-  Pause stops the verified original helper and retains pairing, claims and
-  protected material. Resume/Restart start a new verified invocation from
+  Pause stops the referenced owned unit and retains pairing, claims and
+  protected material. Resume/Restart start a new verified unit from
   that material without requiring a live peer. Ordinary Restore does not
   reactivate paused Links. See [CLI](CLI.md#pause-resume-and-restart-local-activation).
 - Default private TUN MTU is 1280 bytes; physical-path PMTU is not

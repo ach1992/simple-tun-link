@@ -27,6 +27,7 @@ type HostObservation struct {
 	InterfaceIndex  int
 	// Invocation and process start identify the observed service generation,
 	// not a historical credential or a proof of remote connectivity.
+	UnitGeneration string
 	InvocationID   string
 	ProcessID      int
 	StartMonotonic uint64
@@ -44,7 +45,7 @@ type HostObservation struct {
 type Host interface {
 	Inspect(context.Context, domain.Link) (HostObservation, error)
 	Preflight(context.Context, domain.Link, bool) error
-	Start(context.Context, domain.Link, HostObservation) (core.Rollback, error)
+	Start(context.Context, domain.Link, HostObservation) (HostObservation, core.Rollback, error)
 	Stop(context.Context, domain.Link, HostObservation) (core.Rollback, error)
 }
 
@@ -120,6 +121,7 @@ func (b *Backend) ObserveLocalActivation(ctx context.Context, link domain.Link, 
 
 type plan struct {
 	before    HostObservation
+	after     HostObservation
 	link      domain.Link
 	resources []domain.ResourceClaim
 	start     bool
@@ -212,7 +214,7 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 	if err != nil {
 		return nil, err
 	}
-	p := plan{link: req.Link, resources: claims, before: o.host}
+	p := &plan{link: req.Link, resources: claims, before: o.host, after: o.host}
 	switch req.Operation {
 	case core.OperationEnsure:
 		p.start = !o.host.RuntimeReady || req.RestartLocal
@@ -240,7 +242,7 @@ func exactCommittedClaims(req core.Request, expected []domain.ResourceClaim) boo
 
 func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) error {
 	o, ok := observed.(observation)
-	p, pok := candidate.(plan)
+	p, pok := candidate.(*plan)
 	if !ok || !pok || o.link != req.Link || p.link != req.Link {
 		return errors.New("MASQUE stale host plan")
 	}
@@ -317,7 +319,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 
 func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
 	o, ok := observed.(observation)
-	p, pok := candidate.(plan)
+	p, pok := candidate.(*plan)
 	if !ok || !pok || o.link != req.Link || p.link != req.Link {
 		return nil, errors.New("MASQUE stale Apply")
 	}
@@ -339,7 +341,8 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 		if err != nil || !absent.absent() {
 			return nil, errors.Join(core.ErrIndeterminateHostEffect, err)
 		}
-		stopNew, err := b.host.Start(ctx, req.Link, absent)
+		started, stopNew, err := b.host.Start(ctx, req.Link, absent)
+		p.after = started
 		if errors.Is(err, core.ErrIndeterminateHostEffect) {
 			return nil, err // Do not restore over an unknown new generation.
 		}
@@ -356,12 +359,36 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 		}, err
 	}
 	if req.Operation == core.OperationEnsure && p.start {
-		return b.host.Start(ctx, req.Link, o.host)
+		started, undo, err := b.host.Start(ctx, req.Link, o.host)
+		p.after = started
+		return undo, err
 	}
 	if (req.Operation == core.OperationRemove || req.Operation == core.OperationPause) && p.stop {
-		return b.host.Stop(ctx, req.Link, o.host)
+		undo, err := b.host.Stop(ctx, req.Link, o.host)
+		p.after = HostObservation{}
+		return undo, err
 	}
 	return nil, errors.New("invalid MASQUE lifecycle Apply")
+}
+
+// VerifyAppliedObservation binds the Engine's independent post-Apply
+// observation to the actual owner definition returned by the host. A
+// manager-driven invocation restart within that definition is legitimate;
+// a matching-looking replacement definition is not the applied effect.
+func (p *plan) VerifyAppliedObservation(verified core.Observation) error {
+	o, ok := verified.(observation)
+	if !ok || o.link != p.link {
+		return errors.New("MASQUE effect observation identity differs")
+	}
+	if p.after.RuntimeReady {
+		if !o.host.RuntimeReady || o.host.UnitGeneration != p.after.UnitGeneration ||
+			(p.after.UnitGeneration == "" && o.host != p.after) {
+			return errors.Join(errors.New("MASQUE verified unit owner differs from applied generation"), core.ErrIndeterminateHostEffect)
+		}
+	} else if !o.host.absent() {
+		return errors.Join(errors.New("MASQUE verified stop effect differs from applied vacancy"), core.ErrIndeterminateHostEffect)
+	}
+	return nil
 }
 
 func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observation, error) {

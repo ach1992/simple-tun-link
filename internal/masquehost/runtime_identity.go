@@ -50,6 +50,35 @@ func (p *runtimePin) alive() bool {
 
 const masqueUnitProperties = "Id,Names,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecMainPID,ExecMainStartTimestampMonotonic,ExecStart,ExecStartEx,ControlGroup,InvocationID,NRestarts,Result,ExecMainCode,ExecMainStatus,UnitFileState,NeedDaemonReload,DropInPaths,SourcePath,Type,Restart,CollectMode,KillMode,NoNewPrivileges,UMask,User,Group,PrivateNetwork,NetworkNamespacePath,RootDirectory,RootImage,RemainAfterExit,OnFailure,OnSuccess,Upholds,UpheldBy,TriggeredBy,ExecCondition,ExecStartPre,ExecStartPost,ExecReload,ExecStop,ExecStopPost"
 
+// New transient definitions carry a nonsecret random owner generation.
+// It survives manager-driven helper reincarnations but not a new creation.
+// For an older installed definition use its original root-owned fragment
+// identity, without requiring an operator to remove or recreate active Links.
+func unitGenerationDescription(id domain.LinkID, description string) (string, bool) {
+	base := unitDescription(id)
+	if description == base {
+		return "", true
+	}
+	generation, ok := strings.CutPrefix(description, base+" ")
+	return generation, ok && sessionInvocationID(generation)
+}
+
+func ownerGeneration(link domain.Link, props map[string]string) (string, error) {
+	generation, ok := unitGenerationDescription(link.ID, props["Description"])
+	if !ok {
+		return "", errors.New("MASQUE transient definition generation invalid")
+	}
+	if generation != "" {
+		return generation, nil
+	}
+	var st unix.Stat_t
+	if unix.Lstat(props["FragmentPath"], &st) != nil || st.Uid != 0 ||
+		st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o022 != 0 {
+		return "", errors.New("MASQUE legacy transient definition identity unverified")
+	}
+	return fmt.Sprintf("legacy:%d:%d:%d:%d", st.Dev, st.Ino, st.Ctim.Sec, st.Ctim.Nsec), nil
+}
+
 func (h *Host) helperArgs(link domain.Link) ([]string, error) {
 	dir, err := h.materialPath(link.ID)
 	if err != nil {
@@ -80,7 +109,7 @@ func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (e
 	}
 	for key, want := range map[string]string{
 		"Id": name, "Names": name, "LoadState": "loaded", "Transient": "yes",
-		"FragmentPath": "/run/systemd/transient/" + name, "Description": unitDescription(link.ID),
+		"FragmentPath":  "/run/systemd/transient/" + name,
 		"UnitFileState": "transient", "NeedDaemonReload": "no", "Type": "exec",
 		"Restart": "on-failure", "CollectMode": "inactive-or-failed", "KillMode": "control-group",
 		"NoNewPrivileges": "yes", "UMask": "0077", "PrivateNetwork": "no", "RemainAfterExit": "no",
@@ -88,6 +117,9 @@ func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (e
 		if got, ok := data[key]; !ok || got != want {
 			return true, false, false, nil
 		}
+	}
+	if _, ok := unitGenerationDescription(link.ID, data["Description"]); !ok {
+		return true, false, false, nil
 	}
 	for _, key := range []string{"DropInPaths", "SourcePath", "NetworkNamespacePath", "RootDirectory", "RootImage", "OnFailure", "OnSuccess", "Upholds", "UpheldBy", "TriggeredBy", "ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"} {
 		if data[key] != "" {
@@ -280,6 +312,12 @@ func (h *Host) observeRuntime(ctx context.Context, link domain.Link) (out masque
 		out.ProcessID, _ = strconv.Atoi(props["MainPID"])
 		out.StartMonotonic, _ = strconv.ParseUint(props["ExecMainStartTimestampMonotonic"], 10, 64)
 	}
+	if out.UnitOwned {
+		out.UnitGeneration, err = ownerGeneration(link, props)
+		if err != nil {
+			return out, nil, err
+		}
+	}
 	if out.UnitOwned && out.UnitActive {
 		pin, err = h.pinProcess(link, props)
 		if err != nil {
@@ -307,6 +345,12 @@ func (h *Host) observeRuntime(ctx context.Context, link domain.Link) (out masque
 	again, err := h.unitProperties(ctx, link)
 	if err != nil || !maps.Equal(props, again) || (pin != nil && !pin.alive()) {
 		return out, pin, errors.New("MASQUE original service changed during observation")
+	}
+	if out.UnitOwned {
+		generation, err := ownerGeneration(link, again)
+		if err != nil || generation != out.UnitGeneration {
+			return out, pin, errors.New("MASQUE transient definition generation changed")
+		}
 	}
 	exists, alias, index, address, route, err := h.inspectTun(ctx, link)
 	if err != nil || exists != out.InterfaceExists || index != out.InterfaceIndex || address != out.LocalAddress || route != out.PeerRoute {

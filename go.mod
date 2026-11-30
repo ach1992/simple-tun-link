@@ -6,6 +6,7 @@ toolchain go1.27.1
 
 require (
 	github.com/flynn/noise v1.1.0
+	github.com/godbus/dbus/v5 v5.2.4
 	github.com/quic-go/quic-go v0.66.0
 	github.com/strongswan/govici v0.8.2
 	golang.org/x/net v0.63.0

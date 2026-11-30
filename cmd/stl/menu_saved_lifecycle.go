@@ -100,10 +100,18 @@ func menuSavedActivation(input io.Reader, reader *bufio.Reader, out, errOut io.W
 	menuField(out, "Tunnel IPs", l.Addresses.Local.String()+" -> "+l.Addresses.Peer.String())
 	menuProse(out, "Only this local Link is selected. Saved configuration and claims are preserved. Peer activation and delivery are not verified.")
 	if action == "pause" {
-		menuProse(out, "Pause brings the owned interface down and prevents automatic restore until explicit Resume.")
+		if l.Backend == domain.BackendMASQUE {
+			menuProse(out, "Pause stops the owned MASQUE helper and releases its nonpersistent TUN. Automatic restore stays disabled until explicit Resume.")
+		} else {
+			menuProse(out, "Pause brings the owned interface down and prevents automatic restore until explicit Resume.")
+		}
 	}
 	if action == "restart" {
-		menuProse(out, "Restart briefly disables and enables the owned interface; an absent interface is restored from saved intent.")
+		if l.Backend == domain.BackendMASQUE {
+			menuProse(out, "Restart stops and recreates the owned MASQUE helper and TUN from saved configuration; the interface index may change.")
+		} else {
+			menuProse(out, "Restart briefly disables and enables the owned interface; an absent interface is restored from saved intent.")
+		}
 	}
 	choice := app.ActivationRequest{Action: action, Expected: &l, ExpectedPaused: &selected.Paused}
 	if action != "resume" {

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -24,6 +25,8 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/masquehost"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
+	"golang.org/x/sys/unix"
 )
 
 // This fixture owns a disposable hosted PR runner's veth pair, peer network
@@ -310,6 +313,130 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			t.Fatal("canonical executable update stranded original invocation")
 		}
 	}
+	// Deterministically cross the final observation/dispatch boundary
+	// against the actual manager. A referenced unit can reincarnate its
+	// process, but cannot be collected and recreated as a different unit
+	// owner while the reference is held. All effects here are fixture-only.
+	f := links[0]
+	name := "simple-tun-link-masque-" + string(f.link.ID) + ".service"
+	waitFor := func(predicate func(masquebackend.HostObservation) bool) masquebackend.HostObservation {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			o, err := host.Inspect(ctx, f.link)
+			if err == nil && predicate(o) {
+				return o
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("MASQUE generation transition not observed")
+		return masquebackend.HostObservation{}
+	}
+	vacancy := func(o masquebackend.HostObservation) bool {
+		return !o.UnitExists && !o.InterfaceExists && !o.UnitActive
+	}
+	reincarnate := func(old masquebackend.HostObservation) masquebackend.HostObservation {
+		t.Helper()
+		pidfd, err := unix.PidfdOpen(old.ProcessID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(pidfd)
+		if now := observe(f); now != old {
+			t.Fatal("fixture process changed before intentional failure")
+		}
+		if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		return waitFor(func(o masquebackend.HostObservation) bool {
+			return o.RuntimeReady && o.UnitGeneration == old.UnitGeneration && o.InvocationID != old.InvocationID
+		})
+	}
+	lease, err := systemdunit.OpenUnitLease(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	if err := lease.RefExisting(ctx); err != nil {
+		t.Fatal(err)
+	}
+	original := observe(f)
+	successor := reincarnate(original)
+	if _, err := host.Stop(ctx, f.link, original); err == nil || observe(f) != successor {
+		t.Fatal("stale Host.Stop affected manager reincarnation")
+	}
+	// This dispatch uses the reference acquired before the invocation
+	// changed. It may stop the SAME unit owner, not a replacement owner.
+	if err := lease.Job(ctx, "Stop"); err != nil {
+		t.Fatal(err)
+	}
+	stopped := observe(f)
+	if !stopped.UnitExists || !stopped.UnitOwned || stopped.UnitGeneration != original.UnitGeneration || stopped.InterfaceExists || stopped.UnitActive {
+		t.Fatal("referenced Stop did not preserve the quiescent original definition")
+	}
+	competitor, err := systemdunit.OpenUnitLease(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer competitor.Close()
+	foreignSpec := systemdunit.TransientService{Description: "STL disposable unrelated owner fixture", Executable: "/usr/bin/sleep", Args: []string{"30"}, RestartDelay: 3 * time.Second}
+	if err := competitor.Create(ctx, foreignSpec); !errors.Is(err, systemdunit.ErrUnitExists) {
+		t.Fatalf("referenced unit must reject replacement with UnitExists: %v", err)
+	}
+	if o := observe(f); o.UnitGeneration != original.UnitGeneration || !o.UnitOwned || o.UnitActive {
+		t.Fatal("failed replacement attempt disturbed original unit")
+	}
+	if err := lease.Job(ctx, "Stop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lease.Close()
+	absent := waitFor(vacancy)
+	// Once reference is released, a different owner can legitimately
+	// acquire the name. Neither a stale plan nor a rollback may stop it.
+	if err := competitor.Create(ctx, foreignSpec); err != nil {
+		t.Fatal(err)
+	}
+	foreign := observe(f)
+	if !foreign.UnitExists || foreign.UnitOwned {
+		t.Fatal("foreign synthetic definition was misclassified")
+	}
+	if _, _, err := host.Start(ctx, f.link, absent); err == nil {
+		t.Fatal("stale Start adopted foreign definition")
+	}
+	if _, err := host.Stop(ctx, f.link, successor); err == nil {
+		t.Fatal("stale Stop admitted foreign replacement")
+	}
+	if o := observe(f); !o.UnitExists || o.UnitOwned {
+		t.Fatal("stale operations consumed foreign replacement")
+	}
+	if err := competitor.Job(ctx, "Stop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := competitor.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	competitor.Close()
+	absent = waitFor(vacancy)
+	started, undo, err := host.Start(ctx, f.link, absent)
+	if err != nil || undo == nil {
+		t.Fatalf("fixture Start compensation setup: %v", err)
+	}
+	successor = reincarnate(started)
+	if err := undo(ctx); err == nil || observe(f) != successor {
+		t.Fatal("stale Start compensation stopped an unverified successor")
+	}
+	if _, err := host.Stop(ctx, f.link, successor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Repair(ctx, f.link.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	traffic(f)
+	traffic(links[1])
+	t.Log("STL_MASQUE_REFERENCED_UNIT_GENERATION_BOUNDARY_PASS")
 	for i, f := range links {
 		sibling := links[1-i]
 		original := observe(f)

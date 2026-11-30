@@ -1480,6 +1480,16 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	if verifyErr != nil {
 		return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, contextualize(verifyErr, stlerr.CodeVerify, string(request.Operation), link, "backend verification failed"))
 	}
+	if witness, ok := plan.(interface {
+		VerifyAppliedObservation(backend.Observation) error
+	}); ok {
+		if err := witness.VerifyAppliedObservation(verifiedObservation); err != nil {
+			// The verified host effect is not the applied generation.
+			// Never compensate an unverified replacement; retain the journal.
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+				contextualize(err, stlerr.CodeVerify, string(request.Operation), link, "applied host generation verification failed"))
+		}
+	}
 	var localActivation *backend.LocalActivation
 	if localTransition {
 		witness, ok := verifiedObservation.(interface {

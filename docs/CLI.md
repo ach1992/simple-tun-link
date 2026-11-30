@@ -457,11 +457,15 @@ after a failed pre-up Resume); neither implies peer connectivity. Foreign
 entries or ambiguous session/owner identity block mutation. Pause needs no
 working peer route; a fully absent committed Link can be resumed explicitly.
 
-Managed MASQUE Pause proves absence of its original systemd invocation and
-nonpersistent TUN; Resume and Restart create a new verified invocation using
+Managed MASQUE Pause stops the referenced original systemd unit, verifies
+process exit and nonpersistent TUN absence, and permits unit collection.
+Resume and Restart create a new verified unit using
 the same protected material and saved MTU. Neither requires a responding peer.
-The Link ID, resource claims and pairing are retained. Partial or foreign
-runtime identity is not adopted. Interrupted effects retain their journal;
+The Link ID, resource claims and pairing are retained. The TUN interface
+index may change. The systemd reference scopes the job to the original
+unit definition, including legitimate manager-driven reincarnation; it
+is not an atomic invocation-conditional Stop. Partial or foreign runtime
+identity is not adopted. Interrupted effects retain their journal;
 explicit verified-absence reconciliation of Pause commits paused intent,
 whereas interrupted Resume or Restart retains the previously saved intent.
 Remove of a paused Link retires its exact protected generation without

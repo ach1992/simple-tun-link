@@ -196,8 +196,8 @@ func (h masqueStatusFixture) Inspect(context.Context, domain.Link) (masquebacken
 	return h.observed, nil
 }
 func (h masqueStatusFixture) Preflight(context.Context, domain.Link, bool) error { return nil }
-func (h masqueStatusFixture) Start(context.Context, domain.Link, masquebackend.HostObservation) (core.Rollback, error) {
-	return nil, nil
+func (h masqueStatusFixture) Start(context.Context, domain.Link, masquebackend.HostObservation) (masquebackend.HostObservation, core.Rollback, error) {
+	return h.observed, nil, nil
 }
 func (h masqueStatusFixture) Stop(context.Context, domain.Link, masquebackend.HostObservation) (core.Rollback, error) {
 	return nil, nil
