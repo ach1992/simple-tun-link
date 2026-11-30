@@ -331,8 +331,11 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 			return nil, err
 		}
 		p.resources = desiredResources(req.Link, name, claim)
-		p.interfaceChange = !obs.Target.Exists
-		if obs.Target.Exists && (!obs.Target.Up || req.RestartLocal) {
+		// Only an exact owned configuration is eligible for an activation
+		// plan. Foreign/mismatched devices retain the normal typed conflict
+		// path in Validate, regardless of their administrative state.
+		p.interfaceChange = !obs.Target.matchesOwnedConfig(req.Link, name)
+		if !p.interfaceChange && (!obs.Target.Up || req.RestartLocal) {
 			a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
 			if err != nil {
 				return nil, err

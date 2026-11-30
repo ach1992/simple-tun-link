@@ -3,8 +3,13 @@ package ipip
 import (
 	"context"
 	"errors"
-	"github.com/ach1992/simple-tun-link/internal/backendtest"
+	"net/netip"
 	"testing"
+
+	core "github.com/ach1992/simple-tun-link/internal/backend"
+	"github.com/ach1992/simple-tun-link/internal/backendtest"
+	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 func TestSavedNativeActivation(t *testing.T) {
@@ -31,4 +36,41 @@ func TestSavedNativeActivation(t *testing.T) {
 		IsUp: func() bool { return runner.state.Up }, Exists: func() bool { return runner.state.Exists },
 		LoseInterface: func() { runner.state = observedLink{} },
 	})
+}
+
+// A down interface alone is never an activation entitlement. Preserve typed
+// conflict semantics for a foreign target and for an alias without State claims.
+func TestDownTargetRequiresExactOwnership(t *testing.T) {
+	link := testLink()
+	name, _ := InterfaceName(link.ID)
+	ctx := context.Background()
+	for _, owner := range []domain.LinkID{"lnk_ffffffffffffffffffffffffffffffff", link.ID} {
+		t.Run(string(owner), func(t *testing.T) {
+			runner := &fakeRunner{link: link, name: name, state: observedLink{
+				Exists: true, IfIndex: 77, Name: name, Owner: owner,
+				Local: link.Underlay.Local, Peer: link.Underlay.Peer, Encapsulation: link.Encapsulation,
+				IPv4Addresses: []netip.Prefix{link.Addresses.Local},
+			}}
+			b := newTestBackend(t, runner, &fakeFirewall{}, fakeCollisions{})
+			b.setAdmin = func(context.Context, int, bool) error {
+				t.Fatal("foreign or uncommitted interface activation attempted")
+				return nil
+			}
+			req := core.Request{Operation: core.OperationEnsure, Link: link}
+			obs, err := b.Inspect(ctx, link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := b.Plan(ctx, req, obs)
+			if err == nil {
+				err = b.Validate(ctx, req, obs, p)
+			}
+			if stlerr.CodeOf(err) != stlerr.CodeConflict {
+				t.Fatalf("down interface without committed ownership must produce typed conflict: %v", err)
+			}
+			if runner.state.Up || runner.state.Owner != owner {
+				t.Fatal("rejected target was altered")
+			}
+		})
+	}
 }

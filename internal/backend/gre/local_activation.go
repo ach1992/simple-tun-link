@@ -7,6 +7,7 @@ import (
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // LocalActivation is consumed only after this observation was verified.
@@ -36,17 +37,20 @@ func (b *Backend) checkLocalActivation(ctx context.Context, l domain.Link, claim
 	name, _ := InterfaceName(l.ID)
 	claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: name}
 	if err := linux.RequireOwned(l.ID, claim, claims); err != nil {
-		return core.LocalActivation{}, err
+		return core.LocalActivation{}, stlerr.Wrap(stlerr.CodeConflict, "local_activation", string(l.ID), string(l.Backend), "interface ownership is not recorded for this Link", err)
 	}
 	if !obs.Target.Exists {
 		collisions, err := b.collisions.Inspect(ctx, []domain.ResourceClaim{claim})
-		if err != nil || len(collisions) != 0 {
-			return core.LocalActivation{}, fmt.Errorf("local interface absence unverified")
+		if err != nil {
+			return core.LocalActivation{}, fmt.Errorf("local interface absence unverified: %w", err)
+		}
+		if len(collisions) != 0 {
+			return core.LocalActivation{}, stlerr.New(stlerr.CodeConflict, "local_activation", string(l.ID), string(l.Backend), "interface name is occupied; owned interface absence is not verified")
 		}
 		return core.LocalActivation{State: "absent"}, nil
 	}
 	if !obs.Target.matchesOwnedConfig(l, name) || obs.Target.IfIndex <= 0 {
-		return core.LocalActivation{}, fmt.Errorf("local interface configuration or owner unverified")
+		return core.LocalActivation{}, stlerr.New(stlerr.CodeConflict, "local_activation", string(l.ID), string(l.Backend), "local interface configuration or owner unverified")
 	}
 	return obs.LocalActivation(), nil
 }
