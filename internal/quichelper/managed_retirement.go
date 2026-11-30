@@ -68,7 +68,7 @@ func (h *Host) verifyVacantHost(ctx context.Context, link domain.Link, origin, e
 		helperPort = plan.LocalForwardUDPPort
 	}
 	for _, port := range []uint16{link.WireGuard.ListenPort, helperPort} {
-		vacant, err := linux.QUICWGAllStateUDPPortVacant(ctx, runner, port)
+		vacant, err := linux.AllStateUDPPortVacant(ctx, runner, port)
 		if err != nil || !vacant {
 			return managedError(link, "retire", "udp_not_absent", "a selected QUIC or WireGuard UDP port is occupied or unverified", err, false)
 		}

@@ -221,7 +221,7 @@ func (m *Managed) EnsureGuard(ctx context.Context, link domain.Link) (core.Rollb
 		if err != nil || !vacant {
 			return nil, fmt.Errorf("QUIC original WG vacancy unverified before guard")
 		}
-		vacant, err = linux.QUICWGAllStateUDPPortVacant(ctx, m.runner, link.WireGuard.ListenPort)
+		vacant, err = linux.AllStateUDPPortVacant(ctx, m.runner, link.WireGuard.ListenPort)
 		if err != nil || !vacant {
 			return nil, fmt.Errorf("QUIC all-state UDP vacancy unverified before guard")
 		}
@@ -268,7 +268,7 @@ func (m *Managed) RemoveGuard(ctx context.Context, link domain.Link) (core.Rollb
 	if err != nil || !vacant {
 		return nil, fmt.Errorf("QUIC WG identity or socket still occupied; retain guard")
 	}
-	vacant, err = linux.QUICWGAllStateUDPPortVacant(ctx, m.runner, link.WireGuard.ListenPort)
+	vacant, err = linux.AllStateUDPPortVacant(ctx, m.runner, link.WireGuard.ListenPort)
 	if err != nil || !vacant {
 		return nil, fmt.Errorf("QUIC all-state UDP vacancy unverified; retain guard")
 	}

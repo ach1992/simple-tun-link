@@ -160,6 +160,8 @@ type plan struct {
 	guardChange, helperChange       bool
 	activationBefore                core.LocalActivation
 	activationChange                bool
+	managedLocal                    bool
+	managedBefore                   managedActivationObservation
 	// Set only when Remove originally observed a committed WG ifindex.
 	// A successful Apply for this plan deletes that exact index, not a name.
 	wssOriginalRemoveIfIndex int

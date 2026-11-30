@@ -20,6 +20,10 @@ type WSSCrashOperation struct {
 	Resources         []domain.ResourceClaim `json:"resources"`
 	HadCommittedLink  bool                   `json:"had_committed_link"`
 	OriginalHostNonce string                 `json:"original_host_nonce,omitempty"`
+	// A retained-device local activation must reconcile the original
+	// kernel generation and prior committed intent, not destroy it.
+	ActivationIfIndex int  `json:"activation_ifindex,omitempty"`
+	PriorPaused       bool `json:"prior_paused,omitempty"`
 	// Explicit operator-armed recovery phase: original kernel boot identity
 	// durably observed BEFORE an independently approved cold reboot. This
 	// marker is not evidence of any resource absence within that boot.
@@ -63,7 +67,7 @@ func requiredWSSCrashClaims(op WSSCrashOperation) ([]domain.ResourceClaim, error
 		{Kind: domain.ResourceFirewall, Key: "wss/nft/" + string(link.ID)},
 	}
 	wanted = append(wanted, path.CarrierClaims()...)
-	if op.Operation == "ensure" {
+	if op.Operation == "ensure" || op.Operation == "pause" {
 		name := "stlwg" + string(link.ID)[4:14]
 		wanted = append(wanted,
 			domain.ResourceClaim{Kind: domain.ResourceInterface, Key: name},
@@ -81,7 +85,7 @@ func validateWSSCrashOperations(s Snapshot) error {
 		if err := op.Intent.Validate(); err != nil || op.Intent.Backend != domain.BackendWireGuardWSS {
 			return fmt.Errorf("invalid WSS pre-effect operation Link identity")
 		}
-		if op.Operation != "ensure" && op.Operation != "remove" {
+		if op.Operation != "ensure" && op.Operation != "remove" && op.Operation != "pause" {
 			return fmt.Errorf("invalid WSS pre-effect operation")
 		}
 		id := op.Intent.ID
@@ -130,6 +134,14 @@ func validateWSSCrashOperations(s Snapshot) error {
 			committed.WSSOrigin != op.OriginalHostNonce)) ||
 			(!exists && op.OriginalHostNonce != "") {
 			return fmt.Errorf("WSS pre-effect journal mismatches original committed host-object nonce or Link")
+		}
+		if op.ActivationIfIndex < 0 ||
+			(op.Operation == "pause" && op.ActivationIfIndex == 0) ||
+			(op.ActivationIfIndex == 0 && op.PriorPaused) ||
+			(op.ActivationIfIndex > 0 && (!exists || op.Operation == "remove" ||
+				committed.Paused != op.PriorPaused ||
+				!slices.Equal(committed.OwnedResources, op.Resources))) {
+			return fmt.Errorf("invalid original WSS activation journal")
 		}
 		if op.Operation == "remove" && !exists {
 			return fmt.Errorf("WSS Remove cannot be prepared without committed Link")

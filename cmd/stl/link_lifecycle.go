@@ -642,12 +642,17 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 				observedPublic.ObjectID + " --json for safe original reconciliation or a new independent WSS peer pair with disjoint resources; no reboot is required for that separate Link when host admission succeeds."
 		}
 	}
-	// IPsec recovery guidance is authored by the Engine from the durable
+	// Recovery guidance is authored by the Engine from the durable
 	// Link-specific journal, not inferred from daemon error text.
-	if observedPublic != nil && observedPublic.Backend == string(domain.BackendIPsec) &&
+	if observedPublic != nil && (observedPublic.Backend == string(domain.BackendIPsec) || observedPublic.Backend == string(domain.BackendWireGuardWSS)) &&
 		domain.LinkID(observedPublic.ObjectID).Validate() == nil && observedPublic.NextStep != "" {
 		switch observedPublic.ReasonCode {
-		case "ipsec_paused_reapply_recovery_required", "ipsec_reapply_owner_verification_required",
+		case "wss_activation_journal_not_published", "wss_activation_journal_publication_unverified":
+			if observedPublic.Backend == string(domain.BackendWireGuardWSS) && evidence != nil && evidence.Stage == "wss_prepare" && evidence.HostMutation == "not_attempted" {
+				safe.ReasonCode = observedPublic.ReasonCode
+				safe.NextStep = observedPublic.NextStep
+			}
+		case "wss_activation_recovery_required", "ipsec_paused_reapply_recovery_required", "ipsec_reapply_owner_verification_required",
 			"ipsec_xfrm_recovery_required", "ipsec_remove_recovery_required":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = observedPublic.NextStep
@@ -661,6 +666,12 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 	// guidance. Do not expose private desired State or infer a safe retry.
 	if observedPublic != nil && evidence != nil && evidence.HostMutation == "not_attempted" {
 		switch observedPublic.ReasonCode {
+		case "wss_forward_udp_occupied":
+			if observedPublic.Backend == string(domain.BackendWireGuardWSS) &&
+				domain.LinkID(observedPublic.ObjectID).Validate() == nil && evidence.Stage == "validate" {
+				safe.ReasonCode = observedPublic.ReasonCode
+				safe.NextStep = observedPublic.NextStep
+			}
 		case "link_paused":
 			if operation == "link_connect-ipsec" {
 				safe.Detail = "IPsec Connect denied by saved paused intent; no IKE initiation attempted"

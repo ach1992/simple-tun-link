@@ -164,7 +164,7 @@ func (b *Backend) QUICHostVacant(ctx context.Context, link domain.Link) (bool, e
 	if err != nil || !vacant {
 		return false, err
 	}
-	return linux.QUICWGAllStateUDPPortVacant(ctx, runner, link.WireGuard.ListenPort)
+	return linux.AllStateUDPPortVacant(ctx, runner, link.WireGuard.ListenPort)
 }
 
 // QUICRecoveryHostVacant is read-only. It accepts a typed extinction witness

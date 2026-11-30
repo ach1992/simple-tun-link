@@ -24,6 +24,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -308,6 +309,16 @@ func (h Host) Preflight(ctx context.Context, link domain.Link, guardPresent bool
 	if _, err := InspectPinnedExecutable(h.binary(), h.digest()); err != nil {
 		return fmt.Errorf("WSS approved helper: %w", err)
 	}
+	if err := h.preflightGuard(ctx, link, guardPresent); err != nil {
+		return err
+	}
+	return h.preflightCarrierSocket(ctx, link, path)
+}
+
+// Guard-only admission does not depend on helper availability or peer
+// connectivity. Pause must be able to restore protective ingress filtering
+// even when the helper cannot be started.
+func (h Host) preflightGuard(ctx context.Context, link domain.Link, guardPresent bool) error {
 	guard, err := h.guard(ctx, link)
 	if err != nil {
 		return err
@@ -334,26 +345,45 @@ func (h Host) Preflight(ctx context.Context, link domain.Link, guardPresent bool
 	if err := guard.ProbeWSSWGFirewallCoexistenceWithVerifiedCurrent(ctx, h.runner(), verifiedWSS, verifiedQUIC, guardPresent); err != nil {
 		return fmt.Errorf("WSS scoped host firewall coexistence: %w", err)
 	}
-	if path.Role == composition.Listen {
+	return nil
+}
+
+// A live, verified owned unit may already hold its exclusive endpoint.
+// Once collected or inactive, require actual vacancy before reacquisition.
+func (h Host) preflightCarrierSocket(ctx context.Context, link domain.Link, path composition.Path) error {
+	unit, err := h.inspectUnit(ctx, link)
+	if err != nil {
+		return err
+	}
+	if unit.active {
+		return nil
+	}
+	switch path.Role {
+	case composition.Listen:
 		claim := domain.ResourceClaim{Kind: domain.ResourceTCPListenPort,
 			Key: strconv.Itoa(int(path.WSSLocalTCP.Port()))}
-		unit, err := h.inspectUnit(ctx, link)
+		foreign, err := (linux.TCPListenerProbe{Runner: h.runner()}).InspectResource(ctx, claim)
 		if err != nil {
 			return err
 		}
-		if !unit.active {
-			probe := linux.TCPListenerProbe{Runner: h.runner()}
-			foreign, err := probe.InspectResource(ctx, claim)
-			if err != nil {
-				return err
-			}
-			if len(foreign) != 0 {
-				return fmt.Errorf("WSS TCP port is already occupied")
-			}
+		if len(foreign) != 0 {
+			return fmt.Errorf("WSS TCP port is already occupied")
+		}
+	case composition.Dial:
+		vacant, err := linux.AllStateUDPPortVacant(ctx, h.runner(), path.WSSLocalUDP.Port())
+		if err != nil {
+			return fmt.Errorf("WSS dial forwarding UDP occupancy unverified: %w", err)
+		}
+		if !vacant {
+			blocked := stlerr.New(stlerr.CodeConflict, "wss_carrier_admission", string(link.ID), string(link.Backend), "WSS dial forwarding UDP port is already occupied")
+			blocked.ReasonCode = "wss_forward_udp_occupied"
+			blocked.NextStep = "Inspect local UDP socket ownership for this Link's reserved forwarding port. Resolve the actual conflict without stopping unrelated processes, then retry."
+			return blocked
 		}
 	}
 	return nil
 }
+
 func (h Host) runNFT(ctx context.Context, batch string) error {
 	if len(batch) == 0 || len(batch) > 4096 {
 		return fmt.Errorf("invalid bounded nft batch")
@@ -377,7 +407,13 @@ func (h Host) EnsureGuard(ctx context.Context, link domain.Link) (core.Rollback,
 	if present {
 		return func(context.Context) error { return nil }, nil
 	}
-	guard, _ := h.guard(ctx, link)
+	if err := h.preflightGuard(ctx, link, false); err != nil {
+		return nil, err
+	}
+	guard, err := h.guard(ctx, link)
+	if err != nil {
+		return nil, err
+	}
 	batch, err := guard.NFTBatch()
 	if err != nil {
 		return nil, err

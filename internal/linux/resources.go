@@ -209,6 +209,26 @@ func parseUDPListeners(text string) (map[uint16]ObservedResource, error) {
 	return ports, nil
 }
 
+// AllStateUDPPortVacant is read-only. A prior journal-time vacancy
+// cannot attest a socket at the actual effect boundary. Connected UDP
+// sockets must be included, not just listeners from ss -l. Any diagnostic,
+// malformed row or canceled inventory is UNKNOWN, never empty.
+func AllStateUDPPortVacant(ctx context.Context, runner BoundedRunner, port uint16) (bool, error) {
+	if ctx == nil || runner == nil || port == 0 || ctx.Err() != nil {
+		return false, fmt.Errorf("current UDP socket inventory requires valid inputs")
+	}
+	out, err := runner.RunBounded(ctx, CaptureLimits{Stdout: 1 << 20, Stderr: 64 << 10}, "ss", "-H", "-u", "-a", "-n")
+	if err != nil || ctx.Err() != nil || len(out.Stdout) > 1<<20 || len(out.Stderr) != 0 {
+		return false, fmt.Errorf("current UDP socket inventory incomplete or unavailable")
+	}
+	ports, err := parseUDPListeners(string(out.Stdout))
+	if err != nil {
+		return false, fmt.Errorf("current UDP socket inventory malformed")
+	}
+	_, occupied := ports[port]
+	return !occupied, nil
+}
+
 // CollisionInspector checks every requested resource claim. Common host-level
 // resources are inspected from one coherent snapshot; backend/mechanism-specific
 // kinds require an explicit Extra probe and are never silently ignored.

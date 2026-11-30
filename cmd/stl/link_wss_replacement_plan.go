@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -63,11 +64,19 @@ func planWSSReplacement(snapshot state.Snapshot, id domain.LinkID) (WSSReplaceme
 		return result, true
 	}
 	switch {
+	case pending && journal.ActivationIfIndex > 0:
+		result.RecoveryState = "crash_journal_quarantined"
+		result.OldRestoreBlocked = true
+		result.Steps = append(result.Steps, app.WSSRecoveryRequired(snapshot, id, "wss_replacement_plan").NextStep)
 	case pending:
 		result.RecoveryState = "crash_journal_quarantined"
 		result.Steps = append(result.Steps,
 			"Do not retry the blocked original, remove its ownership claims or delete original credentials. Exact original-object recovery needs verified nonce/ifindex and a positive deletion witness; a missing local interface is not enough.",
 			fmt.Sprintf("Inspect the original crash in the operator recovery runbook; scoped stl link reconcile-wss-original %s --confirm %s requires verified original identity and explicit Owner authorization for the host effects.", id, id))
+	case committed && record.Paused:
+		result.RecoveryState = "committed_health_unverified"
+		result.OldRestoreBlocked = true
+		result.Steps = append(result.Steps, "The original is intentionally paused. Inspect local status; explicitly Resume only if activation is desired.")
 	case committed:
 		result.RecoveryState = "committed_health_unverified"
 		result.Steps = append(result.Steps,

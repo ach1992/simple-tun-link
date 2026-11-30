@@ -83,12 +83,12 @@ func pausedIPsecRecoveryIndex(s state.Snapshot, record state.LinkRecord, op stat
 	return 0, false, false
 }
 
-func withIPsecRecoveryGuidance(err error, guidance *stlerr.Error) error {
+func withRecoveryGuidance(err error, guidance *stlerr.Error) error {
 	if err == nil || guidance == nil {
 		return err
 	}
 	p := stlerr.Public(err)
-	wrapped := stlerr.Wrap(p.Code, p.Operation, guidance.ObjectID, "ipsec", p.Detail, err)
+	wrapped := stlerr.Wrap(p.Code, p.Operation, guidance.ObjectID, guidance.Backend, p.Detail, err)
 	wrapped.ReasonCode, wrapped.NextStep, wrapped.Evidence = guidance.ReasonCode, guidance.NextStep, p.Evidence
 	return wrapped
 }
@@ -158,7 +158,7 @@ func (e *Engine) ReconcileIPsec(ctx context.Context, id domain.LinkID) (Result, 
 		evidence := stlerr.OperationEvidence{Stage: "verify", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"}
 		guidance := ipsecRecoveryRequired(fresh, id)
 		fail := func(code stlerr.Code, detail string, cause error) (Result, error) {
-			return Result{}, stlerr.WithEvidence(withIPsecRecoveryGuidance(
+			return Result{}, stlerr.WithEvidence(withRecoveryGuidance(
 				stlerr.Wrap(code, "ipsec_reconcile", string(id), "ipsec", detail, cause), guidance), evidence)
 		}
 		changed, err := reconciler.ReconcilePausedReapply(ctx, record.Desired, record.OwnedResources, index, expected.PausedPSKSHA256, expectVICI)

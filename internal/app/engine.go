@@ -373,10 +373,7 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "quic",
 			"unresolved QUIC pre-effect journal blocks Remove without exact-owned reconciliation")
 	}
-	if _, pending := snapshot.FindWSSCrashOperation(id); pending {
-		blocked := stlerr.New(stlerr.CodeConflict, "remove", string(id), string(domain.BackendWireGuardWSS),
-			"WSS pre-effect crash journal blocks Remove until explicit reconciliation")
-		blocked.ReasonCode = "wss_crash_quarantined"
+	if blocked := WSSRecoveryRequired(snapshot, id, "remove"); blocked != nil {
 		return Result{}, blocked
 	}
 	record, ok := snapshot.Find(id)
@@ -577,10 +574,7 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	if _, abandoned := snapshot.FindQUICAbandonmentReceipt(desired.ID); abandoned {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend), "abandoned QUIC Link identity is reserved permanently; create a new Link ID")
 	}
-	if _, pending := snapshot.FindWSSCrashOperation(desired.ID); pending {
-		blocked := stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID),
-			string(desired.Backend), "WSS pre-effect crash journal requires explicit, owner-verified reconciliation")
-		blocked.ReasonCode = "wss_crash_quarantined"
+	if blocked := WSSRecoveryRequired(snapshot, desired.ID, "ensure"); blocked != nil {
 		return Result{}, blocked
 	}
 	if _, pending := snapshot.FindPendingSender(desired.ID); pending {
@@ -772,7 +766,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			// scoped one-use kernel-extinction witness. It cannot authorize
 			// Remove or same-kernel repair after it has been spent.
 			if prior.WSSColdBootRestore != (state.WSSColdBootRestore{}) {
-				if request.Operation != backend.OperationEnsure ||
+				if (request.Operation != backend.OperationEnsure && request.Operation != backend.OperationPause) ||
 					!prior.WSSColdBootRestore.AvailableOn(trustedWSSBoot) {
 					return Result{}, fmt.Errorf("WSS manual cold-boot restore authorization unavailable or already spent")
 				}
@@ -886,10 +880,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	if _, abandoned := fresh.FindQUICAbandonmentReceipt(link.ID); abandoned {
 		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "abandoned QUIC identity remains reserved; no host mutation permitted")
 	}
-	if _, pending := fresh.FindWSSCrashOperation(link.ID); pending {
-		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation),
-			string(link.ID), string(link.Backend),
-			"unfinished WSS pre-effect journal: no host mutation permitted")
+	if blocked := WSSRecoveryRequired(fresh, link.ID, string(request.Operation)); blocked != nil {
+		return Result{}, blocked
 	}
 	if link.Backend == domain.BackendWireGuardWSS && prior.Desired.ID == link.ID {
 		current, present := fresh.Find(link.ID)
@@ -1105,7 +1097,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 
 	// Existing credential hashes are immutable. Re-Ensure cannot silently
 	// authorize a same-name replacement as a new issuance generation.
-	if link.Backend == domain.BackendWireGuardWSS && request.Operation == backend.OperationEnsure &&
+	if link.Backend == domain.BackendWireGuardWSS && (request.Operation == backend.OperationEnsure || request.Operation == backend.OperationPause) &&
 		prior.Desired.ID == link.ID {
 		if e.wssRetirement == nil {
 			return Result{}, stlerr.New(stlerr.CodeState, "wss_identity", string(link.ID), "wireguard-wss",
@@ -1236,7 +1228,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 					if errors.Is(err, backend.ErrIndeterminateHostEffect) {
 						guidance = ipsecOwnerVerificationRequired(link.ID, "IPsec original host generation is unverified; preserve its journal")
 					}
-					err = withIPsecRecoveryGuidance(err, guidance)
+					err = withRecoveryGuidance(err, guidance)
 				}
 			}
 		}()
@@ -1363,13 +1355,41 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 		}
 	}
+	var retainedWSSIndex int
+	if link.Backend == domain.BackendWireGuardWSS {
+		if retained, ok := plan.(interface{ WSSRetainedActivationIndex() int }); ok {
+			retainedWSSIndex = retained.WSSRetainedActivationIndex()
+		}
+	}
 	var preparedWSS state.WSSCrashOperation
 	postPreparePrior := prior
 	if changed && link.Backend == domain.BackendWireGuardWSS {
 		// WSS creates an nft guard before kernel WG; power loss at ANY
 		// subsequent step must retain a durable quarantine/reservation.
 		var prepareErr error
-		preparedWSS, prepareErr = e.prepareWSSCrash(ctx, request, prior, resources, manualWSSRestore)
+		evidence.Stage = "wss_prepare"
+		defer func() {
+			if err == nil || preparedWSS.ActivationIfIndex <= 0 {
+				return
+			}
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			current, readErr := e.store.Load(readCtx)
+			op, found := current.FindWSSCrashOperation(link.ID)
+			if readErr == nil && found && sameWSSCrashOperation(op, preparedWSS) {
+				err = withRecoveryGuidance(err, WSSRecoveryRequired(current, link.ID, string(request.Operation)))
+				return
+			}
+			if prepareErr != nil {
+				// No backend Apply was admitted. Absence alone after an
+				// uncertain publication is not proof it never happened.
+				var publicationErr *state.PublicationError
+				definite := readErr == nil && !found && stateMatchesPrior(current, link.ID, prior) &&
+					!errors.As(prepareErr, &publicationErr)
+				err = withRecoveryGuidance(err, wssActivationPrepareGuidance(link.ID, definite))
+			}
+		}()
+		preparedWSS, prepareErr = e.prepareWSSCrash(ctx, request, prior, resources, manualWSSRestore, retainedWSSIndex)
 		if prepareErr != nil {
 			return Result{}, prepareErr
 		}
@@ -1499,7 +1519,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	// state commit. Pure IPsec administrative activation retains the live
 	// MTU; neither a route lookup nor a policy recalculation is needed.
 	var mtuIPsecDevice state.IPsecXFRMOperation
-	if request.Operation == backend.OperationEnsure && !preserveIPsecMTU &&
+	if request.Operation == backend.OperationEnsure && !preserveIPsecMTU && !(localTransition && retainedWSSIndex > 0) &&
 		(link.MTU.Mode == domain.MTUAuto || link.MTU.Mode == domain.MTUManual) {
 		evidence.Stage = "mtu_apply"
 		if e.mtuManager == nil {
@@ -1636,7 +1656,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}
 
 	wssFiles := state.WSSFileIdentity{}
-	if link.Backend == domain.BackendWireGuardWSS && request.Operation == backend.OperationEnsure {
+	if link.Backend == domain.BackendWireGuardWSS && (request.Operation == backend.OperationEnsure || request.Operation == backend.OperationPause) {
 		if e.wssRetirement == nil {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo,
 				"wss_credential_identity", "attempted", fmt.Errorf("WSS identity backend unavailable"))
@@ -1701,6 +1721,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	evidence.DesiredState = "commit_attempted"
 	remaining := -1
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
+		if link.Backend == domain.BackendWireGuardWSS && localTransition &&
+			!stateMatchesPrior(*snapshot, link.ID, postPreparePrior) {
+			return fmt.Errorf("WSS lifecycle prior owner changed before publication")
+		}
 		if link.Backend == domain.BackendMASQUE &&
 			(!stateMatchesPrior(*snapshot, link.ID, prior) || !masqueJournalMatches(*snapshot, link.ID, preparedMASQUE)) {
 			return fmt.Errorf("MASQUE committed owner or pre-effect journal changed before State publication")
@@ -1894,10 +1918,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 		if preparedWSS.Nonce != "" {
 			operation, ok := snapshot.FindWSSCrashOperation(link.ID)
-			if !ok || operation.Nonce != preparedWSS.Nonce || operation.Intent != preparedWSS.Intent ||
-				operation.Operation != preparedWSS.Operation || operation.HadCommittedLink != preparedWSS.HadCommittedLink ||
-				operation.OriginalHostNonce != preparedWSS.OriginalHostNonce ||
-				!slices.Equal(operation.Resources, preparedWSS.Resources) {
+			if !ok || !sameWSSCrashOperation(operation, preparedWSS) {
 				return fmt.Errorf("WSS durable crash journal changed during host operation")
 			}
 			if !snapshot.DeleteWSSCrashOperation(link.ID) {
@@ -1938,6 +1959,12 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			published = loadErr == nil && quicPublished(visible, request, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
+		if link.Backend == domain.BackendWireGuardWSS && loadErr == nil {
+			op, exists := visible.FindWSSCrashOperation(link.ID)
+			published = published && !exists
+			oldState = oldState && (exists == (preparedWSS.Nonce != "")) &&
+				(!exists || sameWSSCrashOperation(op, preparedWSS))
+		}
 		if reapplyIPsec && loadErr == nil {
 			op, exists := visible.FindIPsecReapplyOperation(link.ID)
 			expected := preparedIPsecReapply
@@ -2380,5 +2407,6 @@ func stateMatchesPrior(snapshot state.Snapshot, id domain.LinkID, prior state.Li
 		record.WSSKernelBootID == prior.WSSKernelBootID &&
 		record.WSSKernelBootSource == prior.WSSKernelBootSource &&
 		record.WSSColdBootRestore == prior.WSSColdBootRestore &&
+		record.WSSSupersededBy == prior.WSSSupersededBy &&
 		slices.Equal(record.OwnedResources, prior.OwnedResources)
 }

@@ -148,7 +148,7 @@ func publishOriginalWithReceipt(ctx context.Context, runner linux.BoundedRunner,
 	if err != nil || !vacant {
 		return fmt.Errorf("current QUIC WireGuard/UDP ingress vacancy unverified")
 	}
-	vacant, err = linux.QUICWGAllStateUDPPortVacant(ctx, runner, wg.ListenPort)
+	vacant, err = linux.AllStateUDPPortVacant(ctx, runner, wg.ListenPort)
 	if err != nil || !vacant {
 		return fmt.Errorf("current QUIC all-state UDP port vacancy unverified")
 	}

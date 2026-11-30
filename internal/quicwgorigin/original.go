@@ -113,7 +113,7 @@ func createWithReceipt(ctx context.Context, root string, id domain.LinkID, nonce
 	if err != nil || !vacant {
 		return fmt.Errorf("native WG identity or birthplace UDP port not verifiably vacant")
 	}
-	vacant, err = linux.QUICWGAllStateUDPPortVacant(ctx, ops.runner, wg.ListenPort)
+	vacant, err = linux.AllStateUDPPortVacant(ctx, ops.runner, wg.ListenPort)
 	if err != nil || !vacant {
 		return fmt.Errorf("native WG UDP port not verifiably vacant")
 	}

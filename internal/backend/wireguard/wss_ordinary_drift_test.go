@@ -18,6 +18,9 @@ type liveOrdinaryWSSHost struct {
 func (h *liveOrdinaryWSSHost) HelperPresent(context.Context, domain.Link) (bool, error) {
 	return true, nil
 }
+func (h *liveOrdinaryWSSHost) HelperLoaded(context.Context, domain.Link) (bool, error) {
+	return true, nil
+}
 func (h *liveOrdinaryWSSHost) Preflight(context.Context, domain.Link, bool) error {
 	return nil
 }
@@ -75,7 +78,7 @@ func TestWSSOrdinaryValidateRejectsOriginalConfigurationDrift(t *testing.T) {
 			b, link, k, h, ctx := ordinaryWSSFixture(t)
 			req := core.Request{Operation: core.OperationEnsure, Link: link, OwnedResources: []domain.ResourceClaim{
 				{Kind: domain.ResourceInterface, Key: k.target.Name},
-				wssGuardClaim(link.ID),
+				wssGuardClaim(link.ID), wssHelperClaim(link.ID),
 			}}
 			tc.drift(k)
 			obs, err := b.Inspect(ctx, link)
@@ -113,7 +116,7 @@ func TestWSSOrdinaryRemoveReinspectionBlocksDrift(t *testing.T) {
 			b, link, k, h, ctx := ordinaryWSSFixture(t)
 			req := core.Request{Operation: core.OperationRemove, Link: link, Prior: &link, OwnedResources: []domain.ResourceClaim{
 				{Kind: domain.ResourceInterface, Key: k.target.Name},
-				wssGuardClaim(link.ID),
+				wssGuardClaim(link.ID), wssHelperClaim(link.ID),
 			}}
 			obs, err := b.Inspect(ctx, link)
 			if err != nil {
@@ -149,7 +152,7 @@ func TestWSSOrdinaryHealthyRoamingAccepted(t *testing.T) {
 	// Authenticated WireGuard endpoint roaming is normal, not owner drift.
 	k.target.Endpoint = "198.51.100.250:50992"
 	req := core.Request{Operation: core.OperationEnsure, Link: link, OwnedResources: []domain.ResourceClaim{
-		{Kind: domain.ResourceInterface, Key: k.target.Name}, wssGuardClaim(link.ID),
+		{Kind: domain.ResourceInterface, Key: k.target.Name}, wssGuardClaim(link.ID), wssHelperClaim(link.ID),
 	}}
 	obs, err := b.Inspect(ctx, link)
 	if err != nil {
