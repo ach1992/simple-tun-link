@@ -4,11 +4,29 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
+
+// configuredIPsecDevice binds final observed activation to the original
+// durably indexed XFRM creation; a matching name/alias/if_id is insufficient.
+func configuredIPsecDevice(s state.Snapshot, link domain.Link, observation backend.Observation) (state.IPsecXFRMOperation, bool) {
+	device, exists := s.FindIPsecXFRMOperation(link.ID)
+	witness, ok := observation.(interface {
+		LocalActivation() backend.LocalActivation
+	})
+	if !exists || device.Intent != link || device.Phase != state.IPsecXFRMConfigured || device.IfIndex <= 0 || !ok {
+		return state.IPsecXFRMOperation{}, false
+	}
+	local := witness.LocalActivation()
+	if local.State != "up" || local.IfIndex != device.IfIndex {
+		return state.IPsecXFRMOperation{}, false
+	}
+	return device, true
+}
 
 // advanceIPsecXFRMPhase runs under canonical Engine maintenance/Link/resource
 // locks. The original kernel ifindex is fsynced in state.json before the

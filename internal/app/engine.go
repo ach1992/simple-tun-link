@@ -1497,6 +1497,22 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				contextualize(err, stlerr.CodeVerify, string(request.Operation), link, "applied host generation verification failed"))
 		}
 	}
+	// Reconstruction must verify the exact kernel generation recorded before
+	// alias publication, not just another interface matching the desired Link.
+	var verifiedIPsecDevice state.IPsecXFRMOperation
+	if requiresIPsecDevice {
+		current, loadErr := e.store.Load(verificationCtx)
+		if loadErr != nil {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+				contextualize(loadErr, stlerr.CodeVerify, string(request.Operation), link, "cannot inspect durable XFRM generation"))
+		}
+		device, ok := configuredIPsecDevice(current, link, verifiedObservation)
+		if !ok {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+				stlerr.New(stlerr.CodeVerify, string(request.Operation), string(link.ID), "ipsec", "verified XFRM generation differs from creation journal; reconcile without adopting or deleting a replacement"))
+		}
+		verifiedIPsecDevice = device
+	}
 	var localActivation *backend.LocalActivation
 	if localTransition {
 		witness, ok := verifiedObservation.(interface {
@@ -1627,7 +1643,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		case backend.OperationEnsure:
 			if requiresIPsecDevice {
 				device, exists := snapshot.FindIPsecXFRMOperation(link.ID)
-				if !exists || device.Intent != link || device.Phase != state.IPsecXFRMConfigured ||
+				if !exists || device != verifiedIPsecDevice ||
 					!snapshot.DeleteIPsecXFRMOperation(link.ID) {
 					return fmt.Errorf("IPsec XFRM original ifindex/configuration not durably verified")
 				}
