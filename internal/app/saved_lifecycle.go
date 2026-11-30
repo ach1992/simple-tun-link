@@ -57,6 +57,35 @@ func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *d
 	})
 }
 
+// SetTXQueue edits only the selected endpoint. Active MASQUE definitions are
+// replaced through the existing journaled Restart lifecycle; paused intent
+// remains paused. The caller previews interruption and known dependents.
+func (e *Engine) SetTXQueue(ctx context.Context, id domain.LinkID, policy domain.TXQueuePolicy, choice ActivationRequest) (Result, error) {
+	return e.withSavedLink(ctx, id, "set_tx_queue", choice.Expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
+		if record.Desired.Backend != domain.BackendMASQUE {
+			return Result{}, stlerr.New(stlerr.CodeUnsupported, "set_tx_queue", string(id), string(record.Desired.Backend), "TX queue edit not qualified for this backend")
+		}
+		if choice.ExpectedPaused != nil && *choice.ExpectedPaused != record.Paused {
+			return Result{}, stlerr.New(stlerr.CodeConflict, "set_tx_queue", string(id), string(record.Desired.Backend), "saved activation intent changed since preview")
+		}
+		if err := policy.Validate(); err != nil {
+			return Result{}, err
+		}
+		desired := record.Desired
+		desired.TXQueue = policy
+		req := backend.Request{Operation: backend.OperationEnsure, Link: desired, Prior: &record.Desired,
+			EditTXQueue: true, RestartLocal: !record.Paused, AllowDependent: choice.AllowDependent, ExpectedDependents: choice.ExpectedDependents}
+		if record.Paused {
+			req.Operation = backend.OperationPause
+		}
+		result, err := e.executeLocked(ctx, req, record, "")
+		if err == nil {
+			result.DesiredChanged = desired != record.Desired
+		}
+		return result, err
+	})
+}
+
 // One selected-Link authority boundary for all local saved-intent operations.
 func (e *Engine) withSavedLink(ctx context.Context, id domain.LinkID, operation string, expected *domain.Link,
 	apply func(state.LinkRecord, state.Snapshot) (Result, error)) (result Result, operationErr error) {

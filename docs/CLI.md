@@ -534,10 +534,12 @@ reconstructs the original administrative state without bringing an
 originally down interface up. An interruption before a durable commit can
 leave the previous saved intent and a different local state; inspect status
 and reconcile explicitly. External host
-changes are not continuously supervised. State v8 adds endpoint-local
-pause intent; older saved State migrates as active, not paused. The
-pairing format and desired-link request format do not acquire pause
-intent. An older binary cannot safely consume new State.
+changes are not continuously supervised. State v8 introduced endpoint-local
+pause intent; older saved State migrates as active, not paused. State v9
+adds endpoint-local TX queue policy for MASQUE; older State migrates as
+unmanaged (no queue writes). Neither policy is supplied by the peer handoff.
+The desired-link request format remains unchanged. An older binary cannot
+safely consume new State.
 
 For pause/restart, review potential traffic interruption, including
 dependent tunnels and the current session. A known configured dependency

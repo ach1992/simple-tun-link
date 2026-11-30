@@ -15,6 +15,7 @@ import (
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
@@ -84,7 +85,11 @@ func (h *Host) helperArgs(link domain.Link) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []string{"masque-helper", link.MASQUE.Role, "--config", filepath.Join(dir, "agent.json")}, nil
+	args := []string{"masque-helper", link.MASQUE.Role, "--config", filepath.Join(dir, "agent.json")}
+	if link.TXQueue.Managed {
+		args = append(args, "--tx-queue-length", strconv.FormatUint(uint64(link.TXQueue.Packets), 10))
+	}
+	return args, nil
 }
 
 func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (exists, owned, active bool, err error) {
@@ -357,6 +362,11 @@ func (h *Host) observeRuntime(ctx context.Context, link domain.Link) (out masque
 		return out, pin, errors.New("MASQUE original TUN changed during observation")
 	}
 	if out.InterfaceOwned {
+		packets, queueErr := linux.ReadLinkTXQueueByIndex(ctx, index)
+		out.TXQueueKnown = queueErr == nil
+		if out.TXQueueKnown {
+			out.TXQueuePackets = packets
+		}
 		owned, err := processOwnsTun(out.ProcessID, name, index)
 		if err != nil || !alias || !owned || !pin.alive() {
 			return out, pin, errors.New("MASQUE original TUN/process ownership changed")

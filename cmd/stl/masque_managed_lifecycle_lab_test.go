@@ -12,11 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
@@ -80,7 +83,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil || string(pid1) != "systemd\n" {
 		t.Fatal("requires real systemd PID1")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cmd := func(args ...string) {
 		t.Helper()
@@ -172,7 +175,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	startPeer := func(f *fixture) {
 		t.Helper()
 		config := filepath.Join(f.peerRoot, "masque", string(f.peer.ID), "agent.json")
-		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", "dial", "--config", config)
+		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", "dial", "--config", config, "--tx-queue-length", strconv.FormatUint(uint64(f.peer.TXQueue.Packets), 10))
 		f.proc.Stdout, f.proc.Stderr = os.Stdout, os.Stderr
 		if err := f.proc.Start(); err != nil {
 			t.Fatal(err)
@@ -194,6 +197,14 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			own := f.link.Addresses.Local.Addr().String()
 			if exec.CommandContext(ctx, "ping", "-q", "-c", "1", "-W", "1", "-I", own, peer).Run() == nil &&
 				exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, "ping", "-q", "-c", "1", "-W", "1", "-I", peer, own).Run() == nil {
+				iface, _ := masque.AgentInterfaceName(f.peer.ID)
+				output, err := exec.CommandContext(ctx, "/usr/bin/ip", "-n", ns, "-json", "link", "show", "dev", iface).Output()
+				var rows []struct {
+					TXQueue *uint32 `json:"txqlen"`
+				}
+				if err != nil || json.Unmarshal(output, &rows) != nil || len(rows) != 1 || rows[0].TXQueue == nil || *rows[0].TXQueue != f.peer.TXQueue.Packets {
+					t.Fatalf("peer-local dial queue not retained: %v %s", err, output)
+				}
 				return
 			}
 			time.Sleep(150 * time.Millisecond)
@@ -260,6 +271,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		peer := link
 		peer.MASQUE.Role = "dial"
+		peer.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: uint32(777 + i)}
 		peer.Underlay.Local, peer.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
 		peer.Addresses.Local, peer.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
 		pair, err := masque.GeneratePair(id, link.MASQUE.TLSServerName, 7)
@@ -451,6 +463,12 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			t.Fatal("paused state not committed")
 		}
 		action(f, "pause", "absent", false)
+		policy := domain.TXQueuePolicy{Managed: true, Packets: uint32(513 + i)}
+		res, err := engine.SetTXQueue(ctx, f.link.ID, policy, app.ActivationRequest{Expected: &f.link})
+		if err != nil || res.Changed || !res.DesiredChanged || !saved(f).Paused {
+			t.Fatalf("paused queue edit: %+v %v", res, err)
+		}
+		f.link.TXQueue = policy
 		if _, err := engine.Repair(ctx, f.link.ID, nil); err == nil {
 			t.Fatal("ordinary repair resumed paused Link")
 		}
@@ -463,6 +481,9 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		traffic(sibling)
 		action(f, "resume", "up", true)
 		resumed := observe(f)
+		if !resumed.MatchesTXQueue(policy) {
+			t.Fatal("Resume did not restore saved local queue")
+		}
 		if resumed.InvocationID == original.InvocationID || resumed.InvocationID == "" {
 			t.Fatal("Resume did not establish a new exact systemd invocation")
 		}
@@ -471,8 +492,25 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		traffic(f)
 		action(f, "resume", "up", false)
+		res, err = engine.SetTXQueue(ctx, f.link.ID, policy, app.ActivationRequest{Expected: &f.link})
+		if err != nil || res.Changed || res.DesiredChanged || observe(f) != resumed {
+			t.Fatalf("identical queue edit was not a no-op: %+v %v", res, err)
+		}
+		policy.Packets += 100
+		res, err = engine.SetTXQueue(ctx, f.link.ID, policy, app.ActivationRequest{Expected: &f.link})
+		if err != nil || !res.Changed || !res.DesiredChanged {
+			t.Fatalf("active queue transition: %+v %v", res, err)
+		}
+		f.link.TXQueue = policy
+		if got := observe(f); !got.MatchesTXQueue(policy) || got.UnitGeneration == resumed.UnitGeneration {
+			t.Fatal("queue edit did not verify a new owned definition")
+		}
+		traffic(f)
 		action(f, "restart", "up", true)
 		restarted := observe(f)
+		if !restarted.MatchesTXQueue(policy) {
+			t.Fatal("Restart lost local queue policy")
+		}
 		if restarted.InvocationID == resumed.InvocationID || restarted.InvocationID == "" {
 			t.Fatal("Restart did not establish a new exact systemd invocation")
 		}
@@ -482,6 +520,30 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		traffic(sibling)
 		t.Logf("MASQUE_MANAGED_%s_PAUSE_RESUME_RESTART_TRAFFIC_SIBLING=PASS", strings.ToUpper(string(f.link.MASQUE.TransportName())))
+	}
+	// Reuse the exact process-failure fixture to verify that a manager-only
+	// reincarnation reapplies the immutable local queue without an Engine call.
+	for i := range links {
+		f = links[i]
+		sibling := links[1-i]
+		prior, siblingPrior := observe(f), observe(sibling)
+		priorSaved := saved(f)
+		next := reincarnate(prior)
+		if !next.MatchesTXQueue(f.link.TXQueue) || !reflect.DeepEqual(saved(f), priorSaved) || observe(sibling) != siblingPrior {
+			t.Fatal("manager-only recreation lost queue, changed State or disturbed sibling")
+		}
+		traffic(f)
+		if _, err := host.Stop(ctx, f.link, next); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.RestoreAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !observe(f).MatchesTXQueue(f.link.TXQueue) {
+			t.Fatal("RestoreAll did not recreate saved queue")
+		}
+		traffic(f)
+		t.Logf("MASQUE_%s_TX_QUEUE_RECREATION=PASS", strings.ToUpper(f.link.MASQUE.TransportName()))
 	}
 	for _, f := range links {
 		action(f, "pause", "absent", true)

@@ -23,6 +23,8 @@ type MASQUEOperation struct {
 	HadCommittedLink bool                   `json:"had_committed_link"`
 	PriorEffectNonce string                 `json:"prior_effect_nonce,omitempty"`
 	PriorPaused      bool                   `json:"prior_paused,omitempty"`
+	QueueEdit        bool                   `json:"queue_edit,omitempty"`
+	PriorTXQueue     domain.TXQueuePolicy   `json:"prior_tx_queue,omitzero"`
 	Resources        []domain.ResourceClaim `json:"resources"`
 }
 
@@ -31,8 +33,12 @@ type MASQUEOperation struct {
 // records; the Store transition boundary requires it for new committed
 // operations and preserves the loaded generation during legacy recovery.
 func (op MASQUEOperation) MatchesPrior(rec LinkRecord, present bool) bool {
+	expected := op.Intent
+	if op.QueueEdit {
+		expected.TXQueue = op.PriorTXQueue
+	}
 	return present == op.HadCommittedLink && (!present ||
-		rec.Desired == op.Intent && rec.Paused == op.PriorPaused && slices.Equal(rec.OwnedResources, op.Resources) &&
+		rec.Desired == expected && rec.Paused == op.PriorPaused && slices.Equal(rec.OwnedResources, op.Resources) &&
 			(op.PriorEffectNonce == "" || rec.MASQUELastEffectNonce == op.PriorEffectNonce))
 }
 
@@ -132,6 +138,13 @@ func validateMASQUELifecycle(s Snapshot) error {
 		}
 		ops[op.Intent.ID] = struct{}{}
 		rec, present := s.Find(op.Intent.ID)
+		if op.QueueEdit {
+			if !present || op.PriorPaused || op.Operation != "ensure" || op.PriorTXQueue.Validate() != nil {
+				return errors.New("invalid MASQUE TX queue edit reservation")
+			}
+		} else if op.PriorTXQueue != (domain.TXQueuePolicy{}) {
+			return errors.New("prior TX queue without edit reservation")
+		}
 		if !op.MatchesPrior(rec, present) || op.Operation != "ensure" && !present ||
 			!present && (op.PriorEffectNonce != "" || op.PriorPaused) ||
 			(op.Operation == "pause" || op.PriorPaused) && op.PriorEffectNonce == "" ||
