@@ -45,10 +45,19 @@ func SetLinkMACByIndex(ctx context.Context, index int, address string) error {
 // SetLinkUpByIndex activates the exact observed kernel link identity without a
 // second name lookup that could target a replacement interface.
 func SetLinkUpByIndex(ctx context.Context, index int) error {
+	return SetLinkAdminByIndex(ctx, index, true)
+}
+
+// SetLinkAdminByIndex changes only IFF_UP on the verified kernel index.
+func SetLinkAdminByIndex(ctx context.Context, index int, up bool) error {
 	if index <= 0 {
 		return fmt.Errorf("valid link index is required")
 	}
-	return routeLinkRequest(ctx, unix.RTM_NEWLINK, index, unix.IFF_UP, unix.IFF_UP, 0, nil)
+	var flags uint32
+	if up {
+		flags = unix.IFF_UP
+	}
+	return routeLinkRequest(ctx, unix.RTM_NEWLINK, index, flags, unix.IFF_UP, 0, nil)
 }
 
 // SetLinkMTUByIndex applies MTU to the exact index verified by the caller.

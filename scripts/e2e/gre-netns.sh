@@ -246,6 +246,32 @@ for selected_mode in native fou gue; do
 done
 echo "GRE_SAME_UNDERLAY_MULTI_LINK=PASS"
 
+# Exercise native lifecycle against every GRE encapsulation while the two
+# other GRE Links remain live. Same interface generation, no re-pairing.
+for selected_mode in native fou gue; do
+  select_mode "$selected_mode"
+  selected_id="$link_id"
+  selected_octet="$octet"
+  selected_dev="stl${link_id:4:12}"
+  before_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")"
+  run_side a pause
+  run_side a pause-again
+  run_side a paused-status
+  if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.81.$selected_octet.1" "10.81.$selected_octet.0" >/dev/null 2>&1; then
+    echo "FAIL: paused GRE still delivers peer traffic" >&2; exit 1
+  fi
+  for sibling_mode in native fou gue; do
+    select_mode "$sibling_mode"
+    [[ "$link_id" == "$selected_id" ]] || traffic
+  done
+  select_mode "$selected_mode"
+  run_side a resume
+  run_side a restart
+  [[ "$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")" == "$before_index" ]]
+  traffic
+  echo "GRE_${mode}_LOCAL_ACTIVATION=PASS"
+done
+
 # Use the existing three live kernel GRE Native/FOU/GUE Links and their
 # independent same-peer private IP traffic as end-to-end acceptance for
 # the opt-in bounded concurrent read-only health CLI. This runs in the
@@ -807,6 +833,22 @@ for selected_ipip_mode in native fou gue; do
   ipip_traffic
   run_ipip_side a diagnose
   run_ipip_side b diagnose
+  selected_dev="sti${ipip_id:4:12}"
+  before_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")"
+  run_ipip_side a pause
+  run_ipip_side a pause-again
+  run_ipip_side a paused-status
+  if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.82.$ipip_octet.1" "10.82.$ipip_octet.0" >/dev/null 2>&1; then
+    echo "FAIL: paused IPIP still delivers peer traffic" >&2; exit 1
+  fi
+  assert_gre_firewall_unchanged
+  select_mode native
+  traffic
+  run_ipip_side a resume
+  run_ipip_side a restart
+  [[ "$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")" == "$before_index" ]]
+  ipip_traffic
+  echo "IPIP_${ipip_mode}_LOCAL_ACTIVATION=PASS"
 
   if [[ "$ipip_mode" == native ]]; then
     # A second IPIP mode with the same peer pair must be rejected before

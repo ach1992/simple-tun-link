@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -165,6 +166,14 @@ func TestGRENetnsE2E(t *testing.T) {
 		args = []string{"link", "repair", string(id), "--confirm", string(id), "--json"}
 	case "mtu", "mtu-reapply":
 		args = []string{"link", "set-mtu", string(id), "1300", "--confirm", string(id), "--json"}
+	case "pause", "pause-again", "resume", "restart":
+		op := action
+		if action == "pause-again" {
+			op = "pause"
+		}
+		args = []string{"link", op, string(id), "--confirm", string(id), "--json"}
+	case "paused-status":
+		args = []string{"link", "status", string(id), "--json"}
 	case "status":
 		args = []string{"link", "status", string(id), "--json"}
 	case "diagnose":
@@ -270,6 +279,33 @@ func TestGRENetnsE2E(t *testing.T) {
 				t.Fatalf("actual managed MTU policy not persisted: %+v %v", record, err)
 			}
 			t.Logf("GRE_REAL_MANAGED_MTU=PASS desired=%d observed=%d mode=%s", link.MTU.Bytes, actual[0].MTU, action)
+		}
+	case "pause", "pause-again", "resume", "restart":
+		wantState, wantDesired := "up", "active"
+		op := action
+		if action == "pause" || action == "pause-again" {
+			wantState, wantDesired = "down", "paused"
+			op = "pause"
+		}
+		observed, ok := result["local_activation"].(map[string]any)
+		if !ok || observed["state"] != wantState || result["link_id"] != string(id) ||
+			result["operation"] != "link_"+op || result["desired_lifecycle"] != wantDesired ||
+			result["changed"] != (action != "pause-again") || result["desired_changed"] != (action == "pause" || action == "resume") ||
+			result["removed"] != false {
+			t.Fatalf("local lifecycle result: %s", stdout.String())
+		}
+		snapshot, loadErr := state.NewFileStore(root).Load(context.Background())
+		record, found := snapshot.Find(id)
+		if loadErr != nil || !found || record.Paused != (wantDesired == "paused") || record.Desired.ID != id {
+			t.Fatalf("local lifecycle intent not durable: %v", loadErr)
+		}
+	case "paused-status":
+		observed, ok := result["local_activation"].(map[string]any)
+		summary, summaryOK := result["link"].(map[string]any)
+		if !ok || observed["state"] != "down" || !summaryOK || summary["desired_lifecycle"] != "paused" ||
+			summary["local_activation_supported"] != true || result["interface_verified"] != false ||
+			result["connectivity"] != "not_measured" {
+			t.Fatalf("paused status: %s", stdout.String())
 		}
 	case "status":
 		if result["interface_verified"] != true || result["connectivity"] != "not_measured" || result["gre_state"] == nil {

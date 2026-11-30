@@ -149,6 +149,14 @@ func menuPublicDiagnosticFailure(out io.Writer, raw []byte) {
 // A separate canonical read-only Status observation provides optional cumulative
 // counters and handshake. It does NOT rerun ICMP probes or alter QualityResult.
 func menuReadVerifiedStatus(id domain.LinkID, options *runtimeOptions) (linkStatusResponse, []byte, int) {
+	result, raw, code := menuReadLocalStatus(id, options)
+	if code == 0 && !result.InterfaceVerified {
+		return linkStatusResponse{}, nil, 1
+	}
+	return result, raw, code
+}
+
+func menuReadLocalStatus(id domain.LinkID, options *runtimeOptions) (linkStatusResponse, []byte, int) {
 	var raw bytes.Buffer
 	code := linkReadCommand([]string{"status", string(id), "--json"}, &raw, io.Discard, options)
 	if code != 0 {
@@ -156,7 +164,7 @@ func menuReadVerifiedStatus(id domain.LinkID, options *runtimeOptions) (linkStat
 	}
 	var result linkStatusResponse
 	if err := json.Unmarshal(raw.Bytes(), &result); err != nil ||
-		result.SchemaVersion != jsonSchemaVersion || result.Link.ID != id || !result.InterfaceVerified {
+		result.SchemaVersion != jsonSchemaVersion || result.Link.ID != id {
 		return linkStatusResponse{}, nil, 1
 	}
 	return result, nil, 0
@@ -394,11 +402,31 @@ func codeOrFailure(code int) int {
 }
 
 func menuShowLocalStatus(id domain.LinkID, out, errOut io.Writer, options *runtimeOptions) int {
-	result, raw, code := menuReadVerifiedStatus(id, options)
+	result, raw, code := menuReadLocalStatus(id, options)
 	menuSection(out, "Local status / not a peer ping")
 	if code != 0 {
 		menuPublicDiagnosticFailure(out, raw)
 		return code
+	}
+	if result.Link.DesiredLifecycle == "paused" {
+		menuField(out, "Desired lifecycle", "Paused")
+		observed := "unknown"
+		if result.LocalActivation != nil {
+			observed = result.LocalActivation.State
+		}
+		menuField(out, "Local interface state", observed)
+		if observed == "up" {
+			menuNotice(out, "WARNING", "Local state differs from paused intent. Inspect and explicitly pause again.")
+		}
+		if observed == "unknown" {
+			menuNotice(out, "WARNING", "Cannot verify local interface state. No automatic activation.")
+		}
+		menuProse(out, "Peer traffic not tested. Resume explicitly to enable this tunnel.")
+		return 0
+	}
+	if !result.InterfaceVerified {
+		menuNotice(out, "WARNING", "Local interface not verified.")
+		return 1
 	}
 	menuHealthLine(out, "Interface", "OK", "Local interface verified")
 	if result.MASQUEState != nil {

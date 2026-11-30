@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -487,7 +488,7 @@ func TestRemoveIfUnchangedRejectsConcurrentReconfigurationAfterConfirmation(t *t
 	close(gate.proceed)
 	select {
 	case got := <-done:
-		if stlerr.CodeOf(got.err) != stlerr.CodeConflict || got.result != (Result{}) {
+		if stlerr.CodeOf(got.err) != stlerr.CodeConflict || !reflect.DeepEqual(got.result, Result{}) {
 			t.Fatalf("stale confirmed Remove must reject before backend work: %+v %v", got.result, got.err)
 		}
 	case <-ctx.Done():

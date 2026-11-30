@@ -35,8 +35,12 @@ func chooseMenuLink(reader *bufio.Reader, out io.Writer, links []state.LinkRecor
 	menuSection(out, "Saved tunnels / not a connection test")
 	for i, record := range links {
 		l := record.Desired
+		label := fmt.Sprintf("%s / %s", safeMenuText(string(l.Backend)), safeMenuText(string(l.Encapsulation)))
+		if record.Paused {
+			label += " [Paused]"
+		}
 		menuOption(out, strconv.Itoa(i+1),
-			fmt.Sprintf("%s / %s", safeMenuText(string(l.Backend)), safeMenuText(string(l.Encapsulation))),
+			label,
 			fmt.Sprintf("%s -> %s", l.Addresses.Local.Addr(), l.Addresses.Peer.Addr()))
 	}
 	if allowAll {

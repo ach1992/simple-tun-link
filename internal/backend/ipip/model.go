@@ -165,7 +165,11 @@ func parseIPv4Addresses(raw []byte, name string, ifindex int) ([]netip.Prefix, e
 }
 
 func (g observedLink) matches(link domain.Link, name string) bool {
-	if !g.Exists || g.Name != name || g.Owner != link.ID || !g.Up || g.Local != link.Underlay.Local || g.Peer != link.Underlay.Peer {
+	return g.Up && g.matchesOwnedConfig(link, name)
+}
+
+func (g observedLink) matchesOwnedConfig(link domain.Link, name string) bool {
+	if !g.Exists || g.Name != name || g.Owner != link.ID || g.Local != link.Underlay.Local || g.Peer != link.Underlay.Peer {
 		return false
 	}
 	expectedAlias, err := linux.OwnerTag(link.ID)

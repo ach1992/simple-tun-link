@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -20,17 +22,47 @@ func (e *Engine) SetMTU(ctx context.Context, id domain.LinkID, expected *domain.
 	return e.reapplySaved(ctx, id, expected, &policy)
 }
 
-func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *domain.Link, mtu *domain.MTUPolicy) (result Result, operationErr error) {
+func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *domain.Link, mtu *domain.MTUPolicy) (Result, error) {
 	operation := "repair"
 	if mtu != nil {
 		operation = "set_mtu"
 	}
+	return e.withSavedLink(ctx, id, operation, expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
+		desired := record.Desired
+		if record.Paused {
+			return Result{}, pausedLinkError(operation, desired)
+		}
+		if mtu != nil {
+			if mtu.Mode == domain.MTUUnmanaged {
+				return Result{}, stlerr.New(stlerr.CodeInvalid, operation, string(id), "", "select explicit MTU policy")
+			}
+			if err := mtu.Validate(); err != nil {
+				return Result{}, err
+			}
+			if !desired.Backend.SupportsLocalMTUEdit() {
+				denied := stlerr.New(stlerr.CodeUnsupported, operation, string(id), string(desired.Backend), "this backend requires a generation-aware MTU transition; in-place edit is not implemented")
+				denied.ReasonCode = "local_mtu_edit_unsupported"
+				return Result{}, denied
+			}
+			desired.MTU = *mtu
+		}
+		if err := desired.Validate(); err != nil {
+			return Result{}, contextualize(err, stlerr.CodeInvalid, operation, desired, "invalid saved Link configuration")
+		}
+		result, err := e.executeEnsureLocked(ctx, desired, snapshot, false, nil, nil)
+		if err == nil {
+			result.DesiredChanged = record.Desired != desired
+		}
+		return result, err
+	})
+}
+
+// One selected-Link authority boundary for all local saved-intent operations.
+func (e *Engine) withSavedLink(ctx context.Context, id domain.LinkID, operation string, expected *domain.Link,
+	apply func(state.LinkRecord, state.Snapshot) (Result, error)) (result Result, operationErr error) {
 	defer func() {
 		if operationErr != nil && stlerr.EvidenceOf(operationErr) == nil {
-			operationErr = stlerr.WithEvidence(operationErr, stlerr.OperationEvidence{
-				Stage: "preflight", HostMutation: "not_attempted",
-				DesiredState: "no_commit_attempted", Rollback: "not_required",
-			})
+			operationErr = stlerr.WithEvidence(operationErr, stlerr.OperationEvidence{Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
 		}
 	}()
 	if err := id.Validate(); err != nil {
@@ -38,14 +70,6 @@ func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *d
 	}
 	if expected != nil && expected.ID != id {
 		return Result{}, stlerr.New(stlerr.CodeInvalid, operation, string(id), "", "preview Link ID does not match")
-	}
-	if mtu != nil {
-		if mtu.Mode == domain.MTUUnmanaged {
-			return Result{}, stlerr.New(stlerr.CodeInvalid, operation, string(id), "", "select explicit MTU policy")
-		}
-		if err := mtu.Validate(); err != nil {
-			return Result{}, err
-		}
 	}
 	maintenanceRelease, err := e.acquireMaintenance(ctx)
 	if err != nil {
@@ -57,7 +81,6 @@ func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *d
 		return Result{}, stlerr.Wrap(stlerr.CodeState, operation, string(id), "", "cannot lock saved Link", err)
 	}
 	defer linkRelease()
-
 	snapshot, err := e.store.Load(ctx)
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, operation, string(id), "", "cannot load local state", err)
@@ -68,29 +91,68 @@ func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *d
 		denied.ReasonCode = "saved_link_not_committed"
 		return Result{}, denied
 	}
-	desired := record.Desired
-	if expected != nil && desired != *expected {
-		denied := stlerr.New(stlerr.CodeConflict, operation, string(id), string(desired.Backend), "saved Link changed since preview; inspect current state")
+	if expected != nil && record.Desired != *expected {
+		denied := stlerr.New(stlerr.CodeConflict, operation, string(id), string(record.Desired.Backend), "saved Link changed since preview; inspect current state")
 		denied.ReasonCode = "saved_link_preview_changed"
 		return Result{}, denied
 	}
-	if mtu != nil {
-		if !desired.Backend.SupportsLocalMTUEdit() {
-			denied := stlerr.New(stlerr.CodeUnsupported, operation, string(id), string(desired.Backend), "this backend requires a generation-aware MTU transition; in-place edit is not implemented")
-			denied.ReasonCode = "local_mtu_edit_unsupported"
+	return apply(record, snapshot)
+}
+
+// ActivationRequest represents the selected local operation. ExpectedPaused
+// and ExpectedDependents pin the interactive preview; CLI selects current
+// committed intent. Neither permits provisioning a new Link ID.
+type ActivationRequest struct {
+	Action             string
+	Expected           *domain.Link
+	ExpectedPaused     *bool
+	AllowDependent     bool
+	ExpectedDependents *[]domain.LinkID
+}
+
+func pausedLinkError(operation string, l domain.Link) *stlerr.Error {
+	out := stlerr.New(stlerr.CodeConflict, operation, string(l.ID), string(l.Backend), "Link is intentionally paused; ordinary Ensure, Repair and Edit cannot activate it")
+	out.ReasonCode = "link_paused"
+	out.NextStep = "Use stl link resume " + string(l.ID) + " --confirm " + string(l.ID) + " to explicitly reactivate this local Link."
+	return out
+}
+
+func (e *Engine) ActivateSaved(ctx context.Context, id domain.LinkID, choice ActivationRequest) (Result, error) {
+	switch choice.Action {
+	case "pause", "resume", "restart":
+	default:
+		return Result{}, stlerr.New(stlerr.CodeInvalid, "local_activation", string(id), "", "unknown local activation operation")
+	}
+	return e.withSavedLink(ctx, id, choice.Action, choice.Expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
+		l := record.Desired
+		if !l.Backend.SupportsLocalActivation() {
+			denied := stlerr.New(stlerr.CodeUnsupported, choice.Action, string(id), string(l.Backend), "this backend's local activation transition is not implemented")
+			denied.ReasonCode = "local_activation_unsupported"
 			return Result{}, denied
 		}
-		desired.MTU = *mtu
-	}
-	if err := desired.Validate(); err != nil {
-		return Result{}, contextualize(err, stlerr.CodeInvalid, operation, desired, "invalid saved Link configuration")
-	}
-	// The same guards, ownership checks, journals, credentials, backend
-	// transaction, persistence and rollback used by ordinary Ensure apply.
-	// No unlocked snapshot is passed back into public Ensure.
-	result, err = e.executeEnsureLocked(ctx, desired, snapshot, false, nil, nil)
-	if err == nil {
-		result.DesiredChanged = record.Desired != desired
-	}
-	return result, err
+		if choice.ExpectedPaused != nil && *choice.ExpectedPaused != record.Paused {
+			denied := stlerr.New(stlerr.CodeConflict, choice.Action, string(id), string(l.Backend), "saved lifecycle intent changed since preview")
+			denied.ReasonCode = "saved_link_preview_changed"
+			return Result{}, denied
+		}
+		if record.Paused && choice.Action == "restart" {
+			return Result{}, pausedLinkError(choice.Action, l)
+		}
+		req := backend.Request{Operation: backend.OperationEnsure, Link: l, Prior: &l, ResumePaused: choice.Action == "resume",
+			RestartLocal: choice.Action == "restart", AllowDependent: choice.AllowDependent, ExpectedDependents: choice.ExpectedDependents}
+		if choice.Action == "pause" {
+			req.Operation = backend.OperationPause
+		}
+		var result Result
+		var err error
+		if req.Operation == backend.OperationPause {
+			result, err = e.executeLocked(ctx, req, record, "")
+		} else {
+			result, err = e.executeEnsureLockedWithActivation(ctx, l, snapshot, false, nil, nil, req)
+		}
+		if err == nil {
+			result.DesiredChanged = record.Paused != (choice.Action == "pause")
+		}
+		return result, err
+	})
 }

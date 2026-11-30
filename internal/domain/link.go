@@ -51,6 +51,13 @@ func (b Backend) SupportsLocalMTUEdit() bool {
 	}
 }
 
+// SupportsLocalActivation reports implemented local lifecycle transitions.
+// Managed helpers and other native adapters need their own qualified transition,
+// not a blanket interface-down assumption.
+func (b Backend) SupportsLocalActivation() bool {
+	return b == BackendGRE || b == BackendIPIP
+}
+
 type Underlay struct {
 	Local netip.Addr `json:"local"`
 	Peer  netip.Addr `json:"peer"`

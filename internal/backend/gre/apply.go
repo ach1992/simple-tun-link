@@ -22,6 +22,8 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 	switch req.Operation {
 	case core.OperationEnsure:
 		return b.applyEnsure(ctx, req, obs, p)
+	case core.OperationPause:
+		return b.changeLocalActivation(ctx, req, p.activationBefore, false, false)
 	case core.OperationRemove:
 		return b.applyRemove(ctx, req, obs, p)
 	default:
@@ -43,8 +45,12 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 	progress := creationProgress{}
 	fouCreated := false
 	var firewallUndo func(context.Context) error
+	var activationUndo core.Rollback
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
+		if activationUndo != nil {
+			errs = append(errs, activationUndo(undoCtx))
+		}
 		if firewallUndo != nil {
 			errs = append(errs, firewallUndo(undoCtx))
 		}
@@ -94,10 +100,17 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 		}
 		firewallUndo = undo
 	}
+	if p.activationChange {
+		var err error
+		activationUndo, err = b.changeLocalActivation(ctx, req, p.activationBefore, true, req.RestartLocal)
+		if err != nil {
+			return rollback, err
+		}
+	}
 	return rollback, nil
 }
 
-func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observation, p plan) (core.Rollback, error) {
+func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
 	firewallRemoved := false
 	interfaceRemoved := false
 	fouRemoved := false
@@ -108,8 +121,12 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 			errs = append(errs, err)
 		}
 		if interfaceRemoved {
-			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name)
+			progress, err := b.createOwnedInterface(undoCtx, req.Link, p.name)
 			errs = append(errs, err)
+			if err == nil && !original.Target.Up {
+				_, err = b.changeLocalActivation(undoCtx, req, core.LocalActivation{State: "up", IfIndex: progress.IfIndex}, false, false)
+				errs = append(errs, err)
+			}
 		}
 		if firewallRemoved {
 			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
@@ -131,7 +148,7 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 			return rollback, err
 		}
 		state := fresh.(observation).Target
-		if !state.matches(req.Link, p.name) {
+		if state.IfIndex != original.Target.IfIndex || !state.matchesOwnedConfig(req.Link, p.name) || state.Up != original.Target.Up {
 			return rollback, fmt.Errorf("GRE interface identity changed before removal")
 		}
 		if err := b.deleteLink(ctx, state.IfIndex); err != nil {

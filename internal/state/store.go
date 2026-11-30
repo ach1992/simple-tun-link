@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	SchemaVersion                   = 7
+	SchemaVersion                   = 8
+	preLocalActivationSchemaVersion = 7
 	preMASQUESchemaVersion          = 6
 	preQUICObfuscationSchemaVersion = 5
 	preQUICSchemaVersion            = 4
@@ -42,6 +43,7 @@ func (e *PublicationError) Error() string {
 func (e *PublicationError) Unwrap() error { return e.Cause }
 
 type LinkRecord struct {
+	Paused                bool                   `json:"paused,omitempty"`
 	QUICGeneration        QUICGeneration         `json:"quic_generation,omitzero"`
 	MASQUELastEffectNonce string                 `json:"masque_last_effect_nonce,omitempty"`
 	Desired               domain.Link            `json:"desired"`
@@ -397,6 +399,23 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 	if err := rejectLegacyMTUFields(raw, snapshot.SchemaVersion); err != nil {
 		return Snapshot{}, err
 	}
+	if snapshot.SchemaVersion <= preLocalActivationSchemaVersion {
+		// A pre-activation format must never acquire lifecycle intent by
+		// interpreting a field it could not previously store.
+		var fields struct {
+			Links []map[string]json.RawMessage `json:"links"`
+		}
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return Snapshot{}, err
+		}
+		for _, record := range fields.Links {
+			for key := range record {
+				if strings.EqualFold(key, "paused") {
+					return Snapshot{}, fmt.Errorf("pre-activation State cannot carry paused intent")
+				}
+			}
+		}
+	}
 	snapshot, err = migrateSnapshot(snapshot)
 	if err != nil {
 		return Snapshot{}, err
@@ -484,6 +503,9 @@ func containsMTUField(value any) bool {
 func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
+		return snapshot, nil
+	case preLocalActivationSchemaVersion:
+		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
@@ -590,6 +612,9 @@ func validateSnapshot(snapshot Snapshot) error {
 	for _, record := range snapshot.Links {
 		if err := record.Desired.Validate(); err != nil {
 			return fmt.Errorf("invalid desired Link %q: %w", record.Desired.ID, err)
+		}
+		if record.Paused && !record.Desired.Backend.SupportsLocalActivation() {
+			return fmt.Errorf("paused intent requires a supported local lifecycle backend")
 		}
 		if _, exists := seen[record.Desired.ID]; exists {
 			return fmt.Errorf("duplicate Link ID %q", record.Desired.ID)

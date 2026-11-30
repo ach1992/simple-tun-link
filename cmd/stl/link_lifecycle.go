@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -42,12 +43,15 @@ const (
 )
 
 type lifecycleResultResponse struct {
-	SchemaVersion  int           `json:"schema_version"`
-	Operation      string        `json:"operation"`
-	LinkID         domain.LinkID `json:"link_id"`
-	Changed        bool          `json:"changed"`
-	Removed        bool          `json:"removed"`
-	DesiredChanged *bool         `json:"desired_changed,omitempty"`
+	SchemaVersion    int                      `json:"schema_version"`
+	Operation        string                   `json:"operation"`
+	LinkID           domain.LinkID            `json:"link_id"`
+	Changed          bool                     `json:"changed"`
+	Removed          bool                     `json:"removed"`
+	DesiredChanged   *bool                    `json:"desired_changed,omitempty"`
+	DesiredLifecycle string                   `json:"desired_lifecycle,omitempty"`
+	LocalActivation  *backend.LocalActivation `json:"local_activation,omitempty"`
+	DependentLinks   []domain.LinkID          `json:"known_dependent_links,omitempty"`
 }
 
 type lifecycleFailureResponse struct {
@@ -56,6 +60,7 @@ type lifecycleFailureResponse struct {
 	Outcome                string                  `json:"outcome"`
 	ReconciliationRequired bool                    `json:"reconciliation_required"`
 	PartialResult          *lifecyclePartialResult `json:"partial_result,omitempty"`
+	DependentLinks         []domain.LinkID         `json:"known_dependent_links,omitempty"`
 }
 
 type lifecyclePartialResult struct {
@@ -104,6 +109,33 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 		if err := id.Validate(); err != nil || args[1] != args[3] {
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "Link ID and explicit confirmation must match")
 		}
+	case "pause", "resume", "restart":
+		operation = "link_" + args[0]
+		usage := "usage: stl link " + args[0] + " <id> --confirm <id>"
+		if args[0] != "resume" {
+			usage += " [--allow-dependent]"
+		}
+		usage += " [--json]"
+		if len(args) < 4 || args[2] != "--confirm" || args[1] != args[3] {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
+		}
+		id = domain.LinkID(args[1])
+		if id.Validate() != nil {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
+		}
+		choice := app.ActivationRequest{Action: args[0]}
+		seenJSON := false
+		for _, flag := range args[4:] {
+			switch {
+			case flag == "--json" && !seenJSON:
+				seenJSON = true
+			case flag == "--allow-dependent" && !choice.AllowDependent && args[0] != "resume":
+				choice.AllowDependent = true
+			default:
+				return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
+			}
+		}
+		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
 	case "set-mtu":
 		operation = "link_set_mtu"
 		if !((len(args) == 5 && args[3] == "--confirm") ||
@@ -172,10 +204,15 @@ func executeLinkMutationRecipient(operation string, desired domain.Link, id doma
 
 func executeLinkMutationControlled(operation string, desired domain.Link, id domain.LinkID,
 	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link, credential []byte) int {
+	return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, expected, credential, nil)
+}
+
+func executeLinkMutationWithActivation(operation string, desired domain.Link, id domain.LinkID,
+	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link, credential []byte, activation *app.ActivationRequest) int {
 	if len(credential) != 0 && (operation != "link_import" || desired.Backend != domain.BackendWireGuard) {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid protected import operation")
 	}
-	savedOperation := operation == "link_remove" || operation == "link_repair" || operation == "link_set_mtu"
+	savedOperation := operation == "link_remove" || operation == "link_repair" || operation == "link_set_mtu" || activation != nil
 	if expected != nil && (!savedOperation || expected.ID != id) {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation,
 			"conditional saved Link identity does not match")
@@ -188,7 +225,7 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 			options, err = productionRuntimeOptions()
 		}
 		if err != nil {
-			if (operation == "link_repair" || operation == "link_set_mtu") && errors.Is(err, state.ErrNotFound) {
+			if (operation == "link_repair" || operation == "link_set_mtu" || activation != nil) && errors.Is(err, state.ErrNotFound) {
 				missing := stlerr.New(stlerr.CodeConflict, operation, string(id), "", "Link is not committed")
 				missing.ReasonCode = "saved_link_not_committed"
 				return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeConflict, operation, nil,
@@ -249,6 +286,11 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 		result, err = engine.Repair(ctx, id, expected)
 	case "link_set_mtu":
 		result, err = engine.SetMTU(ctx, id, expected, desired.MTU)
+	case "link_pause", "link_resume", "link_restart":
+		if activation == nil || "link_"+activation.Action != operation {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid local lifecycle operation")
+		}
+		result, err = engine.ActivateSaved(ctx, id, *activation)
 	case "link_remove":
 		if expected != nil {
 			result, err = engine.RemoveIfUnchanged(ctx, *expected)
@@ -295,12 +337,30 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 	if jsonOutput {
 		resp := lifecycleResultResponse{SchemaVersion: jsonSchemaVersion, Operation: operation,
 			LinkID: id, Changed: result.Changed, Removed: result.Removed}
-		if operation == "link_set_mtu" {
+		if operation == "link_set_mtu" || activation != nil {
 			resp.DesiredChanged = &result.DesiredChanged
+		}
+		if activation != nil {
+			resp.DesiredLifecycle = "active"
+			if activation.Action == "pause" {
+				resp.DesiredLifecycle = "paused"
+			}
+			resp.LocalActivation = result.LocalActivation
+			resp.DependentLinks = result.DependentLinks
 		}
 		if err := json.NewEncoder(stdout).Encode(resp); err != nil {
 			fmt.Fprintln(stderr, "Link operation may have completed but the machine result could not be written")
 			return 1
+		}
+		return 0
+	}
+	if activation != nil {
+		fmt.Fprintf(stdout, "Link %s: %s; desired intent changed: %t; local resources changed: %t. Peer traffic not tested.\n", id, activation.Action, result.DesiredChanged, result.Changed)
+		if result.LocalActivation != nil {
+			fmt.Fprintf(stdout, "Verified local interface state: %s\n", result.LocalActivation.State)
+		}
+		if len(result.DependentLinks) > 0 {
+			fmt.Fprintf(stdout, "Known configured dependent Links: %v\n", result.DependentLinks)
 		}
 		return 0
 	}
@@ -584,8 +644,18 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 	}
 	// Only these typed, pre-effect saved-lifecycle reasons carry dedicated
 	// guidance. Do not expose private desired State or infer a safe retry.
-	if observedPublic != nil && evidence != nil && evidence.Stage == "preflight" && evidence.HostMutation == "not_attempted" {
+	if observedPublic != nil && evidence != nil && evidence.HostMutation == "not_attempted" {
 		switch observedPublic.ReasonCode {
+		case "link_paused":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = "Link is intentionally paused. Inspect status and explicitly resume the selected Link before requesting activation."
+		case "local_activation_unsupported":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = "No qualified local lifecycle transition for this backend. Use supported operations only."
+		case "local_activation_dependents":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = "Review known_dependent_links and other consumers. Repeat with --allow-dependent only if disruption is intended."
+
 		case "saved_link_not_committed":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Select an existing Link from stl link list --json. Repair and Edit never create a new saved Link."
@@ -602,6 +672,9 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 		Error:                  safe,
 		Outcome:                "unconfirmed",
 		ReconciliationRequired: true,
+	}
+	if result != nil {
+		out.DependentLinks = result.DependentLinks
 	}
 	// A failed post-commit receiver-offer cleanup is NOT uncertainty about
 	// the already verified Link removal. Distinguish this bounded leftover

@@ -38,6 +38,7 @@ type Options struct {
 	SetAlias    func(context.Context, int, string) error
 	AddAddress  func(context.Context, int, netip.Prefix) error
 	SetUp       func(context.Context, int) error
+	SetAdmin    func(context.Context, int, bool) error
 	DeleteLink  func(context.Context, int) error
 	LookupIndex func(string) (int, error)
 	ModuleProbe func(context.Context, string) bool
@@ -52,6 +53,7 @@ type Backend struct {
 	setAlias    func(context.Context, int, string) error
 	addAddress  func(context.Context, int, netip.Prefix) error
 	setUp       func(context.Context, int) error
+	setAdmin    func(context.Context, int, bool) error
 	deleteLink  func(context.Context, int) error
 	lookupIndex func(string) (int, error)
 	moduleProbe func(context.Context, string) bool
@@ -77,6 +79,10 @@ func New(opts Options) (*Backend, error) {
 	if setUp == nil {
 		setUp = linux.SetLinkUpByIndex
 	}
+	setAdmin := opts.SetAdmin
+	if setAdmin == nil {
+		setAdmin = linux.SetLinkAdminByIndex
+	}
 	deleteLink := opts.DeleteLink
 	if deleteLink == nil {
 		deleteLink = linux.DeleteLinkByIndex
@@ -98,7 +104,7 @@ func New(opts Options) (*Backend, error) {
 	return &Backend{
 		moduleProbe: moduleProbe,
 		runner:      opts.Runner, routes: opts.Routes, firewall: opts.Firewall,
-		collisions: opts.Collisions, ipBinary: ip, setAlias: setAlias, addAddress: addAddress, setUp: setUp,
+		collisions: opts.Collisions, ipBinary: ip, setAlias: setAlias, addAddress: addAddress, setUp: setUp, setAdmin: setAdmin,
 		deleteLink: deleteLink, lookupIndex: lookupIndex,
 	}, nil
 }
@@ -126,22 +132,26 @@ func (o observation) ObservedResources() []domain.ResourceClaim {
 }
 
 type plan struct {
-	link            domain.Link
-	name            string
-	route           linux.Route
-	firewallRule    linux.InboundFirewallRule
-	fouMapping      fouMapping
-	fouStaleMapping fouMapping
-	fouRebind       bool
-	fouManaged      bool
-	fouPresent      bool
-	resources       []domain.ResourceClaim
-	interfaceChange bool
-	firewallChange  bool
-	fouChange       bool
+	link             domain.Link
+	name             string
+	route            linux.Route
+	firewallRule     linux.InboundFirewallRule
+	fouMapping       fouMapping
+	fouStaleMapping  fouMapping
+	fouRebind        bool
+	fouManaged       bool
+	fouPresent       bool
+	resources        []domain.ResourceClaim
+	interfaceChange  bool
+	activationChange bool
+	activationBefore core.LocalActivation
+	firewallChange   bool
+	fouChange        bool
 }
 
-func (p plan) Empty() bool { return !p.interfaceChange && !p.firewallChange && !p.fouChange }
+func (p plan) Empty() bool {
+	return !p.interfaceChange && !p.firewallChange && !p.fouChange && !p.activationChange
+}
 func (p plan) Resources() []domain.ResourceClaim {
 	return append([]domain.ResourceClaim(nil), p.resources...)
 }
@@ -205,6 +215,13 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 		return nil, err
 	}
 	name, _ := InterfaceName(req.Link.ID)
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil {
+			return nil, err
+		}
+		return plan{link: req.Link, name: name, resources: req.OwnedResources, activationBefore: a, activationChange: a.State == "up"}, nil
+	}
 	protocol, destinationPort := uint8(greProtocol), uint16(0)
 	if req.Link.Encapsulation == domain.EncapFOU || req.Link.Encapsulation == domain.EncapGUE {
 		protocol, destinationPort = 17, req.Link.GRE.UDPPort
@@ -314,7 +331,14 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 			return nil, err
 		}
 		p.resources = desiredResources(req.Link, name, claim)
-		p.interfaceChange = !obs.Target.matches(req.Link, name)
+		p.interfaceChange = !obs.Target.Exists
+		if obs.Target.Exists && (!obs.Target.Up || req.RestartLocal) {
+			a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+			if err != nil {
+				return nil, err
+			}
+			p.activationBefore, p.activationChange = a, true
+		}
 		p.firewallChange = !firewallPresent
 		p.fouChange = p.fouManaged && (!p.fouPresent || p.fouRebind)
 	case core.OperationRemove:
@@ -344,6 +368,19 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 	if err := validateLink(req.Link); err != nil {
 		return err
 	}
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil || a != p.activationBefore {
+			return fmt.Errorf("local pause observation changed or unverified: %v", err)
+		}
+		return nil
+	}
+	if p.activationChange {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil || a != p.activationBefore {
+			return fmt.Errorf("local activation observation changed or unverified: %v", err)
+		}
+	}
 	if req.Operation == core.OperationEnsure {
 		freshRoute, err := linux.ResolveConfiguredUnderlay(ctx, b.routes, b.runner, req.Link.Underlay.Local, req.Link.Underlay.Peer)
 		if err != nil {
@@ -356,7 +393,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 	if obs.Target.Exists && obs.Target.Owner != req.Link.ID {
 		return stlerr.New(stlerr.CodeConflict, "gre_validate", string(req.Link.ID), string(req.Link.Backend), "GRE interface name is not owned by this Link")
 	}
-	if req.Operation == core.OperationEnsure && obs.Target.Exists && !obs.Target.matches(req.Link, p.name) {
+	if req.Operation == core.OperationEnsure && obs.Target.Exists && !obs.Target.matchesOwnedConfig(req.Link, p.name) {
 		return stlerr.New(stlerr.CodeConflict, "gre_validate", string(req.Link.ID), string(req.Link.Backend), "owned GRE interface differs from requested configuration; explicit repair is required")
 	}
 	if req.Operation == core.OperationRemove {
@@ -365,7 +402,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 			if err := linux.RequireOwned(req.Link.ID, claim, req.OwnedResources); err != nil {
 				return err
 			}
-			if !obs.Target.matches(req.Link, p.name) {
+			if !obs.Target.matchesOwnedConfig(req.Link, p.name) {
 				return stlerr.New(stlerr.CodeConflict, "gre_remove", string(req.Link.ID), string(req.Link.Backend), "owned GRE interface no longer matches committed state; refusing destructive removal")
 			}
 		}
@@ -438,6 +475,13 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 		return nil, err
 	}
 	obs := observed.(observation)
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil || a.State == "up" {
+			return nil, fmt.Errorf("local pause verification failed: %v", err)
+		}
+		return obs, nil
+	}
 	ownedFirewall, err := b.firewall.HasOwnedInbound(ctx, req.Link.ID, false)
 	if err != nil {
 		return nil, err

@@ -195,3 +195,39 @@ func TestFileStoreMigratesCompatibleV1AndRejectsIncompleteGREV1(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalActivationStateVersionBoundary(t *testing.T) {
+	ctx := context.Background()
+	l := testLink(t, "lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "10.80.20.0/31", "10.80.20.1/31")
+	for _, tc := range []struct {
+		version int
+		paused  *bool
+		valid   bool
+	}{
+		{7, nil, true}, {7, new(bool), false}, {SchemaVersion, new(bool), true},
+	} {
+		root := t.TempDir()
+		record := map[string]any{"desired": l}
+		if tc.paused != nil {
+			record["paused"] = true
+		}
+		raw, err := json.Marshal(map[string]any{"schema_version": tc.version, "links": []any{record}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(root, "state.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewFileStore(root)
+		s, err := store.Load(ctx)
+		if (err == nil) != tc.valid {
+			t.Fatalf("schema %d paused %v: %v", tc.version, tc.paused != nil, err)
+		}
+		if tc.valid {
+			got, ok := s.Find(l.ID)
+			if !ok || s.SchemaVersion != SchemaVersion || got.Paused != (tc.paused != nil) {
+				t.Fatalf("migration: %+v", s)
+			}
+		}
+	}
+}

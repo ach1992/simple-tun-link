@@ -28,20 +28,36 @@ const readOperationTimeout = 12 * time.Second
 // Public read models are projections, not serialized desired state.
 // Display names and other user-provided fields can contain secrets.
 type linkSummary struct {
-	ID            domain.LinkID        `json:"id"`
-	Backend       domain.Backend       `json:"backend"`
-	Encapsulation domain.Encapsulation `json:"encapsulation"`
-	LocalAddress  string               `json:"local_address"`
-	PeerAddress   string               `json:"peer_address"`
-	Disposition   string               `json:"disposition,omitempty"`
-	SupersededBy  domain.LinkID        `json:"superseded_by,omitempty"`
+	ID                       domain.LinkID        `json:"id"`
+	Backend                  domain.Backend       `json:"backend"`
+	Encapsulation            domain.Encapsulation `json:"encapsulation"`
+	LocalAddress             string               `json:"local_address"`
+	PeerAddress              string               `json:"peer_address"`
+	Disposition              string               `json:"disposition,omitempty"`
+	SupersededBy             domain.LinkID        `json:"superseded_by,omitempty"`
+	DesiredLifecycle         string               `json:"desired_lifecycle"`
+	LocalActivationSupported bool                 `json:"local_activation_supported"`
 }
 
 func summarizeLink(link domain.Link) linkSummary {
 	return linkSummary{
 		ID: link.ID, Backend: link.Backend, Encapsulation: link.Encapsulation,
 		LocalAddress: link.Addresses.Local.String(), PeerAddress: link.Addresses.Peer.String(),
+		DesiredLifecycle: "active", LocalActivationSupported: link.Backend.SupportsLocalActivation(),
 	}
+}
+
+func summarizeRecord(record state.LinkRecord) linkSummary {
+	s := summarizeLink(record.Desired)
+	if record.Paused {
+		s.DesiredLifecycle = "paused"
+	}
+	if record.WSSSupersededBy != "" {
+		s.Disposition = "quarantined_old"
+		s.SupersededBy = record.WSSSupersededBy
+		s.DesiredLifecycle = "superseded"
+	}
+	return s
 }
 
 type linkListResponse struct {
@@ -56,6 +72,7 @@ type linkStatusResponse struct {
 	Link              linkSummary                   `json:"link"`
 	InterfaceVerified bool                          `json:"interface_verified"`
 	Connectivity      string                        `json:"connectivity"`
+	LocalActivation   *backend.LocalActivation      `json:"local_activation,omitempty"`
 	GREState          *grebackend.DiagnosticState   `json:"gre_state,omitempty"`
 	IPIPState         *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
 	L2TPv3State       *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
@@ -159,11 +176,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	if !isStatus {
 		items := make([]linkSummary, 0, len(snapshot.Links))
 		for _, item := range snapshot.Links {
-			summary := summarizeLink(item.Desired)
-			if item.WSSSupersededBy != "" {
-				summary.Disposition = "quarantined_old"
-				summary.SupersededBy = item.WSSSupersededBy
-			}
+			summary := summarizeRecord(item)
 			items = append(items, summary)
 		}
 		if jsonOutput {
@@ -176,6 +189,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		fmt.Fprintln(stdout, "Configured Links (not a live connectivity check):")
 		for _, item := range items {
 			fmt.Fprintf(stdout, "%s  %s/%s  %s -> %s", item.ID, item.Backend, item.Encapsulation, item.LocalAddress, item.PeerAddress)
+			if item.DesiredLifecycle == "paused" {
+				fmt.Fprint(stdout, "  [paused; NOT auto-restored]")
+			}
 			if item.Disposition == "quarantined_old" {
 				fmt.Fprintf(stdout, "  [quarantined_old -> %s; NOT auto-restored]", item.SupersededBy)
 			}
@@ -196,6 +212,37 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		blocked.NextStep = "Inspect stl link plan-wss-replacement " + string(id) + " --json and verify replacement " +
 			string(record.WSSSupersededBy) + " on both peers. Do not treat this original as active or reuse its reserved resources."
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
+	}
+	if record.Paused {
+		observation := backend.LocalActivation{State: "unknown"}
+		if options == nil {
+			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
+		}
+		if options != nil && err == nil {
+			for _, candidate := range options.backends {
+				if candidate == nil || candidate.Kind() != record.Desired.Backend {
+					continue
+				}
+				if observer, ok := candidate.(backend.LocalActivationObserver); ok {
+					if seen, observeErr := observer.ObserveLocalActivation(ctx, record.Desired, record.OwnedResources); observeErr == nil {
+						observation = seen
+					}
+				}
+				break
+			}
+		}
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &observation}
+		if jsonOutput {
+			if err := json.NewEncoder(stdout).Encode(response); err != nil {
+				return 1
+			}
+		} else {
+			fmt.Fprintf(stdout, "Link %s: desired paused; local interface state: %s. Peer traffic not tested.\n", id, observation.State)
+			if observation.State == "up" {
+				fmt.Fprintln(stdout, "WARNING: local state differs from paused intent; inspect and explicitly pause again.")
+			}
+		}
+		return 0
 	}
 	if options == nil && record.Desired.Backend == domain.BackendSpoof {
 		options, err = assembleRuntimeOptionsForBackend(root, domain.BackendSpoof)
@@ -243,7 +290,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			UnitActive: host.UnitActive, InterfaceOwned: host.InterfaceOwned,
 			PrivateRoute: host.PeerRoute, RuntimeReady: host.RuntimeReady,
 			Runtime: runtime}
-		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeLink(record.Desired),
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 			InterfaceVerified: host.RuntimeReady, Connectivity: connectivity, SpoofState: &projection}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
@@ -292,7 +339,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			UnitActive: observed.UnitActive, InterfaceExists: observed.InterfaceExists,
 			InterfaceOwned: observed.InterfaceOwned, InterfaceIndex: observed.InterfaceIndex,
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}
-		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeLink(record.Desired),
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
@@ -315,7 +362,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				return readQUICInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 			}
 		}
-		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeLink(record.Desired),
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", QUICState: &observed}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
@@ -343,7 +390,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if _, err := diagnostics.VerifyPrivateLinkIdentity(ctx, record.Desired, iface, runner); err != nil {
 			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
 		}
-		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeLink(record.Desired),
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", WSSState: &observed}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
@@ -370,7 +417,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "live status is unavailable for this backend")
 	}
 	response := linkStatusResponse{
-		SchemaVersion: jsonSchemaVersion, Link: summarizeLink(record.Desired),
+		SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 		Connectivity: "not_measured",
 	}
 	var interfaceName, kindLabel string
@@ -411,6 +458,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "backend returned inconsistent Link identity")
 		}
 		response.GREState = &observed
+		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "GRE"
 		rxPackets, txPackets = observed.RXPackets, observed.TXPackets
 	case domain.BackendIPIP:
@@ -430,6 +478,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "backend returned inconsistent Link identity")
 		}
 		response.IPIPState = &observed
+		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "IPIP"
 		rxPackets, txPackets = observed.RXPackets, observed.TXPackets
 	case domain.BackendL2TPv3:
