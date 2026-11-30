@@ -416,13 +416,14 @@ they do not re-pair the peer or verify delivered application traffic.
 
 ### Pause, resume and restart (local activation)
 
-The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP and native WireGuard implement this
-transition. Other backends currently expose `local_activation_supported:
+The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP,
+native WireGuard, and managed MASQUE H2/H3 implement this transition. Other
+backends currently expose `local_activation_supported:
 false`; do not emulate the transition with arbitrary interface or service
 commands. The menu exposes actions only where the adapter implements them.
 
-- **Pause:** bring the exact owned interface administratively down (or
-  verify absence), retain the committed configuration, resource claims,
+- **Pause:** bring the exact owned native interface administratively down,
+  stop the exact owned MASQUE helper, or verify absence; retain the committed configuration, resource claims,
   and pairing identity, and persist local paused intent. Repeat Pause to
   correct verified local drift. No peer change.
 - **Resume:** explicitly reconcile the selected saved local configuration
@@ -430,7 +431,8 @@ commands. The menu exposes actions only where the adapter implements them.
   on committed success. Repeated Resume of an active healthy Link is
   idempotent.
 - **Restart:** an explicit down/up transition on the same verified owned
-  interface, or reconciliation of absent resources from saved intent.
+  native interface, a stop/start of the exact managed MASQUE helper, or
+  reconciliation of absent resources from saved intent.
   Restart of a paused Link is rejected; Resume is the explicit choice.
   It may interrupt traffic. It is not a peer restart or pairing reset.
 
@@ -454,6 +456,20 @@ state permits an empty peer slot or that exact dormant entry (including
 after a failed pre-up Resume); neither implies peer connectivity. Foreign
 entries or ambiguous session/owner identity block mutation. Pause needs no
 working peer route; a fully absent committed Link can be resumed explicitly.
+
+Managed MASQUE Pause stops the referenced original systemd unit, verifies
+process exit and nonpersistent TUN absence, and permits unit collection.
+Resume and Restart create a new verified unit using
+the same protected material and saved MTU. Neither requires a responding peer.
+The Link ID, resource claims and pairing are retained. The TUN interface
+index may change. The systemd reference scopes the job to the original
+unit definition, including legitimate manager-driven reincarnation; it
+is not an atomic invocation-conditional Stop. Partial or foreign runtime
+identity is not adopted. Interrupted effects retain their journal;
+explicit verified-absence reconciliation of Pause commits paused intent,
+whereas interrupted Resume or Restart retains the previously saved intent.
+Remove of a paused Link retires its exact protected generation without
+starting the helper. Local activation is not a peer traffic measurement.
 
 Restore skips paused Links, including after reboot; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still

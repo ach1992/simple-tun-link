@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -28,7 +29,7 @@ func (h *managedMASQUEFakeHost) Inspect(context.Context, domain.Link) (masqueb.H
 	return h.value, nil
 }
 func (h *managedMASQUEFakeHost) Preflight(context.Context, domain.Link, bool) error { return nil }
-func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link) (core.Rollback, error) {
+func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
 	h.starts++
 	before := h.value
 	h.value = masqueb.HostObservation{
@@ -38,11 +39,11 @@ func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link) (core
 	}
 	undo := func(context.Context) error { h.value = before; return nil }
 	if h.failStart {
-		return undo, errors.New("simulated failure after exact unit was started")
+		return h.value, undo, errors.New("simulated failure after exact unit was started")
 	}
-	return undo, nil
+	return h.value, undo, nil
 }
-func (h *managedMASQUEFakeHost) Stop(context.Context, domain.Link) (core.Rollback, error) {
+func (h *managedMASQUEFakeHost) Stop(context.Context, domain.Link, masqueb.HostObservation) (core.Rollback, error) {
 	h.stops++
 	before := h.value
 	h.value = masqueb.HostObservation{}
@@ -280,11 +281,11 @@ func (h independentMASQUEFakeHost) Inspect(ctx context.Context, link domain.Link
 func (h independentMASQUEFakeHost) Preflight(ctx context.Context, link domain.Link, existing bool) error {
 	return h.forLink(link).Preflight(ctx, link, existing)
 }
-func (h independentMASQUEFakeHost) Start(ctx context.Context, link domain.Link) (core.Rollback, error) {
-	return h.forLink(link).Start(ctx, link)
+func (h independentMASQUEFakeHost) Start(ctx context.Context, link domain.Link, before masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
+	return h.forLink(link).Start(ctx, link, before)
 }
-func (h independentMASQUEFakeHost) Stop(ctx context.Context, link domain.Link) (core.Rollback, error) {
-	return h.forLink(link).Stop(ctx, link)
+func (h independentMASQUEFakeHost) Stop(ctx context.Context, link domain.Link, before masqueb.HostObservation) (core.Rollback, error) {
+	return h.forLink(link).Stop(ctx, link, before)
 }
 
 func TestMASQUEH3AndH2IndependentRestoreAndPortOwnership(t *testing.T) {
@@ -581,5 +582,268 @@ func TestMASQUEPublicationReadbackRequiresExactNonceAndConsumedJournal(t *testin
 	pending.MASQUEOperations[0].Nonce = strings.Repeat("1", 64)
 	if masqueJournalMatches(pending, link.ID, prepared) {
 		t.Fatal("different pending effect mistaken for original")
+	}
+}
+
+func TestMASQUEManagedLocalActivationAndSibling(t *testing.T) {
+	ctx := context.Background()
+	host := independentMASQUEFakeHost{}
+	retirer := &managedMASQUERetirer{}
+	engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+	h2 := testMASQUEDesired()
+	h3 := h2
+	h3.ID = domain.LinkID("lnk_" + strings.Repeat("a", 32))
+	h3.Addresses.Local = netip.MustParsePrefix("10.252.98.2/32")
+	h3.Addresses.Peer = netip.MustParsePrefix("10.252.98.1/32")
+	h3.MASQUE.Transport = domain.MASQUETransportH3
+	h3.MASQUE.UDPPort, h3.MASQUE.TCPPort = h3.MASQUE.TCPPort, 0
+	for _, link := range []domain.Link{h2, h3} {
+		if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func(id domain.LinkID) state.LinkRecord {
+		t.Helper()
+		doc, err := store.Load(ctx)
+		if err != nil || len(doc.MASQUEOperations) != 0 {
+			t.Fatalf("unexpected pending transaction: %v", err)
+		}
+		record, found := doc.Find(id)
+		if !found {
+			t.Fatal("missing committed original")
+		}
+		return record
+	}
+	for _, link := range []domain.Link{h2, h3} {
+		other := h3
+		if link == h3 {
+			other = h2
+		}
+		sibling := load(other.ID)
+		siblingHost := *host.forLink(other)
+		before := load(link.ID)
+		h := host.forLink(link)
+		change := func(action, want string, mutated bool) {
+			t.Helper()
+			result, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: action})
+			if err != nil || result.Changed != mutated || result.LocalActivation == nil || result.LocalActivation.State != want {
+				t.Fatalf("%s: %+v %v", action, result, err)
+			}
+		}
+		change("pause", "absent", true)
+		paused := load(link.ID)
+		if !paused.Paused || paused.MASQUELastEffectNonce == before.MASQUELastEffectNonce ||
+			paused.Desired != before.Desired || !slices.Equal(paused.OwnedResources, before.OwnedResources) {
+			t.Fatal("Pause did not retain the exact saved owner in a distinct effect")
+		}
+		change("pause", "absent", false)
+		if _, err := engine.Ensure(ctx, link); err == nil {
+			t.Fatal("ordinary Ensure resumed paused Link")
+		}
+		if _, err := engine.Repair(ctx, link.ID, nil); err == nil {
+			t.Fatal("Repair resumed paused Link")
+		}
+		if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "restart"}); err == nil {
+			t.Fatal("Restart resumed paused Link")
+		}
+		starts := h.starts
+		if _, err := engine.RestoreAll(ctx); err != nil || h.starts != starts {
+			t.Fatalf("Restore replayed paused Link: %v", err)
+		}
+		change("resume", "up", true)
+		resumed := load(link.ID)
+		if resumed.Paused || resumed.MASQUELastEffectNonce == paused.MASQUELastEffectNonce {
+			t.Fatal("Resume did not commit new active generation")
+		}
+		change("resume", "up", false)
+		change("restart", "up", true)
+		restarted := load(link.ID)
+		if restarted.MASQUELastEffectNonce == resumed.MASQUELastEffectNonce || restarted.Paused {
+			t.Fatal("Restart did not commit distinct active generation")
+		}
+		// Ready/absent qualification, not adoption of a partial/foreign effect.
+		ready := h.value
+		h.value.RuntimeReady = false
+		stops := h.stops
+		if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"}); err == nil || h.stops != stops {
+			t.Fatal("Pause stopped a partial runtime")
+		}
+		h.value = ready
+		h.value.UnitOwned = false
+		h.value.RuntimeReady = false
+		if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "restart"}); err == nil || h.stops != stops {
+			t.Fatal("Restart admitted foreign ownership")
+		}
+		h.value = masqueb.HostObservation{} // independently observed active-intent drift
+		change("resume", "up", true)
+		if !reflect.DeepEqual(load(other.ID), sibling) || !reflect.DeepEqual(*host.forLink(other), siblingHost) || retirer.calls != 0 {
+			t.Fatal("selected local activation disturbed sibling or credentials")
+		}
+	}
+	// Removal while paused must not start or stop a helper or retire a sibling.
+	if _, err := engine.ActivateSaved(ctx, h2.ID, ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	h := host.forLink(h2)
+	starts, stops := h.starts, h.stops
+	if _, err := engine.Remove(ctx, h2.ID); err != nil || h.starts != starts || h.stops != stops || retirer.calls != 1 {
+		t.Fatalf("paused Remove performed a host effect or lost material retirement: %v", err)
+	}
+}
+
+func TestMASQUELocalActivationPublicationAndRecovery(t *testing.T) {
+	for _, action := range []string{"pause", "resume", "restart"} {
+		for _, publish := range []bool{false, true} {
+			t.Run(action+"-published-"+fmt.Sprint(publish), func(t *testing.T) {
+				ctx := context.Background()
+				host := &managedMASQUEFakeHost{}
+				retirer := &managedMASQUERetirer{}
+				engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+				link := testMASQUEDesired()
+				if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+					t.Fatal(err)
+				}
+				if action == "resume" {
+					if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				original, err := store.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior, _ := original.Find(link.ID)
+				fault := &masqueCommitFaultStore{Store: store, publish: publish}
+				engine.store = fault
+				_, err = engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: action})
+				ev := stlerr.EvidenceOf(err)
+				if err == nil || ev == nil || ev.Stage != "state_commit" {
+					t.Fatalf("missing commit failure: %v", err)
+				}
+				current, err := store.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec, _ := current.Find(link.ID)
+				op, pending := current.FindMASQUEOperation(link.ID)
+				if publish {
+					if pending || rec.Paused != (action == "pause") || rec.MASQUELastEffectNonce == prior.MASQUELastEffectNonce || host.value.RuntimeReady == rec.Paused || ev.Rollback != "not_attempted" {
+						t.Fatalf("published activation compensated: %+v %+v", rec, ev)
+					}
+				} else {
+					if !pending || op.PriorPaused != prior.Paused || op.PriorEffectNonce != prior.MASQUELastEffectNonce ||
+						!reflect.DeepEqual(rec, prior) || host.value.RuntimeReady == prior.Paused || ev.DesiredState != "prior_verified" {
+						t.Fatalf("definitive failure lost prior activation: %+v %+v", rec, ev)
+					}
+					engine.store = store
+					if _, err := engine.RestoreAll(ctx); err == nil {
+						t.Fatal("Restore hid unresolved local lifecycle journal")
+					}
+					if !prior.Paused {
+						if _, err := engine.ReconcileMASQUE(ctx, link.ID); err == nil {
+							t.Fatal("reconciled live original")
+						}
+					}
+					host.value = masqueb.HostObservation{} // independently verified absence
+					r, err := engine.ReconcileMASQUE(ctx, link.ID)
+					if err != nil || r.OriginalRetired || r.CommittedRemoved {
+						t.Fatalf("activation recovery: %+v %v", r, err)
+					}
+					current, err = store.Load(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec, _ = current.Find(link.ID)
+					wantPaused := prior.Paused || action == "pause"
+					if len(current.MASQUEOperations) != 0 || rec.Paused != wantPaused || rec.Desired != prior.Desired {
+						t.Fatalf("wrong recovery intent: %+v", current)
+					}
+				}
+				if retirer.calls != 0 {
+					t.Fatal("local activation retired material")
+				}
+			})
+		}
+	}
+}
+
+// The host returns the definition observed under its manager reference.
+// Simulate the exact Apply-to-Verify boundary: the runtime subsequently
+// reincarnates within that definition, or is replaced by another owner.
+type generationMASQUEFakeHost struct {
+	managedMASQUEFakeHost
+	replace     bool
+	reincarnate bool
+	undos       int
+}
+
+func (h *generationMASQUEFakeHost) Start(ctx context.Context, link domain.Link, before masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
+	o, undo, err := h.managedMASQUEFakeHost.Start(ctx, link, before)
+	if err != nil {
+		return o, undo, err
+	}
+	o.UnitGeneration = fmt.Sprintf("%032x", h.starts)
+	o.InvocationID = fmt.Sprintf("%032x", 10+h.starts)
+	o.ProcessID = 100 + h.starts
+	h.value = o
+	if h.replace {
+		h.value.UnitGeneration = strings.Repeat("f", 32)
+		h.value.InvocationID = strings.Repeat("e", 32)
+		h.value.ProcessID += 100
+	} else if h.reincarnate {
+		h.value.InvocationID = strings.Repeat("d", 32)
+		h.value.ProcessID += 100
+		h.value.InterfaceIndex += 100
+	}
+	return o, func(c context.Context) error { h.undos++; return undo(c) }, nil
+}
+
+func TestMASQUEAppliedDefinitionMustSurviveVerification(t *testing.T) {
+	ctx := context.Background()
+	for _, action := range []string{"create", "restart", "same-unit-reincarnation"} {
+		t.Run(action, func(t *testing.T) {
+			host := &generationMASQUEFakeHost{}
+			retirer := &managedMASQUERetirer{}
+			engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+			link := testMASQUEDesired()
+			var prior state.LinkRecord
+			if action == "restart" {
+				if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+					t.Fatal(err)
+				}
+				s, err := store.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior, _ = s.Find(link.ID)
+			}
+			host.replace = action != "same-unit-reincarnation"
+			host.reincarnate = !host.replace
+			var err error
+			if action == "restart" {
+				_, err = engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "restart"})
+			} else {
+				_, err = engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil)
+			}
+			doc, loadErr := store.Load(ctx)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			rec, present := doc.Find(link.ID)
+			pending, reserved := doc.FindMASQUEOperation(link.ID)
+			if host.reincarnate {
+				if err != nil || !present || reserved || rec.Paused || !host.value.RuntimeReady {
+					t.Fatalf("same referenced unit owner auto-reincarnation rejected: %v", err)
+				}
+			} else {
+				ev := stlerr.EvidenceOf(err)
+				if err == nil || ev == nil || ev.Stage != "verify" || !reserved || pending.Intent != link ||
+					present != (action == "restart") || present && !reflect.DeepEqual(prior, rec) ||
+					host.value.UnitGeneration != strings.Repeat("f", 32) || host.undos != 0 ||
+					!host.value.RuntimeReady || retirer.calls != 0 {
+					t.Fatalf("replacement definition admitted or compensated: %+v %+v %v", doc, ev, err)
+				}
+			}
+		})
 	}
 }

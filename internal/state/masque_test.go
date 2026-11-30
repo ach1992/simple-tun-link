@@ -391,3 +391,61 @@ func TestMASQUEPersistedLegacyJournalRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestMASQUELocalActivationJournalBindsPriorAndPublishedIntent(t *testing.T) {
+	ctx := context.Background()
+	s := NewFileStore(t.TempDir())
+	link := masqueStateTestLink()
+	claims := normalizeClaims(masqueStateClaims(link))
+	rec := LinkRecord{Desired: link, OwnedResources: claims, MASQUELastEffectNonce: strings.Repeat("b", 64)}
+	if err := s.Update(ctx, func(doc *Snapshot) error { doc.Upsert(rec); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"pause", "ensure"} {
+		pending := MASQUEOperation{Intent: link, Operation: action, HadCommittedLink: true, PriorPaused: rec.Paused,
+			PriorEffectNonce: rec.MASQUELastEffectNonce, Resources: claims, Nonce: strings.Repeat("c", 64)}
+		if action == "ensure" {
+			pending.Nonce = strings.Repeat("d", 64)
+		}
+		wrong := pending
+		wrong.PriorPaused = !rec.Paused
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.MASQUEOperations = append(doc.MASQUEOperations, wrong)
+			return nil
+		}); err == nil {
+			t.Fatal("new journal accepted incorrect prior activation intent")
+		}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.MASQUEOperations = append(doc.MASQUEOperations, pending)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			changed := rec
+			changed.Paused = !rec.Paused
+			doc.Upsert(changed)
+			return nil
+		}); err == nil {
+			t.Fatal("pending journal allowed prior intent rewrite")
+		}
+		publish := func(paused bool) error {
+			return s.Update(ctx, func(doc *Snapshot) error {
+				changed := rec
+				changed.Paused = paused
+				changed.MASQUELastEffectNonce = pending.Nonce
+				doc.Upsert(changed)
+				doc.DeleteMASQUEOperation(link.ID)
+				return nil
+			})
+		}
+		want := action == "pause"
+		if err := publish(!want); err == nil {
+			t.Fatal("journal consumed with wrong published activation intent")
+		}
+		if err := publish(want); err != nil {
+			t.Fatal(err)
+		}
+		rec.Paused, rec.MASQUELastEffectNonce = want, pending.Nonce
+	}
+}

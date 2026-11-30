@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -99,6 +100,7 @@ func TestMenuLocalActivationPTY(t *testing.T) {
 	tty.send("1")
 	tty.expect("Choose an action: ")
 	tty.send("10")
+	tty.expect("Pause brings the owned interface down")
 	tty.expect("To confirm, type")
 	tty.send("PAUSE")
 	tty.expect("Verified local interface state: down")
@@ -114,6 +116,7 @@ func TestMenuLocalActivationPTY(t *testing.T) {
 	tty.send("")
 	tty.expect("Choose an action: ")
 	tty.send("12")
+	tty.expect("Restart briefly disables and enables the owned interface")
 	tty.expect("To confirm, type")
 	tty.send("RESTART")
 	tty.expect("Verified local interface state: up")
@@ -203,5 +206,69 @@ func TestMenuDependentActivationConfirmationPTY(t *testing.T) {
 				t.Fatalf("unexpected dependent confirmation result: %v", err)
 			}
 		})
+	}
+}
+
+func TestMASQUEMenuLocalActivationPreviewPTY(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "1")
+	f := newMenuMASQUEFixture(t, false)
+	tty, done := startManageTTY(t, f.options, 110)
+	tty.expect("Choose a task: ")
+	tty.send("3")
+	tty.expect("Choose tunnel number: ")
+	// The fixture also has an unrelated native Link; derive the actual
+	// visible index from the saved menu inventory.
+	links, err := savedMenuLinks(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := 0
+	for i, l := range links {
+		if l.Desired.ID == f.id {
+			index = i + 1
+		}
+	}
+	if index == 0 {
+		t.Fatal("MASQUE fixture missing")
+	}
+	tty.send(strconv.Itoa(index))
+	tty.expect("Choose an action: ")
+	tty.send("10")
+	tty.expect("Pause stops the owned MASQUE helper and releases its nonpersistent TUN.")
+	tty.expect("To confirm, type")
+	tty.send("PAUSE")
+	tty.expect("Verified local interface state: absent")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("11")
+	tty.expect("To confirm, type")
+	tty.send("RESUME")
+	tty.expect("Verified local interface state: up")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("12")
+	tty.expect("Restart stops and recreates the owned MASQUE helper and TUN")
+	tty.expect("the interface index")
+	tty.expect("may change.")
+	tty.expect("To confirm, type")
+	tty.send("RESTART")
+	tty.expect("Verified local interface state: up")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("0")
+	tty.expect("Choose a task: ")
+	tty.send("8")
+	manageTTYDone(t, done, 0)
+	s, err := f.store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := s.Find(f.id)
+	if !ok || rec.Paused || !f.host.observed.RuntimeReady || f.retirement.calls != 0 {
+		t.Fatal("MASQUE preview/confirmation did not preserve original local lifecycle")
 	}
 }

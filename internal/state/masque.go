@@ -22,6 +22,7 @@ type MASQUEOperation struct {
 	Nonce            string                 `json:"nonce"`
 	HadCommittedLink bool                   `json:"had_committed_link"`
 	PriorEffectNonce string                 `json:"prior_effect_nonce,omitempty"`
+	PriorPaused      bool                   `json:"prior_paused,omitempty"`
 	Resources        []domain.ResourceClaim `json:"resources"`
 }
 
@@ -31,7 +32,7 @@ type MASQUEOperation struct {
 // operations and preserves the loaded generation during legacy recovery.
 func (op MASQUEOperation) MatchesPrior(rec LinkRecord, present bool) bool {
 	return present == op.HadCommittedLink && (!present ||
-		rec.Desired == op.Intent && slices.Equal(rec.OwnedResources, op.Resources) &&
+		rec.Desired == op.Intent && rec.Paused == op.PriorPaused && slices.Equal(rec.OwnedResources, op.Resources) &&
 			(op.PriorEffectNonce == "" || rec.MASQUELastEffectNonce == op.PriorEffectNonce))
 }
 
@@ -122,7 +123,7 @@ func validateMASQUELifecycle(s Snapshot) error {
 	ops := make(map[domain.LinkID]struct{}, len(s.MASQUEOperations))
 	for _, op := range s.MASQUEOperations {
 		if op.Intent.Backend != domain.BackendMASQUE || op.Intent.Validate() != nil ||
-			(op.Operation != "ensure" && op.Operation != "remove") ||
+			(op.Operation != "ensure" && op.Operation != "remove" && op.Operation != "pause") ||
 			!validMASQUEDigest(op.Nonce) || len(op.Resources) == 0 {
 			return errors.New("invalid pending MASQUE pre-effect operation")
 		}
@@ -131,8 +132,9 @@ func validateMASQUELifecycle(s Snapshot) error {
 		}
 		ops[op.Intent.ID] = struct{}{}
 		rec, present := s.Find(op.Intent.ID)
-		if !op.MatchesPrior(rec, present) || op.Operation == "remove" && !present ||
-			!present && op.PriorEffectNonce != "" ||
+		if !op.MatchesPrior(rec, present) || op.Operation != "ensure" && !present ||
+			!present && (op.PriorEffectNonce != "" || op.PriorPaused) ||
+			(op.Operation == "pause" || op.PriorPaused) && op.PriorEffectNonce == "" ||
 			op.PriorEffectNonce != "" && (!validMASQUEDigest(op.PriorEffectNonce) || op.PriorEffectNonce == op.Nonce) {
 			return errors.New("MASQUE pending operation original State identity changed")
 		}
@@ -274,15 +276,17 @@ func validateMASQUEStateTransition(previousOwners map[domain.LinkID]LinkRecord, 
 			continue
 		}
 		if !exists {
+			record, found := next.Find(id)
+			if (old.Operation == "ensure" || old.Operation == "pause") &&
+				found && record.Desired == old.Intent &&
+				record.Paused == (old.Operation == "pause") &&
+				old.Nonce != prior.MASQUELastEffectNonce &&
+				record.MASQUELastEffectNonce == old.Nonce &&
+				slices.Equal(record.OwnedResources, old.Resources) {
+				// Exact new generation publication, including paused intent.
+				continue
+			}
 			if old.Operation == "ensure" {
-				record, found := next.Find(old.Intent.ID)
-				if found && record.Desired == old.Intent &&
-					old.Nonce != prior.MASQUELastEffectNonce &&
-					record.MASQUELastEffectNonce == old.Nonce &&
-					slices.Equal(record.OwnedResources, old.Resources) {
-					// Standard original Ensure/Restore commit.
-					continue
-				}
 				receipt, abandoned := next.FindMASQUERemovalReceipt(old.Intent.ID)
 				if !old.HadCommittedLink && !found && abandoned &&
 					receipt.Link == old.Intent && receipt.Purpose == "abandoned" {

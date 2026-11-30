@@ -1510,6 +1510,20 @@ private keys live only in protected materials/handoffs. State holds a digest,
 not the private key. The existing read-only Status and bounded private Ping
 reuse the canonical reporting and diagnostic contracts, never reporting
 verified remote connectivity merely from local service readiness.
+The same Engine local-activation transaction controls the original owned
+MASQUE transient service definition. A dedicated system-bus client holds a
+systemd Unit reference across final ownership readback, the scoped job and
+post-job verification (atomic AddRef for creation). A referenced unit is
+not normally collected and recreated by another owner; a manager-driven
+process restart within that same unit is legitimate. Stop is unit-scoped,
+not an atomic InvocationID-conditional API. Exact process/TUN witnesses,
+the job result and the definition generation must agree before publication.
+Pause verifies quiescence and then collection; Resume/Restart create a
+new verified unit from saved claims and protected configuration. Ambiguous
+effects retain the original journal. No second supervisor or peer-side
+operation is introduced. Concurrent privileged manager/configuration edits
+are not an atomic ownership lock; detected reload, disconnect or generation
+change invalidates the effect rather than authorizing compensation.
 
 See [MASQUE Carrier](MASQUE-CARRIER.md) and
 [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142) for

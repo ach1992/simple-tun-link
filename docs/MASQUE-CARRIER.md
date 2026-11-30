@@ -46,8 +46,9 @@ Publication does not establish paired WAN or complete installed-host acceptance.
   `STL_MASQUE_PUBLIC_TLS_E2E=approved STL_MASQUE_LAB_TRANSPORT=h3 bash scripts/e2e/masque-public-h2-kernel.sh`.
   Without the transport override the same lab exercises H2. No production
   network or global host settings are changed.
-- H3 WAN performance, loss behavior, and complete systemd lifecycle remain
-  separate evidence gates. Do not infer 250 Mbps or field suitability from
+- Managed local lifecycle acceptance uses real systemd and TUN on disposable
+  hosted CI for H2 and H3. H3 WAN performance, loss behavior and field/reboot
+  acceptance remain separate evidence gates. Do not infer 250 Mbps or field suitability from
   local packet tests.
 
 
@@ -219,8 +220,8 @@ prerequisite is `iproute2`; it does not require WireGuard, strongSwan, nftables,
 iptables, kmod, or an external MASQUE helper package. If `iproute2` is missing,
 the interactive installed root terminal offers a separate **PREPARE** step
 with an exact signed-APT preview and a fresh confirmation; Create asks for a
-separate YES afterward. A running host `systemd` manager, TUN device, and
-privileged service access are runtime capabilities, not permission to replace
+separate YES afterward. A running host `systemd` manager, its standard D-Bus system service, TUN
+device, and privileged service access are runtime capabilities, not permission to replace
 the OS init system or perform global firewall/routing changes. Existing CLI
 `create-masque` remains a noninteractive entrypoint and **does not silently
 install packages**. A failed package preview should retain its real reason
@@ -323,7 +324,8 @@ shared terminal transcripts, Issues or logs.
 - A pre-effect operation journal is durably published before starting or
   stopping any systemd/TUN service; uncertain effects block blind automatic
   retry. For a committed Link, the journal binds its exact saved resource
-  claims and prior effect nonce from the already persisted owner; the new
+  claims, prior paused intent and prior effect nonce from the already persisted
+  owner; the new
   effect nonce must differ. A pending v8 journal written before this field
   existed remains readable and eligible for verified-absence recovery, not
   insertion of a new unbound journal or rewriting its loaded generation.
@@ -331,21 +333,41 @@ shared terminal transcripts, Issues or logs.
   original Link from a newly published operation by the new effect nonce and
   consumption of the journal. A definitive pre-publication failure may
   compensate owned host effects; an uncertain publication must preserve them.
-- Explicit absence reconciliation of an interrupted committed Ensure/Repair
-  retains the original Link, claims and protected material. Repeated recovery
+- Explicit absence reconciliation of an interrupted committed Ensure, Repair,
+  Resume or Restart retains the previous saved intent, claims and protected
+  material. Interrupted Pause commits paused intent only after proving absence. Repeated recovery
   is supported: a new exact journal and fresh verified absence replace the
   previous recovery receipt atomically, never using an old receipt as authority
   for a new effect. No live or foreign resource is adopted or stopped by
-  reconciliation. After recovery, repair the same saved Link if desired.
+  reconciliation. After recovery, repair an active Link or explicitly resume a
+  paused Link if desired.
 - Staged credential files are exact Link/role/digest-bound and no-clobber.
   After a pre-host interruption, an **identical, complete** staged generation
   may be reused; incomplete, altered or foreign material is **not repaired**
   or deleted implicitly. Inspect and reconcile such a generation before
   deciding what to do. This remains a specific failure-recovery acceptance
   item for Issue #142.
-- Owner checks verify the existing transient service, executable identity,
-  protected material directory, TUN alias, interface address and private
-  route. Another service, file or Link is never adopted by filename alone.
+- Owner checks verify the transient definition generation, exact service
+  command, invocation, process executable and cgroup, protected material,
+  nonpersistent TUN descriptor, alias, interface address and private route.
+  The system manager's `RefUnit` (or atomic `AddRef` on
+  `StartTransientUnit`) holds that definition across the scoped Start/Stop
+  job and its verified result. The reference prevents ordinary collection
+  and same-name replacement; automatic process reincarnation in the same
+  owned unit remains supported. Systemd Stop is unit-scoped, not an atomic
+  invocation compare-and-stop. Verify the original process exit, quiescence
+  and TUN absence before releasing the reference for collection. After Start,
+  the Engine checks the actual applied definition generation again before
+  State publication. Lost references, unverified jobs and changed owners
+  preserve the journal; stale compensation must not act on a successor.
+  Concurrent privileged reconfiguration is not prevented by this protocol.
+  See [systemd manager API](https://www.freedesktop.org/software/systemd/man/org.freedesktop.systemd1.html)
+  and [unit garbage collection](https://www.freedesktop.org/software/systemd/man/systemd.unit.html#Unit%20Garbage%20Collection).
+- Pause, Resume and Restart reuse the Engine's local-activation contract.
+  Pause stops the referenced owned unit and retains pairing, claims and
+  protected material. Resume/Restart start a new verified unit from
+  that material without requiring a live peer. Ordinary Restore does not
+  reactivate paused Links. See [CLI](CLI.md#pause-resume-and-restart-local-activation).
 - Default private TUN MTU is 1280 bytes; physical-path PMTU is not
   established by local setup. A manually selected MASQUE MTU is embedded
   in the original protected helper configuration. The helper creates its

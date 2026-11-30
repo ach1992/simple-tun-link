@@ -349,8 +349,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			UnitActive: observed.UnitActive, InterfaceExists: observed.InterfaceExists,
 			InterfaceOwned: observed.InterfaceOwned, InterfaceIndex: observed.InterfaceIndex,
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}
+		activation := masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection}
+			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				fmt.Fprintln(stderr, "cannot encode MASQUE status")
@@ -359,6 +360,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		} else {
 			fmt.Fprintf(stdout, "Link %s: MASQUE locally ready=%t, owned unit=%t active=%t, owned TUN=%t, private route=%t (authenticated peer traffic not measured)\n",
 				id, projection.RuntimeReady, projection.UnitOwned, projection.UnitActive, projection.InterfaceOwned, projection.PeerRoute)
+			writeLocalActivationSummary(stdout, response)
+			if activation.State == "absent" {
+				fmt.Fprintln(stdout, "WARNING: local state differs from active intent; inspect and explicitly repair or resume.")
+			}
 		}
 		return 0
 	}

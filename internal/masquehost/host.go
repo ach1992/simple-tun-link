@@ -5,6 +5,8 @@ package masquehost
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 type Host struct {
@@ -45,7 +47,7 @@ func (h *Host) run(ctx context.Context, tool string, args ...string) ([]byte, er
 	}
 	path := ""
 	switch tool {
-	case "systemctl", "systemd-run", "journalctl":
+	case "systemctl", "journalctl":
 		path = "/usr/bin/" + tool
 	case "ip":
 		// On usrmerged Debian/Ubuntu, /usr/sbin/ip is a symlink to
@@ -108,6 +110,9 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 func (b *boundedBuffer) Bytes() []byte { return append([]byte(nil), b.value...) }
 
 func parseUnitProperties(raw []byte) (map[string]string, error) {
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		return nil, errors.New("incomplete MASQUE systemd property report")
+	}
 	v := make(map[string]string)
 	for _, line := range strings.Split(string(raw), "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -127,68 +132,12 @@ func parseUnitProperties(raw []byte) (map[string]string, error) {
 
 func (h *Host) unitProperties(ctx context.Context, link domain.Link) (map[string]string, error) {
 	raw, err := h.run(ctx, "systemctl", "--system", "show", unitName(link.ID),
-		"--property=Id,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecStart,ControlGroup,InvocationID,NRestarts,Result,ExecMainCode,ExecMainStatus",
+		"--property="+masqueUnitProperties,
 		"--no-pager", "--all")
 	if err != nil {
 		return nil, err
 	}
 	return parseUnitProperties(raw)
-}
-
-func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned, active bool, err error) {
-	data, err := h.unitProperties(ctx, link)
-	if err != nil {
-		return false, false, false, err
-	}
-	return h.verifyUnitProperties(link, data)
-}
-
-func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (exists, owned, active bool, err error) {
-	name := unitName(link.ID)
-	if data["LoadState"] == "not-found" {
-		if data["ActiveState"] != "" && data["ActiveState"] != "inactive" {
-			return false, false, false, errors.New("MASQUE absent service has inconsistent active state")
-		}
-		return false, false, false, nil
-	}
-	exists = true
-	configPath, err := h.materialPath(link.ID)
-	if err != nil {
-		return true, false, false, err
-	}
-	configPath = filepath.Join(configPath, "agent.json")
-	command := h.executable + " masque-helper " + link.MASQUE.Role + " --config " + configPath
-	owned = data["Id"] == name && data["LoadState"] == "loaded" &&
-		data["Transient"] == "yes" &&
-		data["FragmentPath"] == "/run/systemd/transient/"+name &&
-		data["Description"] == unitDescription(link.ID) &&
-		strings.Contains(data["ExecStart"], command)
-	if !owned {
-		return true, false, false, nil
-	}
-	active = data["ActiveState"] == "active" && data["SubState"] == "running"
-	if !active {
-		return true, true, false, nil
-	}
-	pid, err := strconv.Atoi(data["MainPID"])
-	if err != nil || pid <= 1 || data["ControlGroup"] != "/system.slice/"+name {
-		return true, false, false, errors.New("MASQUE service PID or cgroup identity invalid")
-	}
-	rawArgs, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-	if err != nil {
-		return true, false, false, errors.New("MASQUE original service process cannot be inspected")
-	}
-	args := strings.Split(strings.TrimSuffix(string(rawArgs), "\x00"), "\x00")
-	want := []string{h.executable, "masque-helper", link.MASQUE.Role, "--config", configPath}
-	if len(args) != len(want) {
-		return true, false, false, errors.New("MASQUE systemd service process has wrong argv")
-	}
-	for i, arg := range args {
-		if arg != want[i] {
-			return true, false, false, errors.New("MASQUE systemd service executable identity differs")
-		}
-	}
-	return true, true, true, nil
 }
 
 func (h *Host) inspectTun(ctx context.Context, link domain.Link) (exists, owned bool, index int, address netip.Prefix, route bool, err error) {
@@ -221,7 +170,11 @@ func (h *Host) inspectTun(ctx context.Context, link domain.Link) (exists, owned 
 	}
 	seen := 0
 	for _, a := range addrs {
-		if prefix, parseErr := netip.ParsePrefix(a.String()); parseErr == nil && prefix.Addr().Is4() {
+		prefix, parseErr := netip.ParsePrefix(a.String())
+		if parseErr != nil || (prefix.Addr().Is6() && !prefix.Addr().IsLinkLocalUnicast()) {
+			return true, owned, index, address, false, nil
+		}
+		if prefix.Addr().Is4() {
 			address = prefix
 			seen++
 		}
@@ -246,29 +199,17 @@ func (h *Host) inspectTun(ctx context.Context, link domain.Link) (exists, owned 
 	if src == "" {
 		src = v[0].AltSource
 	}
-	route = v[0].Dev == name && src == link.Addresses.Local.Addr().String()
+	route = iface.Flags&net.FlagUp != 0 && v[0].Dev == name && src == link.Addresses.Local.Addr().String()
 	return true, owned, index, address, route, nil
 }
 
 func (h *Host) Inspect(ctx context.Context, link domain.Link) (masquebackend.HostObservation, error) {
-	var out masquebackend.HostObservation
 	if link.Backend != domain.BackendMASQUE || link.Validate() != nil {
-		return out, errors.New("invalid MASQUE host Link")
+		return masquebackend.HostObservation{}, errors.New("invalid MASQUE host Link")
 	}
-	var err error
-	out.UnitExists, out.UnitOwned, out.UnitActive, err = h.unitStatus(ctx, link)
-	if err != nil {
-		return out, err
-	}
-	out.InterfaceExists, out.InterfaceOwned, out.InterfaceIndex, out.LocalAddress, out.PeerRoute, err = h.inspectTun(ctx, link)
-	if err != nil {
-		return out, err
-	}
-	if out.UnitActive && out.UnitOwned && out.InterfaceOwned && out.PeerRoute && out.LocalAddress == link.Addresses.Local {
-		_, _, materialErr := h.inspectMaterial(link)
-		out.RuntimeReady = materialErr == nil
-	}
-	return out, nil
+	out, pin, err := h.observeRuntime(ctx, link)
+	pin.Close()
+	return out, err
 }
 
 // VerifyLocalUnderlay checks a physical source against the actual local
@@ -310,6 +251,9 @@ func (h *Host) Preflight(ctx context.Context, link domain.Link, removing bool) e
 	if err != nil || string(pidOne) != "systemd\n" {
 		return errors.New("MASQUE requires the host systemd manager (no alternate service takeover)")
 	}
+	if err := systemdunit.SystemBusAvailable(); err != nil {
+		return err
+	}
 	if _, _, err = h.inspectMaterial(link); err != nil {
 		return err
 	}
@@ -339,125 +283,191 @@ func provisionalMASQUEAgentTun(observed masquebackend.HostObservation) bool {
 		observed.InterfaceExists && !observed.InterfaceOwned
 }
 
-func (h *Host) Start(ctx context.Context, link domain.Link) (core.Rollback, error) {
-	if err := h.Preflight(ctx, link, false); err != nil {
-		return nil, err
-	}
-	before, err := h.Inspect(ctx, link)
-	if err != nil {
-		return nil, err
-	}
-	if before.RuntimeReady {
-		return nil, nil
-	}
-	if before.InterfaceExists || before.UnitExists && !before.UnitOwned || before.UnitActive {
-		return nil, errors.New("MASQUE existing host effect cannot be adopted or replaced")
-	}
-	unit := unitName(link.ID)
-	if before.UnitExists {
-		_, err = h.run(ctx, "systemctl", "--system", "restart", unit, "--no-pager")
-	} else {
-		d, dirErr := h.materialPath(link.ID)
-		if dirErr != nil {
-			return nil, dirErr
-		}
-		_, err = h.run(ctx, "systemd-run", "--system", "--collect",
-			"--unit="+unit, "--description="+unitDescription(link.ID),
-			"--property=Type=exec", "--property=Restart=on-failure", "--property=RestartSec=3s",
-			"--property=UMask=0077", "--property=NoNewPrivileges=yes",
-			h.executable, "masque-helper", link.MASQUE.Role, "--config", filepath.Join(d, "agent.json"))
-	}
-	// Even an unsuccessful manager command might have dispatched an effect.
-	// Re-read the exact unit and preserve ambiguity rather than stop an
-	// unrelated/newer process by name.
-	if err != nil {
-		after, inspectErr := h.Inspect(ctx, link)
-		if inspectErr != nil || after.UnitExists && !after.UnitOwned {
-			return nil, fmt.Errorf("MASQUE start dispatched but ownership unverified: %w", core.ErrIndeterminateHostEffect)
-		}
-		if after.UnitExists {
-			return func(undoCtx context.Context) error {
-				_, stopErr := h.Stop(undoCtx, link)
-				return stopErr
-			}, fmt.Errorf("MASQUE service start failed after owned creation: %w", err)
-		}
-		return nil, err
-	}
-	undo := func(undoCtx context.Context) error {
-		_, e := h.Stop(undoCtx, link)
-		return e
-	}
-	for i := 0; i < 25; i++ {
-		now, e := h.Inspect(ctx, link)
-		if e != nil {
-			return undo, e
-		}
-		if now.RuntimeReady {
-			return undo, nil
-		}
-		if now.UnitExists && !now.UnitOwned ||
-			now.InterfaceExists && !now.InterfaceOwned && !provisionalMASQUEAgentTun(now) {
-			return nil, fmt.Errorf("MASQUE original host effect was replaced: %w", core.ErrIndeterminateHostEffect)
-		}
-		select {
-		case <-ctx.Done():
-			return undo, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	last, inspectErr := h.Inspect(ctx, link)
-	if inspectErr != nil {
-		return undo, inspectErr
-	}
-	if last.RuntimeReady {
-		return undo, nil
-	}
-	if last.UnitExists && !last.UnitOwned || last.InterfaceExists && !last.InterfaceOwned {
-		return nil, fmt.Errorf("MASQUE TUN owner never became attested after start: %w", core.ErrIndeterminateHostEffect)
-	}
-	return undo, errors.New("MASQUE service did not create an attested local TUN before deadline")
+func vacant(o masquebackend.HostObservation) bool {
+	return !o.UnitExists && !o.InterfaceExists && !o.UnitActive
 }
 
-func (h *Host) Stop(ctx context.Context, link domain.Link) (core.Rollback, error) {
-	prior, err := h.Inspect(ctx, link)
+// Start owns the system manager connection for one bounded
+// mutation and its readbacks. A process pidfd is only a lifetime witness;
+// it cannot prevent a unit from being garbage collected and recreated.
+func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebackend.HostObservation) (masquebackend.HostObservation, core.Rollback, error) {
+	fail := func(err error) (masquebackend.HostObservation, core.Rollback, error) {
+		return masquebackend.HostObservation{}, nil, err
+	}
+	uncertain := func(err error) (masquebackend.HostObservation, core.Rollback, error) {
+		return fail(errors.Join(err, core.ErrIndeterminateHostEffect))
+	}
+	if err := h.Preflight(ctx, link, false); err != nil {
+		return fail(err)
+	}
+	op, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	lease, err := systemdunit.OpenUnitLease(op, unitName(link.ID))
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	if !prior.UnitExists && !prior.InterfaceExists {
-		return nil, nil
+	defer lease.Close()
+	if expected.UnitExists {
+		if err := lease.RefExisting(op); err != nil {
+			return fail(err)
+		}
 	}
-	if !prior.UnitOwned || prior.InterfaceExists && !prior.InterfaceOwned {
-		return nil, errors.New("MASQUE stop cannot prove original service/interface identity")
+	// For an existing unit, observe under the reference; for vacancy,
+	// StartTransientUnit itself exclusively creates and pins the owner.
+	before, err := h.Inspect(op, link)
+	if err != nil || before != expected {
+		return fail(errors.New("MASQUE original host generation changed before start"))
 	}
+	if before.RuntimeReady {
+		if err := lease.Release(op); err != nil {
+			return fail(err)
+		}
+		return before, func(context.Context) error { return nil }, nil
+	}
+	if before.InterfaceExists || before.UnitExists && (!before.UnitOwned ||
+		(before.UnitState != "inactive/dead" && before.UnitState != "failed/failed")) || before.UnitActive {
+		return fail(errors.New("MASQUE existing host effect cannot be adopted or replaced"))
+	}
+	generation := before.UnitGeneration
+	if before.UnitExists {
+		// Start, not name-scoped Restart: an intervening activation of
+		// the SAME referenced service is not torn down by this request.
+		err = lease.Job(op, "Start")
+	} else {
+		args, argsErr := h.helperArgs(link)
+		if argsErr != nil {
+			return fail(argsErr)
+		}
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return fail(err)
+		}
+		generation = hex.EncodeToString(nonce[:])
+		err = lease.Create(op, systemdunit.TransientService{
+			Description: unitDescription(link.ID) + " " + generation,
+			Executable:  h.executable, Args: args, RestartDelay: 3 * time.Second,
+		})
+	}
+	if err != nil {
+		return uncertain(fmt.Errorf("MASQUE scoped start effect unverified: %w", err))
+	}
+	wait, stopWait := context.WithTimeout(op, 10*time.Second)
+	defer stopWait()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		if err := lease.Check(wait); err != nil {
+			return uncertain(err)
+		}
+		now, e := h.Inspect(wait, link)
+		lastErr = e
+		if e == nil && (!now.UnitExists || !now.UnitOwned || now.UnitGeneration != generation) {
+			return uncertain(errors.New("MASQUE started unit owner changed"))
+		}
+		if e == nil && now.RuntimeReady {
+			if err := lease.Release(wait); err != nil {
+				return uncertain(err)
+			}
+			return now, func(c context.Context) error {
+				_, stopErr := h.Stop(c, link, now)
+				return stopErr
+			}, nil
+		}
+		if e == nil && now.InterfaceExists && !now.InterfaceOwned && !provisionalMASQUEAgentTun(now) {
+			return uncertain(errors.New("MASQUE start observed foreign runtime"))
+		}
+		select {
+		case <-wait.Done():
+			return uncertain(fmt.Errorf("MASQUE start did not prove ready referenced unit/TUN: %w", errors.Join(lastErr, wait.Err())))
+		case <-ticker.C:
+		}
+	}
+}
+
+func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebackend.HostObservation) (core.Rollback, error) {
 	if err := h.Preflight(ctx, link, true); err != nil {
 		return nil, err
 	}
-	_, err = h.run(ctx, "systemctl", "--system", "stop", unitName(link.ID), "--no-pager")
+	// The no-effect case does not acquire or mutate a unit by name.
+	if vacant(expected) {
+		observed, err := h.Inspect(ctx, link)
+		if err != nil || observed != expected {
+			return nil, errors.New("MASQUE host vacancy changed before stop")
+		}
+		return func(context.Context) error { return nil }, nil
+	}
+	op, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	lease, err := systemdunit.OpenUnitLease(op, unitName(link.ID))
 	if err != nil {
-		return nil, fmt.Errorf("MASQUE stop dispatched with uncertain effect: %w", core.ErrIndeterminateHostEffect)
+		return nil, err
 	}
-	undo := func(undoCtx context.Context) error {
-		_, startErr := h.Start(undoCtx, link)
-		return startErr
+	defer lease.Close()
+	if err := lease.RefExisting(op); err != nil {
+		return nil, err
 	}
-	for i := 0; i < 30; i++ {
-		current, e := h.Inspect(ctx, link)
-		if e != nil {
-			return nil, fmt.Errorf("MASQUE stop observation incomplete: %w", core.ErrIndeterminateHostEffect)
+	prior, pin, err := h.observeRuntime(op, link)
+	defer pin.Close()
+	if err != nil || prior != expected {
+		return nil, errors.New("MASQUE original host generation changed before stop")
+	}
+	if !prior.UnitOwned || prior.InterfaceExists && !prior.InterfaceOwned ||
+		(prior.UnitActive && (pin == nil || !pin.alive())) ||
+		(!prior.UnitActive && prior.UnitState != "inactive/dead" && prior.UnitState != "failed/failed") {
+		return nil, errors.New("MASQUE stop cannot prove original service/interface identity")
+	}
+	// This job addresses the referenced definition. The same unit may
+	// auto-restart after the last process observation; that is the same
+	// owner, not permission to resolve a replacement unit name.
+	if err := lease.Job(op, "Stop"); err != nil {
+		return nil, fmt.Errorf("MASQUE scoped stop effect unverified: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
+	}
+	current, err := h.Inspect(op, link)
+	if err != nil || !current.UnitExists || !current.UnitOwned || current.UnitGeneration != prior.UnitGeneration ||
+		current.UnitActive || current.ProcessID != 0 || current.InterfaceExists ||
+		(current.UnitState != "inactive/dead" && current.UnitState != "failed/failed") {
+		return nil, fmt.Errorf("MASQUE referenced stop did not prove original unit quiescence: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
+	}
+	if pin != nil {
+		gone, err := pin.exited()
+		if err != nil || !gone {
+			return nil, errors.Join(errors.New("MASQUE original process exit unverified"), err, core.ErrIndeterminateHostEffect)
 		}
-		if !current.UnitExists && !current.InterfaceExists {
-			return undo, nil
+	}
+	// The exact successful Stop job and quiescent owner were verified
+	// while still referenced. Release permits normal transient GC.
+	if err := lease.Release(op); err != nil {
+		return nil, errors.Join(err, core.ErrIndeterminateHostEffect)
+	}
+	wait, stopWait := context.WithTimeout(op, 10*time.Second)
+	defer stopWait()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		current, e := h.Inspect(wait, link)
+		if e == nil && vacant(current) {
+			return func(c context.Context) error {
+				fresh, err := h.Inspect(c, link)
+				if err != nil || !vacant(fresh) {
+					return errors.Join(errors.New("MASQUE stop compensation vacancy changed"), err, core.ErrIndeterminateHostEffect)
+				}
+				if !prior.UnitActive {
+					return nil
+				}
+				_, _, err = h.Start(c, link, fresh)
+				return err
+			}, nil
 		}
-		if current.UnitExists && !current.UnitOwned || current.InterfaceExists && !current.InterfaceOwned {
-			return nil, fmt.Errorf("MASQUE stop raced with foreign owner: %w", core.ErrIndeterminateHostEffect)
+		if e == nil && (current.UnitExists && (!current.UnitOwned || current.UnitGeneration != prior.UnitGeneration || current.UnitActive) || current.InterfaceExists) {
+			return nil, errors.Join(errors.New("MASQUE replacement observed after referenced stop"), core.ErrIndeterminateHostEffect)
 		}
 		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("MASQUE stop timed out after dispatch: %w", core.ErrIndeterminateHostEffect)
-		case <-time.After(100 * time.Millisecond):
+		case <-wait.Done():
+			return nil, fmt.Errorf("MASQUE stopped unit collection unverified: %w", errors.Join(wait.Err(), core.ErrIndeterminateHostEffect))
+		case <-ticker.C:
 		}
 	}
-	return nil, fmt.Errorf("MASQUE stop did not prove unit/TUN disappearance: %w", core.ErrIndeterminateHostEffect)
 }
 
 var _ masquebackend.Host = (*Host)(nil)

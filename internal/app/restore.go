@@ -295,6 +295,9 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot reload persisted Link intent", err)
 	}
 	record, exists := fresh.Find(id)
+	if _, unresolved := fresh.FindMASQUEOperation(id); exists && unresolved {
+		return Result{}, true, stlerr.New(stlerr.CodeConflict, "restore", string(id), "masque", "unresolved MASQUE pre-effect journal blocks automatic Link replay")
+	}
 	if exists && (record.WSSSupersededBy != "" || record.Paused) {
 		return Result{}, false, nil
 	}

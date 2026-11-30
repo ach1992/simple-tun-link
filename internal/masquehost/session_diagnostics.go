@@ -136,11 +136,12 @@ func (h *Host) DiagnoseSession(ctx context.Context, link domain.Link) (masquebac
 		return out, errors.New("original MASQUE protected material unverified")
 	}
 	if active {
-		exists, owned, _, address, route, err := h.inspectTun(ctx, link)
-		out.LocalRuntimeReady = err == nil && exists && owned && route && address == link.Addresses.Local
+		observed, err := h.Inspect(ctx, link)
+		if err != nil || !observed.UnitOwned || !observed.UnitActive || observed.InvocationID != props["InvocationID"] {
+			return out, errors.New("MASQUE original active invocation changed during session observation")
+		}
+		out.LocalRuntimeReady = observed.RuntimeReady
 		switch {
-		case err != nil:
-			out.LocalRuntimeState = "unavailable"
 		case out.LocalRuntimeReady:
 			out.LocalRuntimeState = "verified_ready"
 		default:
