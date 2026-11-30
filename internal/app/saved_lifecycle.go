@@ -96,6 +96,11 @@ func (e *Engine) withSavedLink(ctx context.Context, id domain.LinkID, operation 
 		denied.ReasonCode = "saved_link_preview_changed"
 		return Result{}, denied
 	}
+	if record.Desired.Backend == domain.BackendIPsec && operation != "ipsec_reconcile" {
+		if pending := ipsecRecoveryRequired(snapshot, id); pending != nil {
+			return Result{}, pending
+		}
+	}
 	return apply(record, snapshot)
 }
 

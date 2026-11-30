@@ -69,7 +69,7 @@ func TestManagedQUICMTUUsesHelperCapacityAndQUICMinimum(t *testing.T) {
 			ctx, m, r, link, claims := quicMTUFixture(t)
 			link.MTU, r.routeMTU = tc.policy, tc.routeMTU
 			link.QUIC.Obfuscation = tc.obfuscation
-			undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+			undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 0)
 			if tc.want == 0 {
 				if err == nil || changed || undo != nil || r.ifaces[claims[0].Key].MTU != 1500 {
 					t.Fatalf("invalid MTU mutated Link: changed=%v err=%v", changed, err)
@@ -110,14 +110,14 @@ func TestManagedQUICMTURequiresTheTransactionNonce(t *testing.T) {
 				entry.IfAlias, _ = linux.OwnerTag(link.ID)
 				r.ifaces[claims[0].Key] = entry
 			}
-			undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+			undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 0)
 			if err == nil || changed || undo != nil || r.ifaces[claims[0].Key].MTU != 1500 {
 				t.Fatalf("unproven QUIC owner changed: changed=%v err=%v", changed, err)
 			}
 		})
 	}
 	ctx, m, r, link, claims := quicMTUFixture(t)
-	undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+	undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 0)
 	if err != nil || !changed || undo == nil {
 		t.Fatalf("apply before owner replacement: %v", err)
 	}

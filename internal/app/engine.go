@@ -35,9 +35,11 @@ type MaintenanceGuard interface {
 // MTUManager must apply a Link's endpoint-local managed MTU only under the
 // canonical Engine locks and return a guarded rollback for every mutation.
 // observedBefore identifies a pre-existing interface in the final locked
-// backend observation and prevents new-link orphan adoption.
+// backend observation and prevents new-link orphan adoption. The final
+// argument pins a generation already proven by the backend/journal (zero
+// for adapters whose MTU ownership contract does not supply one).
 type MTUManager interface {
-	Apply(context.Context, backend.Request, bool, []domain.ResourceClaim) (backend.Rollback, bool, error)
+	Apply(context.Context, backend.Request, bool, []domain.ResourceClaim, int) (backend.Rollback, bool, error)
 }
 
 type Engine struct {
@@ -543,6 +545,11 @@ func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, s
 
 func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
 	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission, activation backend.Request) (Result, error) {
+	if desired.Backend == domain.BackendIPsec {
+		if pending := ipsecRecoveryRequired(snapshot, desired.ID); pending != nil {
+			return Result{}, pending
+		}
+	}
 	if stored, exists := snapshot.Find(desired.ID); exists && stored.Paused && !activation.ResumePaused {
 		return Result{}, pausedLinkError("ensure", desired)
 	}
@@ -927,22 +934,15 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 	}
 	if link.Backend == domain.BackendIPsec {
-		if _, previousXFRM := fresh.FindIPsecXFRMOperation(link.ID); previousXFRM {
-			return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_xfrm_reconcile", string(link.ID), "ipsec",
-				"unfinished XFRM creation requires explicit reconcile-xfrm-ipsec")
-		}
-		if _, removal := fresh.FindIPsecRemoveOperation(link.ID); removal {
-			if request.Operation != backend.OperationRemove || !request.IPsecRemoveRecovery {
-				return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_remove", string(link.ID), "ipsec",
-					"interrupted IPsec Remove requires explicit journal reconciliation")
+		_, removal := fresh.FindIPsecRemoveOperation(link.ID)
+		if !removal || request.Operation != backend.OperationRemove || !request.IPsecRemoveRecovery {
+			if pending := ipsecRecoveryRequired(fresh, link.ID); pending != nil {
+				return Result{}, pending
 			}
-		} else if request.IPsecRemoveRecovery {
-			return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_remove", string(link.ID), "ipsec",
-				"durable IPsec Remove authorization vanished")
-		}
-		if _, priorTransaction := fresh.FindIPsecReapplyOperation(link.ID); priorTransaction {
-			return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_reconcile", string(link.ID), "ipsec",
-				"earlier IPsec reapply journal requires owner-verified reconciliation; no host Apply")
+			if request.IPsecRemoveRecovery {
+				return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_remove", string(link.ID), "ipsec",
+					"durable IPsec Remove authorization vanished")
+			}
 		}
 	}
 	if request.Operation == backend.OperationEnsure {
@@ -1192,9 +1192,13 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	// Administrative state changes on an existing IPsec interface have
 	// index-verified compensation, not VICI/XFRM creation semantics.
 	requiresIPsecDevice := false
+	retainedIPsecIndex := 0
 	if link.Backend == domain.BackendIPsec && request.Operation == backend.OperationEnsure {
 		if currentPlan, ok := plan.(interface{ NeedsIPsecXFRMCreate() bool }); ok {
 			requiresIPsecDevice = currentPlan.NeedsIPsecXFRMCreate()
+		}
+		if currentPlan, ok := plan.(interface{ IPsecRetainedIfIndex() int }); ok {
+			retainedIPsecIndex = currentPlan.IPsecRetainedIfIndex()
 		}
 	}
 	reapplyIPsec := link.Backend == domain.BackendIPsec && request.Operation == backend.OperationEnsure &&
@@ -1207,11 +1211,35 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		} else {
 			requiresVICILoad = specialized.NeedsIPsecVICILoad()
 		}
-		if _, operational := impl.(*ipsec.OperationalBackend); operational {
+		if _, generationBound := plan.(interface{ IPsecRetainedIfIndex() int }); generationBound {
 			reapplyIPsec = requiresVICILoad || requiresIPsecDevice
 		}
 	}
+	// A pure administrative transition of a retained XFRM device does
+	// not change MTU intent. Actual VICI/XFRM reconstruction and ordinary
+	// Ensure/Edit retain canonical MTU validation on the proven generation.
+	preserveIPsecMTU := retainedIPsecIndex > 0 && localTransition &&
+		prior.Desired == link && !requiresIPsecDevice && !requiresVICILoad
+	var preparedIPsecReapply state.IPsecReapplyOperation
 	if reapplyIPsec {
+		// If preparation or a later effect fails, retain the exact journal
+		// and expose only a safe, phase-specific recovery direction.
+		defer func() {
+			if err == nil || preparedIPsecReapply.Nonce == "" {
+				return
+			}
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if current, readErr := e.store.Load(readCtx); readErr == nil {
+				if op, found := current.FindIPsecReapplyOperation(link.ID); found && op.Nonce == preparedIPsecReapply.Nonce {
+					guidance := ipsecRecoveryRequired(current, link.ID)
+					if errors.Is(err, backend.ErrIndeterminateHostEffect) {
+						guidance = ipsecOwnerVerificationRequired(link.ID, "IPsec original host generation is unverified; preserve its journal")
+					}
+					err = withIPsecRecoveryGuidance(err, guidance)
+				}
+			}
+		}()
 		// The recovery journal is bound to the exact committed Link,
 		// whereas MTU editing submits a new desired policy. Do not stage
 		// an incompatible journal or combine two different transitions.
@@ -1228,12 +1256,29 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return Result{}, stlerr.New(stlerr.CodeState, "ipsec_reapply", string(link.ID), "ipsec", "cannot allocate IPsec reapply nonce")
 		}
+		preparedIPsecReapply = state.IPsecReapplyOperation{
+			Intent: link, Nonce: hex.EncodeToString(nonce[:]), Phase: state.IPsecVICIPrepared,
+		}
+		if prior.Paused && request.ResumePaused {
+			credential, ok := impl.(interface {
+				CredentialDigest(domain.LinkID) (string, error)
+			})
+			if !ok {
+				return Result{}, fmt.Errorf("paused IPsec reconstruction lacks protected credential identity")
+			}
+			digest, digestErr := credential.CredentialDigest(link.ID)
+			if digestErr != nil {
+				return Result{}, contextualize(digestErr, stlerr.CodeState, "ipsec_reapply", link, "original protected IPsec credential cannot be verified")
+			}
+			preparedIPsecReapply.PausedPSKSHA256 = digest
+			preparedIPsecReapply.RetainedIfIndex = retainedIPsecIndex
+		}
 		// Reserve a durable committed-Link recovery identity BEFORE any
 		// XFRM/VICI write. Unexpected interruption blocks future Ensure/
 		// Remove/Connect, not silently adopt or reload same-name objects.
 		if err := e.store.Update(ctx, func(s *state.Snapshot) error {
 			current, exists := s.Find(link.ID)
-			if !exists || current.Desired != link || len(s.IPsecReapplyOperations) > 4096 {
+			if !exists || current.Desired != link || !stateMatchesPrior(*s, link.ID, prior) || len(s.IPsecReapplyOperations) > 4096 {
 				return fmt.Errorf("IPsec committed Link identity changed")
 			}
 			if _, prev := s.FindIPsecReapplyOperation(link.ID); prev {
@@ -1242,8 +1287,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if _, pending := s.FindPendingIPsec(link.ID); pending {
 				return fmt.Errorf("IPsec Link not exclusively committed")
 			}
-			s.IPsecReapplyOperations = append(s.IPsecReapplyOperations, state.IPsecReapplyOperation{
-				Intent: link, Nonce: hex.EncodeToString(nonce[:]), Phase: state.IPsecVICIPrepared})
+			s.IPsecReapplyOperations = append(s.IPsecReapplyOperations, preparedIPsecReapply)
 			return nil
 		}); err != nil {
 			return Result{}, stlerr.New(stlerr.CodeState, "ipsec_reapply", string(link.ID), "ipsec",
@@ -1452,15 +1496,32 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}
 	// Apply managed MTU after the backend has created/marked its exact
 	// interface, but before backend Verify, restore publication and desired
-	// state commit. Legacy/unmanaged Links never call this host writer.
-	if request.Operation == backend.OperationEnsure &&
+	// state commit. Pure IPsec administrative activation retains the live
+	// MTU; neither a route lookup nor a policy recalculation is needed.
+	var mtuIPsecDevice state.IPsecXFRMOperation
+	if request.Operation == backend.OperationEnsure && !preserveIPsecMTU &&
 		(link.MTU.Mode == domain.MTUAuto || link.MTU.Mode == domain.MTUManual) {
 		evidence.Stage = "mtu_apply"
 		if e.mtuManager == nil {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
 				stlerr.New(stlerr.CodeUnsupported, "managed_mtu", string(link.ID), string(link.Backend), "Engine managed MTU writer is unavailable"))
 		}
-		mtuUndo, mtuChanged, mtuErr := e.mtuManager.Apply(ctx, request, mtuObservedBefore, resources)
+		mtuIndex := retainedIPsecIndex
+		if requiresIPsecDevice {
+			current, loadErr := e.store.Load(ctx)
+			if loadErr != nil {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+					contextualize(loadErr, stlerr.CodeState, "managed_mtu", link, "cannot inspect durable XFRM generation before MTU"))
+			}
+			var ok bool
+			mtuIPsecDevice, ok = configuredIPsecJournal(current, link)
+			if !ok {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+					stlerr.New(stlerr.CodeVerify, "managed_mtu", string(link.ID), "ipsec", "MTU requires the exact configured XFRM creation journal"))
+			}
+			mtuIndex = mtuIPsecDevice.IfIndex
+		}
+		mtuUndo, mtuChanged, mtuErr := e.mtuManager.Apply(ctx, request, mtuObservedBefore, resources, mtuIndex)
 		if mtuUndo != nil {
 			backendUndo := undo
 			undo = func(undoCtx context.Context) error {
@@ -1477,6 +1538,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			evidence.HostMutation = "attempted"
 		}
 		if mtuErr != nil {
+			// A mismatched IPsec MTU observation is not permission to
+			// compensate an unverified replacement through another layer.
+			if link.Backend == domain.BackendIPsec && errors.Is(mtuErr, backend.ErrIndeterminateHostEffect) {
+				undo = nil
+			}
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
 				stlerr.Wrap(stlerr.CodeApply, "managed_mtu", string(link.ID), string(link.Backend),
 					"managed MTU could not be safely applied and verified", mtuErr))
@@ -1507,11 +1573,21 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				contextualize(loadErr, stlerr.CodeVerify, string(request.Operation), link, "cannot inspect durable XFRM generation"))
 		}
 		device, ok := configuredIPsecDevice(current, link, verifiedObservation)
-		if !ok {
+		if !ok || (mtuIPsecDevice.IfIndex > 0 && device != mtuIPsecDevice) {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
 				stlerr.New(stlerr.CodeVerify, string(request.Operation), string(link.ID), "ipsec", "verified XFRM generation differs from creation journal; reconcile without adopting or deleting a replacement"))
 		}
 		verifiedIPsecDevice = device
+	}
+	if preparedIPsecReapply.PausedPSKSHA256 != "" {
+		credential := impl.(interface {
+			CredentialDigest(domain.LinkID) (string, error)
+		})
+		digest, digestErr := credential.CredentialDigest(link.ID)
+		if digestErr != nil || digest != preparedIPsecReapply.PausedPSKSHA256 {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+				stlerr.Wrap(stlerr.CodeVerify, "ipsec_reapply", string(link.ID), "ipsec", "original protected IPsec credential changed or is unverified", digestErr))
+		}
 	}
 	var localActivation *backend.LocalActivation
 	if localTransition {
@@ -1654,8 +1730,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				if requiresVICILoad {
 					expectedPhase = state.IPsecVICIConnectionSeen
 				}
-				if !exists || op.Intent != link || op.Phase != expectedPhase {
-					return fmt.Errorf("IPsec reapply transaction is unverified or missing")
+				expected := preparedIPsecReapply
+				expected.Phase = expectedPhase
+				if !exists || op != expected || !stateMatchesPrior(*snapshot, link.ID, prior) {
+					return fmt.Errorf("IPsec reapply transaction or committed owner is unverified or missing")
 				}
 				if !snapshot.DeleteIPsecReapplyOperation(link.ID) {
 					return fmt.Errorf("IPsec reapply transaction cannot be committed")
@@ -1860,6 +1938,17 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			published = loadErr == nil && quicPublished(visible, request, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
+		if reapplyIPsec && loadErr == nil {
+			op, exists := visible.FindIPsecReapplyOperation(link.ID)
+			expected := preparedIPsecReapply
+			if requiresVICILoad {
+				expected.Phase = state.IPsecVICIConnectionSeen
+			}
+			device, creating := visible.FindIPsecXFRMOperation(link.ID)
+			published = published && !exists && !creating
+			oldState = oldState && exists && op == expected &&
+				creating == requiresIPsecDevice && (!creating || device == verifiedIPsecDevice)
+		}
 		if link.Backend == domain.BackendMASQUE {
 			published = loadErr == nil && masquePublished(visible, request, prior, resources, preparedMASQUE)
 			oldState = oldState && masqueJournalMatches(visible, link.ID, preparedMASQUE)

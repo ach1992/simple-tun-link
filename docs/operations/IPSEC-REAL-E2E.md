@@ -136,12 +136,26 @@ and its absence while paused. The tests retain exact ifindex, live MTU,
 protected credential digest and sibling State; repeat activation and
 inject a lost netlink acknowledgement after the real administrative
 effect and a State failure before publication. The pre-negotiation NAT-T fixture also reconstructs missing VICI
-and XFRM resources from paused intent. The installed systemd fixture
-checks paused Restore/Connect and the unchanged shared daemon invocation.
+and XFRM resources from paused intent. It also faults mixed VICI-only
+Resume after the administrative write, before final State publication and
+after visible publication. The fixture checks retained original ifindex,
+MTU, credential and sibling State, completed VICI effects, exact
+`reconcile-ipsec` recovery to paused intent and explicit subsequent Resume;
+a visible active publication must not be compensated back down.
+The installed systemd fixture checks paused Restore/Connect and the
+unchanged shared daemon invocation.
+
+Deterministic Engine/MTU tests inject a matching-name/alias replacement
+at the MTU observation boundary for retained and newly created devices,
+including an already-equal MTU, and require zero writes. Manual/Auto
+pure activation is exercised with unavailable/mismatching route sources.
+Paused reapply journal tests require Restore to report recovery while
+continuing an independent Link and deny Connect without IKE effects.
 
 Required markers include
 `REAL_IPSEC_LOCAL_ACTIVATION_AND_SIBLINGS=PASS` for both Links,
-`IPSEC_PAUSED_VICI_AND_XFRM_RECONSTRUCTION=PASS` and
+`IPSEC_PAUSED_VICI_AND_XFRM_RECONSTRUCTION=PASS`,
+`IPSEC_PAUSED_MIXED_RECONSTRUCTION_FAILURE_RECOVERY=PASS` and
 `NATIVE_SYSTEMD_IPSEC_LOCAL_ACTIVATION=PASS`. These are scoped
 local activation proofs, not evidence that IKE has been shut down.
 

@@ -386,7 +386,7 @@ type engineL2TPManagedMTU struct {
 	beforeRestore func()
 }
 
-func (m *engineL2TPManagedMTU) Apply(_ context.Context, req core.Request, _ bool, _ []domain.ResourceClaim) (core.Rollback, bool, error) {
+func (m *engineL2TPManagedMTU) Apply(_ context.Context, req core.Request, _ bool, _ []domain.ResourceClaim, _ int) (core.Rollback, bool, error) {
 	if m.kernel.ifc == nil {
 		return nil, false, errors.New("managed MTU target is missing")
 	}

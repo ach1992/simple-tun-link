@@ -14,11 +14,11 @@ import (
 // configuredIPsecDevice binds final observed activation to the original
 // durably indexed XFRM creation; a matching name/alias/if_id is insufficient.
 func configuredIPsecDevice(s state.Snapshot, link domain.Link, observation backend.Observation) (state.IPsecXFRMOperation, bool) {
-	device, exists := s.FindIPsecXFRMOperation(link.ID)
+	device, exists := configuredIPsecJournal(s, link)
 	witness, ok := observation.(interface {
 		LocalActivation() backend.LocalActivation
 	})
-	if !exists || device.Intent != link || device.Phase != state.IPsecXFRMConfigured || device.IfIndex <= 0 || !ok {
+	if !exists || !ok {
 		return state.IPsecXFRMOperation{}, false
 	}
 	local := witness.LocalActivation()
@@ -26,6 +26,13 @@ func configuredIPsecDevice(s state.Snapshot, link domain.Link, observation backe
 		return state.IPsecXFRMOperation{}, false
 	}
 	return device, true
+}
+
+// configuredIPsecJournal supplies the pre-MTU mutation authority and is
+// compared again against the final observed generation before consumption.
+func configuredIPsecJournal(s state.Snapshot, link domain.Link) (state.IPsecXFRMOperation, bool) {
+	device, exists := s.FindIPsecXFRMOperation(link.ID)
+	return device, exists && device.Intent == link && device.Phase == state.IPsecXFRMConfigured && device.IfIndex > 0
 }
 
 // advanceIPsecXFRMPhase runs under canonical Engine maintenance/Link/resource

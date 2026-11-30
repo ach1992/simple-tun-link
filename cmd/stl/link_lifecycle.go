@@ -642,11 +642,29 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 				observedPublic.ObjectID + " --json for safe original reconciliation or a new independent WSS peer pair with disjoint resources; no reboot is required for that separate Link when host admission succeeds."
 		}
 	}
+	// IPsec recovery guidance is authored by the Engine from the durable
+	// Link-specific journal, not inferred from daemon error text.
+	if observedPublic != nil && observedPublic.Backend == string(domain.BackendIPsec) &&
+		domain.LinkID(observedPublic.ObjectID).Validate() == nil && observedPublic.NextStep != "" {
+		switch observedPublic.ReasonCode {
+		case "ipsec_paused_reapply_recovery_required", "ipsec_reapply_owner_verification_required",
+			"ipsec_xfrm_recovery_required", "ipsec_remove_recovery_required":
+			safe.ReasonCode = observedPublic.ReasonCode
+			safe.NextStep = observedPublic.NextStep
+			if evidence != nil && evidence.DesiredState == "visible_unconfirmed" {
+				safe.ReasonCode = "state_publication_uncertain"
+				safe.NextStep = "Inspect visible saved State and journals before any further action. " + safe.NextStep
+			}
+		}
+	}
 	// Only these typed, pre-effect saved-lifecycle reasons carry dedicated
 	// guidance. Do not expose private desired State or infer a safe retry.
 	if observedPublic != nil && evidence != nil && evidence.HostMutation == "not_attempted" {
 		switch observedPublic.ReasonCode {
 		case "link_paused":
+			if operation == "link_connect-ipsec" {
+				safe.Detail = "IPsec Connect denied by saved paused intent; no IKE initiation attempted"
+			}
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Link is intentionally paused. Inspect status and explicitly resume the selected Link before requesting activation."
 		case "local_activation_unsupported":

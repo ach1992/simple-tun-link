@@ -212,6 +212,7 @@ func (p operationalPlan) Empty() bool {
 }
 func (p operationalPlan) NeedsIPsecVICILoad() bool    { return p.Load }
 func (p operationalPlan) NeedsIPsecXFRMCreate() bool  { return p.Create }
+func (p operationalPlan) IPsecRetainedIfIndex() int   { return p.ActivationBefore.IfIndex }
 func (p operationalPlan) IPsecCredentialAbsent() bool { return p.Remove && p.CredentialAbsent }
 
 func (p operationalPlan) Resources() []domain.ResourceClaim {

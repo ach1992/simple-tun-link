@@ -516,8 +516,16 @@ Default backend.
 - Local activation reuses the canonical saved-intent transaction and
   ifindex-pinned administrative transition. Device ownership is independent
   of its UP flag; an existing down XFRM device remains removable. Pure
-  administrative effects do not stage a VICI reconstruction journal.
+  administrative effects do not stage a VICI reconstruction journal,
+  recalculate managed MTU or require an underlay route lookup. MTU effects
+  during actual reconstruction or policy changes are bound to the original
+  validated/journaled ifindex before mutation.
   Missing devices/profiles retain existing XFRM/VICI issuing journals.
+  Paused reconstruction records protected credential and original device
+  provenance in the reapply journal. Explicit reconciliation consumes only
+  an eligible, verified journal and leaves saved intent paused. Unknown
+  VICI issuance and unverified generation/publication remain explicit
+  recovery obligations, including during Restore.
   See [CLI local activation](CLI.md#pause-resume-and-restart-local-activation)
   for the distinction from IKE/peer connectivity and shared daemon lifetime.
 - Create/Import/Connect/Ensure/Status/Diagnose/Restore/Remove and protected

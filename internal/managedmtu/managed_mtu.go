@@ -248,7 +248,7 @@ func (m HostMTUManager) verifyMASQUE(ctx context.Context, req backend.Request, o
 	return nil
 }
 
-func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observedBefore bool, claims []domain.ResourceClaim) (backend.Rollback, bool, error) {
+func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observedBefore bool, claims []domain.ResourceClaim, expectedIfIndex int) (backend.Rollback, bool, error) {
 	if req.Operation != backend.OperationEnsure ||
 		(req.Link.MTU.Mode != domain.MTUAuto && req.Link.MTU.Mode != domain.MTUManual) {
 		return nil, false, nil
@@ -261,6 +261,9 @@ func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observed
 	}
 	if m.SetByIndex == nil {
 		return nil, false, fmt.Errorf("MTU mutation facility is unavailable")
+	}
+	if req.Link.Backend == domain.BackendIPsec && expectedIfIndex <= 0 {
+		return nil, false, fmt.Errorf("managed IPsec MTU requires the validated original XFRM ifindex")
 	}
 	name, overhead, err := mtuIdentity(req.Link)
 	if err != nil {
@@ -288,6 +291,9 @@ func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observed
 	}
 	if err != nil || old.IfAlias != alias {
 		return nil, false, fmt.Errorf("MTU target is not an exactly owner-marked STL Link")
+	}
+	if expectedIfIndex > 0 && old.IfIndex != expectedIfIndex {
+		return nil, false, fmt.Errorf("MTU target differs from the original verified interface generation: %w", backend.ErrIndeterminateHostEffect)
 	}
 	if old.MTU == wanted {
 		return nil, false, nil

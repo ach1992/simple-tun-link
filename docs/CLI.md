@@ -456,8 +456,25 @@ Connect is denied while saved intent is paused. Resume/Restart re-enable
 the original device or use the existing journaled reconstruction path
 when scoped VICI/XFRM resources are missing. They do not initiate an IKE
 exchange if no SA is negotiated: use Connect when the peer is ready.
-An uncertain VICI/XFRM reconstruction retains its original journal and
-saved intent; do not retry an uncertain daemon write or adopt a replacement.
+When only the original XFRM administrative state needs changing,
+Resume/Restart preserves the live MTU and saved policy without a route
+lookup. Actual reconstruction or explicit MTU-policy changes use the
+canonical MTU validation, bound to the proven original ifindex (the
+durable creation ifindex for a new XFRM device).
+An interrupted paused reconstruction retains its exact journal and saved
+intent. Restore reports the outstanding obligation even for a paused Link;
+independent Links can still be restored. Follow the returned reason and
+next step. For a proven completed scoped VICI issuance (or a retained-device
+pre-issuance journal with both VICI objects verified absent),
+`stl link reconcile-ipsec <link-id> --confirm <link-id> --json` verifies the
+original device and protected credential, restores administrative down
+where necessary, and clears only the exact recoverable journal. If the
+device was reconstructed, its saved managed MTU must also be verified on
+that generation. Reconciliation leaves the Link paused; Resume remains
+explicit. Uncertain issuing phases, missing provenance, unverified device
+identity or ambiguous publication require the indicated owner verification
+or existing XFRM abort procedure. Do not retry an uncertain daemon write,
+adopt a replacement, erase journals, or infer success from name presence.
 See [IPsec E2E](operations/IPSEC-REAL-E2E.md) for the packet and recovery tests.
 
 Native L2TPv3 retains the exact tunnel, session, Ethernet identity, address
@@ -483,7 +500,7 @@ whereas interrupted Resume or Restart retains the previously saved intent.
 Remove of a paused Link retires its exact protected generation without
 starting the helper. Local activation is not a peer traffic measurement.
 
-Restore skips paused Links, including after reboot; ordinary Ensure,
+Restore skips healthy paused Links, including after reboot, but reports unresolved recovery obligations; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
 works for a paused Link using exact ownership. Managed MTU compensation for
 native GRE/IPIP, L2TPv3 and WireGuard restores the captured live MTU of the

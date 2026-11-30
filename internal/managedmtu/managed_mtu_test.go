@@ -97,7 +97,7 @@ func managerFixture(t *testing.T) (HostMTUManager, *managedRunner, domain.Link, 
 func TestManagedLocalManualAutoAndRollback(t *testing.T) {
 	ctx := context.Background()
 	manager, runner, link, claims := managerFixture(t)
-	undo, changed, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+	undo, changed, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 0)
 	if err != nil || !changed || undo == nil || runner.ifaces[claims[0].Key].MTU != 1300 {
 		t.Fatalf("manual application: changed=%v err=%v", changed, err)
 	}
@@ -105,13 +105,13 @@ func TestManagedLocalManualAutoAndRollback(t *testing.T) {
 		t.Fatalf("manual rollback failed: %v", err)
 	}
 	link.MTU = domain.MTUPolicy{Mode: domain.MTUAuto}
-	undo, changed, err = manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+	undo, changed, err = manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 0)
 	if err != nil || !changed || undo == nil || runner.ifaces[claims[0].Key].MTU != 1280 {
 		t.Fatalf("conservative Auto application: changed=%v err=%v", changed, err)
 	}
 	// Repeated Engine Ensure/reapply is idempotent when the policy is already applied.
 	prior := link
-	noUndo, again, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Prior: &prior, Link: link}, true, claims)
+	noUndo, again, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Prior: &prior, Link: link}, true, claims, 0)
 	if err != nil || again || noUndo != nil {
 		t.Fatalf("idempotent reapply unexpectedly changed Link: %v %v", again, err)
 	}
@@ -145,7 +145,7 @@ func TestManagedMTULegacyOwnershipAndConstraintGuards(t *testing.T) {
 			m, r, l, c := managerFixture(t)
 			tc.change(&m, r, &l, &c)
 			count := r.calls
-			undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: l}, tc.before, c)
+			undo, changed, err := m.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: l}, tc.before, c, 0)
 			if tc.name == "unmanaged" {
 				if err != nil || changed || undo != nil || r.calls != count {
 					t.Fatalf("unmanaged path mutated/inspected: %v %v", changed, err)
@@ -160,7 +160,7 @@ func TestManagedMTULegacyOwnershipAndConstraintGuards(t *testing.T) {
 func TestManagedMTURollbackRefusesIdentityDrift(t *testing.T) {
 	ctx := context.Background()
 	manager, runner, link, claims := managerFixture(t)
-	undo, changed, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+	undo, changed, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 0)
 	if err != nil || !changed {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestManagedMTUAllNativeBackendsHaveLocalOwnershipAndOverhead(t *testing.T) 
 				return nil
 			}}
 			claims := []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: name}}
-			undo, changed, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims)
+			undo, changed, err := manager.Apply(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, false, claims, 44)
 			if err != nil || !changed || undo == nil || runner.ifaces[name].MTU != 1300 {
 				t.Fatalf("backend managed MTU failed: changed=%v mtu=%d err=%v", changed, runner.ifaces[name].MTU, err)
 			}
@@ -466,12 +466,12 @@ func TestMASQUEManagedMTUIsVerifiedWithoutSecondWriter(t *testing.T) {
 			m, r, l, claims := masqueMTUFixture(t, policy)
 			// A hosted MASQUE TUN requires only an owner/MTU inspector.
 			m.SetByIndex = nil
-			undo, changed, err := m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Link: l}, false, claims)
+			undo, changed, err := m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Link: l}, false, claims, 0)
 			if err != nil || changed || undo != nil || r.calls != 1 {
 				t.Fatalf("MASQUE helper's exact MTU not admitted: changed=%t inspect_calls=%d err=%v", changed, r.calls, err)
 			}
 			prior := l
-			undo, changed, err = m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Prior: &prior, Link: l}, true, claims)
+			undo, changed, err = m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Prior: &prior, Link: l}, true, claims, 0)
 			if err != nil || changed || undo != nil {
 				t.Fatalf("MASQUE repeated exact owner/MTU verification failed: changed=%t err=%v", changed, err)
 			}
@@ -512,7 +512,7 @@ func TestMASQUEManagedMTURefusesForeignOrDriftedOriginal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, r, l, claims := masqueMTUFixture(t, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
 			tc.change(r, &l, &claims)
-			undo, changed, err := m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Link: l}, tc.existed, claims)
+			undo, changed, err := m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Link: l}, tc.existed, claims, 0)
 			if err == nil || changed || undo != nil {
 				t.Fatalf("unsafe MASQUE host admitted: changed=%t err=%v", changed, err)
 			}
