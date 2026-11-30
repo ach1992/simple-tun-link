@@ -1572,7 +1572,7 @@ attribute. The MASQUE helper applies and verifies it on its exclusive TUN
 generation before reporting readiness. The managed service command binds the
 policy to that definition, so automatic helper recreation reuses the saved
 setting without a second supervisor. Unknown kernel readback is not zero.
-The Engine's internal saved-policy edit reuses the selected-Link activation
+The Engine's saved-policy edit reuses the selected-Link activation
 transaction: active changes recreate the selected helper, while paused edits
 preserve vacancy and paused intent. A matching healthy policy is a no-op.
 The existing MASQUE pre-effect journal binds the prior and requested queue

@@ -414,8 +414,14 @@ func menuShowLocalStatus(id domain.LinkID, out, errOut io.Writer, options *runti
 			menuField(out, "Local interface state", result.LocalActivation.State)
 			menuProse(out, "Peer traffic not tested. Operational interface verification did not pass.")
 		}
+		if result.TXQueue != nil {
+			menuField(out, "TX Queue", result.TXQueue.Summary())
+		}
 		menuPublicDiagnosticFailure(out, raw)
 		return code
+	}
+	if result.TXQueue != nil {
+		menuField(out, "TX Queue", result.TXQueue.Summary())
 	}
 	if result.Link.DesiredLifecycle == "paused" {
 		menuField(out, "Desired lifecycle", "Paused")

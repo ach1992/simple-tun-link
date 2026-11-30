@@ -272,3 +272,76 @@ func TestMASQUEMenuLocalActivationPreviewPTY(t *testing.T) {
 		t.Fatal("MASQUE preview/confirmation did not preserve original local lifecycle")
 	}
 }
+
+func TestMASQUEMenuTXQueuePreviewPTY(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "1")
+	f := newMenuMASQUEFixture(t, false)
+	tty, done := startManageTTY(t, f.options, 110)
+	tty.expect("Choose a task: ")
+	tty.send("3")
+	tty.expect("Choose tunnel number: ")
+	links, err := savedMenuLinks(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := 0
+	for i, l := range links {
+		if l.Desired.ID == f.id {
+			index = i + 1
+		}
+	}
+	if index == 0 {
+		t.Fatal("fixture missing")
+	}
+	tty.send(strconv.Itoa(index))
+	tty.expect("Edit TX Queue")
+	tty.expect("Choose an action: ")
+	tty.send("13")
+	tty.expect("New TX Queue")
+	tty.send("300")
+	tty.expect("Requested TX Queue")
+	tty.expect("300 packets")
+	tty.expect("To confirm, type")
+	tty.send("")
+	tty.expect("Operation cancelled.")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("13")
+	tty.expect("New TX Queue")
+	tty.send("0")
+	tty.expect("To confirm, type")
+	tty.send("APPLY")
+	tty.expect("TX Queue 0 packets")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("10")
+	tty.expect("To confirm, type")
+	tty.send("PAUSE")
+	tty.expect("Verified local interface state: absent")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("13")
+	tty.expect("New TX Queue")
+	tty.send("450")
+	tty.expect("the Link stays paused")
+	tty.expect("To confirm, type")
+	tty.send("APPLY")
+	tty.expect("TX Queue 450 packets")
+	tty.expect("Verified local interface state: absent")
+	tty.expect("Press Enter to continue... ")
+	tty.send("")
+	tty.expect("Choose an action: ")
+	tty.send("0")
+	tty.expect("Choose a task: ")
+	tty.send("8")
+	manageTTYDone(t, done, 0)
+	s, err := f.store.Load(context.Background())
+	r, ok := s.Find(f.id)
+	if err != nil || !ok || !r.Paused || r.Desired.TXQueue != (domain.TXQueuePolicy{Managed: true, Packets: 450}) || f.host.observed.UnitExists || f.retirement.calls != 0 {
+		t.Fatal("paused queue edit changed original activation or retirement")
+	}
+}

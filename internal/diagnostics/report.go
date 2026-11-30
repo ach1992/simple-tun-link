@@ -23,6 +23,7 @@ type Report struct {
 	LinkID              domain.LinkID        `json:"link_id"`
 	MTU                 MTUResult            `json:"mtu"`
 	Quality             QualityResult        `json:"quality"`
+	TXQueue             *TXQueueStatus       `json:"tx_queue,omitempty"`
 	InnerDatagramSample *InnerDatagramSample `json:"inner_datagram_sample,omitempty"`
 }
 
@@ -67,6 +68,9 @@ func (r Report) Summary() string {
 	}
 	if r.InnerDatagramSample != nil {
 		status += fmt.Sprintf("; inner IPv4 DF echo at %d bytes: %s (not outer PMTU)", r.InnerDatagramSample.RequestedBytes, r.InnerDatagramSample.Outcome)
+	}
+	if r.TXQueue != nil {
+		status += "; TX Queue: " + r.TXQueue.Summary()
 	}
 	if r.MTU.SelectedMTU == 0 {
 		return fmt.Sprintf("Link %s: PMTU not measured (carrier-specific); %s", r.LinkID, status)

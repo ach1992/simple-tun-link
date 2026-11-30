@@ -62,7 +62,7 @@ func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *d
 // remains paused. The caller previews interruption and known dependents.
 func (e *Engine) SetTXQueue(ctx context.Context, id domain.LinkID, policy domain.TXQueuePolicy, choice ActivationRequest) (Result, error) {
 	return e.withSavedLink(ctx, id, "set_tx_queue", choice.Expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
-		if record.Desired.Backend != domain.BackendMASQUE {
+		if !record.Desired.Backend.SupportsLocalTXQueueEdit() {
 			return Result{}, stlerr.New(stlerr.CodeUnsupported, "set_tx_queue", string(id), string(record.Desired.Backend), "TX queue edit not qualified for this backend")
 		}
 		if choice.ExpectedPaused != nil && *choice.ExpectedPaused != record.Paused {

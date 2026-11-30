@@ -51,6 +51,7 @@ type lifecycleResultResponse struct {
 	DesiredChanged   *bool                    `json:"desired_changed,omitempty"`
 	DesiredLifecycle string                   `json:"desired_lifecycle,omitempty"`
 	LocalActivation  *backend.LocalActivation `json:"local_activation,omitempty"`
+	TXQueuePolicy    *domain.TXQueuePolicy    `json:"tx_queue_policy,omitempty"`
 	DependentLinks   []domain.LinkID          `json:"known_dependent_links,omitempty"`
 }
 
@@ -136,6 +137,8 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 			}
 		}
 		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
+	case "set-tx-queue":
+		return linkTXQueueCommand(args, stdout, stderr, options)
 	case "set-mtu":
 		operation = "link_set_mtu"
 		if !((len(args) == 5 && args[3] == "--confirm") ||
@@ -286,6 +289,11 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		result, err = engine.Repair(ctx, id, expected)
 	case "link_set_mtu":
 		result, err = engine.SetMTU(ctx, id, expected, desired.MTU)
+	case "link_set_tx_queue":
+		if activation == nil {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid local queue operation")
+		}
+		result, err = engine.SetTXQueue(ctx, id, desired.TXQueue, *activation)
 	case "link_pause", "link_resume", "link_restart":
 		if activation == nil || "link_"+activation.Action != operation {
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid local lifecycle operation")
@@ -340,9 +348,12 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		if operation == "link_set_mtu" || activation != nil {
 			resp.DesiredChanged = &result.DesiredChanged
 		}
+		if operation == "link_set_tx_queue" {
+			resp.TXQueuePolicy = &desired.TXQueue
+		}
 		if activation != nil {
 			resp.DesiredLifecycle = "active"
-			if activation.Action == "pause" {
+			if activation.Action == "pause" || operation == "link_set_tx_queue" && result.LocalActivation != nil && result.LocalActivation.State == "absent" {
 				resp.DesiredLifecycle = "paused"
 			}
 			resp.LocalActivation = result.LocalActivation
@@ -351,6 +362,14 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		if err := json.NewEncoder(stdout).Encode(resp); err != nil {
 			fmt.Fprintln(stderr, "Link operation may have completed but the machine result could not be written")
 			return 1
+		}
+		return 0
+	}
+	if operation == "link_set_tx_queue" {
+		fmt.Fprintf(stdout, "Link %s: TX Queue %s. Desired state changed: %t; local resources changed: %t. Peer traffic not tested.\n",
+			id, humanTXQueuePolicy(desired.TXQueue), result.DesiredChanged, result.Changed)
+		if result.LocalActivation != nil {
+			fmt.Fprintf(stdout, "Verified local interface state: %s\n", result.LocalActivation.State)
 		}
 		return 0
 	}

@@ -277,7 +277,8 @@ func (h *interruptedMenuMASQUEHost) Start(_ context.Context, link domain.Link, _
 	before := h.observed
 	h.observed = masquebackend.HostObservation{UnitExists: true, UnitOwned: true,
 		UnitActive: true, InterfaceExists: true, InterfaceOwned: true, InterfaceIndex: 29,
-		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true}
+		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true,
+		TXQueueKnown: true, TXQueuePackets: link.TXQueue.Packets}
 	return h.observed, func(context.Context) error { h.observed = before; return nil }, nil
 }
 func (h *interruptedMenuMASQUEHost) Stop(context.Context, domain.Link, masquebackend.HostObservation) (core.Rollback, error) {

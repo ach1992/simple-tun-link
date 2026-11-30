@@ -51,6 +51,9 @@ func (b Backend) SupportsLocalMTUEdit() bool {
 	}
 }
 
+// SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
+func (b Backend) SupportsLocalTXQueueEdit() bool { return b == BackendMASQUE }
+
 // SupportsLocalActivation reports implemented local lifecycle transitions.
 // Managed helpers and other native adapters need their own qualified transition,
 // not a blanket interface-down assumption.
@@ -533,7 +536,7 @@ func (l Link) Validate() error {
 	if err := l.TXQueue.Validate(); err != nil {
 		return err
 	}
-	if l.TXQueue.Managed && l.Backend != BackendMASQUE {
+	if l.TXQueue.Managed && !l.Backend.SupportsLocalTXQueueEdit() {
 		return stlerr.New(stlerr.CodeUnsupported, "validate_link", string(l.ID), string(l.Backend), "TX queue policy is not qualified for this backend")
 	}
 	if !l.Underlay.Local.IsValid() || !l.Underlay.Peer.IsValid() {
