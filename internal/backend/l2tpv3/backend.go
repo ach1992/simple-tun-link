@@ -115,10 +115,10 @@ func (o observation) ObservedResources() []domain.ResourceClaim {
 }
 func (o observation) present() bool { return o.iface != nil || o.tunnel != nil || o.session != nil }
 
-// L2TPVerifiedOwnedIndex is the read-only identity witness used by Engine
+// NativeRemoveOwnedIndex is the read-only identity witness used by Engine
 // before a committed Remove and after its compensating kernel restoration.
 // An alias or interface name alone is never sufficient to authorize MTU writes.
-func (o observation) L2TPVerifiedOwnedIndex(l domain.Link) int {
+func (o observation) NativeRemoveOwnedIndex(l domain.Link) int {
 	if !o.matches(l) || !o.interfaceOwned(l) || !onlyManagedNeighbor(o, l) ||
 		!noForeignL2TPSessions(o) {
 		return 0

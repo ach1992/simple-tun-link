@@ -270,12 +270,58 @@ func l2tpRemoveMTUFixture(t *testing.T, mode domain.MTUMode) (HostMTUManager, *m
 	return m, r, link, claims, original
 }
 
+func TestNativeManagedRemoveRestoresCapturedMTU(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []domain.Backend{domain.BackendGRE, domain.BackendIPIP, domain.BackendWireGuard} {
+		t.Run(string(kind), func(t *testing.T) {
+			_, _, link, _ := managerFixture(t)
+			link.Backend = kind
+			if kind == domain.BackendWireGuard {
+				link.Encapsulation = domain.EncapUDP
+				link.WireGuard = domain.WireGuardOptions{
+					LocalPublicKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)),
+					PeerPublicKey:  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32)),
+					ListenPort:     51820, PeerPort: 51821,
+				}
+			}
+			name, _, err := mtuIdentity(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias, _ := linux.OwnerTag(link.ID)
+			r := &managedRunner{ifaces: map[string]mtuInterface{name: {IfIndex: 44, IfName: name, IfAlias: alias, MTU: 1271}}}
+			writes := 0
+			m := HostMTUManager{Runner: r, SetByIndex: func(_ context.Context, index, value int) error {
+				if index != 109 {
+					t.Fatal("wrong reconstruction index")
+				}
+				v := r.ifaces[name]
+				v.MTU = value
+				r.ifaces[name] = v
+				writes++
+				return nil
+			}}
+			restore, err := m.CaptureNativeRemove(ctx, link, 44, []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: name}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := r.ifaces[name]
+			v.IfIndex = 109
+			v.MTU = 1500
+			r.ifaces[name] = v
+			if err = restore(ctx, 109); err != nil || r.ifaces[name].MTU != 1271 || writes != 1 {
+				t.Fatalf("did not restore actual MTU: %v", err)
+			}
+		})
+	}
+}
+
 func TestL2TPManagedMTUCompensation(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []domain.MTUMode{domain.MTUManual, domain.MTUAuto} {
 		t.Run(string(mode), func(t *testing.T) {
 			m, r, link, claims, original := l2tpRemoveMTUFixture(t, mode)
-			restore, err := m.CaptureL2TPRemove(ctx, link, original.IfIndex, claims)
+			restore, err := m.CaptureNativeRemove(ctx, link, original.IfIndex, claims)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -298,7 +344,7 @@ func TestL2TPManagedMTUCompensation(t *testing.T) {
 		m, r, link, claims, original := l2tpRemoveMTUFixture(t, domain.MTUManual)
 		writes := 0
 		m.SetByIndex = func(context.Context, int, int) error { writes++; return nil }
-		restore, err := m.CaptureL2TPRemove(ctx, link, original.IfIndex, claims)
+		restore, err := m.CaptureNativeRemove(ctx, link, original.IfIndex, claims)
 		if err != nil || restore(ctx, original.IfIndex) != nil || writes != 0 {
 			t.Fatalf("original interface was unnecessarily mutated: err=%v writes=%d", err, writes)
 		}
@@ -321,7 +367,7 @@ func TestL2TPManagedMTURemoveIdentityAndFailureGuards(t *testing.T) {
 			} else if scenario == "setter no effect" {
 				m.SetByIndex = func(context.Context, int, int) error { return nil }
 			}
-			restore, err := m.CaptureL2TPRemove(ctx, link, original.IfIndex, claims)
+			restore, err := m.CaptureNativeRemove(ctx, link, original.IfIndex, claims)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -367,7 +413,7 @@ func TestL2TPManagedMTURemoveIdentityAndFailureGuards(t *testing.T) {
 			case "missing claim":
 				claims = nil
 			}
-			_, err := m.CaptureL2TPRemove(ctx, link, idx, claims)
+			_, err := m.CaptureNativeRemove(ctx, link, idx, claims)
 			if err == nil {
 				t.Fatal("invalid managed MTU capture allowed a destructive Remove")
 			}

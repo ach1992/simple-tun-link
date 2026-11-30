@@ -416,7 +416,7 @@ they do not re-pair the peer or verify delivered application traffic.
 
 ### Pause, resume and restart (local activation)
 
-The native GRE and IPIP adapters (Native, FOU and GUE) implement this
+The GRE and IPIP adapters (Native, FOU and GUE) and native WireGuard implement this
 transition. Other backends currently expose `local_activation_supported:
 false`; do not emulate the transition with arbitrary interface or service
 commands. The menu exposes actions only where the adapter implements them.
@@ -434,9 +434,24 @@ commands. The menu exposes actions only where the adapter implements them.
   Restart of a paused Link is rejected; Resume is the explicit choice.
   It may interrupt traffic. It is not a peer restart or pairing reset.
 
+Native WireGuard retains its protected key, configured peer and reserved UDP
+port when paused. The Linux interface down transition releases its live UDP
+sockets; resuming or restarting must verify that the port can be reopened.
+Administrative activation does not guarantee a fresh peer handshake or
+connectivity. The existing `resume-wireguard` handoff retry does not override
+paused intent. If Resume must recreate an absent native WireGuard interface
+and its final administrative-up acknowledgement fails, compensation checks
+the exact newly created generation and observed state before deleting it.
+A failed Resume does not clear paused intent; uncertain or changed ownership
+is reported for reconciliation rather than deleting a possible replacement.
+WSS and QUIC require their own lifecycle transitions.
+
 Restore skips paused Links, including after reboot; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
-works for a paused Link using exact ownership. Failed Remove compensation
+works for a paused Link using exact ownership. Managed MTU compensation for
+native GRE/IPIP, L2TPv3 and WireGuard restores the captured live MTU of the
+verified reconstructed interface, not a recalculated policy or a kernel
+default. Failed Remove compensation
 reconstructs the original administrative state without bringing an
 originally down interface up. An interruption before a durable commit can
 leave the previous saved intent and a different local state; inspect status
@@ -529,7 +544,7 @@ superseded) and `local_activation_supported` (implemented adapter
 capability, not host readiness). Paused status reports the observation
 `local_activation.state` as down, absent, up (drift), or unknown. It
 never claims a verified operational interface or measured connectivity.
-For active GRE/IPIP intent, failed live verification is still a nonzero
+For active GRE/IPIP/native WireGuard intent, failed live verification is still a nonzero
 status with the top-level typed `error`. When the committed Link is known,
 the error response also includes its `link` summary, `interface_verified:
 false`, `connectivity: "not_measured"`, and ownership-verified

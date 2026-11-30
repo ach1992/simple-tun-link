@@ -55,7 +55,18 @@ func (b Backend) SupportsLocalMTUEdit() bool {
 // Managed helpers and other native adapters need their own qualified transition,
 // not a blanket interface-down assumption.
 func (b Backend) SupportsLocalActivation() bool {
-	return b == BackendGRE || b == BackendIPIP
+	return b == BackendGRE || b == BackendIPIP || b == BackendWireGuard
+}
+
+// SupportsNativeRemoveMTURestore identifies adapters with exact native
+// reconstruction witnesses. Independent of support for administrative pause.
+func (b Backend) SupportsNativeRemoveMTURestore() bool {
+	switch b {
+	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard:
+		return true
+	default:
+		return false
+	}
 }
 
 type Underlay struct {

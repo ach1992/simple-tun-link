@@ -10,6 +10,16 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
+// NativeRemoveOwnedIndex is the exact configuration witness used to
+// restore captured managed MTU after a failed Remove.
+func (o observation) NativeRemoveOwnedIndex(l domain.Link) int {
+	name, err := InterfaceName(l.ID)
+	if l.Backend != domain.BackendIPIP || err != nil || !o.Target.matchesOwnedConfig(l, name) || o.Target.IfIndex <= 0 {
+		return 0
+	}
+	return o.Target.IfIndex
+}
+
 // LocalActivation is consumed only after this observation was verified.
 func (o observation) LocalActivation() core.LocalActivation {
 	if !o.Target.Exists {

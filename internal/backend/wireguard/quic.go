@@ -119,7 +119,7 @@ func (b *Backend) requireCompleteQUICOriginal(ctx context.Context, link domain.L
 	if err != nil || len(addresses) != 1 || addresses[0] != link.Addresses.Local || !slices.Equal(addresses, wg.IPv4Addresses) {
 		return fmt.Errorf("original QUIC WireGuard address metadata differs")
 	}
-	if err := b.requireOriginalWSSNoPSK(ctx, wg); err != nil {
+	if err := b.requireNoPresharedKey(ctx, wg); err != nil {
 		return err
 	}
 	return ctx.Err()

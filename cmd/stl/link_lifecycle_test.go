@@ -35,6 +35,13 @@ func (o lifecycleObserved) LocalActivation() backend.LocalActivation {
 	return backend.LocalActivation{State: state, IfIndex: 77}
 }
 
+func (o lifecycleObserved) NativeRemoveOwnedIndex(domain.Link) int {
+	if o.present {
+		return 77
+	}
+	return 0
+}
+
 func (lifecycleObserved) ObservedResources() []domain.ResourceClaim { return nil }
 
 type lifecyclePlan struct {

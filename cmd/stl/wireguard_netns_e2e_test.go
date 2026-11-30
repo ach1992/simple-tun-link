@@ -4,11 +4,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,7 +20,9 @@ import (
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // Explicit opt-in REAL kernel acceptance using two disposable veth-backed
@@ -56,14 +62,44 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	action := os.Getenv("STL_WG_E2E_ACTION")
+	var effects nativeCompensationEffects
+	setUp := effects.setUp
+	injected := false
+	upObserved := false
+	if action == "paused-absent-resume-ack-after" || action == "paused-absent-resume-ack-before" {
+		if !crossMode || filepath.Base(root) != "a" {
+			t.Fatal("activation ACK injection requires the existing cross-backend sender fixture")
+		}
+		setUp = func(ctx context.Context, index int) error {
+			if action == "paused-absent-resume-ack-after" {
+				if err := effects.setUp(ctx, index); err != nil {
+					return err
+				}
+				// Attest the actual indexed kernel effect before simulating
+				// acknowledgement loss. Do not synthesize an UP observation.
+				name, _ := wgbackend.InterfaceName(testID)
+				raw, err := runner.Run(ctx, "ip", "-json", "link", "show", "dev", name)
+				var rows []struct {
+					IfIndex int      `json:"ifindex"`
+					Flags   []string `json:"flags"`
+				}
+				if err != nil || json.Unmarshal(raw.Stdout, &rows) != nil || len(rows) != 1 || rows[0].IfIndex != index || !slices.Contains(rows[0].Flags, "UP") {
+					return errors.New("actual native activation effect not witnessed")
+				}
+				upObserved = true
+			}
+			injected = true
+			return errors.New("synthetic native creation activation ACK failure")
+		}
+	}
 	backendWG, err := wgbackend.New(wgbackend.Options{Runner: runner, Routes: linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
-		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}}, Keys: keys})
+		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}}, Keys: keys, SetUp: setUp, SetAdmin: effects.setAdmin, DeleteLink: effects.deleteLink})
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{backendWG}, probeRunner: runner}
-	action := os.Getenv("STL_WG_E2E_ACTION")
+	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{backendWG}, probeRunner: runner, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	handoff := filepath.Join(filepath.Dir(root), "a", "receiver.stl")
 	call := func(args []string, input []byte) map[string]any {
 		t.Helper()
@@ -135,6 +171,116 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		if resp["changed"] != false {
 			t.Fatal("verified sender retry should be idempotent")
 		}
+	case "pause", "pause-again", "activate-resume", "restart":
+		op := action
+		if action == "pause-again" {
+			op = "pause"
+		}
+		if action == "activate-resume" {
+			op = "resume"
+		}
+		before, err := state.NewFileStore(root).Load(t.Context())
+		original, found := before.Find(testID)
+		if err != nil || !found {
+			t.Fatal("missing original WG identity")
+		}
+		resp := call([]string{"link", op, string(testID), "--confirm", string(testID), "--json"}, nil)
+		wantState, wantDesired := "up", "active"
+		if op == "pause" {
+			wantState, wantDesired = "down", "paused"
+		}
+		a, ok := resp["local_activation"].(map[string]any)
+		if !ok || a["state"] != wantState || resp["link_id"] != string(testID) || resp["desired_lifecycle"] != wantDesired ||
+			resp["changed"] != (action != "pause-again") || resp["desired_changed"] != (action == "pause" || (op == "resume" && original.Paused)) {
+			t.Fatal("wrong native WG lifecycle result")
+		}
+		after, err := state.NewFileStore(root).Load(t.Context())
+		saved, found := after.Find(testID)
+		if err != nil || !found || saved.Paused != (wantDesired == "paused") || saved.Desired != original.Desired {
+			t.Fatal("WG durable intent changed unexpectedly")
+		}
+		if pub, err := keys.LocalPublicIdentity(testID); err != nil || pub != saved.Desired.WireGuard.LocalPublicKey {
+			t.Fatal("WG protected key lost")
+		}
+	case "paused-status":
+		resp := call([]string{"link", "status", string(testID), "--json"}, nil)
+		a, ok := resp["local_activation"].(map[string]any)
+		link, linkOK := resp["link"].(map[string]any)
+		if !ok || !linkOK || a["state"] != "down" || link["desired_lifecycle"] != "paused" ||
+			resp["interface_verified"] != false || resp["connectivity"] != "not_measured" {
+			t.Fatal("wrong paused WG status")
+		}
+	case "active-down-status", "active-absent-status":
+		var out, errOut bytes.Buffer
+		code := runWithRuntimeInput([]string{"link", "status", string(testID), "--json"}, bytes.NewReader(nil), &out, &errOut, opts)
+		verifyNativeActiveDriftStatus(t, root, testID, action, code, out.String(), errOut.String())
+	case "paused-handoff-retry":
+		raw := readHandoff()
+		token := setupLinkConfirmation(strings.TrimSpace(string(raw)))
+		var out, errOut bytes.Buffer
+		code := runWithRuntimeInput([]string{"link", "resume-wireguard", "--stdin", "--confirm", token, "--json"}, bytes.NewReader(raw), &out, &errOut, opts)
+		var response map[string]any
+		if code == 0 || json.Unmarshal(out.Bytes(), &response) != nil {
+			t.Fatal("paused sender retry did not fail")
+		}
+		e, ok := response["error"].(map[string]any)
+		if !ok || e["reason_code"] != "link_paused" {
+			t.Fatal("paused sender retry returned wrong reason")
+		}
+	case "set-mtu":
+		call([]string{"link", "set-mtu", string(testID), "1300", "--confirm", string(testID), "--json"}, nil)
+	case "paused-remove-commit-fail":
+		verifyNativePausedRemoveCompensation(t, root, testID, backendWG, locks, &effects)
+	case "paused-absent-resume-ack-after", "paused-absent-resume-ack-before":
+		ctx := t.Context()
+		store := state.NewFileStore(root)
+		before, err := store.Load(ctx)
+		original, found := before.Find(testID)
+		if err != nil || !found || !original.Paused {
+			t.Fatal("missing committed paused fixture")
+		}
+		seen, err := backendWG.ObserveLocalActivation(ctx, original.Desired, original.OwnedResources)
+		if err != nil || seen.State != "absent" || seen.IfIndex != 0 {
+			t.Fatal("fault injection requires verified absent selected native interface")
+		}
+		pub, err := keys.LocalPublicIdentity(testID)
+		if err != nil || pub != original.Desired.WireGuard.LocalPublicKey {
+			t.Fatal("missing protected local identity")
+		}
+		var out, errOut bytes.Buffer
+		exit := runWithRuntimeInput([]string{"link", "resume", string(testID), "--confirm", string(testID), "--json"}, bytes.NewReader(nil), &out, &errOut, opts)
+		var failed lifecycleFailureResponse
+		wantUp := action == "paused-absent-resume-ack-after"
+		wantWrites := 0
+		if wantUp {
+			wantWrites = 1
+		}
+		if exit != 1 || errOut.Len() != 0 || json.Unmarshal(out.Bytes(), &failed) != nil || failed.SchemaVersion != jsonSchemaVersion ||
+			failed.Error == nil || failed.Error.Code != stlerr.CodeApply || failed.Error.Operation != "link_resume" ||
+			failed.Error.Evidence == nil || failed.Error.Evidence.Stage != "apply" || failed.Error.Evidence.HostMutation != "attempted" ||
+			failed.Error.Evidence.DesiredState != "no_commit_attempted" || failed.Error.Evidence.Rollback != "completed_unverified" ||
+			failed.Outcome != "unconfirmed" || !injected || effects.deletes != 1 || effects.upWrites != wantWrites || upObserved != wantUp {
+			t.Fatalf("native absent Resume fault evidence: exit=%d injected=%t upObserved=%t deletes=%d upWrites=%d error=%+v", exit, injected, upObserved, effects.deletes, effects.upWrites, failed.Error)
+		}
+		after, err := store.Load(ctx)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatal("failed Resume modified durable intent or sibling records")
+		}
+		if current, err := keys.LocalPublicIdentity(testID); err != nil || current != pub {
+			t.Fatal("failed Resume changed protected key")
+		}
+		seen, err = backendWG.ObserveLocalActivation(ctx, original.Desired, original.OwnedResources)
+		if err != nil || seen.State != "absent" || seen.IfIndex != 0 {
+			t.Fatal("failed Resume did not restore verified local absence")
+		}
+		status := call([]string{"link", "status", string(testID), "--json"}, nil)
+		a, ok := status["local_activation"].(map[string]any)
+		link, linkOK := status["link"].(map[string]any)
+		if !ok || !linkOK || a["state"] != "absent" || link["desired_lifecycle"] != "paused" ||
+			status["interface_verified"] != false || status["connectivity"] != "not_measured" {
+			t.Fatal("failed Resume status lost paused/absent distinction")
+		}
+		t.Logf("WG_ABSENT_PAUSED_RESUME_ACK_COMPENSATION=PASS action=%s actual_up=%t deletes=%d", action, upObserved, effects.deletes)
 	case "status":
 		resp := call([]string{"link", "status", string(testID), "--json"}, nil)
 		wg, ok := resp["wireguard_state"].(map[string]any)

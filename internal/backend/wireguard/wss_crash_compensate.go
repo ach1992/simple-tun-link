@@ -158,7 +158,7 @@ func (b *Backend) verifyOriginalCrashWG(ctx context.Context, link domain.Link,
 			if err := b.inspectPublicWG(ctx, &candidate); err != nil {
 				return fmt.Errorf("incomplete original marked staging WG readback: %w", err)
 			}
-			if err := b.requireOriginalWSSNoPSK(ctx, candidate); err != nil {
+			if err := b.requireNoPresharedKey(ctx, candidate); err != nil {
 				return err
 			}
 			addresses, err := b.originalWSSAddresses(ctx, staging, candidate.IfIndex)
@@ -184,7 +184,7 @@ func (b *Backend) verifyOriginalCrashWG(ctx context.Context, link domain.Link,
 		if !originalWSSWGConfigSubset(target, link) {
 			return fmt.Errorf("original kernel WG public configuration drift is unverified")
 		}
-		if err := b.requireOriginalWSSNoPSK(ctx, target); err != nil {
+		if err := b.requireNoPresharedKey(ctx, target); err != nil {
 			return err
 		}
 	}
@@ -196,17 +196,17 @@ func (b *Backend) verifyOriginalCrashWG(ctx context.Context, link domain.Link,
 // consume through a bounded runner, never retain it in observedLink/State,
 // stringify/log it, publish it in a diagnostic, or echo it in an error.
 // For a configured peer, only the literal (none) is an acceptable PSK.
-func (b *Backend) requireOriginalWSSNoPSK(ctx context.Context, wg observedLink) error {
+func (b *Backend) requireNoPresharedKey(ctx context.Context, wg observedLink) error {
 	bounded, ok := b.runner.(linux.BoundedRunner)
 	if !ok || ctx.Err() != nil {
-		return fmt.Errorf("original WG preshared-key attestation unavailable")
+		return fmt.Errorf("WG preshared-key attestation unavailable")
 	}
 	out, err := bounded.RunBounded(ctx, linux.CaptureLimits{Stdout: 4096, Stderr: 4096},
 		b.wgBinary, "show", wg.Name, "preshared-keys")
 	defer clear(out.Stdout)
 	defer clear(out.Stderr)
 	if err != nil || ctx.Err() != nil || len(out.Stderr) != 0 {
-		return fmt.Errorf("original WG preshared-key attestation unavailable")
+		return fmt.Errorf("WG preshared-key attestation unavailable")
 	}
 	rows := bytes.Fields(out.Stdout)
 	if len(wg.Peers) == 0 && len(rows) == 0 {
@@ -215,7 +215,7 @@ func (b *Backend) requireOriginalWSSNoPSK(ctx context.Context, wg observedLink) 
 	if len(wg.Peers) != 1 || len(rows) != 2 ||
 		!bytes.Equal(rows[0], []byte(wg.Peers[0])) ||
 		!bytes.Equal(rows[1], []byte("(none)")) {
-		return fmt.Errorf("original WG preshared-key configuration is not independently verified absent")
+		return fmt.Errorf("WG preshared-key configuration is not independently verified absent")
 	}
 	return nil
 }

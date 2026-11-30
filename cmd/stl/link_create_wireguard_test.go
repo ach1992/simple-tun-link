@@ -298,3 +298,34 @@ func TestWireGuardSenderAfterHandoffFailureAllowsExactResumeWithoutSecretLeaks(t
 		t.Fatalf("sender resume changed identity: %+v %v", after, err)
 	}
 }
+
+func TestPausedWireGuardSenderRetryIsExplicitlyDenied(t *testing.T) {
+	root, parent, fake, opts := newCreatorTest(t)
+	link, _ := makeLifecycleDesired(t, "a", "10.70.20.0/31")
+	output := filepath.Join(parent, "paused.stl")
+	code, _, errText := creatorRun([]string{"link", "create-wireguard", "--stdin", "--output", output, "--json"}, creatorRequest(t, link), opts)
+	if code != 0 || errText != "" {
+		t.Fatal("could not create test sender")
+	}
+	raw, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := string(link.ID)
+	code, _, errText = creatorRun([]string{"link", "pause", id, "--confirm", id, "--json"}, "", opts)
+	if code != 0 || errText != "" {
+		t.Fatal("could not pause test sender")
+	}
+	applies := len(fake.applies)
+	code, out, errText := creatorRun([]string{"link", "resume-wireguard", "--stdin", "--confirm", setupLinkConfirmation(strings.TrimSpace(string(raw))), "--json"}, string(raw), opts)
+	var result lifecycleFailureResponse
+	if code == 0 || errText != "" || json.Unmarshal([]byte(out), &result) != nil || result.Error == nil || result.Error.ReasonCode != "link_paused" || result.Error.Evidence == nil || result.Error.Evidence.HostMutation != "not_attempted" ||
+		len(fake.applies) != applies || !fake.down[link.ID] {
+		t.Fatalf("paused sender retry: %d %+v", code, result.Error)
+	}
+	snapshot, err := state.NewFileStore(root).Load(context.Background())
+	record, ok := snapshot.Find(link.ID)
+	if err != nil || !ok || !record.Paused {
+		t.Fatal("lost saved paused intent")
+	}
+}

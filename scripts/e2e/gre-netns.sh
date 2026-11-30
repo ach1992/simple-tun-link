@@ -473,6 +473,57 @@ if [[ -v STL_E2E_CROSS_WG && "$STL_E2E_CROSS_WG" == approved ]]; then
   ip netns exec "$ns_a" ping -n -c 3 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
   ip netns exec "$ns_b" ping -n -c 3 -W 3 -I 10.83.10.1 10.83.10.0 >/dev/null
   echo 'CROSS_WG_BIDIRECTIONAL_ENCRYPTED=PASS'
+
+  # Qualify administrative transitions on the existing exact fixture,
+  # including key-bound legacy sender retry and isolated sibling traffic.
+  wg_dev="stlwg${wg_id:4:10}"
+  wg_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$wg_dev/ifindex")"
+  run_cross_wg_side a pause
+  run_cross_wg_side a pause-again
+  run_cross_wg_side a paused-status
+  run_cross_wg_side a paused-handoff-retry
+  if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I 10.83.10.1 10.83.10.0 >/dev/null 2>&1; then
+    echo 'FAIL: paused WireGuard passed peer traffic' >&2; exit 1
+  fi
+  for gre_mode in native fou gue; do select_mode "$gre_mode"; traffic; done
+  run_cross_wg_side a activate-resume
+  run_cross_wg_side a restart
+  [[ "$(ip netns exec "$ns_a" cat "/sys/class/net/$wg_dev/ifindex")" == "$wg_index" ]]
+  set_fixture_link_down "$wg_dev" "$wg_id"
+  run_cross_wg_side a active-down-status
+  run_cross_wg_side a activate-resume
+  run_cross_wg_side a set-mtu
+  run_cross_wg_side a pause
+  run_cross_wg_side a paused-remove-commit-fail
+  run_cross_wg_side a paused-status
+  if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I 10.83.10.1 10.83.10.0 >/dev/null 2>&1; then
+    echo 'FAIL: compensated paused WireGuard passed peer traffic' >&2; exit 1
+  fi
+  for gre_mode in native fou gue; do select_mode "$gre_mode"; traffic; done
+  # A paused Link may be absent after reboot. Qualify the creation path's
+  # late activation acknowledgement failures without discarding saved
+  # intent, firewall reservations, protected credentials or sibling Links.
+  [[ "$(ip -n "$ns_a" -d link show dev "$wg_dev")" == *"alias stl:$wg_id"* ]]
+  ip -n "$ns_a" link delete dev "$wg_dev"
+  for ack in before after; do
+    run_cross_wg_side a "paused-absent-resume-ack-$ack"
+    if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I 10.83.10.1 10.83.10.0 >/dev/null 2>&1; then
+      echo 'FAIL: failed absent Resume passed peer traffic' >&2; exit 1
+    fi
+    assert_stl_firewall_rule_count "$ns_a" "$wg_id" 1
+    for gre_mode in native fou gue; do select_mode "$gre_mode"; traffic; done
+  done
+  run_cross_wg_side a activate-resume
+  ip netns exec "$ns_a" ping -n -c 3 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
+  [[ "$(ip -n "$ns_a" -d link show dev "$wg_dev")" == *"alias stl:$wg_id"* ]]
+  ip -n "$ns_a" link delete dev "$wg_dev"
+  run_cross_wg_side a active-absent-status
+  run_cross_wg_side a activate-resume
+  ip netns exec "$ns_a" ping -n -c 3 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
+  ip netns exec "$ns_b" ping -n -c 3 -W 3 -I 10.83.10.1 10.83.10.0 >/dev/null
+  assert_stl_firewall_rule_count "$ns_a" "$wg_id" 1
+  assert_stl_firewall_rule_count "$ns_b" "$wg_id" 1
+  echo 'WG_NATIVE_LOCAL_ACTIVATION=PASS'
   run_cross_wg_side a status
   run_cross_wg_side b status
   run_cross_wg_side a diagnose
