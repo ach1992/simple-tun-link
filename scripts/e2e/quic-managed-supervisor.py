@@ -983,6 +983,46 @@ def run_lab():
         if any(identity(peer, link) != siblings[(peer, link)] for link in (second_id, native_id)):
             reject("retained activation changed a sibling")
 
+    def private_one_way(sender, receiver, expected):
+        # Source-IP-only probes can leave through the veth default route
+        # when both retained WG devices are down (Linux weak-host/ARP
+        # behavior). Attribute delivery to the selected WG on BOTH ends.
+        # A successful active positive control rules out a broken probe.
+        source = "10.246.1.1" if sender == "alpha" else "10.246.1.2"
+        destination = "10.246.1.1" if receiver == "alpha" else "10.246.1.2"
+        tx_iface = initial_diagnostics[sender]["interface"]
+        rx_iface = initial_diagnostics[receiver]["interface"]
+        receiver_code = (
+            "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+            "s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,sys.argv[1].encode()+b'\\0'); "
+            "s.bind((sys.argv[2],39111)); s.settimeout(2); print('ready',flush=True)\n"
+            "try: data=s.recv(128)\n"
+            "except TimeoutError: sys.exit(0)\n"
+            "sys.exit(42 if data==b'stl-selected-wg-probe' else 43)"
+        )
+        sender_code = (
+            "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+            "s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,sys.argv[1].encode()+b'\\0'); "
+            "s.bind((sys.argv[2],0))\n"
+            "try: s.sendto(b'stl-selected-wg-probe',(sys.argv[3],39111))\n"
+            "except OSError: pass"
+        )
+        listener = subprocess.Popen(prefix(receiver) + ["python3", "-c", receiver_code, rx_iface, destination],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            if listener.stdout.readline() != b"ready\n":
+                reject("selected WG one-way probe could not bind receiving interface")
+            command(sender, ["python3", "-c", sender_code, tx_iface, source, destination])
+            outcome = listener.wait(timeout=5)
+            if outcome != (42 if expected else 0):
+                reject("selected WG one-way traffic expectation differs")
+        finally:
+            if listener.poll() is None:
+                listener.terminate()
+                listener.wait(timeout=5)
+
+    for sender, receiver in (("alpha", "beta"), ("beta", "alpha")):
+        private_one_way(sender, receiver, True)
     mtu = 1337
     for peer in ("alpha", "beta"):
         name = initial_diagnostics[peer]["interface"]
@@ -994,8 +1034,15 @@ def run_lab():
             reject("idempotent retained Pause dispatched changes")
         cli(peer, ["restore", "--all"])
         retained(peer, True, mtu)
-        if ping("alpha", "10.246.1.1", "10.246.1.2", False) or ping("beta", "10.246.1.2", "10.246.1.1", False):
-            reject("paused selected original still passed private traffic")
+        # A source-address-only successful ping is not selected-path
+        # evidence. Retain route attribution for this disposable fixture.
+        for sender, source, destination in (("alpha", "10.246.1.1", "10.246.1.2"),
+                                            ("beta", "10.246.1.2", "10.246.1.1")):
+            route = command(sender, ["ip", "-j", "route", "get", destination, "from", source], check=False)
+            device = "unreachable" if route.returncode else json.loads(route.stdout)[0].get("dev", "unknown")
+            print("QUIC_MANAGED_PAUSED_ROUTE_OBSERVATION=" + json.dumps({"paused_peer": peer, "sender": sender, "device": device}), flush=True)
+        for sender, receiver in (("alpha", "beta"), ("beta", "alpha")):
+            private_one_way(sender, receiver, False)
         applications("10.246.2")
         ping("alpha", "10.246.3.1", "10.246.3.2")
         print("QUIC_MANAGED_RETAINED_PAUSE_SIBLINGS=PASS peer=" + peer, flush=True)
@@ -1037,6 +1084,8 @@ def run_lab():
     if not recovered:
         reject("retained Resume did not recover actual private traffic")
     applications("10.246.1")
+    for sender, receiver in (("alpha", "beta"), ("beta", "alpha")):
+        private_one_way(sender, receiver, True)
     for peer in ("alpha", "beta"):
         before = active_helper_identity(test_rpc(peer, record(peer, first_id), "observe"))
         cli(peer, ["restart", first_id, "--confirm", first_id, "--json"])
@@ -1048,6 +1097,8 @@ def run_lab():
     if not recovered:
         reject("retained Restart did not recover actual private traffic")
     applications("10.246.1")
+    for sender, receiver in (("alpha", "beta"), ("beta", "alpha")):
+        private_one_way(sender, receiver, True)
     applications("10.246.2")
     print("QUIC_MANAGED_RETAINED_RESUME_RESTART_TRAFFIC=PASS", flush=True)
 
