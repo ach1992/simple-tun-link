@@ -22,6 +22,8 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 	switch req.Operation {
 	case core.OperationEnsure:
 		return b.applyEnsure(ctx, req, obs, p)
+	case core.OperationPause:
+		return b.changeLocalActivation(ctx, req, p.activationBefore, false, false)
 	case core.OperationRemove:
 		return b.applyRemove(ctx, req, obs, p)
 	default:
@@ -43,8 +45,12 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 	progress := creationProgress{}
 	fouCreated := false
 	var firewallUndo func(context.Context) error
+	var activationUndo core.Rollback
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
+		if activationUndo != nil {
+			errs = append(errs, activationUndo(undoCtx))
+		}
 		if firewallUndo != nil {
 			errs = append(errs, firewallUndo(undoCtx))
 		}
@@ -82,7 +88,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 			return rollback, fmt.Errorf("GRE repair requires explicit reconciliation")
 		}
 		var err error
-		progress, err = b.createOwnedInterface(ctx, req.Link, p.name)
+		progress, err = b.createOwnedInterface(ctx, req.Link, p.name, true)
 		if err != nil {
 			return rollback, err
 		}
@@ -94,10 +100,17 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 		}
 		firewallUndo = undo
 	}
+	if p.activationChange {
+		var err error
+		activationUndo, err = b.changeLocalActivation(ctx, req, p.activationBefore, true, req.RestartLocal)
+		if err != nil {
+			return rollback, err
+		}
+	}
 	return rollback, nil
 }
 
-func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observation, p plan) (core.Rollback, error) {
+func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
 	firewallRemoved := false
 	interfaceRemoved := false
 	fouRemoved := false
@@ -108,7 +121,10 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 			errs = append(errs, err)
 		}
 		if interfaceRemoved {
-			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name)
+			// Reconstruct the observed administrative state, not the active
+			// Ensure default. Paused/down Links must never briefly carry traffic
+			// during compensation, including when reconstruction fails.
+			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name, original.Target.Up)
 			errs = append(errs, err)
 		}
 		if firewallRemoved {
@@ -131,7 +147,7 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 			return rollback, err
 		}
 		state := fresh.(observation).Target
-		if !state.matches(req.Link, p.name) {
+		if state.IfIndex != original.Target.IfIndex || !state.matchesOwnedConfig(req.Link, p.name) || state.Up != original.Target.Up {
 			return rollback, fmt.Errorf("GRE interface identity changed before removal")
 		}
 		if err := b.deleteLink(ctx, state.IfIndex); err != nil {
@@ -159,7 +175,7 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, _ observati
 	return rollback, nil
 }
 
-func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string) (creationProgress, error) {
+func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string, up bool) (creationProgress, error) {
 	progress := creationProgress{}
 	args := []string{"link", "add", name}
 	args = append(args, greTypeArgs(link)...)
@@ -214,17 +230,21 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		return progress, fmt.Errorf("verify GRE Link Address: created interface address state changed or is ambiguous")
 	}
 
-	progress.UpAttempted = true
-	if err := b.setUp(ctx, index); err != nil {
-		return progress, fmt.Errorf("activate GRE interface: %w", err)
+	if up {
+		progress.UpAttempted = true
+		if err := b.setUp(ctx, index); err != nil {
+			return progress, fmt.Errorf("activate GRE interface: %w", err)
+		}
+		progress.UpConfirmed = true
+		state, err = b.verifyCreatedInterface(ctx, link, name, index, link.ID)
+		if err != nil {
+			return progress, err
+		}
 	}
-	progress.UpConfirmed = true
-	state, err = b.verifyCreatedInterface(ctx, link, name, index, link.ID)
-	if err != nil {
-		return progress, err
-	}
-	if !state.matches(link, name) || !rollbackStateMatchesCreationProgress(state, link, name, progress) {
-		return progress, fmt.Errorf("verify activated GRE interface: final state changed or is incomplete")
+	// For down reconstruction the preceding exact address/owner/index
+	// readback is already the final observation; no administrative write.
+	if !state.matchesOwnedConfig(link, name) || state.Up != up || !rollbackStateMatchesCreationProgress(state, link, name, progress) {
+		return progress, fmt.Errorf("verify reconstructed GRE interface: final state changed or is incomplete")
 	}
 	return progress, nil
 }

@@ -250,6 +250,36 @@ func restoreDependencyOrder(saved []state.LinkRecord) []state.LinkRecord {
 	return ordered
 }
 
+// KnownLocalDependents reports persisted topology candidates that use a
+// selected Link's local private address as an underlay source, transitively.
+// Actual routes and external application dependencies may differ.
+func KnownLocalDependents(snapshot state.Snapshot, id domain.LinkID) []domain.LinkID {
+	selected, ok := snapshot.Find(id)
+	if !ok {
+		return nil
+	}
+	seen := map[domain.LinkID]bool{id: true}
+	queue := []domain.Link{selected.Desired}
+	var out []domain.LinkID
+	for len(queue) > 0 {
+		parent := queue[0]
+		queue = queue[1:]
+		for _, rec := range snapshot.Links {
+			child := rec.Desired
+			if seen[child.ID] || rec.WSSSupersededBy != "" {
+				continue
+			}
+			if parent.Addresses.Local.IsValid() && child.Underlay.Local == parent.Addresses.Local.Addr() {
+				seen[child.ID] = true
+				out = append(out, child.ID)
+				queue = append(queue, child)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // restorePersisted holds the per-Link lock while refreshing committed intent.
 // Unlike Ensure(userInput), it never replays stale intent captured before a
 // concurrent Remove or update. It calls the same normal executeLocked engine.
@@ -265,7 +295,7 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot reload persisted Link intent", err)
 	}
 	record, exists := fresh.Find(id)
-	if exists && record.WSSSupersededBy != "" {
+	if exists && (record.WSSSupersededBy != "" || record.Paused) {
 		return Result{}, false, nil
 	}
 	if !exists {

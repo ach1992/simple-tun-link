@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -104,13 +105,19 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	}
 	runner := linux.ExecRunner{}
 	locks := state.NewLockManager(root)
+	var effects nativeCompensationEffects
 	adapter, err := ipipbackend.New(ipipbackend.Options{
 		Runner: runner, Routes: linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
 		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+		SetUp:      effects.setUp, SetAdmin: effects.setAdmin, DeleteLink: effects.deleteLink,
 	})
 	if err != nil {
 		t.Fatal("initialize production IPIP backend", err)
+	}
+	if action == "paused-remove-commit-fail" {
+		verifyNativePausedRemoveCompensation(t, root, id, adapter, locks, &effects)
+		return
 	}
 	options := &runtimeOptions{
 		stateRoot: root, backends: []backend.Backend{adapter}, probeRunner: runner,
@@ -123,6 +130,14 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	switch action {
 	case "ensure", "reensure", "conflict":
 		args = []string{"link", "ensure", "--stdin", "--json"}
+	case "pause", "pause-again", "resume", "restart":
+		op := action
+		if action == "pause-again" {
+			op = "pause"
+		}
+		args = []string{"link", op, string(id), "--confirm", string(id), "--json"}
+	case "paused-status", "active-down-status", "active-absent-status":
+		args = []string{"link", "status", string(id), "--json"}
 	case "status":
 		args = []string{"link", "status", string(id), "--json"}
 	case "diagnose":
@@ -136,6 +151,10 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	exit := runWithRuntimeInput(args, bytes.NewReader(desired), &stdout, &stderr, options)
+	if action == "active-down-status" || action == "active-absent-status" {
+		verifyNativeActiveDriftStatus(t, root, id, action, exit, stdout.String(), stderr.String())
+		return
+	}
 	var result map[string]any
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		t.Fatalf("invalid IPIP machine JSON action=%s exit=%d stdout=%q stderr=%q: %v",
@@ -160,6 +179,33 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	case "ensure", "reensure":
 		if result["link_id"] != string(id) || result["changed"] != (action == "ensure") || result["removed"] == true {
 			t.Fatalf("IPIP ensure/idempotency mismatch: %s", stdout.String())
+		}
+	case "pause", "pause-again", "resume", "restart":
+		wantState, wantDesired := "up", "active"
+		op := action
+		if action == "pause" || action == "pause-again" {
+			wantState, wantDesired = "down", "paused"
+			op = "pause"
+		}
+		observed, ok := result["local_activation"].(map[string]any)
+		if !ok || observed["state"] != wantState || result["link_id"] != string(id) ||
+			result["operation"] != "link_"+op || result["desired_lifecycle"] != wantDesired ||
+			result["changed"] != (action != "pause-again") || result["desired_changed"] != (action == "pause" || action == "resume") ||
+			result["removed"] != false {
+			t.Fatalf("local lifecycle result: %s", stdout.String())
+		}
+		snapshot, loadErr := state.NewFileStore(root).Load(context.Background())
+		record, found := snapshot.Find(id)
+		if loadErr != nil || !found || record.Paused != (wantDesired == "paused") || record.Desired.ID != id {
+			t.Fatalf("local lifecycle intent not durable: %v", loadErr)
+		}
+	case "paused-status":
+		observed, ok := result["local_activation"].(map[string]any)
+		summary, summaryOK := result["link"].(map[string]any)
+		if !ok || observed["state"] != "down" || !summaryOK || summary["desired_lifecycle"] != "paused" ||
+			summary["local_activation_supported"] != true || result["interface_verified"] != false ||
+			result["connectivity"] != "not_measured" {
+			t.Fatalf("paused status: %s", stdout.String())
 		}
 	case "status":
 		if result["interface_verified"] != true || result["ipip_state"] == nil ||

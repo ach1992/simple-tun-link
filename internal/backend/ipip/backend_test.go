@@ -34,13 +34,14 @@ func testLink() domain.Link {
 }
 
 type fakeRunner struct {
-	link                 domain.Link
-	name                 string
-	state                observedLink
-	extra                []observedLink
-	mappings             []fouMapping
-	commands             []string
-	addressIndexOverride int
+	failFOUDeleteAfterEffect bool
+	link                     domain.Link
+	name                     string
+	state                    observedLink
+	extra                    []observedLink
+	mappings                 []fouMapping
+	commands                 []string
+	addressIndexOverride     int
 }
 
 func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
@@ -113,6 +114,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 	case strings.HasPrefix(joined, "fou del port "):
 		port, _ := UDPPort(r.link)
 		r.mappings = slices.DeleteFunc(r.mappings, func(m fouMapping) bool { return m.Port == port })
+		if r.failFOUDeleteAfterEffect {
+			return linux.CommandResult{}, errors.New("simulated receive mapping delete ACK failure after effect")
+		}
 		return linux.CommandResult{}, nil
 	default:
 		return linux.CommandResult{}, fmt.Errorf("unexpected command: %s", joined)

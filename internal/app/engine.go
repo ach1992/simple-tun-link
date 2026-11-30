@@ -79,7 +79,9 @@ type Result struct {
 	Removed bool
 	// DesiredChanged is set by saved-Link edits; it distinguishes an intent change
 	// from a host-resource change (for example MTU opt-out).
-	DesiredChanged bool
+	DesiredChanged  bool
+	LocalActivation *backend.LocalActivation
+	DependentLinks  []domain.LinkID
 
 	// Tracks whether this Engine invocation called backend Apply or host
 	// restore persistence. Internal-only, never part of CLI JSON.
@@ -536,6 +538,14 @@ func (e *Engine) executeEnsure(ctx context.Context, desired domain.Link, rejectR
 // the maintenance lease and the exact Link lock, with a fresh State snapshot.
 func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
 	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission) (Result, error) {
+	return e.executeEnsureLockedWithActivation(ctx, desired, snapshot, rejectReconfiguration, provision, admission, backend.Request{})
+}
+
+func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
+	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission, activation backend.Request) (Result, error) {
+	if stored, exists := snapshot.Find(desired.ID); exists && stored.Paused && !activation.ResumePaused {
+		return Result{}, pausedLinkError("ensure", desired)
+	}
 	if stored, exists := snapshot.Find(desired.ID); exists && stored.WSSSupersededBy != "" {
 		blocked := stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID),
 			string(desired.Backend), "superseded WSS original remains protected; ordinary Ensure cannot reactivate it")
@@ -678,7 +688,7 @@ func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, s
 		}
 	}
 	result, err := e.executeLockedWithSpoofProvision(ctx,
-		backend.Request{Operation: backend.OperationEnsure, Prior: prior, Link: desired}, record, spoofProvision)
+		backend.Request{Operation: backend.OperationEnsure, Prior: prior, Link: desired, ResumePaused: activation.ResumePaused, RestartLocal: activation.RestartLocal, AllowDependent: activation.AllowDependent, ExpectedDependents: activation.ExpectedDependents}, record, spoofProvision)
 	if err != nil && credentialProvisionAttempted {
 		if observed := stlerr.EvidenceOf(err); observed != nil {
 			observed.CredentialProvision = "attempted"
@@ -720,6 +730,13 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}()
 	request.OwnedResources = append([]domain.ResourceClaim(nil), prior.OwnedResources...)
 	link := request.Link
+	localTransition := request.Operation == backend.OperationPause || request.ResumePaused || request.RestartLocal
+	if localTransition && (!link.Backend.SupportsLocalActivation() || prior.Desired != link) {
+		return Result{}, stlerr.New(stlerr.CodeUnsupported, string(request.Operation), string(link.ID), string(link.Backend), "local lifecycle transition requires an exact committed supported Link")
+	}
+	if request.Operation == backend.OperationEnsure && prior.Paused && !request.ResumePaused {
+		return Result{}, pausedLinkError("ensure", link)
+	}
 	if link.Backend == domain.BackendWireGuardQUIC {
 		ctx, err = e.quicInitialContext(ctx, link, prior)
 		if err != nil {
@@ -809,6 +826,31 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	fresh, err := e.store.Load(ctx)
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, string(request.Operation), string(link.ID), string(link.Backend), "cannot reload local state", err)
+	}
+	if localTransition && !stateMatchesPrior(fresh, link.ID, prior) {
+		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "committed lifecycle intent changed under resource locks")
+	}
+	if stored, exists := fresh.Find(link.ID); exists && stored.Paused && request.Operation == backend.OperationEnsure && !request.ResumePaused {
+		return Result{}, pausedLinkError("ensure", link)
+	}
+	if request.Operation == backend.OperationPause || request.RestartLocal {
+		dependents := KnownLocalDependents(fresh, link.ID)
+		defer func() { result.DependentLinks = dependents }()
+		if request.ExpectedDependents != nil && !slices.Equal(dependents, *request.ExpectedDependents) {
+			denied := stlerr.New(stlerr.CodeConflict, "local_activation", string(link.ID), string(link.Backend), "known dependent Links changed since preview")
+			denied.ReasonCode = "saved_link_preview_changed"
+			return Result{}, denied
+		}
+		if len(dependents) > 0 && !request.AllowDependent && !plan.Empty() {
+			denied := stlerr.New(stlerr.CodeConflict, "local_activation", string(link.ID), string(link.Backend), "known configured dependent Links may lose connectivity")
+			denied.ReasonCode = "local_activation_dependents"
+			ids := make([]string, 0, len(dependents))
+			for _, id := range dependents {
+				ids = append(ids, string(id))
+			}
+			denied.NextStep = "Review dependent Links " + strings.Join(ids, ", ") + "; explicitly allow dependent disruption with --allow-dependent if intended."
+			return Result{}, denied
+		}
 	}
 	if stored, exists := fresh.Find(link.ID); exists && stored.WSSSupersededBy != "" &&
 		request.Operation == backend.OperationEnsure {
@@ -1434,8 +1476,24 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 	}
 	evidence.Stage = "verify"
-	if _, err := impl.Verify(verificationCtx, request); err != nil {
-		return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, contextualize(err, stlerr.CodeVerify, string(request.Operation), link, "backend verification failed"))
+	verifiedObservation, verifyErr := impl.Verify(verificationCtx, request)
+	if verifyErr != nil {
+		return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, contextualize(verifyErr, stlerr.CodeVerify, string(request.Operation), link, "backend verification failed"))
+	}
+	var localActivation *backend.LocalActivation
+	if localTransition {
+		witness, ok := verifiedObservation.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, fmt.Errorf("verified local activation observation missing"))
+		}
+		value := witness.LocalActivation()
+		if request.Operation == backend.OperationPause && value.State != "down" && value.State != "absent" ||
+			request.Operation == backend.OperationEnsure && value.State != "up" {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, fmt.Errorf("verified local activation does not match requested intent"))
+		}
+		localActivation = &value
 	}
 	if link.Backend == domain.BackendWireGuardWSS && request.Operation == backend.OperationRemove {
 		// A second, read-only global vacancy test at the RECEIPT boundary
@@ -1535,6 +1593,13 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	remaining := -1
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
 		switch request.Operation {
+		case backend.OperationPause:
+			if !stateMatchesPrior(*snapshot, link.ID, prior) {
+				return fmt.Errorf("committed Link changed before pause publication")
+			}
+			paused := prior
+			paused.Paused = true
+			snapshot.Upsert(paused)
 		case backend.OperationEnsure:
 			if requiresIPsecDevice {
 				device, exists := snapshot.FindIPsecXFRMOperation(link.ID)
@@ -1824,6 +1889,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		LinkID:                link.ID,
 		Changed:               changed,
 		Removed:               request.Operation == backend.OperationRemove,
+		LocalActivation:       localActivation,
 		hostMutationAttempted: evidence.HostMutation != "not_attempted",
 	}, nil
 }
@@ -2141,6 +2207,11 @@ func stateMatchesOperation(snapshot state.Snapshot, request backend.Request,
 	resources []domain.ResourceClaim, originalFiles state.WSSFileIdentity, originalNonce, verifiedBoot string,
 	newOriginal, manualRestore bool, prior state.LinkRecord, terminationProof string) bool {
 	record, exists := snapshot.Find(request.Link.ID)
+	if request.Operation == backend.OperationPause {
+		paused := prior
+		paused.Paused = true
+		return stateMatchesPrior(snapshot, request.Link.ID, paused)
+	}
 	if request.Operation == backend.OperationRemove {
 		if exists {
 			return false
@@ -2166,7 +2237,7 @@ func stateMatchesOperation(snapshot state.Snapshot, request backend.Request,
 			restoreProof = state.WSSColdBootRestore{}
 		}
 	}
-	return exists && record.Desired == request.Link &&
+	return exists && !record.Paused && record.Desired == request.Link &&
 		record.WSSFiles == originalFiles && record.WSSOrigin == originalNonce &&
 		record.WSSKernelBootID == bootID && record.WSSKernelBootSource == bootSource &&
 		record.WSSColdBootRestore == restoreProof &&
@@ -2178,7 +2249,7 @@ func stateMatchesPrior(snapshot state.Snapshot, id domain.LinkID, prior state.Li
 	if prior.Desired.ID == "" {
 		return !exists
 	}
-	return exists && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
+	return exists && record.Paused == prior.Paused && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
 		record.WSSFiles == prior.WSSFiles && record.WSSOrigin == prior.WSSOrigin &&
 		record.WSSKernelBootID == prior.WSSKernelBootID &&
 		record.WSSKernelBootSource == prior.WSSKernelBootSource &&

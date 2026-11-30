@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
 // Manage uses a numbered human selection and the exact canonical Engine.
@@ -31,10 +32,12 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		return 0
 	}
 	var selected domain.Link
+	var selectedRecord state.LinkRecord
 	found := false
 	for _, record := range links {
 		if record.Desired.ID == id {
 			selected = record.Desired
+			selectedRecord = record
 			found = true
 			break
 		}
@@ -49,6 +52,11 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		menuField(out, "Type", fmt.Sprintf("%s / %s", selected.Backend, selected.Encapsulation))
 		menuField(out, "Local IP", selected.Addresses.Local.String())
 		menuField(out, "Other IP", selected.Addresses.Peer.String())
+		if selectedRecord.Paused {
+			menuField(out, "Desired lifecycle", "Paused")
+		} else if selected.Backend.SupportsLocalActivation() {
+			menuField(out, "Desired lifecycle", "Active")
+		}
 		menuSection(out, "Tunnel actions")
 		menuOption(out, "1", "Local status", "Read-only")
 		menuOption(out, "2", "Check connection", "Read-only diagnostics")
@@ -66,9 +74,20 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		if selected.Backend == domain.BackendSpoof {
 			menuActionOption(out, "7", "Fix rp_filter", "Preview Loose/Off or restore previous host settings", "NETWORK")
 		}
-		menuActionOption(out, "8", "Repair tunnel", "Reapply saved local settings; confirm", "REPAIR")
-		if selected.Backend.SupportsLocalMTUEdit() {
+		if !selectedRecord.Paused {
+			menuActionOption(out, "8", "Repair tunnel", "Reapply saved local settings; confirm", "REPAIR")
+		}
+		if !selectedRecord.Paused && selected.Backend.SupportsLocalMTUEdit() {
 			menuActionOption(out, "9", "Edit MTU", "Change this server's MTU policy; confirm", "APPLY")
+		}
+		if selected.Backend.SupportsLocalActivation() {
+			if selectedRecord.Paused {
+				menuActionOption(out, "11", "Resume tunnel", "Enable saved local Link; confirm", "RESUME")
+				menuActionOption(out, "10", "Reapply pause", "Keep paused intent; correct local drift", "PAUSE")
+			} else {
+				menuActionOption(out, "10", "Pause tunnel", "Keep configuration; prevent automatic restore", "PAUSE")
+				menuActionOption(out, "12", "Restart tunnel", "Interrupt and reapply local Link", "RESTART")
+			}
 		}
 		menuOption(out, "0", "Back", "Main menu")
 		fmt.Fprint(out, "Choose an action: ")
@@ -148,13 +167,27 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				break
 			}
 			menuConnectIPsec(input, reader, out, errOut, options, selected)
-		case "8", "9":
+		case "8", "9", "10", "11", "12":
 			editMTU := action == "9"
-			if editMTU && !selected.Backend.SupportsLocalMTUEdit() {
-				menuNotice(out, "WARNING", "In-place MTU editing is not implemented for this backend's original generation.")
-				break
+			code := 0
+			if action == "10" || action == "11" || action == "12" {
+				if !selected.Backend.SupportsLocalActivation() || (action == "11" && !selectedRecord.Paused) || (action == "12" && selectedRecord.Paused) {
+					menuNotice(out, "WARNING", "Action unavailable for this saved lifecycle. Review current status.")
+					break
+				}
+				actions := map[string]string{"10": "pause", "11": "resume", "12": "restart"}
+				code = menuSavedActivation(input, reader, out, errOut, options, selectedRecord, actions[action])
+			} else {
+				if selectedRecord.Paused {
+					menuNotice(out, "WARNING", "Resume the Link explicitly before Repair or Edit.")
+					break
+				}
+				if editMTU && !selected.Backend.SupportsLocalMTUEdit() {
+					menuNotice(out, "WARNING", "In-place MTU editing is not implemented for this backend's original generation.")
+					break
+				}
+				code = menuSavedLifecycle(input, reader, out, errOut, options, selected, editMTU)
 			}
-			code := menuSavedLifecycle(input, reader, out, errOut, options, selected, editMTU)
 			if code != 0 {
 				menuAcknowledge(input, reader, out)
 				return code
@@ -167,6 +200,7 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				for _, record := range current {
 					if record.Desired.ID == id {
 						selected, found = record.Desired, true
+						selectedRecord = record
 						break
 					}
 				}

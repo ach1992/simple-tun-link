@@ -246,6 +246,58 @@ for selected_mode in native fou gue; do
 done
 echo "GRE_SAME_UNDERLAY_MULTI_LINK=PASS"
 
+# Simulate an interrupted local transition only on the already verified
+# fixture interface, leaving the committed intent untouched.
+set_fixture_link_down() {
+  local device="$1" id="$2" observed_alias
+  observed_alias="$(ip -n "$ns_a" -d link show dev "$device")"
+  [[ "$observed_alias" == *"alias stl:$id"* ]] || {
+    echo 'REFUSED: active-drift fixture is not STL-owned' >&2; exit 2;
+  }
+  ip -n "$ns_a" link set dev "$device" down
+}
+
+# Exercise native lifecycle against every GRE encapsulation while the two
+# other GRE Links remain live. Same interface generation, no re-pairing.
+for selected_mode in native fou gue; do
+  select_mode "$selected_mode"
+  selected_id="$link_id"
+  selected_octet="$octet"
+  selected_dev="stl${link_id:4:12}"
+  before_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")"
+  run_side a pause
+  run_side a pause-again
+  run_side a paused-status
+  if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.81.$selected_octet.1" "10.81.$selected_octet.0" >/dev/null 2>&1; then
+    echo "FAIL: paused GRE still delivers peer traffic" >&2; exit 1
+  fi
+  for sibling_mode in native fou gue; do
+    select_mode "$sibling_mode"
+    [[ "$link_id" == "$selected_id" ]] || traffic
+  done
+  select_mode "$selected_mode"
+  run_side a resume
+  run_side a restart
+  set_fixture_link_down "$selected_dev" "$link_id"
+  run_side a active-down-status
+  run_side a restart
+  [[ "$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")" == "$before_index" ]]
+  traffic
+  echo "GRE_${mode}_LOCAL_ACTIVATION=PASS"
+  if [[ "$mode" == fou ]]; then
+    run_side a pause
+    run_side a paused-remove-commit-fail
+    run_side a paused-status
+    if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.81.$selected_octet.1" "10.81.$selected_octet.0" >/dev/null 2>&1; then
+      echo 'FAIL: reconstructed paused GRE delivered peer traffic' >&2; exit 1
+    fi
+    for sibling_mode in native gue; do select_mode "$sibling_mode"; traffic; done
+    select_mode fou
+    run_side a resume
+    traffic
+  fi
+done
+
 # Use the existing three live kernel GRE Native/FOU/GUE Links and their
 # independent same-peer private IP traffic as end-to-end acceptance for
 # the opt-in bounded concurrent read-only health CLI. This runs in the
@@ -625,6 +677,7 @@ CONFIG
     echo 'REFUSED: FOU test target is not currently STL-owned' >&2; exit 2;
   }
   ip -n "$ns_a" link delete stl222222222222
+  run_side a active-absent-status
   run_side a repair
   run_side a reensure
   run_side a status
@@ -807,6 +860,48 @@ for selected_ipip_mode in native fou gue; do
   ipip_traffic
   run_ipip_side a diagnose
   run_ipip_side b diagnose
+  selected_dev="sti${ipip_id:4:12}"
+  before_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")"
+  run_ipip_side a pause
+  run_ipip_side a pause-again
+  run_ipip_side a paused-status
+  if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.82.$ipip_octet.1" "10.82.$ipip_octet.0" >/dev/null 2>&1; then
+    echo "FAIL: paused IPIP still delivers peer traffic" >&2; exit 1
+  fi
+  assert_gre_firewall_unchanged
+  select_mode native
+  traffic
+  run_ipip_side a resume
+  run_ipip_side a restart
+  set_fixture_link_down "$selected_dev" "$ipip_id"
+  run_ipip_side a active-down-status
+  run_ipip_side a restart
+  [[ "$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")" == "$before_index" ]]
+  ipip_traffic
+  echo "IPIP_${ipip_mode}_LOCAL_ACTIVATION=PASS"
+  if [[ "$ipip_mode" == gue ]]; then
+    run_ipip_side a pause
+    run_ipip_side a paused-remove-commit-fail
+    run_ipip_side a paused-status
+    if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.82.$ipip_octet.1" "10.82.$ipip_octet.0" >/dev/null 2>&1; then
+      echo 'FAIL: reconstructed paused IPIP delivered peer traffic' >&2; exit 1
+    fi
+    assert_gre_firewall_unchanged
+    select_mode native
+    traffic
+    run_ipip_side a resume
+    ipip_traffic
+  fi
+  if [[ "$ipip_mode" == native ]]; then
+    observed_alias="$(ip -n "$ns_a" -d link show dev "$selected_dev")"
+    [[ "$observed_alias" == *"alias stl:$ipip_id"* ]] || {
+      echo 'REFUSED: IPIP loss fixture is not STL-owned' >&2; exit 2;
+    }
+    ip -n "$ns_a" link delete "$selected_dev"
+    run_ipip_side a active-absent-status
+    run_ipip_side a ensure
+    ipip_traffic
+  fi
 
   if [[ "$ipip_mode" == native ]]; then
     # A second IPIP mode with the same peer pair must be rejected before

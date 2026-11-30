@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -127,14 +128,20 @@ func TestGRENetnsE2E(t *testing.T) {
 
 	runner := linux.ExecRunner{}
 	locks := state.NewLockManager(root)
+	var effects nativeCompensationEffects
 	gre, err := grebackend.New(grebackend.Options{
 		Runner:     runner,
 		Routes:     linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
 		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+		SetUp:      effects.setUp, SetAdmin: effects.setAdmin, DeleteLink: effects.deleteLink,
 	})
 	if err != nil {
 		t.Fatal("initialize production GRE backend", err)
+	}
+	if action == "paused-remove-commit-fail" {
+		verifyNativePausedRemoveCompensation(t, root, id, gre, locks, &effects)
+		return
 	}
 	options := &runtimeOptions{
 		stateRoot: root, backends: []backend.Backend{gre}, probeRunner: runner,
@@ -165,6 +172,14 @@ func TestGRENetnsE2E(t *testing.T) {
 		args = []string{"link", "repair", string(id), "--confirm", string(id), "--json"}
 	case "mtu", "mtu-reapply":
 		args = []string{"link", "set-mtu", string(id), "1300", "--confirm", string(id), "--json"}
+	case "pause", "pause-again", "resume", "restart":
+		op := action
+		if action == "pause-again" {
+			op = "pause"
+		}
+		args = []string{"link", op, string(id), "--confirm", string(id), "--json"}
+	case "paused-status", "active-down-status", "active-absent-status":
+		args = []string{"link", "status", string(id), "--json"}
 	case "status":
 		args = []string{"link", "status", string(id), "--json"}
 	case "diagnose":
@@ -186,6 +201,10 @@ func TestGRENetnsE2E(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	exit := runWithRuntimeInput(args, bytes.NewReader(desired), &stdout, &stderr, options)
+	if action == "active-down-status" || action == "active-absent-status" {
+		verifyNativeActiveDriftStatus(t, root, id, action, exit, stdout.String(), stderr.String())
+		return
+	}
 	if action == "race" {
 		if exit == 0 {
 			var result map[string]any
@@ -270,6 +289,33 @@ func TestGRENetnsE2E(t *testing.T) {
 				t.Fatalf("actual managed MTU policy not persisted: %+v %v", record, err)
 			}
 			t.Logf("GRE_REAL_MANAGED_MTU=PASS desired=%d observed=%d mode=%s", link.MTU.Bytes, actual[0].MTU, action)
+		}
+	case "pause", "pause-again", "resume", "restart":
+		wantState, wantDesired := "up", "active"
+		op := action
+		if action == "pause" || action == "pause-again" {
+			wantState, wantDesired = "down", "paused"
+			op = "pause"
+		}
+		observed, ok := result["local_activation"].(map[string]any)
+		if !ok || observed["state"] != wantState || result["link_id"] != string(id) ||
+			result["operation"] != "link_"+op || result["desired_lifecycle"] != wantDesired ||
+			result["changed"] != (action != "pause-again") || result["desired_changed"] != (action == "pause" || action == "resume") ||
+			result["removed"] != false {
+			t.Fatalf("local lifecycle result: %s", stdout.String())
+		}
+		snapshot, loadErr := state.NewFileStore(root).Load(context.Background())
+		record, found := snapshot.Find(id)
+		if loadErr != nil || !found || record.Paused != (wantDesired == "paused") || record.Desired.ID != id {
+			t.Fatalf("local lifecycle intent not durable: %v", loadErr)
+		}
+	case "paused-status":
+		observed, ok := result["local_activation"].(map[string]any)
+		summary, summaryOK := result["link"].(map[string]any)
+		if !ok || observed["state"] != "down" || !summaryOK || summary["desired_lifecycle"] != "paused" ||
+			summary["local_activation_supported"] != true || result["interface_verified"] != false ||
+			result["connectivity"] != "not_measured" {
+			t.Fatalf("paused status: %s", stdout.String())
 		}
 	case "status":
 		if result["interface_verified"] != true || result["connectivity"] != "not_measured" || result["gre_state"] == nil {

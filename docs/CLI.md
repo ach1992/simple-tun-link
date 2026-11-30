@@ -363,6 +363,9 @@ stl link reconcile-xfrm-ipsec <link-id> --confirm <link-id> [--json]
 
 stl link ensure --stdin [--json]
 stl link repair <link-id> --confirm <link-id> [--json]
+stl link pause <link-id> --confirm <link-id> [--allow-dependent] [--json]
+stl link resume <link-id> --confirm <link-id> [--json]
+stl link restart <link-id> --confirm <link-id> [--allow-dependent] [--json]
 stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]
 stl link remove <link-id> --confirm <link-id> [--json]
 stl link restore --all
@@ -411,6 +414,49 @@ requirements; Repair is not a bypass.
 These operations may restore missing owned resources or interrupt traffic;
 they do not re-pair the peer or verify delivered application traffic.
 
+### Pause, resume and restart (local activation)
+
+The native GRE and IPIP adapters (Native, FOU and GUE) implement this
+transition. Other backends currently expose `local_activation_supported:
+false`; do not emulate the transition with arbitrary interface or service
+commands. The menu exposes actions only where the adapter implements them.
+
+- **Pause:** bring the exact owned interface administratively down (or
+  verify absence), retain the committed configuration, resource claims,
+  and pairing identity, and persist local paused intent. Repeat Pause to
+  correct verified local drift. No peer change.
+- **Resume:** explicitly reconcile the selected saved local configuration
+  and enable or recreate its owned interface; clear paused intent only
+  on committed success. Repeated Resume of an active healthy Link is
+  idempotent.
+- **Restart:** an explicit down/up transition on the same verified owned
+  interface, or reconciliation of absent resources from saved intent.
+  Restart of a paused Link is rejected; Resume is the explicit choice.
+  It may interrupt traffic. It is not a peer restart or pairing reset.
+
+Restore skips paused Links, including after reboot; ordinary Ensure,
+Import, Repair, and MTU edit do not silently resume them. Remove still
+works for a paused Link using exact ownership. Failed Remove compensation
+reconstructs the original administrative state without bringing an
+originally down interface up. An interruption before a durable commit can
+leave the previous saved intent and a different local state; inspect status
+and reconcile explicitly. External host
+changes are not continuously supervised. State v8 adds endpoint-local
+pause intent; older saved State migrates as active, not paused. The
+pairing format and desired-link request format do not acquire pause
+intent. An older binary cannot safely consume new State.
+
+For pause/restart, review potential traffic interruption, including
+dependent tunnels and the current session. A known configured dependency
+(using this Link's private address as local underlay, directly or
+transitively) requires explicit `--allow-dependent` or a fresh interactive
+confirmation acknowledging those IDs. The reported set is not a full
+network topology or a guarantee that external consumers are unaffected.
+No child Link is modified.
+
+The generic CLI/JSON contract is the same regardless of caller (human,
+NODRIX, or another controller); no interactive text parsing required.
+
 Removal is **local, not a connection test**: it works with a dead peer,
 lost underlay route and previously lost STL-owned ingress firewall rule,
 using the exact committed Link ownership and current host inventory.
@@ -445,7 +491,7 @@ confirm `REMOVE`; a separate Link's resources are not selected.
 `throughput` explicitly generates TCP or UDP traffic. `export` deliberately
 discloses a plaintext Setup Link and must never be treated as an ordinary
 diagnostic result. **Host/credential mutation** is explicit in create,
-import, resume, activate/connect, ensure, repair, set-mtu, remove, restore, retire or
+import, pause, resume, restart, activate/connect, ensure, repair, set-mtu, remove, restore, retire or
 reconciliation commands; recovery of an original private handoff
 mutates only its verified protected file, not network state.
 
@@ -468,6 +514,7 @@ exit codes, not the English text of the terminal menu.
 | `link export` | Intentional `setup_link` disclosure plus pairing/CLI version and public metadata |
 | `link ensure`, `link import`, `link remove` | `operation`, `link_id`, `changed`, `removed` on confirmed local Engine success |
 | `link repair` | Same local lifecycle result; existing saved Link only |
+| `link pause/resume/restart` | Same result plus `desired_changed`, `desired_lifecycle` (active/paused), verified `local_activation` (up/down/absent and ifindex if present), optional `known_dependent_links` |
 | `link set-mtu` | Same result plus `desired_changed`, independent of `changed` (local resource effects); an unmanaged opt-out may change only desired state |
 | IPsec doctor | Backend, `runtime_mode: "native_exclusive"`, classified checks and `activation_allowed`; successful admission is not peer traffic |
 
@@ -476,6 +523,25 @@ managed MTU writes), not independent host restore-unit persistence
 publication. A successful operation can restore that persistence
 while returning `changed: false`. `desired_changed` on `link set-mtu`
 reports the saved policy transition separately.
+
+List/status/health entries add `desired_lifecycle` (active, paused or
+superseded) and `local_activation_supported` (implemented adapter
+capability, not host readiness). Paused status reports the observation
+`local_activation.state` as down, absent, up (drift), or unknown. It
+never claims a verified operational interface or measured connectivity.
+For active GRE/IPIP intent, failed live verification is still a nonzero
+status with the top-level typed `error`. When the committed Link is known,
+the error response also includes its `link` summary, `interface_verified:
+false`, `connectivity: "not_measured"`, and ownership-verified
+`local_activation` (down, absent, up, or unknown). Unknown is not evidence
+of absence; an observed administrative-up interface alone is not operational
+verification. This allows consumers to recognize interrupted transitions
+without treating a failed status as healthy or launching peer probes.
+Single-Link diagnose and throughput reject paused intent with
+`link_paused`; all-Link diagnostics report blocked paused entries
+without initiating their peer probes. A blocked dependency transition
+includes `known_dependent_links` in the failure envelope and the same
+actual IDs in human/terminal denial output.
 
 A lifecycle error is a redacted, nonzero, versioned result with stable
 `error.code`, `reason_code`, `next_step` and optionally safe

@@ -22,7 +22,18 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
-type lifecycleObserved struct{ present bool }
+type lifecycleObserved struct{ present, down bool }
+
+func (o lifecycleObserved) LocalActivation() backend.LocalActivation {
+	if !o.present {
+		return backend.LocalActivation{State: "absent"}
+	}
+	state := "up"
+	if o.down {
+		state = "down"
+	}
+	return backend.LocalActivation{State: state, IfIndex: 77}
+}
 
 func (lifecycleObserved) ObservedResources() []domain.ResourceClaim { return nil }
 
@@ -37,6 +48,7 @@ func (p lifecyclePlan) Resources() []domain.ResourceClaim { return p.resources }
 
 type lifecycleFakeBackend struct {
 	present    map[domain.LinkID]bool
+	down       map[domain.LinkID]bool
 	applies    []domain.LinkID
 	operations []backend.Operation
 	failApply  bool
@@ -44,11 +56,11 @@ type lifecycleFakeBackend struct {
 }
 
 func newLifecycleFake() *lifecycleFakeBackend {
-	return &lifecycleFakeBackend{present: make(map[domain.LinkID]bool)}
+	return &lifecycleFakeBackend{present: make(map[domain.LinkID]bool), down: make(map[domain.LinkID]bool)}
 }
 func (*lifecycleFakeBackend) Kind() domain.Backend { return domain.BackendGRE }
 func (b *lifecycleFakeBackend) Inspect(_ context.Context, link domain.Link) (backend.Observation, error) {
-	return lifecycleObserved{present: b.present[link.ID]}, nil
+	return lifecycleObserved{present: b.present[link.ID], down: b.down[link.ID]}, nil
 }
 func (b *lifecycleFakeBackend) Plan(_ context.Context, req backend.Request, obs backend.Observation) (backend.Plan, error) {
 	observed, ok := obs.(lifecycleObserved)
@@ -57,10 +69,12 @@ func (b *lifecycleFakeBackend) Plan(_ context.Context, req backend.Request, obs 
 	}
 	switch req.Operation {
 	case backend.OperationEnsure:
-		return lifecyclePlan{operation: req.Operation, changed: !observed.present, resources: []domain.ResourceClaim{
+		return lifecyclePlan{operation: req.Operation, changed: !observed.present || observed.down || req.RestartLocal, resources: []domain.ResourceClaim{
 			{Kind: domain.ResourceInterface, Key: "test" + string(req.Link.ID)[4:16]},
 			{Kind: domain.ResourceLinkSubnet, Key: req.Link.Addresses.Local.Masked().String()},
 		}}, nil
+	case backend.OperationPause:
+		return lifecyclePlan{operation: req.Operation, changed: observed.present && !observed.down, resources: req.OwnedResources}, nil
 	case backend.OperationRemove:
 		return lifecyclePlan{operation: req.Operation, changed: observed.present}, nil
 	}
@@ -81,19 +95,25 @@ func (b *lifecycleFakeBackend) Apply(_ context.Context, req backend.Request, _ b
 	}
 	id := req.Link.ID
 	prior := b.present[id]
+	priorDown := b.down[id]
 	b.applies = append(b.applies, id)
 	b.operations = append(b.operations, req.Operation)
-	b.present[id] = req.Operation == backend.OperationEnsure
-	return func(context.Context) error { b.present[id] = prior; return nil }, nil
+	if req.Operation == backend.OperationPause {
+		b.down[id] = true
+	} else {
+		b.present[id] = req.Operation == backend.OperationEnsure
+		b.down[id] = false
+	}
+	return func(context.Context) error { b.present[id] = prior; b.down[id] = priorDown; return nil }, nil
 }
 func (b *lifecycleFakeBackend) Verify(_ context.Context, req backend.Request) (backend.Observation, error) {
 	if b.failVerify {
 		return nil, errors.New("private_key=VERY_SECRET_NOT_FOR_OUTPUT")
 	}
-	if b.present[req.Link.ID] != (req.Operation == backend.OperationEnsure) {
+	if req.Operation == backend.OperationPause && b.present[req.Link.ID] && !b.down[req.Link.ID] || req.Operation != backend.OperationPause && b.present[req.Link.ID] != (req.Operation == backend.OperationEnsure) {
 		return nil, errors.New("fake backend status mismatch")
 	}
-	return lifecycleObserved{present: b.present[req.Link.ID]}, nil
+	return lifecycleObserved{present: b.present[req.Link.ID], down: b.down[req.Link.ID]}, nil
 }
 
 func makeLifecycleDesired(t *testing.T, idChar string, subnet string) (domain.Link, string) {
@@ -648,5 +668,124 @@ func TestDesiredIPIPSchemaV7CustomPortAndFrozenV2Admission(t *testing.T) {
 		if _, err := decodeDesiredLink(strings.NewReader(native)); err == nil {
 			t.Fatal("native IPIP accepted FOU-only port")
 		}
+	}
+}
+
+func (b *lifecycleFakeBackend) ObserveLocalActivation(_ context.Context, link domain.Link, _ []domain.ResourceClaim) (backend.LocalActivation, error) {
+	return lifecycleObserved{present: b.present[link.ID], down: b.down[link.ID]}.LocalActivation(), nil
+}
+
+func TestLocalActivationMachineContract(t *testing.T) {
+	root := t.TempDir()
+	b := newLifecycleFake()
+	l, raw := makeLifecycleDesired(t, "a", "10.70.20.0/31")
+	run := func(args ...string) (int, string) {
+		code, out, errText := runLifecycleTest(t, root, b, append([]string{"link"}, args...), raw)
+		if errText != "" {
+			t.Fatalf("unexpected stderr: %q", errText)
+		}
+		return code, out
+	}
+	if code, out := run("ensure", "--stdin", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	id := string(l.ID)
+	for _, action := range []string{"pause", "pause", "resume", "resume", "restart"} {
+		code, out := run(action, id, "--confirm", id, "--json")
+		var r lifecycleResultResponse
+		if code != 0 || json.Unmarshal([]byte(out), &r) != nil || r.LinkID != l.ID || r.LocalActivation == nil || r.DesiredChanged == nil || r.Operation != "link_"+action {
+			t.Fatalf("%s: %d %s", action, code, out)
+		}
+		if action == "pause" {
+			if r.DesiredLifecycle != "paused" || r.LocalActivation.State != "down" {
+				t.Fatal(out)
+			}
+			for _, op := range []string{"diagnose", "repair"} {
+				args := []string{op, id}
+				if op == "repair" {
+					args = append(args, "--confirm", id)
+				}
+				code, out := run(append(args, "--json")...)
+				if code == 0 || !strings.Contains(out, `"reason_code":"link_paused"`) {
+					t.Fatalf("%s should be blocked: %s", op, out)
+				}
+			}
+			code, out := run("status", id, "--json")
+			var status linkStatusResponse
+			if code != 0 || json.Unmarshal([]byte(out), &status) != nil || status.Link.DesiredLifecycle != "paused" || status.InterfaceVerified || status.LocalActivation == nil || status.LocalActivation.State != "down" {
+				t.Fatalf("status: %s", out)
+			}
+		} else if r.DesiredLifecycle != "active" || r.LocalActivation.State != "up" {
+			t.Fatal(out)
+		}
+	}
+	count := len(b.applies)
+	for _, args := range [][]string{
+		{"pause", id, "--confirm", "lnk_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "--json"},
+		{"resume", id, "--confirm", id, "--allow-dependent", "--json"},
+		{"restart", id, "--confirm", id, "--json", "--json"},
+	} {
+		if code, _ := run(args...); code != 2 {
+			t.Fatalf("invalid args accepted: %v", args)
+		}
+	}
+	if len(b.applies) != count {
+		t.Fatal("invalid command mutated backend")
+	}
+}
+
+func TestDependencyDenialHumanMachineParity(t *testing.T) {
+	root := t.TempDir()
+	b := newLifecycleFake()
+	parent, raw := makeLifecycleDesired(t, "a", "10.70.20.0/31")
+	if code, out, errText := runLifecycleTest(t, root, b, []string{"link", "ensure", "--stdin", "--json"}, raw); code != 0 {
+		t.Fatalf("%s %s", out, errText)
+	}
+	child, _ := makeLifecycleDesired(t, "b", "10.70.21.0/31")
+	child.Underlay.Local = parent.Addresses.Local.Addr()
+	grandchild, _ := makeLifecycleDesired(t, "c", "10.70.22.0/31")
+	grandchild.Underlay.Local = child.Addresses.Local.Addr()
+	store := state.NewFileStore(root)
+	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+		s.Upsert(state.LinkRecord{Desired: child})
+		s.Upsert(state.LinkRecord{Desired: grandchild})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []domain.LinkID{child.ID, grandchild.ID}
+	before := len(b.applies)
+	for _, op := range []string{"pause", "restart"} {
+		args := []string{"link", op, string(parent.ID), "--confirm", string(parent.ID)}
+		code, out, errText := runLifecycleTest(t, root, b, append(slices.Clone(args), "--json"), "")
+		var failure lifecycleFailureResponse
+		if code != 1 || errText != "" || json.Unmarshal([]byte(out), &failure) != nil || failure.Error == nil ||
+			failure.Error.Code != stlerr.CodeConflict || failure.Error.ReasonCode != "local_activation_dependents" ||
+			!slices.Equal(failure.DependentLinks, want) || failure.Error.Evidence == nil ||
+			failure.Error.Evidence.HostMutation != "not_attempted" {
+			t.Fatalf("machine denial: %d %s %s", code, out, errText)
+		}
+		code, out, errText = runLifecycleTest(t, root, b, args, "")
+		if code != 1 || out != "" || !strings.Contains(errText, "local_activation_dependents") ||
+			!strings.Contains(errText, "host_mutation=not_attempted") {
+			t.Fatalf("human denial: %d %s %s", code, out, errText)
+		}
+		var terminal bytes.Buffer
+		renderTerminalLifecycleFailure(&terminal, failure.Error, failure.Error.Evidence, failure.DependentLinks...)
+		for _, id := range want {
+			if !strings.Contains(errText, string(id)) || !strings.Contains(terminal.String(), string(id)) {
+				t.Fatalf("missing actual dependent %s: %s %s", id, errText, terminal.String())
+			}
+		}
+	}
+	// A confirmation that named only the first dependent cannot authorize
+	// the newly discovered transitive dependency.
+	stale := []domain.LinkID{child.ID}
+	choice := app.ActivationRequest{Action: "pause", Expected: &parent, AllowDependent: true, ExpectedDependents: &stale}
+	var out, errOut bytes.Buffer
+	code := executeLinkMutationWithActivation("link_pause", domain.Link{}, parent.ID, true, &out, &errOut,
+		&runtimeOptions{stateRoot: root, backends: []backend.Backend{b}}, &parent, nil, &choice)
+	if code != 1 || !strings.Contains(out.String(), "saved_link_preview_changed") || len(b.applies) != before || b.down[parent.ID] {
+		t.Fatalf("stale consent or denial mutated host: %d %s %s", code, out.String(), errOut.String())
 	}
 }

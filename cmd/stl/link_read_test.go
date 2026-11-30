@@ -13,6 +13,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
+	ipipbackend "github.com/ach1992/simple-tun-link/internal/backend/ipip"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -203,14 +204,120 @@ func TestLinkStatusRejectsInconsistentBackendIdentity(t *testing.T) {
 			tc.mutate(&observed)
 			inspector := &readTestBackend{state: observed}
 			code, stdout, stderr := readCLI(t, root, []backend.Backend{inspector}, "link", "status", string(link.ID), "--json")
-			if code != 1 || stderr != "" || strings.Contains(stdout, "interface_verified") && strings.Contains(stdout, "true") {
+			if code != 1 || stderr != "" {
 				t.Fatalf("trusted mismatched backend: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 			}
-			var response linkReadErrorResponse
+			var response linkStatusResponse
 			if err := json.Unmarshal([]byte(stdout), &response); err != nil ||
-				response.Error == nil || response.Error.Code != stlerr.CodeInspect {
+				response.Error == nil || response.Error.Code != stlerr.CodeInspect ||
+				response.InterfaceVerified || response.GREState != nil || response.LocalActivation == nil ||
+				response.LocalActivation.State != "unknown" || response.Link.DesiredLifecycle != "active" {
 				t.Fatalf("mismatched identity was not a structured inspection error: %q %v", stdout, err)
 			}
 		})
+	}
+}
+
+// The production adapters prove local ownership separately. This projection
+// fixture tests the consumer contract for their observations, including
+// failures after an interrupted transition whose durable intent stays active.
+type activationStatusFixture struct {
+	backend.Backend
+	kind                      domain.Backend
+	seen                      backend.LocalActivation
+	observeErr, diagnosticErr error
+	observations, diagnostics int
+	expectedClaim             domain.ResourceClaim
+}
+
+func (f *activationStatusFixture) Kind() domain.Backend { return f.kind }
+func (f *activationStatusFixture) ObserveLocalActivation(_ context.Context, _ domain.Link, claims []domain.ResourceClaim) (backend.LocalActivation, error) {
+	f.observations++
+	if len(claims) != 1 || claims[0] != f.expectedClaim {
+		return backend.LocalActivation{}, errors.New("missing exact committed ownership")
+	}
+	return f.seen, f.observeErr
+}
+
+type greActivationStatusFixture struct{ *activationStatusFixture }
+
+func (f greActivationStatusFixture) DiagnosticState(context.Context, domain.Link) (grebackend.DiagnosticState, error) {
+	f.diagnostics++
+	return grebackend.DiagnosticState{}, f.diagnosticErr
+}
+
+type ipipActivationStatusFixture struct{ *activationStatusFixture }
+
+func (f ipipActivationStatusFixture) DiagnosticState(context.Context, domain.Link) (ipipbackend.DiagnosticState, error) {
+	f.diagnostics++
+	return ipipbackend.DiagnosticState{}, f.diagnosticErr
+}
+
+func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) {
+	for _, kind := range []domain.Backend{domain.BackendGRE, domain.BackendIPIP} {
+		for _, tc := range []struct {
+			name       string
+			seen       backend.LocalActivation
+			observeErr error
+			want       string
+		}{
+			{"interrupted_pause_down", backend.LocalActivation{State: "down", IfIndex: 77}, nil, "down"},
+			{"interrupted_restart_absent", backend.LocalActivation{State: "absent"}, nil, "absent"},
+			{"unverified_foreign", backend.LocalActivation{State: "down", IfIndex: 77}, errors.New("private_key=DO_NOT_EXPOSE"), "unknown"},
+			{"unverified_index", backend.LocalActivation{State: "down"}, nil, "unknown"},
+			{"counter_failure_owned_up", backend.LocalActivation{State: "up", IfIndex: 77}, nil, "up"},
+		} {
+			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				link := fixtureReadLink("lnk_44444444444444444444444444444444", "10.80.50.0/31", "10.80.50.1/31", kind)
+				name, _ := grebackend.InterfaceName(link.ID)
+				if kind == domain.BackendIPIP {
+					name, _ = ipipbackend.InterfaceName(link.ID)
+				}
+				claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: name}
+				store := state.NewFileStore(root)
+				if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+					s.Upsert(state.LinkRecord{Desired: link, OwnedResources: []domain.ResourceClaim{claim}})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				f := &activationStatusFixture{kind: kind, seen: tc.seen, observeErr: tc.observeErr,
+					diagnosticErr: errors.New("private_key=DO_NOT_EXPOSE"), expectedClaim: claim}
+				var impl backend.Backend = greActivationStatusFixture{f}
+				if kind == domain.BackendIPIP {
+					impl = ipipActivationStatusFixture{f}
+				}
+				code, out, errText := readCLI(t, root, []backend.Backend{impl}, "link", "status", string(link.ID), "--json")
+				var got linkStatusResponse
+				if code != 1 || errText != "" || json.Unmarshal([]byte(out), &got) != nil ||
+					got.Error == nil || got.Error.Code != stlerr.CodeInspect || got.Link.ID != link.ID ||
+					got.Link.DesiredLifecycle != "active" || got.InterfaceVerified || got.Connectivity != "not_measured" ||
+					got.LocalActivation == nil || got.LocalActivation.State != tc.want ||
+					got.GREState != nil || got.IPIPState != nil || strings.Contains(out, "DO_NOT_EXPOSE") {
+					t.Fatalf("partial status: %d %s %s", code, out, errText)
+				}
+				if (tc.want == "down" || tc.want == "absent") && got.Error.ReasonCode != "local_activation_drift" {
+					t.Fatalf("missing drift guidance: %+v", got.Error)
+				}
+				code, out, errText = readCLI(t, root, []backend.Backend{impl}, "link", "status", string(link.ID))
+				if code != 1 || out != "" || !strings.Contains(errText, "desired active; local interface state: "+tc.want) ||
+					!strings.Contains(errText, "Peer traffic not tested") || strings.Contains(errText, "DO_NOT_EXPOSE") {
+					t.Fatalf("human status: %d %s %s", code, out, errText)
+				}
+				var menu, menuErr bytes.Buffer
+				code = menuShowLocalStatus(link.ID, &menu, &menuErr, &runtimeOptions{stateRoot: root, backends: []backend.Backend{impl}})
+				if code != 1 || !strings.Contains(menu.String(), "Desired lifecycle") || !strings.Contains(menu.String(), "Local interface state") ||
+					!strings.Contains(menu.String(), tc.want) || strings.Contains(menu.String(), "[OK]") || menuErr.Len() != 0 ||
+					f.observations != 3 || f.diagnostics != 3 {
+					t.Fatalf("menu partial status: %d %s %s", code, menu.String(), menuErr.String())
+				}
+				snapshot, err := store.Load(context.Background())
+				saved, ok := snapshot.Find(link.ID)
+				if err != nil || !ok || saved.Paused || saved.Desired != link {
+					t.Fatalf("read-only status modified active intent: %v", err)
+				}
+			})
+		}
 	}
 }

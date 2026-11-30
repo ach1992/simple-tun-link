@@ -165,8 +165,12 @@ func linkDiagnoseAllWithServices(args []string, stdout, stderr io.Writer, option
 	}
 	links := make([]domain.Link, 0, len(snapshot.Links))
 	quarantined := make(map[domain.LinkID]domain.LinkID)
+	paused := make(map[domain.LinkID]bool)
 	for _, entry := range snapshot.Links {
 		links = append(links, entry.Desired)
+		if entry.Paused {
+			paused[entry.Desired.ID] = true
+		}
 		if entry.Desired.Backend == domain.BackendWireGuardWSS && entry.WSSSupersededBy != "" {
 			quarantined[entry.Desired.ID] = entry.WSSSupersededBy
 		}
@@ -210,6 +214,9 @@ func linkDiagnoseAllWithServices(args []string, stdout, stderr io.Writer, option
 	// Avoid even attempting a peer probe on a durably superseded original.
 	observer := services.observe
 	services.observe = func(ctx context.Context, link domain.Link, options runtimeOptions) (linkDiagnostic, error) {
+		if paused[link.ID] {
+			return linkDiagnostic{}, stlerr.New(stlerr.CodeConflict, "link_diagnose_all", string(link.ID), "", "Link is paused")
+		}
 		if _, superseded := quarantined[link.ID]; superseded {
 			return linkDiagnostic{}, stlerr.New(stlerr.CodeConflict, "link_diagnose_all", string(link.ID), "", "superseded WSS original is quarantined")
 		}
@@ -221,6 +228,13 @@ func linkDiagnoseAllWithServices(args []string, stdout, stderr io.Writer, option
 		// snapshot, not an observed peer or a generic unavailable WSS probe.
 		// Preserve interrupted/unknown rows if the diagnostic budget expired.
 		// No live host operation is introduced by this projection.
+		if paused[check.Link.ID] {
+			if check.ReasonCode != "diagnostic_interrupted" {
+				check = healthBlocked(links[i], "link_paused", "Link is intentionally paused; no peer probe attempted.", "Inspect local status; explicitly resume before probing the peer.")
+			}
+			check.Link.DesiredLifecycle = "paused"
+			checks[i] = check
+		}
 		if successor, ok := quarantined[check.Link.ID]; ok {
 			if check.ReasonCode != "diagnostic_interrupted" {
 				check = healthBlocked(links[i], "wss_original_superseded",
@@ -229,6 +243,7 @@ func linkDiagnoseAllWithServices(args []string, stdout, stderr io.Writer, option
 						string(successor)+" independently on both peers; never reuse original reserved resources.")
 			}
 			check.Link.Disposition = "quarantined_old"
+			check.Link.DesiredLifecycle = "superseded"
 			check.Link.SupersededBy = successor
 			checks[i] = check
 		}

@@ -56,6 +56,12 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 	if !exists {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_diagnose", "Link ID is not present in local desired state")
 	}
+	if record.Paused {
+		public := stlerr.New(stlerr.CodeConflict, "link_diagnose", string(id), string(record.Desired.Backend), "Link is intentionally paused; no peer probe attempted")
+		public.ReasonCode = "link_paused"
+		public.NextStep = "Inspect local status; explicitly resume before probing the peer."
+		return readCommandPublicError(stdout, stderr, jsonOutput, public)
+	}
 	if sampleInner {
 		switch record.Desired.Backend {
 		case domain.BackendMASQUE, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC, domain.BackendSpoof:

@@ -224,6 +224,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		return throughputFailure(out, errOut, asJSON, stlerr.CodeInvalid,
 			"throughput_link_not_found", "Link is not committed locally", "Choose a committed Link; no traffic was attempted.")
 	}
+	if record.Paused {
+		return throughputFailure(out, errOut, asJSON, stlerr.CodeConflict, "link_paused", "Link is intentionally paused; no traffic was attempted.", "Explicitly resume before benchmarking.")
+	}
 	if opts == nil {
 		opts, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
 		if err != nil {
