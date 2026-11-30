@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
 	ipipbackend "github.com/ach1992/simple-tun-link/internal/backend/ipip"
+	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -253,8 +255,15 @@ func (f ipipActivationStatusFixture) DiagnosticState(context.Context, domain.Lin
 	return ipipbackend.DiagnosticState{}, f.diagnosticErr
 }
 
+type wgActivationStatusFixture struct{ *activationStatusFixture }
+
+func (f wgActivationStatusFixture) DiagnosticState(context.Context, domain.Link) (wgbackend.DiagnosticState, error) {
+	f.diagnostics++
+	return wgbackend.DiagnosticState{}, f.diagnosticErr
+}
+
 func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) {
-	for _, kind := range []domain.Backend{domain.BackendGRE, domain.BackendIPIP} {
+	for _, kind := range []domain.Backend{domain.BackendGRE, domain.BackendIPIP, domain.BackendWireGuard} {
 		for _, tc := range []struct {
 			name       string
 			seen       backend.LocalActivation
@@ -273,6 +282,10 @@ func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) 
 				name, _ := grebackend.InterfaceName(link.ID)
 				if kind == domain.BackendIPIP {
 					name, _ = ipipbackend.InterfaceName(link.ID)
+				} else if kind == domain.BackendWireGuard {
+					link.Encapsulation = domain.EncapUDP
+					completeWireGuardFixture(t, &link, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x32}, 32)))
+					name, _ = wgbackend.InterfaceName(link.ID)
 				}
 				claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: name}
 				store := state.NewFileStore(root)
@@ -287,6 +300,8 @@ func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) 
 				var impl backend.Backend = greActivationStatusFixture{f}
 				if kind == domain.BackendIPIP {
 					impl = ipipActivationStatusFixture{f}
+				} else if kind == domain.BackendWireGuard {
+					impl = wgActivationStatusFixture{f}
 				}
 				code, out, errText := readCLI(t, root, []backend.Backend{impl}, "link", "status", string(link.ID), "--json")
 				var got linkStatusResponse
@@ -294,7 +309,7 @@ func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) 
 					got.Error == nil || got.Error.Code != stlerr.CodeInspect || got.Link.ID != link.ID ||
 					got.Link.DesiredLifecycle != "active" || got.InterfaceVerified || got.Connectivity != "not_measured" ||
 					got.LocalActivation == nil || got.LocalActivation.State != tc.want ||
-					got.GREState != nil || got.IPIPState != nil || strings.Contains(out, "DO_NOT_EXPOSE") {
+					got.GREState != nil || got.IPIPState != nil || got.WireGuardState != nil || strings.Contains(out, "DO_NOT_EXPOSE") {
 					t.Fatalf("partial status: %d %s %s", code, out, errText)
 				}
 				if (tc.want == "down" || tc.want == "absent") && got.Error.ReasonCode != "local_activation_drift" {

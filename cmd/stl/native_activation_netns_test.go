@@ -13,11 +13,12 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backendtest"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
-// Called only inside the existing explicitly admitted synthetic GRE/IPIP
+// Called only inside the existing explicitly admitted synthetic native
 // namespace fixtures. Observe actual native indexed writes, never host-wide
 // services or a production network.
 type nativeCompensationEffects struct {
@@ -59,6 +60,27 @@ func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.L
 	if err != nil || seen.State != "down" || seen.IfIndex <= 0 {
 		t.Fatalf("initial paused kernel witness: %+v %v", seen, err)
 	}
+	// Read the actual value, not the desired policy; reconstruction must
+	// preserve it even if the configured policy is automatic or has drifted.
+	mtu := func(index int) int {
+		t.Helper()
+		r, err := (linux.ExecRunner{}).Run(ctx, "ip", "-json", "link", "show")
+		var rows []struct {
+			IfIndex int `json:"ifindex"`
+			MTU     int `json:"mtu"`
+		}
+		if err != nil || json.Unmarshal(r.Stdout, &rows) != nil {
+			t.Fatal("cannot inspect actual native MTU")
+		}
+		for _, row := range rows {
+			if row.IfIndex == index && row.MTU > 0 {
+				return row.MTU
+			}
+		}
+		t.Fatal("native interface MTU missing")
+		return 0
+	}
+	priorMTU := mtu(seen.IfIndex)
 	registry, err := backend.NewRegistry(impl)
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +89,7 @@ func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.L
 	if err != nil {
 		t.Fatal(err)
 	}
+	engine.SetMTUManager(managedmtu.HostMTUManager{Runner: linux.ExecRunner{}, SetByIndex: linux.SetLinkMTUByIndex})
 	result, err := engine.Remove(ctx, id)
 	ev := stlerr.EvidenceOf(err)
 	if result.Removed || stlerr.CodeOf(err) != stlerr.CodeState || ev == nil || ev.Stage != "state_commit" ||
@@ -92,6 +115,12 @@ func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.L
 	now, err := observer.ObserveLocalActivation(ctx, saved.Desired, saved.OwnedResources)
 	if err != nil || now.State != "down" || now.IfIndex <= 0 {
 		t.Fatalf("reconstructed kernel interface is not verified down: %+v %v", now, err)
+	}
+	if saved.Desired.MTU.Mode == domain.MTUManual || saved.Desired.MTU.Mode == domain.MTUAuto {
+		if actual := mtu(now.IfIndex); actual != priorMTU {
+			t.Fatalf("native managed MTU compensation: want=%d got=%d", priorMTU, actual)
+		}
+		t.Logf("NATIVE_PAUSED_REMOVE_MTU_COMPENSATION=PASS backend=%s mtu=%d", impl.Kind(), priorMTU)
 	}
 	t.Logf("NATIVE_PAUSED_REMOVE_COMMIT_COMPENSATION=PASS backend=%s encap=%s deletes=%d admin_up_writes=%d", impl.Kind(), saved.Desired.Encapsulation, effects.deletes, effects.upWrites)
 }

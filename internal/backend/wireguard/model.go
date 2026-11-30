@@ -177,6 +177,10 @@ func parsePeerAttribute(raw []byte, peer string) (string, error) {
 }
 
 func (o observedLink) matches(link domain.Link, name string) bool {
+	return o.Up && o.matchesOwnedConfig(link, name)
+}
+
+func (o observedLink) matchesOwnedConfig(link domain.Link, name string) bool {
 	alias, err := linux.OwnerTag(link.ID)
 	match := err == nil && o.Alias == alias
 	if link.Backend == domain.BackendWireGuardQUIC {
@@ -187,7 +191,7 @@ func (o observedLink) matches(link domain.Link, name string) bool {
 		original, _, valid := linux.ParseWSSOwnerTag(o.Alias)
 		match = valid && original == link.ID
 	}
-	return match && o.Exists && o.Name == name && o.Owner == link.ID && o.Up &&
+	return match && o.Exists && o.Name == name && o.Owner == link.ID &&
 		len(o.IPv4Addresses) == 1 && o.IPv4Addresses[0] == link.Addresses.Local && o.configuredFor(link)
 }
 

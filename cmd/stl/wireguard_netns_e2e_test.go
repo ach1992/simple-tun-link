@@ -16,6 +16,7 @@ import (
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
@@ -56,13 +57,14 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var effects nativeCompensationEffects
 	backendWG, err := wgbackend.New(wgbackend.Options{Runner: runner, Routes: linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
-		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}}, Keys: keys})
+		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}}, Keys: keys, SetUp: effects.setUp, SetAdmin: effects.setAdmin, DeleteLink: effects.deleteLink})
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{backendWG}, probeRunner: runner}
+	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{backendWG}, probeRunner: runner, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	action := os.Getenv("STL_WG_E2E_ACTION")
 	handoff := filepath.Join(filepath.Dir(root), "a", "receiver.stl")
 	call := func(args []string, input []byte) map[string]any {
@@ -135,6 +137,66 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		if resp["changed"] != false {
 			t.Fatal("verified sender retry should be idempotent")
 		}
+	case "pause", "pause-again", "activate-resume", "restart":
+		op := action
+		if action == "pause-again" {
+			op = "pause"
+		}
+		if action == "activate-resume" {
+			op = "resume"
+		}
+		before, err := state.NewFileStore(root).Load(t.Context())
+		original, found := before.Find(testID)
+		if err != nil || !found {
+			t.Fatal("missing original WG identity")
+		}
+		resp := call([]string{"link", op, string(testID), "--confirm", string(testID), "--json"}, nil)
+		wantState, wantDesired := "up", "active"
+		if op == "pause" {
+			wantState, wantDesired = "down", "paused"
+		}
+		a, ok := resp["local_activation"].(map[string]any)
+		if !ok || a["state"] != wantState || resp["link_id"] != string(testID) || resp["desired_lifecycle"] != wantDesired ||
+			resp["changed"] != (action != "pause-again") || resp["desired_changed"] != (action == "pause" || (op == "resume" && original.Paused)) {
+			t.Fatal("wrong native WG lifecycle result")
+		}
+		after, err := state.NewFileStore(root).Load(t.Context())
+		saved, found := after.Find(testID)
+		if err != nil || !found || saved.Paused != (wantDesired == "paused") || saved.Desired != original.Desired {
+			t.Fatal("WG durable intent changed unexpectedly")
+		}
+		if pub, err := keys.LocalPublicIdentity(testID); err != nil || pub != saved.Desired.WireGuard.LocalPublicKey {
+			t.Fatal("WG protected key lost")
+		}
+	case "paused-status":
+		resp := call([]string{"link", "status", string(testID), "--json"}, nil)
+		a, ok := resp["local_activation"].(map[string]any)
+		link, linkOK := resp["link"].(map[string]any)
+		if !ok || !linkOK || a["state"] != "down" || link["desired_lifecycle"] != "paused" ||
+			resp["interface_verified"] != false || resp["connectivity"] != "not_measured" {
+			t.Fatal("wrong paused WG status")
+		}
+	case "active-down-status", "active-absent-status":
+		var out, errOut bytes.Buffer
+		code := runWithRuntimeInput([]string{"link", "status", string(testID), "--json"}, bytes.NewReader(nil), &out, &errOut, opts)
+		verifyNativeActiveDriftStatus(t, root, testID, action, code, out.String(), errOut.String())
+	case "paused-handoff-retry":
+		raw := readHandoff()
+		token := setupLinkConfirmation(strings.TrimSpace(string(raw)))
+		var out, errOut bytes.Buffer
+		code := runWithRuntimeInput([]string{"link", "resume-wireguard", "--stdin", "--confirm", token, "--json"}, bytes.NewReader(raw), &out, &errOut, opts)
+		var response map[string]any
+		if code == 0 || json.Unmarshal(out.Bytes(), &response) != nil {
+			t.Fatal("paused sender retry did not fail")
+		}
+		e, ok := response["error"].(map[string]any)
+		if !ok || e["reason_code"] != "link_paused" {
+			t.Fatal("paused sender retry returned wrong reason")
+		}
+	case "set-mtu":
+		call([]string{"link", "set-mtu", string(testID), "1300", "--confirm", string(testID), "--json"}, nil)
+	case "paused-remove-commit-fail":
+		verifyNativePausedRemoveCompensation(t, root, testID, backendWG, locks, &effects)
 	case "status":
 		resp := call([]string{"link", "status", string(testID), "--json"}, nil)
 		wg, ok := resp["wireguard_state"].(map[string]any)

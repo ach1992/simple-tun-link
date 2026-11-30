@@ -274,7 +274,7 @@ func (b *Backend) ensureWSS(ctx context.Context, req core.Request, obs observati
 		}
 		undos = append(undos, revert)
 		var err error
-		progress, err = b.createOwnedInterface(ctx, req.Link, p.name)
+		progress, err = b.createOwnedInterface(ctx, req.Link, p.name, true)
 		if err != nil {
 			if errors.Is(err, core.ErrIndeterminateHostEffect) {
 				// A kernel NEWLINK can succeed before the caller sees an
@@ -359,7 +359,7 @@ func (b *Backend) removeWSS(ctx context.Context, req core.Request, obs observati
 		}
 		verifiedKernelDeletion = true
 		undos = append(undos, func(c context.Context) error {
-			_, err := b.createOwnedInterface(c, req.Link, p.name)
+			_, err := b.createOwnedInterface(c, req.Link, p.name, true)
 			return err
 		})
 	}

@@ -517,20 +517,21 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			DiagnosticState(context.Context, domain.Link) (wgbackend.DiagnosticState, error)
 		})
 		if !ok {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "WireGuard has no live diagnostic adapter")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, stlerr.New(stlerr.CodeUnsupported, "link_status", "", "", "WireGuard has no live diagnostic adapter"))
 		}
 		measured, readErr := inspector.DiagnosticState(ctx, record.Desired)
 		if readErr != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, readErr)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, statusInspectionPublicError(ctx, readErr))
 		}
 		expectedName, nameErr := wgbackend.InterfaceName(id)
 		if nameErr != nil || measured.Interface != expectedName || measured.IfIndex <= 0 ||
 			measured.LocalPublicKey != record.Desired.WireGuard.LocalPublicKey ||
 			measured.PeerPublicKey != record.Desired.WireGuard.PeerPublicKey ||
 			measured.ListenPort != record.Desired.WireGuard.ListenPort {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "WireGuard returned inconsistent Link identity")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, stlerr.New(stlerr.CodeInspect, "link_status", "", "", "WireGuard returned inconsistent Link identity"))
 		}
 		response.WireGuardState = &measured
+		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: measured.IfIndex}
 		interfaceName, kindLabel = measured.Interface, "WireGuard"
 		rxPackets, txPackets = measured.RXBytes, measured.TXBytes
 		counterUnit = "bytes"

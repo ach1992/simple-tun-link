@@ -169,6 +169,9 @@ func (e *Engine) ResumeWireGuardSender(ctx context.Context, desired domain.Link,
 	}
 	pending, hasPending := snapshot.FindPendingSender(desired.ID)
 	committed, hasCommitted := snapshot.Find(desired.ID)
+	if hasCommitted && committed.Paused {
+		return Result{}, pausedLinkError("resume_wireguard", desired)
+	}
 	if hasPending {
 		if pending.Link != desired || pending.HandoffSHA256 != digest || hasCommitted {
 			return Result{}, stlerr.New(stlerr.CodeConflict, "resume_wireguard", string(desired.ID), "", "handoff does not match the exact reserved sender intent")

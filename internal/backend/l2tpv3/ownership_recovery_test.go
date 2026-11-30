@@ -399,7 +399,7 @@ func (m *engineL2TPManagedMTU) Apply(_ context.Context, req core.Request, _ bool
 	return func(context.Context) error { m.current = previous; return nil }, previous != target, nil
 }
 
-func (m *engineL2TPManagedMTU) CaptureL2TPRemove(_ context.Context, link domain.Link, beforeIndex int, _ []domain.ResourceClaim) (func(context.Context, int) error, error) {
+func (m *engineL2TPManagedMTU) CaptureNativeRemove(_ context.Context, link domain.Link, beforeIndex int, _ []domain.ResourceClaim) (func(context.Context, int) error, error) {
 	if m.kernel.ifc == nil || beforeIndex != m.kernel.ifc.IfIndex {
 		return nil, errors.New("original L2TPv3 interface is not verified")
 	}

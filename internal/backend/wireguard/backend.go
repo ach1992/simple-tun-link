@@ -40,6 +40,7 @@ type Options struct {
 	SetAlias           func(context.Context, int, string) error
 	AddAddress         func(context.Context, int, netip.Prefix) error
 	SetUp              func(context.Context, int) error
+	SetAdmin           func(context.Context, int, bool) error
 	DeleteLink         func(context.Context, int) error
 	LookupIndex        func(string) (int, error)
 	// WSSHost is only supplied to NewWSS. Native WireGuard remains unchanged.
@@ -57,6 +58,7 @@ type Backend struct {
 	setAlias           func(context.Context, int, string) error
 	addAddress         func(context.Context, int, netip.Prefix) error
 	setUp              func(context.Context, int) error
+	setAdmin           func(context.Context, int, bool) error
 	deleteLink         func(context.Context, int) error
 	lookupIndex        func(string) (int, error)
 	wssHost            WSSHost
@@ -71,7 +73,7 @@ func New(opts Options) (*Backend, error) {
 		return nil, fmt.Errorf("WireGuard requires runner, route, firewall, collision and private-key storage")
 	}
 	b := &Backend{wssHost: opts.WSSHost, quicHost: opts.QUICHost, runner: opts.Runner, routes: opts.Routes, firewall: opts.Firewall, collisions: opts.Collisions, keys: opts.Keys, ipBinary: opts.IPBinary, wgBinary: opts.WGBinary,
-		setAlias: opts.SetAlias, addAddress: opts.AddAddress, setUp: opts.SetUp, deleteLink: opts.DeleteLink, lookupIndex: opts.LookupIndex}
+		setAlias: opts.SetAlias, addAddress: opts.AddAddress, setUp: opts.SetUp, setAdmin: opts.SetAdmin, deleteLink: opts.DeleteLink, lookupIndex: opts.LookupIndex}
 	if b.ipBinary == "" {
 		b.ipBinary = "ip"
 	}
@@ -86,6 +88,9 @@ func New(opts Options) (*Backend, error) {
 	}
 	if b.setUp == nil {
 		b.setUp = linux.SetLinkUpByIndex
+	}
+	if b.setAdmin == nil {
+		b.setAdmin = linux.SetLinkAdminByIndex
 	}
 	if b.deleteLink == nil {
 		b.deleteLink = linux.DeleteLinkByIndex
@@ -153,13 +158,15 @@ type plan struct {
 	resources                       []domain.ResourceClaim
 	interfaceChange, firewallChange bool
 	guardChange, helperChange       bool
+	activationBefore                core.LocalActivation
+	activationChange                bool
 	// Set only when Remove originally observed a committed WG ifindex.
 	// A successful Apply for this plan deletes that exact index, not a name.
 	wssOriginalRemoveIfIndex int
 }
 
 func (p plan) Empty() bool {
-	return !p.interfaceChange && !p.firewallChange && !p.guardChange && !p.helperChange
+	return !p.interfaceChange && !p.firewallChange && !p.guardChange && !p.helperChange && !p.activationChange
 }
 func (p plan) Resources() []domain.ResourceClaim {
 	return append([]domain.ResourceClaim(nil), p.resources...)
@@ -366,6 +373,14 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 		return b.planWSS(ctx, req, obs)
 	}
 	name, _ := InterfaceName(req.Link.ID)
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil {
+			return nil, err
+		}
+		return plan{link: req.Link, name: name, resources: req.OwnedResources,
+			activationBefore: a, activationChange: a.State == "up"}, nil
+	}
 	// Removal must use the original, exactly owned rule rather than derive
 	// a new firewall identity from today's route. The underlay may be an
 	// already-removed parent Link, or its route/device may have changed.
@@ -424,7 +439,14 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 			return nil, err
 		}
 		p.resources = providerClaims
-		p.interfaceChange = !obs.Target.matches(req.Link, name)
+		p.interfaceChange = !obs.Target.matchesOwnedConfig(req.Link, name)
+		if !p.interfaceChange && (!obs.Target.Up || req.RestartLocal) {
+			a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+			if err != nil {
+				return nil, err
+			}
+			p.activationBefore, p.activationChange = a, true
+		}
 		p.firewallChange = !firewallPresent
 	case core.OperationRemove:
 		// Lock the UDP socket even for historical records without its claim.
@@ -452,6 +474,18 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 	if b.managedHost() != nil {
 		return b.validateWSS(ctx, req, obs, p)
 	}
+	if req.Operation == core.OperationPause || p.activationChange {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil {
+			return err
+		}
+		if a != p.activationBefore {
+			return stlerr.New(stlerr.CodeConflict, "local_activation", string(req.Link.ID), string(req.Link.Backend), "native WireGuard activation observation changed")
+		}
+		if req.Operation == core.OperationPause {
+			return nil
+		}
+	}
 	if req.Operation == core.OperationRemove {
 		rule, present, err := b.firewall.FindOwnedInbound(ctx, req.Link.ID, false)
 		if err != nil {
@@ -478,7 +512,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		if err := linux.RequireOwned(req.Link.ID, claim, req.OwnedResources); err != nil {
 			return err
 		}
-		if !obs.Target.matches(req.Link, p.name) {
+		if !obs.Target.matchesOwnedConfig(req.Link, p.name) {
 			return stlerr.New(stlerr.CodeConflict, "wireguard_validate", string(req.Link.ID), "wireguard", "owned WireGuard interface differs from desired configuration; manual reconciliation required")
 		}
 	}
@@ -497,6 +531,9 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		// a later Verify/commit failure. Do not start any destructive work
 		// when the required private key has drifted or is missing.
 		if p.interfaceChange {
+			if _, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs); err != nil {
+				return err
+			}
 			if err := b.requireRecreationCredential(req.Link); err != nil {
 				return err
 			}
@@ -506,6 +543,13 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 	// Common host inspection supports only interface/address/subnet/UDP;
 	// firewall claims and WG public identity have dedicated inspectors.
 	var claims []domain.ResourceClaim
+	if p.activationChange && p.activationBefore.State == "down" {
+		// A stopped native WG device retains its configured port but
+		// releases the sockets. Never silently share a new occupant.
+		if err := b.requireActivationPortVacant(ctx, req.Link); err != nil {
+			return err
+		}
+	}
 	if !obs.Target.Exists {
 		for _, claim := range p.resources {
 			switch claim.Kind {
@@ -600,6 +644,16 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 		return b.verifyWSS(ctx, req, current.(observation))
 	}
 	obs := current.(observation)
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil {
+			return nil, err
+		}
+		if a.State == "up" {
+			return nil, fmt.Errorf("native WireGuard pause verification failed")
+		}
+		return obs, nil
+	}
 	owned, err := b.firewall.HasOwnedInbound(ctx, req.Link.ID, false)
 	if err != nil {
 		return nil, err
@@ -618,6 +672,11 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 		}
 		if !obs.Target.matches(req.Link, name) || !exact || !owned {
 			return nil, fmt.Errorf("WireGuard interface/firewall verification failed")
+		}
+		if req.ResumePaused || req.RestartLocal {
+			if _, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs); err != nil {
+				return nil, err
+			}
 		}
 	case core.OperationRemove:
 		if obs.Target.Exists && obs.Target.Owner == req.Link.ID {

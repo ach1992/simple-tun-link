@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
+	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 )
@@ -31,8 +32,10 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 	switch req.Operation {
 	case core.OperationEnsure:
 		return b.applyEnsure(ctx, req, obs, p)
+	case core.OperationPause:
+		return b.changeLocalActivation(ctx, req, p.activationBefore, false, false)
 	case core.OperationRemove:
-		return b.applyRemove(ctx, req, p)
+		return b.applyRemove(ctx, req, obs, p)
 	default:
 		return nil, fmt.Errorf("unsupported WireGuard operation")
 	}
@@ -50,8 +53,12 @@ type creationProgress struct {
 func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observation, p plan) (core.Rollback, error) {
 	progress := creationProgress{}
 	var firewallUndo func(context.Context) error
+	var activationUndo core.Rollback
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
+		if activationUndo != nil {
+			errs = append(errs, activationUndo(undoCtx))
+		}
 		if firewallUndo != nil {
 			errs = append(errs, firewallUndo(undoCtx))
 		}
@@ -65,7 +72,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 			return rollback, fmt.Errorf("WireGuard configuration drift requires manual reconciliation")
 		}
 		var err error
-		progress, err = b.createOwnedInterface(ctx, req.Link, p.name)
+		progress, err = b.createOwnedInterface(ctx, req.Link, p.name, true)
 		if err != nil {
 			return rollback, err
 		}
@@ -77,10 +84,17 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 			return rollback, err
 		}
 	}
+	if p.activationChange {
+		var err error
+		activationUndo, err = b.changeLocalActivation(ctx, req, p.activationBefore, true, req.RestartLocal)
+		if err != nil {
+			return rollback, err
+		}
+	}
 	return rollback, nil
 }
 
-func (b *Backend) applyRemove(ctx context.Context, req core.Request, p plan) (core.Rollback, error) {
+func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
 	// Must precede *both* the firewall deletion and the interface deletion.
 	// A compromised/missing key makes rollback after an uncommitted Remove
 	// impossible; a preflight failure must leave the entire host unchanged.
@@ -89,12 +103,11 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, p plan) (co
 			return nil, err
 		}
 	}
-	removedFirewall, removedInterface := false, false
+	removedFirewall, deleteAttempted := false, false
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
-		if removedInterface {
-			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name)
-			errs = append(errs, err)
+		if deleteAttempted {
+			errs = append(errs, b.restoreNativeAfterRemove(undoCtx, req, p, original.Target))
 		}
 		if removedFirewall {
 			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
@@ -114,21 +127,93 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, p plan) (co
 		if err != nil {
 			return rollback, err
 		}
-		state := current.(observation).Target
-		if !state.matches(req.Link, p.name) || state.IfIndex <= 0 {
+		fresh := current.(observation)
+		state := fresh.Target
+		if _, err = b.checkLocalActivation(ctx, req.Link, req.OwnedResources, fresh); err != nil {
+			return rollback, err
+		}
+		if !state.matchesOwnedConfig(req.Link, p.name) || state.IfIndex <= 0 ||
+			state.IfIndex != original.Target.IfIndex || state.Up != original.Target.Up {
 			return rollback, fmt.Errorf("WireGuard interface identity changed before removal")
 		}
+		deleteAttempted = true
 		if err := b.deleteLink(ctx, state.IfIndex); err != nil {
 			return rollback, fmt.Errorf("cannot remove owned WireGuard interface: %w", err)
 		}
-		removedInterface = true
 	}
 	// Private credential is deliberately retained after interface deletion:
 	// KeyStore retirement must be separately reconciled against durable state.
 	return rollback, nil
 }
 
-func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string) (creationProgress, error) {
+// A failed deletion ACK does not establish either survival or absence.
+func (b *Backend) restoreNativeAfterRemove(ctx context.Context, req core.Request, p plan, original observedLink) error {
+	raw, err := b.Inspect(ctx, req.Link)
+	if err != nil {
+		return err
+	}
+	obs := raw.(observation)
+	a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs)
+	if err != nil {
+		return err
+	}
+	want := "down"
+	if original.Up {
+		want = "up"
+	}
+	if a.State != "absent" {
+		if a.State == want && a.IfIndex == original.IfIndex {
+			return nil
+		}
+		return fmt.Errorf("original WireGuard generation or administrative state changed during Remove; preserve host")
+	}
+	for _, other := range obs.Links {
+		if other.IfIndex == original.IfIndex {
+			return fmt.Errorf("original WireGuard index reused; preserve host")
+		}
+	}
+	// Recreate only a vacant provider identity. The committed resource
+	// claims and protected key remain intact until successful State commit.
+	// A down interface retains the configured port without binding it.
+	// Do not require actual socket vacancy for down-state compensation.
+	if original.Up {
+		err = b.requireActivationPortVacant(ctx, req.Link)
+	} else {
+		err = b.rejectWireGuardSocketAndKeyCollision(ctx, req.Link)
+	}
+	if err != nil {
+		return err
+	}
+	provider, err := composition.WireGuardProviderClaims(req.Link.ID, req.Link.Addresses.Local, req.Link.WireGuard)
+	if err != nil {
+		return err
+	}
+	var common []domain.ResourceClaim
+	for _, claim := range provider {
+		switch claim.Kind {
+		case domain.ResourceInterface, domain.ResourceLinkAddress, domain.ResourceLinkSubnet:
+			common = append(common, claim)
+		}
+	}
+	conflicts, err := b.collisions.Inspect(ctx, common)
+	if err != nil {
+		return err
+	}
+	if len(conflicts) != 0 {
+		return fmt.Errorf("native WireGuard restoration provider resources occupied")
+	}
+	progress, err := b.createOwnedInterface(ctx, req.Link, p.name, original.Up)
+	if err != nil {
+		return err
+	}
+	after, err := b.ObserveLocalActivation(ctx, req.Link, req.OwnedResources)
+	if err != nil || after.State != want || after.IfIndex != progress.IfIndex {
+		return fmt.Errorf("native WireGuard Remove compensation unverified")
+	}
+	return nil
+}
+
+func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string, up bool) (creationProgress, error) {
 	progress := creationProgress{}
 	var index int
 	if b.managedHost() != nil {
@@ -255,13 +340,15 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	if err := b.verifyCreation(ctx, link, name, progress); err != nil {
 		return progress, err
 	}
-	progress.UpAttempted = true
-	if err := b.setUp(ctx, index); err != nil {
-		return progress, fmt.Errorf("cannot activate WireGuard interface: %w", err)
-	}
-	progress.UpConfirmed = true
-	if err := b.verifyCreation(ctx, link, name, progress); err != nil {
-		return progress, err
+	if up {
+		progress.UpAttempted = true
+		if err := b.setUp(ctx, index); err != nil {
+			return progress, fmt.Errorf("cannot activate WireGuard interface: %w", err)
+		}
+		progress.UpConfirmed = true
+		if err := b.verifyCreation(ctx, link, name, progress); err != nil {
+			return progress, err
+		}
 	}
 	return progress, nil
 }
