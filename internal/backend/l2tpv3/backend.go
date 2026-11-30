@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"strings"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
@@ -37,6 +36,7 @@ type Options struct {
 	SetMAC      func(context.Context, int, string) error
 	AddAddress  func(context.Context, int, netip.Prefix) error
 	SetUp       func(context.Context, int) error
+	SetAdmin    func(context.Context, int, bool) error
 	AddNeighbor func(context.Context, int, netip.Addr, string) error
 	ModuleProbe func(context.Context, string) bool
 }
@@ -50,6 +50,7 @@ type Backend struct {
 	setMAC      func(context.Context, int, string) error
 	addAddress  func(context.Context, int, netip.Prefix) error
 	setUp       func(context.Context, int) error
+	setAdmin    func(context.Context, int, bool) error
 	addNeighbor func(context.Context, int, netip.Addr, string) error
 	moduleProbe func(context.Context, string) bool
 }
@@ -78,6 +79,10 @@ func New(opts Options) (*Backend, error) {
 	if setUp == nil {
 		setUp = linux.SetLinkUpByIndex
 	}
+	setAdmin := opts.SetAdmin
+	if setAdmin == nil {
+		setAdmin = linux.SetLinkAdminByIndex
+	}
 	addNeighbor := opts.AddNeighbor
 	if addNeighbor == nil {
 		addNeighbor = linux.AddPermanentIPv4NeighborByIndex
@@ -86,12 +91,14 @@ func New(opts Options) (*Backend, error) {
 	if moduleProbe == nil {
 		moduleProbe = (linux.KernelModuleProbe{Runner: opts.Runner}).AvailableButNotLoaded
 	}
-	return &Backend{runner: opts.Runner, routes: opts.Routes, firewall: opts.Firewall, collisions: opts.Collisions, ip: ip, setAlias: setAlias, setMAC: setMAC, addAddress: addAddress, setUp: setUp, addNeighbor: addNeighbor, moduleProbe: moduleProbe}, nil
+	return &Backend{runner: opts.Runner, routes: opts.Routes, firewall: opts.Firewall, collisions: opts.Collisions, ip: ip, setAlias: setAlias, setMAC: setMAC, addAddress: addAddress, setUp: setUp, setAdmin: setAdmin, addNeighbor: addNeighbor, moduleProbe: moduleProbe}, nil
 }
 func (*Backend) Kind() domain.Backend { return domain.BackendL2TPv3 }
 
 type observation struct {
 	id             identity
+	ownerTag       string
+	interfaces     []iface
 	tunnels        []tunnel
 	sessions       []session
 	tunnel         *tunnel
@@ -119,20 +126,25 @@ func (o observation) present() bool { return o.iface != nil || o.tunnel != nil |
 // before a committed Remove and after its compensating kernel restoration.
 // An alias or interface name alone is never sufficient to authorize MTU writes.
 func (o observation) NativeRemoveOwnedIndex(l domain.Link) int {
-	if !o.matches(l) || !o.interfaceOwned(l) || !onlyManagedNeighbor(o, l) ||
-		!noForeignL2TPSessions(o) {
+	if !o.exactRuntime(l) {
 		return 0
 	}
 	return o.iface.IfIndex
 }
 func (o observation) matches(l domain.Link) bool {
+	return o.exactRuntime(l) && slicesUp(o.iface.Flags)
+}
+
+// Configuration and administrative state are independent. A down L2TP
+// Ethernet device may have lost its permanent peer neighbor.
+func (o observation) matchesConfig(l domain.Link) bool {
 	if o.tunnel == nil || o.session == nil || o.iface == nil {
 		return false
 	}
 	s, i, id := o.session, o.iface, o.id
 	if !o.tunnelMatches(l) || s.TunnelID != id.tunnel || s.SessionID != id.session ||
 		s.PeerTunnelID != id.peerTunnel || s.PeerSessionID != id.peerSession || s.Interface != id.name ||
-		i.IfName != id.name || i.IfIndex <= 0 || !slices.Contains(i.Flags, "UP") ||
+		i.IfName != id.name || i.IfIndex <= 0 ||
 		!strings.EqualFold(i.Address, id.mac) {
 		return false
 	}
@@ -143,12 +155,7 @@ func (o observation) matches(l domain.Link) bool {
 	if o.foreignAddress || len(o.addresses) != 1 || o.addresses[0] != l.Addresses.Local {
 		return false
 	}
-	for _, n := range o.neighbors {
-		if n.Dst == l.Addresses.Peer.Addr().String() {
-			return strings.EqualFold(n.LLAddr, id.peerMAC) && neighborPermanent(n)
-		}
-	}
-	return false
+	return true
 }
 func (o observation) tunnelMatches(l domain.Link) bool {
 	if o.tunnel == nil {
@@ -214,7 +221,11 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 	if err != nil {
 		return nil, err
 	}
-	o := observation{id: id, tunnels: tunnels, sessions: sessions}
+	tag, err := linux.OwnerTag(link.ID)
+	if err != nil {
+		return nil, err
+	}
+	o := observation{id: id, ownerTag: tag, interfaces: interfaces, tunnels: tunnels, sessions: sessions}
 	for i := range tunnels {
 		if tunnels[i].TunnelID != id.tunnel {
 			continue
@@ -318,9 +329,12 @@ type plan struct {
 	firewallRule                   linux.InboundFirewallRule
 	resources                      []domain.ResourceClaim
 	create, remove, firewallChange bool
+	activationBefore               core.LocalActivation
+	activationChange               bool
+	checkActivation                bool
 }
 
-func (p plan) Empty() bool { return !p.create && !p.remove && !p.firewallChange }
+func (p plan) Empty() bool { return !p.create && !p.remove && !p.firewallChange && !p.activationChange }
 func (p plan) Resources() []domain.ResourceClaim {
 	return append([]domain.ResourceClaim(nil), p.resources...)
 }
@@ -335,6 +349,14 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 	id, err := identityFor(req.Link)
 	if err != nil {
 		return nil, err
+	}
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+		if err != nil {
+			return nil, err
+		}
+		return plan{id: id, link: req.Link, resources: req.OwnedResources, activationBefore: a,
+			activationChange: a.State == "up", checkActivation: true}, nil
 	}
 	var route linux.Route
 	var rule linux.InboundFirewallRule
@@ -381,7 +403,15 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 			return nil, err
 		}
 		p.resources = ownedClaims(req.Link, id, claim)
-		p.create = !o.matches(req.Link)
+		p.create = !o.present()
+		if req.ResumePaused || req.RestartLocal || o.iface != nil && !slicesUp(o.iface.Flags) {
+			a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+			if err != nil {
+				return nil, err
+			}
+			p.activationBefore, p.checkActivation = a, true
+			p.activationChange = a.State == "down" || a.State == "up" && req.RestartLocal
+		}
 		p.firewallChange = !has
 	case core.OperationRemove:
 		p.remove = o.present()
@@ -399,6 +429,18 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 	p, ok := candidate.(plan)
 	if !ok {
 		return fmt.Errorf("unexpected L2TPv3 plan")
+	}
+	if p.checkActivation {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+		if err != nil {
+			return err
+		}
+		if a != p.activationBefore {
+			return stlerr.New(stlerr.CodeConflict, "local_activation", string(req.Link.ID), string(req.Link.Backend), "L2TPv3 activation observation changed")
+		}
+	}
+	if req.Operation == core.OperationPause {
+		return nil
 	}
 	if req.Operation == core.OperationEnsure {
 		fresh, err := linux.ResolveConfiguredUnderlay(ctx, b.routes, b.runner, req.Link.Underlay.Local, req.Link.Underlay.Peer)
@@ -438,14 +480,8 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		if req.Prior == nil && o.present() {
 			return stlerr.New(stlerr.CodeConflict, "l2tpv3_ensure", string(req.Link.ID), "l2tpv3", "uncommitted/foreign L2TPv3 state is not adoptable")
 		}
-		if o.present() && !o.matches(req.Link) {
+		if o.present() && !o.exactRuntime(req.Link) || !o.present() && !kernelIdentityVacant(o) {
 			return stlerr.New(stlerr.CodeConflict, "l2tpv3_ensure", string(req.Link.ID), "l2tpv3", "partial or mismatched L2TPv3 resources require exact reconciliation")
-		}
-		if o.iface == nil && o.present() {
-			return stlerr.New(stlerr.CodeConflict, "l2tpv3_ensure", string(req.Link.ID), "l2tpv3", "ambiguous partial L2TPv3 resources")
-		}
-		if o.iface != nil && !o.matches(req.Link) {
-			return fmt.Errorf("L2TPv3 interface identity is not exact")
 		}
 		check := mtuResource(req.Link, p.id)
 		conflicts, err := b.collisions.Inspect(ctx, check)
@@ -458,14 +494,10 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 			}
 		}
 	case core.OperationRemove:
-		if o.present() && (!o.matches(req.Link) || !o.interfaceOwned(req.Link) || !onlyManagedNeighbor(o, req.Link)) {
+		if o.present() && !o.exactRuntime(req.Link) || !o.present() && !kernelIdentityVacant(o) {
 			return stlerr.New(stlerr.CodeConflict, "l2tpv3_remove", string(req.Link.ID), "l2tpv3", "cannot delete L2TPv3 interface containing unowned neighbor or mismatched kernel state")
 		}
-		for _, claim := range []domain.ResourceClaim{
-			{Kind: domain.ResourceInterface, Key: p.id.name},
-			{Kind: domain.ResourceBackendID, Key: "l2tpv3/tunnel/" + fmt.Sprint(p.id.tunnel)},
-			{Kind: domain.ResourceBackendID, Key: fmt.Sprintf("l2tpv3/session/%d", p.id.session)},
-		} {
+		for _, claim := range kernelClaims(req.Link, p.id) {
 			if o.present() {
 				if err := linux.RequireOwned(req.Link.ID, claim, req.OwnedResources); err != nil {
 					return err
@@ -492,6 +524,16 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 		return nil, err
 	}
 	o := result.(observation)
+	if req.Operation == core.OperationPause {
+		a, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+		if err != nil {
+			return nil, err
+		}
+		if a.State != "down" && a.State != "absent" {
+			return nil, fmt.Errorf("L2TPv3 pause has no verified local down/absent state")
+		}
+		return o, nil
+	}
 	owned, err := b.firewall.HasOwnedInbound(ctx, req.Link.ID, false)
 	if err != nil {
 		return nil, err
@@ -516,8 +558,13 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 		if !o.matches(req.Link) || !has || !owned {
 			return nil, fmt.Errorf("L2TPv3 Link exact kernel/firewall verification failed")
 		}
+		if req.ResumePaused || req.RestartLocal {
+			if _, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o); err != nil {
+				return nil, err
+			}
+		}
 	case core.OperationRemove:
-		if o.present() || owned {
+		if !kernelIdentityVacant(o) || owned {
 			return nil, fmt.Errorf("L2TPv3 Link resources remain after removal")
 		}
 	default:

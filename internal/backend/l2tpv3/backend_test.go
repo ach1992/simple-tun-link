@@ -100,21 +100,23 @@ func TestIdentityPairingAndValidation(t *testing.T) {
 }
 
 type fakeKernel struct {
-	link          domain.Link
-	id            identity
-	tunnels       []tunnel
-	sessions      []session
-	ifc           *iface
-	addr          []netip.Prefix
-	neigh         []neighbor
-	ipv6          []map[string]any
-	onAddNeighbor func()
-	onAddSession  func()
-	nextIfIndex   int
-	fail          string
-	failAfter     string
-	failAfterErr  error
-	calls         []string
+	link            domain.Link
+	id              identity
+	tunnels         []tunnel
+	sessions        []session
+	ifc             *iface
+	otherInterfaces []iface
+	adminWrites     []bool
+	addr            []netip.Prefix
+	neigh           []neighbor
+	ipv6            []map[string]any
+	onAddNeighbor   func()
+	onAddSession    func()
+	nextIfIndex     int
+	fail            string
+	failAfter       string
+	failAfterErr    error
+	calls           []string
 }
 
 func newFakeKernel(t *testing.T, l domain.Link) *fakeKernel {
@@ -138,6 +140,33 @@ func (h *fakeKernel) afterEffect(command string) error {
 	return errors.New("injected command error AFTER kernel effect")
 }
 
+// Match the qualified Linux NETDEV_DOWN behavior: flush the peer entry.
+func (h *fakeKernel) setAdmin(ix int, up bool) error {
+	if h.ifc == nil || h.ifc.IfIndex != ix {
+		return fmt.Errorf("wrong admin index")
+	}
+	op := "admin down"
+	if up {
+		op = "admin up"
+	}
+	h.adminWrites = append(h.adminWrites, up)
+	if h.fail == op {
+		return errors.New("injected pre-effect admin failure")
+	}
+	if up {
+		if len(h.neigh) != 1 || h.neigh[0].LLAddr != h.id.peerMAC {
+			return errors.New("activation without exact prepared neighbor")
+		}
+		if !slices.Contains(h.ifc.Flags, "UP") {
+			h.ifc.Flags = append(h.ifc.Flags, "UP")
+		}
+	} else {
+		h.ifc.Flags = slices.DeleteFunc(h.ifc.Flags, func(f string) bool { return f == "UP" })
+		h.neigh = nil
+	}
+	return h.afterEffect(op)
+}
+
 func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linux.CommandResult, error) {
 	joined := strings.Join(args, " ")
 	h.calls = append(h.calls, joined)
@@ -156,10 +185,11 @@ func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 	case joined == "-json l2tp show session":
 		return encode(h.sessions)
 	case joined == "-json link show":
-		if h.ifc == nil {
-			return encode([]iface{})
+		rows := append([]iface{}, h.otherInterfaces...)
+		if h.ifc != nil {
+			rows = append(rows, *h.ifc)
 		}
-		return encode([]iface{*h.ifc})
+		return encode(rows)
 	case strings.HasPrefix(joined, "-json address show dev "):
 		if h.ifc == nil {
 			return linux.CommandResult{}, errors.New("interface missing")
@@ -278,13 +308,8 @@ func testBackend(t *testing.T, l domain.Link, k *fakeKernel, fw *fakeFirewall, c
 			k.addr = []netip.Prefix{p}
 			return nil
 		},
-		SetUp: func(_ context.Context, ix int) error {
-			if k.ifc == nil || ix != k.ifc.IfIndex {
-				return fmt.Errorf("wrong up index")
-			}
-			k.ifc.Flags = append(k.ifc.Flags, "UP")
-			return nil
-		},
+		SetUp:    func(_ context.Context, ix int) error { return k.setAdmin(ix, true) },
+		SetAdmin: func(_ context.Context, ix int, up bool) error { return k.setAdmin(ix, up) },
 		AddNeighbor: func(_ context.Context, ix int, peer netip.Addr, mac string) error {
 			if k.onAddNeighbor != nil {
 				k.onAddNeighbor()
@@ -299,7 +324,7 @@ func testBackend(t *testing.T, l domain.Link, k *fakeKernel, fw *fakeFirewall, c
 				return fmt.Errorf("exclusive neighbor exists: %w", unix.EEXIST)
 			}
 			k.neigh = []neighbor{{Dst: peer.String(), LLAddr: mac, State: json.RawMessage("[\"PERMANENT\"]")}}
-			return nil
+			return k.afterEffect("neighbor add")
 		},
 	})
 	if err != nil {

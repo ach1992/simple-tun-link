@@ -158,7 +158,12 @@ mutation. All IPv4/IPv6 interface addresses are observed: ordinary verified
 kernel-generated IPv6 link-local is allowed, but foreign manually configured
 IPv6 addresses veto destructive session removal/rollback. A private peer
 neighbor is created using exclusive, ifindex-bound route netlink; never
-through replace-by-name. Delete re-observes neighbor/address/session identity
+through replace-by-name. Local activation uses the shared Engine transition:
+the exact tunnel/session and interface remain during Pause; Linux can flush
+the permanent peer neighbor on down. Resume/restart creates it exclusively
+while down if absent, then enables the verified generation. A down-state
+Remove compensation reconstructs without administrative-up and restores
+the captured managed MTU through the same Engine seam. Delete re-observes neighbor/address/session identity
 after Validate, and an iproute2 error after a possible kernel effect never
 counts as completed rollback without a bounded fresh readback. Unverifiable
 partial state is preserved for operator reconciliation. Local setup never proves that a remote provider actually

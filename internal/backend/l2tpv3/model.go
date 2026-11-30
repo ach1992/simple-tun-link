@@ -164,12 +164,14 @@ func mtuResource(l domain.Link, id identity) []domain.ResourceClaim {
 		{Kind: domain.ResourceLinkSubnet, Key: l.Addresses.Local.Masked().String()},
 	}
 }
-func ownedClaims(l domain.Link, id identity, fw domain.ResourceClaim) []domain.ResourceClaim {
+func kernelClaims(l domain.Link, id identity) []domain.ResourceClaim {
 	return append(mtuResource(l, id),
 		domain.ResourceClaim{Kind: domain.ResourceBackendID, Key: "l2tpv3/tunnel/" + strconv.FormatUint(uint64(id.tunnel), 10)},
 		domain.ResourceClaim{Kind: domain.ResourceBackendID, Key: "l2tpv3/session/" + strconv.FormatUint(uint64(id.session), 10)},
-		fw,
 	)
+}
+func ownedClaims(l domain.Link, id identity, fw domain.ResourceClaim) []domain.ResourceClaim {
+	return append(kernelClaims(l, id), fw)
 }
 func validLink(l domain.Link) error {
 	if err := l.Validate(); err != nil {

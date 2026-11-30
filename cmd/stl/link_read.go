@@ -498,18 +498,21 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			DiagnosticState(context.Context, domain.Link) (l2tpbackend.DiagnosticState, error)
 		})
 		if !ok {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "backend has no live diagnostic adapter")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected,
+				stlerr.New(stlerr.CodeUnsupported, "link_status", "", "", "backend has no live diagnostic adapter"))
 		}
 		observed, err := inspector.DiagnosticState(ctx, record.Desired)
 		if err != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, statusInspectionPublicError(ctx, err))
 		}
 		expectedName, nameErr := l2tpbackend.InterfaceName(id)
 		if nameErr != nil || observed.Interface != expectedName || observed.IfIndex <= 0 ||
 			observed.Encapsulation != record.Desired.Encapsulation {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "backend returned inconsistent Link identity")
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected,
+				stlerr.New(stlerr.CodeInspect, "link_status", "", "", "backend returned inconsistent Link identity"))
 		}
 		response.L2TPv3State = &observed
+		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "L2TPv3"
 		rxPackets, txPackets = observed.RXPackets, observed.TXPackets
 	case domain.BackendWireGuard:
