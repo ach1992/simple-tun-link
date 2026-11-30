@@ -448,9 +448,16 @@ A failed Resume does not clear paused intent; uncertain or changed ownership
 is reported for reconciliation rather than deleting a possible replacement.
 Managed WSS Pause collects the selected owned helper, then brings the
 original WG interface down. It retains the ingress guard, ifindex, live
-MTU, protected credentials, claims and pairing. Resume enables the guarded
-original WG before starting the helper; Restart collects the helper before
-the down/up cycle. Retained-device activation needs no responding peer or
+MTU, protected credentials, claims and pairing. If the original survives
+but its ingress guard is missing, Pause quiesces the selected Link and
+restores verified protection through existing guard admission; an
+unrestored guard is not successful Pause or recovery. Verified old-kernel
+extinction with absent resources does not require creating a guard.
+Resume enables the guarded original WG before starting the helper;
+Restart collects the helper before the down/up cycle. A dial helper must
+reacquire its reserved local forwarding UDP port without conflicting
+all-state socket occupancy, rechecked after collection and before helper
+start. Retained-device activation needs no responding peer or
 route recalculation; actual reconstruction still requires the existing
 trusted kernel-extinction and host-admission rules. A loaded inactive helper
 is not a collected helper. An unresolved retained-activation journal blocks

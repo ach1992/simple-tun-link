@@ -28,7 +28,9 @@ func (p *plan) planManagedLocal(req core.Request, obs observation) {
 	p.activationBefore = p.managedBefore.Kernel
 	p.interfaceChange = false
 	pause := req.Operation == core.OperationPause
-	p.guardChange = !pause && !obs.GuardPresent
+	// A surviving original always needs its verified ingress protection,
+	// even when quiescent. Verified old-kernel absence needs no new guard.
+	p.guardChange = obs.Target.Exists && !obs.GuardPresent
 	p.activationChange = obs.Target.Exists && (obs.Target.Up == pause || req.RestartLocal)
 	p.helperChange = obs.HelperLoaded
 	if !pause {
@@ -200,10 +202,28 @@ func (b *Backend) applyManagedLocal(ctx context.Context, req core.Request, obs o
 			return nil, errors.Join(err, core.ErrIndeterminateHostEffect)
 		}
 	}
-	if !pause && !current.GuardPresent {
-		// The committed guard reservation remains ours; retaining protection
-		// is safer than undoing it while the original WG device survives.
-		if _, err := host.EnsureGuard(ctx, req.Link); err != nil {
+	ensureProtection := func(c context.Context) error {
+		o, err := inspect(c)
+		if err != nil {
+			return err
+		}
+		if !o.Target.Exists || o.GuardPresent {
+			return nil
+		}
+		// The committed reservation is not proof of a live rule. EnsureGuard
+		// reuses guard-only host admission. Never remove restored protection
+		// while this original survives, even if the later transaction fails.
+		if _, err := host.EnsureGuard(c, req.Link); err != nil {
+			return err
+		}
+		o, err = inspect(c)
+		if err != nil || !o.GuardPresent {
+			return errors.Join(err, core.ErrIndeterminateHostEffect)
+		}
+		return nil
+	}
+	if !pause {
+		if err := ensureProtection(ctx); err != nil {
 			return failed(err)
 		}
 	}
@@ -238,7 +258,14 @@ func (b *Backend) applyManagedLocal(ctx context.Context, req core.Request, obs o
 			return failed(err)
 		}
 	}
-	if !pause {
+	if pause {
+		// Quiesce even if pre-existing protection is absent. Restoration
+		// failure must not re-enable an unguarded original or consume its
+		// journal as a successful Pause/recovery.
+		if err := ensureProtection(ctx); err != nil {
+			return nil, errors.Join(err, core.ErrIndeterminateHostEffect)
+		}
+	} else {
 		current, err = inspect(ctx)
 		if err != nil || !current.Target.Up || !current.GuardPresent {
 			return nil, errors.Join(err, core.ErrIndeterminateHostEffect)

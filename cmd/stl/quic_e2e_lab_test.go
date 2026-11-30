@@ -655,7 +655,7 @@ func (h *quicNamespaceLabHost) VerifyRetirementHostAbsent(ctx context.Context, l
 	}
 	for _, port := range ports {
 		if port != 0 {
-			vacant, err := linux.QUICWGAllStateUDPPortVacant(ctx, linux.ExecRunner{}, port)
+			vacant, err := linux.AllStateUDPPortVacant(ctx, linux.ExecRunner{}, port)
 			if err != nil || !vacant {
 				return fmt.Errorf("real UDP socket remains")
 			}

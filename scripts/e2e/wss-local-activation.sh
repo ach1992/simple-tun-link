@@ -97,11 +97,52 @@ for side in alpha beta; do
     assert_no_packets
     assert_siblings
   }
+  # Inject only the selected Link's guard drift inside this disposable
+  # namespace. An existing resource claim alone must not attest protection.
+  ip netns exec "$side" nft delete table inet "$guard"
   invoke "$side" link pause "$id" --confirm "$id" --json
   assert_paused
+  ip netns exec "$side" nft delete table inet "$guard"
+  invoke_json "$side" link status "$id" --json | jq -e '.local_activation.state=="unknown"' >/dev/null
+  invoke_json "$side" link pause "$id" --confirm "$id" --json | jq -e '.changed==true and .desired_changed==false' >/dev/null
+  assert_paused
   invoke_json "$side" link pause "$id" --confirm "$id" --json | jq -e '.changed==false and .desired_changed==false' >/dev/null
+  echo "WSS_RETAINED_ACTIVE_AND_PAUSED_GUARD_REPAIR=PASS side=$side"
   invoke "$side" link restore --all
   assert_paused
+  if [[ "$side" == beta ]]; then
+    # An unrelated connected UDP socket occupies the released local
+    # forwarding port. No product mutation or foreign process termination
+    # may be used to resolve this actual local collision.
+    marker="$lab/$side/forward-occupied.ready"
+    rm -f -- "$marker"
+    before=$(record "$side" "$id")
+    ip netns exec "$side" python3 -c 'import socket,sys,time
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.bind(("127.0.0.1",53001))
+s.connect(("127.0.0.1",53002))
+open(sys.argv[1],"w").close()
+time.sleep(120)' "$marker" &
+    occupant=$!
+    for ((n=0;n<100;n++)); do
+      [[ -f "$marker" ]] && break
+      kill -0 "$occupant"
+      sleep .1
+    done
+    test -f "$marker"
+    if invoke "$side" link resume "$id" --confirm "$id" --json > "$lab/$side/forward-conflict.log" 2>&1; then
+      echo "occupied WSS forwarding endpoint unexpectedly admitted" >&2; exit 1
+    fi
+    grep '^{' "$lab/$side/forward-conflict.log" | jq -e '.error.reason_code=="wss_forward_udp_occupied" and .error.evidence.host_mutation=="not_attempted"' >/dev/null
+    kill -0 "$occupant"
+    ip netns exec "$side" ss -H -u -a -n | grep -F '127.0.0.1:53001' >/dev/null
+    test "$(record "$side" "$id")" = "$before"
+    assert_paused
+    kill "$occupant"
+    wait "$occupant" || true
+    rm -f -- "$marker"
+    echo WSS_DIAL_FORWARD_CONFLICT_PRE_EFFECT_AND_SIBLINGS=PASS
+  fi
   # The loaded helper effect is uncertain after dispatch; preserve journal
   # and prior paused intent until the existing original recovery command.
   if STL_WSS_R2_AMBIGUOUS_TEST=helper-error invoke "$side" link resume "$id" --confirm "$id" > "$lab/$side/activation-resume-fault.log" 2>&1; then
@@ -112,7 +153,9 @@ for side in alpha beta; do
     echo "unresolved paused activation concealed by RestoreAll" >&2; exit 1
   fi
   assert_siblings
+  ip netns exec "$side" nft delete table inet "$guard"
   invoke_json "$side" link reconcile-wss-original "$id" --confirm "$id" --json | jq -e '.journal_cleared==true and .local_activation_verified==true and .host_vacant_verified==false' >/dev/null
+  echo "WSS_INTERRUPTED_PAUSED_GUARD_RECOVERY=PASS side=$side"
   assert_paused
   invoke "$side" link resume "$id" --confirm "$id" --json
   sleep 5

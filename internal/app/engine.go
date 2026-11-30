@@ -1367,16 +1367,26 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		// WSS creates an nft guard before kernel WG; power loss at ANY
 		// subsequent step must retain a durable quarantine/reservation.
 		var prepareErr error
+		evidence.Stage = "wss_prepare"
 		defer func() {
 			if err == nil || preparedWSS.ActivationIfIndex <= 0 {
 				return
 			}
 			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if current, readErr := e.store.Load(readCtx); readErr == nil {
-				if op, found := current.FindWSSCrashOperation(link.ID); found && sameWSSCrashOperation(op, preparedWSS) {
-					err = withRecoveryGuidance(err, WSSRecoveryRequired(current, link.ID, string(request.Operation)))
-				}
+			current, readErr := e.store.Load(readCtx)
+			op, found := current.FindWSSCrashOperation(link.ID)
+			if readErr == nil && found && sameWSSCrashOperation(op, preparedWSS) {
+				err = withRecoveryGuidance(err, WSSRecoveryRequired(current, link.ID, string(request.Operation)))
+				return
+			}
+			if prepareErr != nil {
+				// No backend Apply was admitted. Absence alone after an
+				// uncertain publication is not proof it never happened.
+				var publicationErr *state.PublicationError
+				definite := readErr == nil && !found && stateMatchesPrior(current, link.ID, prior) &&
+					!errors.As(prepareErr, &publicationErr)
+				err = withRecoveryGuidance(err, wssActivationPrepareGuidance(link.ID, definite))
 			}
 		}()
 		preparedWSS, prepareErr = e.prepareWSSCrash(ctx, request, prior, resources, manualWSSRestore, retainedWSSIndex)

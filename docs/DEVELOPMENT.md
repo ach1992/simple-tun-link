@@ -356,13 +356,19 @@ Use the same staged rootless fixture and freshly built candidate executable:
 
 ~~~sh
 go test -c -tags stl_e2e_lab -o .r1-lab/bin/stl-lab ./cmd/stl
+sha256sum .r1-lab/bin/stl-lab
 STL_WSS_LOCAL_ACTIVATION_E2E=1 bash scripts/e2e/wss-managed-wireguard-r1.sh
 ~~~
 
 Both private-mTLS roles exercise retained ifindex/MTU/guard/claims, Pause,
 idempotence, skipped Restore, Resume, Restart, one-way UDP quiescence,
 independent second-Link traffic, real helper start-ACK loss and stop crash,
-exact original recovery, and paused Remove/retirement. The fixture uses
+exact original recovery, guard drift/repair on active and paused originals,
+dial forwarding UDP collision before Apply, and paused Remove/retirement.
+The launcher compares the staged binary to its namespace executable and
+emits `WSS_LAB_EXECUTED_BINARY_SHA256`; retain the matching exact-candidate
+build digest and execution marker in the same terminal validation evidence.
+The fixture uses
 actual kernel and helper processes with the test-only supervisor, not PID1
 or a physical two-host WAN. The existing pinned helper and both nft/legacy
 iptables readback dependencies must be available within the fixture.

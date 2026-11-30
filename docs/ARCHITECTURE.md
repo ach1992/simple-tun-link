@@ -1336,9 +1336,16 @@ original file SHA-256 identities.
 Retained managed-WSS local activation shares the native index-pinned WG
 administrative primitive, not a second supervisor or independent State.
 Pause collects the exact helper before WG down, retains the guard, live MTU
-and protected issuance; Resume/Restart verifies guard/ports before WG up
-and starts the helper last. The existing journal binds the original ifindex
-and prior paused intent before effects. Original-object recovery for that
+and protected issuance. Missing protection on a surviving original requires
+guard-only admission and verified restoration; failure after quiescence
+preserves the journal rather than re-enabling an unguarded original.
+Verified old-kernel absence remains distinct. Resume/Restart verifies
+guard/ports (including the dial helper's released forwarding UDP endpoint)
+before WG up and starts the helper last. The existing journal binds the
+original ifindex and prior paused intent before effects. Failed initial
+publication forbids Apply, preserves the attempted identity for exact
+detached readback, and distinguishes a visible matching journal, definite
+nonpublication and unresolved publication in typed recovery evidence. Original-object recovery for that
 journal kind reuses the same plan/validate/apply/verify path to restore saved
 intent, quiescing a superseded original instead of reactivating it.
 It consumes only that exact journal after readback and does not delete the

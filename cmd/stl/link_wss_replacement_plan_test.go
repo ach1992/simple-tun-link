@@ -206,3 +206,21 @@ func TestWSSLifecycleFailureGuidanceIsIdentityAndStageBound(t *testing.T) {
 		}
 	}
 }
+
+func TestWSSInitialActivationPublicationGuidance(t *testing.T) {
+	const id = "lnk_1234567890abcdef1234567890abcdef"
+	for _, reason := range []string{"wss_activation_journal_not_published", "wss_activation_recovery_required", "wss_activation_journal_publication_unverified"} {
+		t.Run(reason, func(t *testing.T) {
+			source := stlerr.New(stlerr.CodeState, "wss_prepare", id, "wireguard-wss", "DO_NOT_EXPOSE_UNTRUSTED_ERROR")
+			source.ReasonCode = reason
+			source.NextStep = "Inspect exact protected State before further action."
+			ev := &stlerr.OperationEvidence{Stage: "wss_prepare", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"}
+			var out, errOut bytes.Buffer
+			rc := lifecycleFailureWithEvidence(&out, &errOut, true, stlerr.CodeState, "link_pause", nil, "Link operation not completed", ev, source)
+			var result lifecycleFailureResponse
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil || rc != 1 || result.Error == nil || result.Error.ReasonCode != reason || result.Error.NextStep != source.NextStep || result.Error.Evidence == nil || *result.Error.Evidence != *ev || strings.Contains(out.String(), "DO_NOT_EXPOSE") {
+				t.Fatalf("initial publication guidance: code=%d result=%+v err=%v", rc, result, err)
+			}
+		})
+	}
+}

@@ -27,7 +27,8 @@ func (o observation) NativeRemoveOwnedIndex(l domain.Link) int {
 func (o observation) LocalActivation() core.LocalActivation {
 	a := o.kernelActivation()
 	if o.WSSLink.Backend == domain.BackendWireGuardWSS {
-		if (a.State == "up" && (!o.GuardPresent || !o.HelperPresent || !o.HelperLoaded)) ||
+		if (a.State != "absent" && !o.GuardPresent) ||
+			(a.State == "up" && (!o.HelperPresent || !o.HelperLoaded)) ||
 			(a.State != "up" && (o.HelperPresent || o.HelperLoaded)) ||
 			(a.State == "absent" && o.GuardPresent) {
 			return core.LocalActivation{State: "unknown"}

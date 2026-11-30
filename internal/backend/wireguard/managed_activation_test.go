@@ -17,9 +17,9 @@ import (
 
 type activationHost struct {
 	wssVacancyTestHost
-	kernel                           *fakeKernel
-	guard, active, loaded, failStart bool
-	events                           []string
+	kernel                                      *fakeKernel
+	guard, active, loaded, failStart, failGuard bool
+	events                                      []string
 }
 
 func (h *activationHost) GuardPresent(context.Context, domain.Link) (bool, error) {
@@ -32,6 +32,9 @@ func (h *activationHost) HelperLoaded(context.Context, domain.Link) (bool, error
 	return h.loaded, nil
 }
 func (h *activationHost) EnsureGuard(context.Context, domain.Link) (core.Rollback, error) {
+	if h.failGuard {
+		return nil, errors.New("synthetic guard admission denied")
+	}
 	h.guard = true
 	h.events = append(h.events, "guard")
 	return func(context.Context) error { return errors.New("retained guard must not be lifted") }, nil
@@ -81,18 +84,37 @@ func (activationWSSFiles) VerifyAbsent(context.Context, domain.Link) error { ret
 
 type activationPublicationStore struct {
 	state.Store
-	id    domain.LinkID
-	fault string
+	id           domain.LinkID
+	fault        string
+	prepareFault string
+	readFault    bool
+}
+
+func (s *activationPublicationStore) Load(ctx context.Context) (state.Snapshot, error) {
+	if s.readFault {
+		s.readFault = false
+		return state.Snapshot{}, errors.New("synthetic detached publication readback failure")
+	}
+	return s.Store.Load(ctx)
 }
 
 func (s *activationPublicationStore) Update(ctx context.Context, fn func(*state.Snapshot) error) error {
-	published := false
+	published, readFault := false, false
 	err := s.Store.Update(ctx, func(snapshot *state.Snapshot) error {
 		_, had := snapshot.FindWSSCrashOperation(s.id)
 		if err := fn(snapshot); err != nil {
 			return err
 		}
 		_, has := snapshot.FindWSSCrashOperation(s.id)
+		if !had && has && s.prepareFault != "" {
+			fault := s.prepareFault
+			s.prepareFault = ""
+			if fault == "before" {
+				return errors.New("synthetic journal failure before publication")
+			}
+			published = true
+			readFault = fault == "unreadable"
+		}
 		if had && !has && s.fault != "" {
 			fault := s.fault
 			s.fault = ""
@@ -104,6 +126,7 @@ func (s *activationPublicationStore) Update(ctx context.Context, fn func(*state.
 		return nil
 	})
 	if err == nil && published {
+		s.readFault = readFault
 		return &state.PublicationError{Cause: errors.New("synthetic visible publication failure")}
 	}
 	return err
@@ -283,8 +306,22 @@ func TestManagedWSSSupersededActivationRecoveryStaysQuiescent(t *testing.T) {
 		t.Fatalf("journal stranded supersession: %v", err)
 	}
 	h.events = nil
-	if recovered, err := e.ReconcileWSSCrashOriginal(ctx, l.ID); err != nil || !recovered || k.target.Up || h.loaded || !h.guard || !slices.Equal(h.events, []string{"stop", "down"}) {
-		t.Fatalf("superseded recovery: %t %v %v", recovered, err, h.events)
+	h.guard, h.failGuard = false, true
+	if retained, err := e.ReconcileWSSCrashOriginal(ctx, l.ID); err == nil || !retained || k.target.Up || h.loaded || h.guard || !slices.Equal(h.events, []string{"stop", "down"}) {
+		t.Fatalf("superseded recovery without guard falsely succeeded or reactivated: %t %v %v", retained, err, h.events)
+	}
+	blocked, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalJournal, ok := blocked.FindWSSCrashOperation(l.ID)
+	if !ok || originalJournal.ActivationIfIndex != 17 {
+		t.Fatal("missing exact superseded recovery journal")
+	}
+	h.events = nil
+	h.failGuard = false
+	if recovered, err := e.ReconcileWSSCrashOriginal(ctx, l.ID); err != nil || !recovered || k.target.Up || h.loaded || !h.guard || !slices.Equal(h.events, []string{"guard"}) {
+		t.Fatalf("superseded guarded recovery: %t %v %v", recovered, err, h.events)
 	}
 	s, err := store.Load(ctx)
 	if err != nil {
@@ -296,5 +333,171 @@ func TestManagedWSSSupersededActivationRecoveryStaysQuiescent(t *testing.T) {
 	}
 	if _, ok := s.FindWSSCrashOperation(l.ID); ok {
 		t.Fatal("journal retained despite verified quiescence")
+	}
+}
+
+func TestManagedWSSPauseRestoresMissingGuard(t *testing.T) {
+	ctx := context.Background()
+	for _, alreadyPaused := range []bool{false, true} {
+		name := "active"
+		if alreadyPaused {
+			name = "paused"
+		}
+		t.Run(name, func(t *testing.T) {
+			e, b, l, k, h, store, original := managedActivationEngine(t)
+			if alreadyPaused {
+				if _, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.guard = false
+			h.events = nil
+			ownerCtx, err := core.WithWSSOrigin(ctx, original.WSSOrigin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen, err := b.ObserveLocalActivation(ownerCtx, l, original.OwnedResources)
+			if err != nil || seen.State != "unknown" {
+				t.Fatalf("unguarded original presented as verified: %+v %v", seen, err)
+			}
+			want := []string{"stop", "down", "guard"}
+			if alreadyPaused {
+				want = []string{"guard"}
+			}
+			res, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"})
+			if err != nil || res.LocalActivation == nil || res.LocalActivation.State != "down" || !h.guard || k.target.Up || h.loaded || !slices.Equal(h.events, want) {
+				t.Fatalf("guarded Pause: %+v %v %v", res, err, h.events)
+			}
+			got, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _ := got.Find(l.ID)
+			if !r.Paused || r.Desired != original.Desired || r.WSSOrigin != original.WSSOrigin || r.WSSFiles != original.WSSFiles || !slices.Equal(r.OwnedResources, original.OwnedResources) || len(got.WSSCrashOperations) != 0 {
+				t.Fatal("Pause changed original material or left journal")
+			}
+		})
+	}
+}
+
+func TestManagedWSSGuardFailureRetainsPausedRecovery(t *testing.T) {
+	ctx := context.Background()
+	e, b, l, k, h, store, original := managedActivationEngine(t)
+	if _, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupted correction of an already-paused original with drift.
+	h.guard, h.failGuard = false, true
+	if _, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"}); err == nil || stlerr.Public(err).ReasonCode != "wss_activation_recovery_required" {
+		t.Fatalf("unrestored guard reported success or lacks recovery: %v", err)
+	}
+	blocked, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, ok := blocked.FindWSSCrashOperation(l.ID)
+	if !ok || op.ActivationIfIndex != 17 || !op.PriorPaused {
+		t.Fatal("missing exact interrupted Pause journal")
+	}
+	if _, err := e.ReconcileWSSCrashOriginal(ctx, l.ID); err == nil {
+		t.Fatal("unprotected paused recovery cleared journal")
+	}
+	after, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opAfter, ok := after.FindWSSCrashOperation(l.ID)
+	if !ok || opAfter.Nonce != op.Nonce || opAfter.ActivationIfIndex != op.ActivationIfIndex || k.target.Up || h.loaded || h.guard {
+		t.Fatal("failed recovery lost original or quarantine")
+	}
+	ownerCtx, err := core.WithWSSOrigin(ctx, original.WSSOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, err := b.ObserveLocalActivation(ownerCtx, l, original.OwnedResources)
+	if err != nil || seen.State != "unknown" {
+		t.Fatalf("missing guard reported as verified: %+v %v", seen, err)
+	}
+	h.failGuard = false
+	if retained, err := e.ReconcileWSSCrashOriginal(ctx, l.ID); err != nil || !retained || !h.guard || k.target.Up || h.loaded {
+		t.Fatalf("guard restoration retry: %t %v", retained, err)
+	}
+	final, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := final.Find(l.ID)
+	if len(final.WSSCrashOperations) != 0 || !r.Paused || r.Desired != original.Desired || r.WSSOrigin != original.WSSOrigin {
+		t.Fatal("wrong final paused recovery state")
+	}
+}
+
+func TestManagedWSSVerifiedColdBootPauseDoesNotRecreateGuard(t *testing.T) {
+	_, b, l, k, h, _, original := managedActivationEngine(t)
+	ctx, err := core.WithWSSOrigin(context.Background(), original.WSSOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err = core.WithWSSColdBootExtinct(ctx, l.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.target = observedLink{}
+	h.guard, h.active, h.loaded = false, false, false
+	req := core.Request{Operation: core.OperationPause, Link: l, Prior: &l, OwnedResources: original.OwnedResources}
+	observed, err := b.Inspect(ctx, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := b.Plan(ctx, req, observed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Empty() {
+		t.Fatal("verified extinct original scheduled host effects")
+	}
+	if err := b.Validate(ctx, req, observed, p); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := b.Verify(ctx, req)
+	if err != nil || verified.(observation).LocalActivation().State != "absent" || h.guard || len(h.events) != 0 {
+		t.Fatalf("cold boot absence not preserved: %v", err)
+	}
+}
+
+func TestManagedWSSInitialJournalPublicationEvidence(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		fault, reason string
+		pending       bool
+	}{
+		{"before", "wss_activation_journal_not_published", false},
+		{"visible", "wss_activation_recovery_required", true},
+		{"unreadable", "wss_activation_journal_publication_unverified", true},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			e, _, l, k, h, store, original := managedActivationEngine(t)
+			store.prepareFault = tc.fault
+			_, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"})
+			if err == nil || stlerr.Public(err).ReasonCode != tc.reason || stlerr.Public(err).NextStep == "" {
+				t.Fatalf("incorrect publication classification: %+v", stlerr.Public(err))
+			}
+			ev := stlerr.EvidenceOf(err)
+			if ev == nil || ev.Stage != "wss_prepare" || ev.HostMutation != "not_attempted" || ev.DesiredState != "no_commit_attempted" || ev.Rollback != "not_required" || len(h.events) != 0 || !k.target.Up || !h.loaded || !h.guard {
+				t.Fatalf("initial journal failure attempted effects or misreported evidence: %+v %v", ev, h.events)
+			}
+			s, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _ := s.Find(l.ID)
+			op, pending := s.FindWSSCrashOperation(l.ID)
+			if pending != tc.pending || r.Paused || r.Desired != original.Desired || r.WSSFiles != original.WSSFiles || !slices.Equal(r.OwnedResources, original.OwnedResources) {
+				t.Fatal("initial publication changed saved owner or lost journal")
+			}
+			if pending && (op.ActivationIfIndex != 17 || op.Nonce == "" || op.PriorPaused) {
+				t.Fatal("missing exact attempted journal identity")
+			}
+		})
 	}
 }

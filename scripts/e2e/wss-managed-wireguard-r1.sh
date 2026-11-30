@@ -175,6 +175,10 @@ mount -t tmpfs tmpfs /usr/local
 mkdir -p /usr/local/libexec/stl /usr/local/bin
 cp "$lab/bin/stl-lab" /usr/local/bin/stl-lab
 chmod 0755 /usr/local/bin/stl-lab
+if [[ "${STL_WSS_LOCAL_ACTIVATION_E2E:-}" == 1 ]]; then
+  cmp -s "$lab/bin/stl-lab" /usr/local/bin/stl-lab
+  printf 'WSS_LAB_EXECUTED_BINARY_SHA256=%s\n' "$(sha256sum /usr/local/bin/stl-lab | cut -d' ' -f1)"
+fi
 cp "$lab/bin/wstunnel" /usr/local/libexec/stl/wstunnel
 chmod 0755 /usr/local/libexec/stl/wstunnel
 printf '%s  %s\n' 6a1d6ab8f4537823d0a8157416b264fa1313253574143e3900eba93e17c6de49 /usr/local/libexec/stl/wstunnel | sha256sum -c -

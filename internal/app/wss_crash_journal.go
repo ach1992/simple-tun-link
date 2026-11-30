@@ -91,7 +91,9 @@ func (e *Engine) prepareWSSCrash(ctx context.Context, request backend.Request,
 	if err != nil {
 		// Publication may have happened before the fsync error. No host
 		// effects are allowed; do not automatically clear an uncertain record.
-		return state.WSSCrashOperation{}, stlerr.Wrap(stlerr.CodeState, "wss_prepare",
+		// Return the attempted identity solely for exact readback
+		// classification. The caller must not Apply on a non-nil error.
+		return op, stlerr.Wrap(stlerr.CodeState, "wss_prepare",
 			string(request.Link.ID), string(request.Link.Backend),
 			"cannot prove durable WSS pre-effect intent; no backend Apply attempted", err)
 	}

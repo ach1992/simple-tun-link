@@ -28,6 +28,18 @@ func WSSRecoveryRequired(s state.Snapshot, id domain.LinkID, operation string) *
 	return out
 }
 
+// Used only after a failed pre-effect publication and detached readback.
+func wssActivationPrepareGuidance(id domain.LinkID, definite bool) *stlerr.Error {
+	out := stlerr.New(stlerr.CodeState, "wss_prepare", string(id), string(domain.BackendWireGuardWSS), "WSS activation journal publication unconfirmed; no backend Apply attempted")
+	out.ReasonCode = "wss_activation_journal_publication_unverified"
+	out.NextStep = "No backend Apply was attempted. Inspect protected State and the exact WSS journal before retrying. If the attempted journal is visible, use its original-object recovery; do not delete or overwrite an unverified reservation."
+	if definite {
+		out.ReasonCode = "wss_activation_journal_not_published"
+		out.NextStep = "The prior saved Link is unchanged and the attempted journal was not published. Correct the State persistence error and retry the selected operation after normal ownership checks; no backend Apply was attempted."
+	}
+	return out
+}
+
 // Called under the canonical maintenance and Link locks of the existing
 // WSS original-object recovery. Recover to the prior committed intent,
 // not to an uncommitted request or to an inferred new host generation.

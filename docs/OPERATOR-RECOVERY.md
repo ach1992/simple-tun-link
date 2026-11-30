@@ -198,6 +198,16 @@ delete the interface or erase the journal to recover an interrupted Pause,
 Resume or Restart. An unverified or missing original remains quarantined;
 use the existing verified cold-boot or independent replacement path.
 A successful retained recovery is not a host vacancy or retirement proof.
+A surviving original without verified ingress protection is not fully
+paused/reconciled. Safe quiescence and guard restoration may be attempted
+through the existing owner-bound path; if guard restoration cannot be
+verified, preserve the journal and inspect actual firewall coexistence.
+For initial journal-publication errors, the typed reason distinguishes
+`wss_activation_journal_not_published` (prior owner and absence verified),
+`wss_activation_recovery_required` (matching journal observed), and
+`wss_activation_journal_publication_unverified` (outcome unresolved).
+No backend Apply is admitted on any of these initial failures. Do not
+delete an uncertain reservation; inspect protected State first.
 
 ## Managed WSS: unmarked pre-alias kernel staging quarantine
 
