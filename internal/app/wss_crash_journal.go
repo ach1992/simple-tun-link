@@ -20,7 +20,7 @@ import (
 // lock across durable State publication before any backend Apply.
 // A prepared record is a fail-closed reservation, NOT host ownership proof.
 func (e *Engine) prepareWSSCrash(ctx context.Context, request backend.Request,
-	prior state.LinkRecord, claims []domain.ResourceClaim, consumeColdBootRestore bool) (state.WSSCrashOperation, error) {
+	prior state.LinkRecord, claims []domain.ResourceClaim, consumeColdBootRestore bool, activationIndex int) (state.WSSCrashOperation, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return state.WSSCrashOperation{}, stlerr.New(stlerr.CodeState, "wss_prepare", string(request.Link.ID),
@@ -33,6 +33,9 @@ func (e *Engine) prepareWSSCrash(ctx context.Context, request backend.Request,
 	}
 	if op.HadCommittedLink {
 		op.OriginalHostNonce = prior.WSSOrigin
+	}
+	if activationIndex > 0 {
+		op.ActivationIfIndex, op.PriorPaused = activationIndex, prior.Paused
 	}
 	// The restore unit is shared across independent Links. Serialize this
 	// first journal publication with final-Link Remove and empty RestoreAll
@@ -50,8 +53,8 @@ func (e *Engine) prepareWSSCrash(ctx context.Context, request backend.Request,
 			return fmt.Errorf("existing WSS crash journal requires reconciliation")
 		}
 		previous, exists := s.Find(request.Link.ID)
-		if exists != op.HadCommittedLink || (exists && (previous.Desired != prior.Desired ||
-			previous.WSSFiles != prior.WSSFiles ||
+		if exists != op.HadCommittedLink || (exists && (previous.Desired != prior.Desired || previous.Paused != prior.Paused ||
+			previous.WSSSupersededBy != prior.WSSSupersededBy || previous.WSSFiles != prior.WSSFiles ||
 			previous.WSSOrigin != prior.WSSOrigin ||
 			previous.WSSKernelBootID != prior.WSSKernelBootID ||
 			previous.WSSKernelBootSource != prior.WSSKernelBootSource ||
@@ -119,15 +122,16 @@ func (e *Engine) ReconcileWSSCrashRemoved(ctx context.Context, id domain.LinkID)
 // A legacy committed original lacking trusted birth provenance must instead
 // retain its journal for independently armed whole-kernel recovery.
 func (e *Engine) ReconcileWSSCrashRepairVacant(ctx context.Context, id domain.LinkID) error {
-	return e.reconcileWSSCrashMode(ctx, id, "repair-vacant")
+	return e.reconcileWSSCrashMode(ctx, id, "repair-vacant", nil)
 }
 
 // ReconcileWSSCrashOriginal performs explicitly confirmed, bounded
 // original-object compensation on an unresolved journal. It never silently
 // uses resource names as authority, nor replays the original Ensure/Remove.
 // Unsafe/foreign/unknown objects keep the exact journal quarantined.
-func (e *Engine) ReconcileWSSCrashOriginal(ctx context.Context, id domain.LinkID) error {
-	return e.reconcileWSSCrashMode(ctx, id, "original")
+func (e *Engine) ReconcileWSSCrashOriginal(ctx context.Context, id domain.LinkID) (retainedActivation bool, err error) {
+	err = e.reconcileWSSCrashMode(ctx, id, "original", &retainedActivation)
+	return
 }
 
 // ArmWSSColdBootRecovery stores a durable, NONDESTRUCTIVE kernel boot
@@ -247,7 +251,7 @@ func (e *Engine) ArmWSSColdBootRecovery(ctx context.Context, id domain.LinkID) e
 // inspection and exact committed credential identity check. It performs NO
 // host mutation, credential removal, reboot or foreign-object cleanup.
 func (e *Engine) ReconcileWSSCrashColdBoot(ctx context.Context, id domain.LinkID) error {
-	return e.reconcileWSSCrashMode(ctx, id, "cold-boot")
+	return e.reconcileWSSCrashMode(ctx, id, "cold-boot", nil)
 }
 
 func (e *Engine) reconcileWSSCrash(ctx context.Context, id domain.LinkID, removed bool) error {
@@ -255,9 +259,9 @@ func (e *Engine) reconcileWSSCrash(ctx context.Context, id domain.LinkID, remove
 	if removed {
 		mode = "removed"
 	}
-	return e.reconcileWSSCrashMode(ctx, id, mode)
+	return e.reconcileWSSCrashMode(ctx, id, mode, nil)
 }
-func (e *Engine) reconcileWSSCrashMode(ctx context.Context, id domain.LinkID, mode string) error {
+func (e *Engine) reconcileWSSCrashMode(ctx context.Context, id domain.LinkID, mode string, retainedActivation *bool) error {
 	removed := mode == "removed"
 	repair := mode == "repair-vacant"
 	originalRecovery := mode == "original"
@@ -287,15 +291,23 @@ func (e *Engine) reconcileWSSCrashMode(ctx context.Context, id domain.LinkID, mo
 		return stlerr.New(stlerr.CodeConflict, "wss_reconcile", string(id), "wireguard-wss",
 			"no durable WSS crash journal exists")
 	}
+	if op.ActivationIfIndex > 0 && !coldBoot {
+		if !originalRecovery || retainedActivation == nil {
+			return fmt.Errorf("retained WSS activation requires reconcile-wss-original, not a deletion/vacancy recovery")
+		}
+		*retainedActivation = true
+		return e.reconcileWSSLocalActivation(ctx, snapshot, op)
+	}
 	if originalRecovery || coldBoot {
 		removed = op.Operation == "remove"
-		repair = op.Operation == "ensure" && op.HadCommittedLink
+		repair = (op.Operation == "ensure" || op.ActivationIfIndex > 0) && op.HadCommittedLink
 	}
 	wantOperation := "ensure"
 	if removed {
 		wantOperation = "remove"
 	}
-	if op.Operation != wantOperation || op.HadCommittedLink != (removed || repair) {
+	if (op.Operation != wantOperation && !(coldBoot && op.ActivationIfIndex > 0 && op.Operation == "pause")) ||
+		op.HadCommittedLink != (removed || repair) {
 		return stlerr.New(stlerr.CodeConflict, "wss_reconcile", string(id), "wireguard-wss",
 			"WSS recovery mode does not match exact original transaction")
 	}
@@ -563,6 +575,7 @@ func sameWSSCrashOperation(a, b state.WSSCrashOperation) bool {
 	return a.Intent == b.Intent && a.Operation == b.Operation && a.Nonce == b.Nonce &&
 		a.HadCommittedLink == b.HadCommittedLink &&
 		a.OriginalHostNonce == b.OriginalHostNonce &&
+		a.ActivationIfIndex == b.ActivationIfIndex && a.PriorPaused == b.PriorPaused &&
 		a.ColdBootArmedFrom == b.ColdBootArmedFrom &&
 		a.ColdBootSource == b.ColdBootSource &&
 		slices.Equal(a.Resources, b.Resources)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
 	ipipbackend "github.com/ach1992/simple-tun-link/internal/backend/ipip"
@@ -18,6 +19,7 @@ import (
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -228,6 +230,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			string(record.WSSSupersededBy) + " on both peers. Do not treat this original as active or reuse its reserved resources."
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
 	}
+	if blocked := app.WSSRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
+		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
+	}
 	if record.Paused {
 		if options == nil {
 			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
@@ -396,17 +401,18 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	if record.Desired.Backend == domain.BackendWireGuardWSS {
 		observed, runner, err := trustedWSSObservation(ctx, record.Desired, *options)
 		if err != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selectReadBackend(options, record.Desired.Backend), statusInspectionPublicError(ctx, err))
 		}
 		iface, err := wgbackend.InterfaceName(id)
 		if err != nil {
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "WSS interface identity unverified")
 		}
 		if _, err := diagnostics.VerifyPrivateLinkIdentity(ctx, record.Desired, iface, runner); err != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selectReadBackend(options, record.Desired.Backend), statusInspectionPublicError(ctx, err))
 		}
+		activation := observeSavedLocalActivation(ctx, record, selectReadBackend(options, record.Desired.Backend))
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", WSSState: &observed}
+			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", WSSState: &observed, LocalActivation: &activation}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
 				fmt.Fprintln(stderr, "cannot encode WSS link status")
@@ -607,6 +613,20 @@ func observeSavedLocalActivation(ctx context.Context, record state.LinkRecord, s
 	observer, ok := selected.(backend.LocalActivationObserver)
 	if !ok {
 		return unknown
+	}
+	if record.Desired.Backend == domain.BackendWireGuardWSS {
+		var err error
+		ctx, err = backend.WithWSSOrigin(ctx, record.WSSOrigin)
+		if err != nil {
+			return unknown
+		}
+		if boot, readErr := hostidentity.CurrentKernelBootID(); readErr == nil &&
+			record.WSSKernelBootSource == hostidentity.VerifiedHostBootSourceV1 && boot != record.WSSKernelBootID {
+			ctx, err = backend.WithWSSColdBootExtinct(ctx, record.Desired.ID)
+			if err != nil {
+				return unknown
+			}
+		}
 	}
 	seen, err := observer.ObserveLocalActivation(ctx, record.Desired, record.OwnedResources)
 	if err != nil || ctx.Err() != nil {

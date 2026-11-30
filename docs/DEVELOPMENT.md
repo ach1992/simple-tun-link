@@ -350,6 +350,23 @@ simulated supervisor **do not prove** physical-host connectivity, true PID1
 systemd behavior, automatic reboot recovery, or Chrome TLS fingerprint parity.
 For those claims use their separate authorized acceptance environments.
 
+### Managed WSS local lifecycle regression
+
+Use the same staged rootless fixture and freshly built candidate executable:
+
+~~~sh
+go test -c -tags stl_e2e_lab -o .r1-lab/bin/stl-lab ./cmd/stl
+STL_WSS_LOCAL_ACTIVATION_E2E=1 bash scripts/e2e/wss-managed-wireguard-r1.sh
+~~~
+
+Both private-mTLS roles exercise retained ifindex/MTU/guard/claims, Pause,
+idempotence, skipped Restore, Resume, Restart, one-way UDP quiescence,
+independent second-Link traffic, real helper start-ACK loss and stop crash,
+exact original recovery, and paused Remove/retirement. The fixture uses
+actual kernel and helper processes with the test-only supervisor, not PID1
+or a physical two-host WAN. The existing pinned helper and both nft/legacy
+iptables readback dependencies must be available within the fixture.
+
 ### Optional QUIC over real kernel WireGuard private-L3 lab
 
 The strictly opt-in runner proves the actual pinned Hysteria v2.13.0

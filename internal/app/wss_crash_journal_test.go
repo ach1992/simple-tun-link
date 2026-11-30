@@ -564,7 +564,7 @@ func TestWSSOriginalObjectCompensationRejectsForeignAndCommitsExactState(t *test
 	// A same-public-name effect with a mismatched provenance is not
 	// permission to run ANY recovery host writer.
 	host.denyOriginalRecovery = true
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
 		t.Fatal("same-name foreign object was adopted")
 	}
 	if host.recoveryCount != 0 {
@@ -574,7 +574,7 @@ func TestWSSOriginalObjectCompensationRejectsForeignAndCommitsExactState(t *test
 		t.Fatal("failed original reconciliation erased durable quarantine")
 	}
 	host.denyOriginalRecovery = false
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
 		t.Fatalf("proven original live effect not recovered: %v", err)
 	}
 	clean := mustLoadCrashSnapshot(t, store)
@@ -590,7 +590,7 @@ func TestWSSOriginalObjectCompensationRejectsForeignAndCommitsExactState(t *test
 	if host.recoveryCount != 1 {
 		t.Fatalf("host mutation count after safe compensation: %d", host.recoveryCount)
 	}
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
 		t.Fatal("repeat original recovery falsely reported a pending transaction")
 	}
 	if _, err := engine.Ensure(ctx, link); err != nil {
@@ -612,7 +612,7 @@ func TestWSSOriginalObjectCompensationRejectsForeignAndCommitsExactState(t *test
 	if !ok || !repair.HadCommittedLink || repair.Nonce == rec.WSSOrigin {
 		t.Fatal("committed repair lost independent operation vs original nonce")
 	}
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
 		t.Fatalf("original committed repair not completed: %v", err)
 	}
 	repaired := mustLoadCrashSnapshot(t, store)
@@ -636,14 +636,14 @@ func TestWSSOriginalObjectCompensationRejectsForeignAndCommitsExactState(t *test
 	// effect models an interrupted Remove that left an original WG live.
 	host.present[link.ID] = append([]domain.ResourceClaim(nil), rec.OwnedResources...)
 	host.denyOriginalRecovery = true
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
 		t.Fatal("foreign Remove adopted")
 	}
 	if _, ok := (mustLoadCrashSnapshot(t, store)).Find(link.ID); !ok {
 		t.Fatal("foreign Remove lost committed State")
 	}
 	host.denyOriginalRecovery = false
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
 		t.Fatalf("exact original committed Remove not reconciled: %v", err)
 	}
 	finalized := mustLoadCrashSnapshot(t, store)
@@ -657,7 +657,7 @@ func TestWSSOriginalObjectCompensationRejectsForeignAndCommitsExactState(t *test
 	if !ok || receipt.WSSLink != link || receipt.WSSFiles != rec.WSSFiles || receipt.Retired {
 		t.Fatal("committed Remove lost exact immutable retirement authorization")
 	}
-	if err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
+	if _, err := engine.ReconcileWSSCrashOriginal(ctx, link.ID); err == nil {
 		t.Fatal("repeated original Remove recovery created another receipt")
 	}
 }

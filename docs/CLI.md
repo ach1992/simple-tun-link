@@ -417,7 +417,7 @@ they do not re-pair the peer or verify delivered application traffic.
 ### Pause, resume and restart (local activation)
 
 The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP,
-native WireGuard, IPsec ESP/NAT-T, and managed MASQUE H2/H3 implement this transition. Other
+native WireGuard, IPsec ESP/NAT-T, managed WSS and managed MASQUE H2/H3 implement this transition. Other
 backends currently expose `local_activation_supported:
 false`; do not emulate the transition with arbitrary interface or service
 commands. The menu exposes actions only where the adapter implements them.
@@ -446,7 +446,20 @@ and its final administrative-up acknowledgement fails, compensation checks
 the exact newly created generation and observed state before deleting it.
 A failed Resume does not clear paused intent; uncertain or changed ownership
 is reported for reconciliation rather than deleting a possible replacement.
-WSS and QUIC require their own lifecycle transitions.
+Managed WSS Pause collects the selected owned helper, then brings the
+original WG interface down. It retains the ingress guard, ifindex, live
+MTU, protected credentials, claims and pairing. Resume enables the guarded
+original WG before starting the helper; Restart collects the helper before
+the down/up cycle. Retained-device activation needs no responding peer or
+route recalculation; actual reconstruction still requires the existing
+trusted kernel-extinction and host-admission rules. A loaded inactive helper
+is not a collected helper. An unresolved retained-activation journal blocks
+replay, including RestoreAll for a paused Link, without stopping independent
+siblings. Explicit `reconcile-wss-original ID --confirm ID --json` verifies
+the same generation and reconciles to the prior saved intent (quiescent if
+superseded), rather than deleting the device or committing an interrupted
+activation request. A later explicit Resume may be requested after recovery.
+QUIC still requires its own lifecycle qualification.
 
 IPsec uses the same local administrative transition on the exact owned XFRM
 interface. Pause retains the protected PSK, scoped VICI connection and
@@ -1347,6 +1360,18 @@ For a **live, originally attributable interrupted host effect**, use:
 `sh
 sudo stl link reconcile-wss-original LINK_ID --confirm LINK_ID --json
 `
+
+For retained local-activation journals (positive `activation_ifindex`),
+this command verifies original ownership, protected material and exact
+index, then converges to the committed active/paused intent; superseded
+originals remain quiescent. It neither deletes the WG device/guard nor
+retires credentials. Success reports `journal_cleared:true`,
+`local_activation_verified:true` and `host_vacant_verified:false`.
+Unknown/replaced original identity retains the journal; existing armed
+cold-boot and independent replacement recovery remain available.
+
+For creation/repair/removal journals without that retained-index authority,
+the original-object compensation path below remains unchanged.
 
 The canonical Engine holds maintenance, Link and resource locks. The
 128-bit original creation nonce appears in the nft guard rule, systemd

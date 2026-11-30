@@ -83,6 +83,7 @@ func linkWSSCrashCommandMode(args []string, out, errOut io.Writer, opts *runtime
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var retainedActivation bool
 	if coldBootArm {
 		err = engine.ArmWSSColdBootRecovery(ctx, id)
 	} else if coldBoot {
@@ -92,7 +93,7 @@ func linkWSSCrashCommandMode(args []string, out, errOut io.Writer, opts *runtime
 	} else if repair {
 		err = engine.ReconcileWSSCrashRepairVacant(ctx, id)
 	} else if original {
-		err = engine.ReconcileWSSCrashOriginal(ctx, id)
+		retainedActivation, err = engine.ReconcileWSSCrashOriginal(ctx, id)
 	} else {
 		err = engine.ReconcileWSSCrashVacant(ctx, id)
 	}
@@ -104,6 +105,10 @@ func linkWSSCrashCommandMode(args []string, out, errOut io.Writer, opts *runtime
 		public := stlerr.New(stlerr.CodeOf(err), "wss_crash_reconcile", string(id), "wireguard-wss", details)
 		public.ReasonCode = "wss_crash_reconciliation_unverified"
 		public.NextStep = "Do not replay or erase the original. Inspect stl link plan-wss-replacement " + string(id) + " --json for scoped recovery and a safe independent no-reboot replacement path; do not reuse reserved old resources."
+		if retainedActivation {
+			public.Detail = "WSS retained activation recovery unconfirmed; original owner, journal and saved intent must be rechecked. Do not infer completion or repeat unverified effects."
+			public.NextStep = "Inspect original identity and State; retry exact retained recovery only after verification, or use the existing cold-boot or independent replacement recovery if the original cannot be verified."
+		}
 		return readCommandPublicError(out, errOut, isJSON, public)
 	}
 	if coldBootArm {
@@ -120,6 +125,24 @@ func linkWSSCrashCommandMode(args []string, out, errOut io.Writer, opts *runtime
 		}
 		fmt.Fprintf(out, "WSS Link %s original cold-boot generation extinct; current-boot host vacancy verified; exact journal/State transition committed without host mutation.\n", id)
 		fmt.Fprintln(out, "For committed Remove, retire-wss still requires the original credential receipt and fresh strict absence.")
+		return 0
+	}
+	if retainedActivation {
+		if isJSON {
+			payload := struct {
+				SchemaVersion           int           `json:"schema_version"`
+				LinkID                  domain.LinkID `json:"link_id"`
+				OriginalObjectRecovery  bool          `json:"original_object_recovery"`
+				JournalCleared          bool          `json:"journal_cleared"`
+				HostVacantVerified      bool          `json:"host_vacant_verified"`
+				LocalActivationVerified bool          `json:"local_activation_verified"`
+			}{1, id, true, true, false, true}
+			if err := json.NewEncoder(out).Encode(payload); err != nil {
+				return 1
+			}
+		} else {
+			fmt.Fprintf(out, "WSS Link %s original local activation reconciled to saved intent; exact journal cleared, guard and credentials retained.\n", id)
+		}
 		return 0
 	}
 	// A committed legacy Ensure/repair may finish EXACT original host

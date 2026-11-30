@@ -267,7 +267,7 @@ func TestWSSLegacyOriginalCompensationRetainsManualColdBootCheckpoint(t *testing
 	if !pending || !journal.HadCommittedLink || journal.Operation != "ensure" {
 		t.Fatal("original interrupted committed repair journal not durably published")
 	}
-	if err := originalEngine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
+	if _, err := originalEngine.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
 		t.Fatalf("positive scoped original compensation denied: %v", err)
 	}
 	if host.recoveryCount != 1 {
@@ -284,7 +284,7 @@ func TestWSSLegacyOriginalCompensationRetainsManualColdBootCheckpoint(t *testing
 		t.Fatal("scoped host compensation did not remove the original object")
 	}
 	for _, retry := range []func() error{
-		func() error { return originalEngine.ReconcileWSSCrashOriginal(ctx, link.ID) },
+		func() error { _, err := originalEngine.ReconcileWSSCrashOriginal(ctx, link.ID); return err },
 		func() error { return originalEngine.ReconcileWSSCrashRepairVacant(ctx, link.ID) },
 		func() error { _, err := originalEngine.RestoreAll(ctx); return err },
 		func() error { _, err := originalEngine.Remove(ctx, link.ID); return err },

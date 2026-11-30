@@ -334,6 +334,14 @@ separate manual identity-attestation gate; never delete on heuristic
 name/configuration evidence. This ordering is exercised by the rootless
 kernel-creation-then-lost-ACK test.
 
+Retained WSS local activation and its recovery never use deletion as an
+administrative transition. The existing journal must bind original ifindex,
+nonce and prior committed intent; helper collection and guarded index-pinned
+WG changes retain the ingress guard and protected material. A superseded
+original is not reactivated by recovery. A successful retained-activation
+reconciliation is not proof of kernel termination or permission to retire
+credentials.
+
 The helper is collected before deleting a rechecked, nonce-tagged
 original WG ifindex. Complete and consistent namespace-local WireGuard
 interface/public-key/listen-port readback, plus a bounded UDP socket

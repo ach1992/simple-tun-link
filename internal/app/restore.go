@@ -151,10 +151,8 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 				"restore", string(record.Desired.ID), "quic", "unresolved QUIC pre-effect journal blocks automatic Link replay"))
 			continue
 		}
-		if _, unresolved := snapshot.FindWSSCrashOperation(record.Desired.ID); unresolved {
-			perLinkFailures = append(perLinkFailures, stlerr.New(stlerr.CodeConflict,
-				"restore", string(record.Desired.ID), "wireguard-wss",
-				"committed WSS Link has unfinished pre-effect operation"))
+		if blocked := WSSRecoveryRequired(snapshot, record.Desired.ID, "restore"); blocked != nil {
+			perLinkFailures = append(perLinkFailures, blocked)
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -303,6 +301,9 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 			return Result{}, true, stlerr.WithEvidence(pending, stlerr.OperationEvidence{
 				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
 		}
+	}
+	if blocked := WSSRecoveryRequired(fresh, id, "restore"); exists && blocked != nil {
+		return Result{}, true, blocked
 	}
 	if exists && (record.WSSSupersededBy != "" || record.Paused) {
 		return Result{}, false, nil

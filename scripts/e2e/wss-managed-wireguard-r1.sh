@@ -57,6 +57,7 @@ if [[ "${1:-}" != --inside && "${1:-}" != --nsroot ]]; then
   cp -- "$repo/scripts/e2e/wss-negative-probe.py" "$lab/wss-negative-probe.py"
   cp -- "$repo/scripts/e2e/wss-r9-replacement.sh" "$lab/wss-r9-replacement.sh"
   cp -- "$repo/scripts/e2e/wss-r10-journal-replacement.sh" "$lab/wss-r10-journal-replacement.sh"
+  cp -- "$repo/scripts/e2e/wss-local-activation.sh" "$lab/wss-local-activation.sh"
   # Always stage the exact source-tracked disposable supervisor. Never rely
   # on a stale, untracked prior lab copy as an acceptance dependency.
   install -m 0755 "$repo/scripts/e2e/wss-r1-supervisor.py" "$lab/bin/shims/systemd_shim.py"
@@ -872,6 +873,11 @@ after=$(rule_packets)
 echo "guard_before=$before guard_after=$after"
 if (( after <= before )); then echo "direct UDP was not confirmed blocked" >&2; exit 1; fi
 echo "SUCCESS PUBLIC WG UDP DROP VERIFIED"
+if [[ "${STL_WSS_LOCAL_ACTIVATION_E2E:-}" == 1 ]]; then
+  source /lab/wss-local-activation.sh
+  exit 0
+fi
+
 echo "WSS RESTART AFTER CRASH:"
 beta_service="$lab/beta/runtime/stl-wss-0123456789abcdef0123456789abcdef.service.json"
 pid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$beta_service")

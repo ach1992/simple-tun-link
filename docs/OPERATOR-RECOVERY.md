@@ -186,6 +186,19 @@ and independent sibling operations; they are **not** a substitute for
 real privileged kernel/module, multi-distro or traffic/restart testing.
 Release-level privileged E2E is separately reproduced through the [cross-backend runbook](operations/CROSS-BACKEND-REAL-E2E.md) and recorded against the exact candidate.
 
+## Managed WSS: interrupted retained local activation
+
+A retained activation journal records the original indexed WG and prior
+committed lifecycle intent. Inspect the saved Link and host resources, then
+use the existing explicitly confirmed `stl link reconcile-wss-original
+LINK_ID --confirm LINK_ID --json` operation. It verifies the original
+provider, helper, ingress guard and credentials before reconciling to saved
+intent, keeping a superseded original quiescent. Do not remove the guard,
+delete the interface or erase the journal to recover an interrupted Pause,
+Resume or Restart. An unverified or missing original remains quarantined;
+use the existing verified cold-boot or independent replacement path.
+A successful retained recovery is not a host vacancy or retirement proof.
+
 ## Managed WSS: unmarked pre-alias kernel staging quarantine
 
 A managed-WSS Create can be interrupted after exclusive WireGuard

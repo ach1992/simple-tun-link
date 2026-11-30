@@ -22,9 +22,21 @@ func (o observation) NativeRemoveOwnedIndex(l domain.Link) int {
 	return o.Target.IfIndex
 }
 
-// Native WG down/up changes only administrative state. Managed WG
-// compositions deliberately do not inherit this lifecycle.
+// Managed WSS activation includes both its helper and guarded kernel
+// interface. Native WireGuard has only the administrative transition.
 func (o observation) LocalActivation() core.LocalActivation {
+	a := o.kernelActivation()
+	if o.WSSLink.Backend == domain.BackendWireGuardWSS {
+		if (a.State == "up" && (!o.GuardPresent || !o.HelperPresent || !o.HelperLoaded)) ||
+			(a.State != "up" && (o.HelperPresent || o.HelperLoaded)) ||
+			(a.State == "absent" && o.GuardPresent) {
+			return core.LocalActivation{State: "unknown"}
+		}
+	}
+	return a
+}
+
+func (o observation) kernelActivation() core.LocalActivation {
 	if !o.Target.Exists {
 		return core.LocalActivation{State: "absent"}
 	}
@@ -36,6 +48,13 @@ func (o observation) LocalActivation() core.LocalActivation {
 }
 
 func (b *Backend) ObserveLocalActivation(ctx context.Context, l domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
+	if b.Kind() == domain.BackendWireGuardWSS && l.Backend == b.Kind() {
+		raw, err := b.Inspect(ctx, l)
+		if err != nil {
+			return core.LocalActivation{}, err
+		}
+		return b.observeManagedLocal(ctx, l, claims, raw.(observation))
+	}
 	if b.Kind() != domain.BackendWireGuard || l.Backend != domain.BackendWireGuard {
 		return core.LocalActivation{}, stlerr.New(stlerr.CodeUnsupported, "local_activation", string(l.ID), string(l.Backend), "managed WireGuard requires its own lifecycle")
 	}
@@ -94,10 +113,10 @@ func (b *Backend) requireActivationPortVacant(ctx context.Context, l domain.Link
 	claim := domain.ResourceClaim{Kind: domain.ResourceUDPListenPort, Key: strconv.Itoa(int(l.WireGuard.ListenPort))}
 	conflicts, err := b.collisions.Inspect(ctx, []domain.ResourceClaim{claim})
 	if err != nil {
-		return fmt.Errorf("native WireGuard UDP occupancy unverified: %w", err)
+		return fmt.Errorf("WireGuard UDP occupancy unverified: %w", err)
 	}
 	if len(conflicts) != 0 {
-		return stlerr.New(stlerr.CodeConflict, "local_activation", string(l.ID), string(l.Backend), "native WireGuard UDP port is occupied while the selected interface is down")
+		return stlerr.New(stlerr.CodeConflict, "local_activation", string(l.ID), string(l.Backend), "WireGuard UDP port is occupied while the selected interface is down")
 	}
 	return nil
 }

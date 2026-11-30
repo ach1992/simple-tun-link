@@ -51,7 +51,7 @@ func (b *Backend) requireCompleteWSSOriginal(ctx context.Context, link domain.Li
 	alias, err := linux.WSSOwnerTag(link.ID, core.WSSOrigin(ctx))
 	if err != nil || !wg.Exists || wg.IfIndex <= 0 || wg.Name != name ||
 		wg.Alias != alias || wg.Owner != link.ID ||
-		!wg.matches(link, name) || wg.FwMark != 0 {
+		!wg.matchesOwnedConfig(link, name) || wg.FwMark != 0 {
 		return fmt.Errorf("original WSS WireGuard owner/config/mark mismatch")
 	}
 	address, err := b.originalWSSAddresses(ctx, name, wg.IfIndex)
@@ -79,7 +79,23 @@ func (b *Backend) planWSS(ctx context.Context, req core.Request, obs observation
 	}
 	claims = append(claims, path.CarrierClaims()...)
 	switch req.Operation {
+	case core.OperationPause:
+		if req.Link.Backend != domain.BackendWireGuardWSS || req.Prior == nil || *req.Prior != req.Link {
+			return nil, fmt.Errorf("managed pause requires exact committed WSS intent")
+		}
+		p.resources = append([]domain.ResourceClaim(nil), req.OwnedResources...)
+		p.planManagedLocal(req, obs)
 	case core.OperationEnsure:
+		providerClaims, err := desiredResources(req.Link, managedGuardClaim(req.Link))
+		if err != nil {
+			return nil, err
+		}
+		p.resources = append(providerClaims, path.CarrierClaims()...)
+		if req.Link.Backend == domain.BackendWireGuardWSS && req.Prior != nil && obs.Target.Exists &&
+			(req.ResumePaused || req.RestartLocal || !obs.Target.Up) {
+			p.planManagedLocal(req, obs)
+			break
+		}
 		route, err := linux.ResolveConfiguredUnderlay(ctx, b.routes, b.runner, req.Link.Underlay.Local, req.Link.Underlay.Peer)
 		if err != nil {
 			return nil, stlerr.LocalUnderlayUnverified("managed_plan", string(req.Link.ID), string(req.Link.Backend), err)
@@ -89,11 +105,6 @@ func (b *Backend) planWSS(ctx context.Context, req core.Request, obs observation
 		}
 		p.route = route
 		p.interfaceChange = !obs.Target.matches(req.Link, name)
-		providerClaims, err := desiredResources(req.Link, managedGuardClaim(req.Link))
-		if err != nil {
-			return nil, err
-		}
-		p.resources = append(providerClaims, path.CarrierClaims()...)
 	case core.OperationRemove:
 		p.interfaceChange = obs.Target.Exists && obs.Target.Owner == req.Link.ID
 		if p.interfaceChange {
@@ -161,6 +172,9 @@ func (b *Backend) validateWSS(ctx context.Context, req core.Request, obs observa
 			return fmt.Errorf("post-reboot WSS original vacancy unverified; preserve committed Link: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 		}
 	}
+	if p.managedLocal {
+		return b.validateManagedLocal(ctx, req, obs, p)
+	}
 	if req.Operation == core.OperationRemove {
 		if p.interfaceChange != (obs.Target.Exists && obs.Target.Owner == req.Link.ID) ||
 			(p.interfaceChange && (p.wssOriginalRemoveIfIndex <= 0 || p.wssOriginalRemoveIfIndex != obs.Target.IfIndex)) {
@@ -208,6 +222,9 @@ func (b *Backend) validateWSS(ctx context.Context, req core.Request, obs observa
 }
 
 func (b *Backend) applyWSS(ctx context.Context, req core.Request, obs observation, p plan) (core.Rollback, error) {
+	if p.managedLocal {
+		return b.applyManagedLocal(ctx, req, obs, p)
+	}
 	if req.Operation == core.OperationEnsure {
 		return b.ensureWSS(ctx, req, obs, p)
 	}
@@ -359,7 +376,7 @@ func (b *Backend) removeWSS(ctx context.Context, req core.Request, obs observati
 		}
 		verifiedKernelDeletion = true
 		undos = append(undos, func(c context.Context) error {
-			_, err := b.createOwnedInterface(c, req.Link, p.name, true)
+			_, err := b.createOwnedInterface(c, req.Link, p.name, obs.Target.Up)
 			return err
 		})
 	}
@@ -391,8 +408,16 @@ func (b *Backend) removeWSS(ctx context.Context, req core.Request, obs observati
 func (b *Backend) verifyWSS(ctx context.Context, req core.Request, obs observation) (core.Observation, error) {
 	name, _ := InterfaceName(req.Link.ID)
 	switch req.Operation {
+	case core.OperationPause:
+		if req.Link.Backend != domain.BackendWireGuardWSS {
+			return nil, fmt.Errorf("managed pause verification is not qualified for this carrier")
+		}
+		a, err := b.observeManagedLocal(ctx, req.Link, req.OwnedResources, obs)
+		if err != nil || (a.State != "down" && a.State != "absent") {
+			return nil, fmt.Errorf("WSS quiescence unverified: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
+		}
 	case core.OperationEnsure:
-		if !obs.GuardPresent || !obs.HelperPresent {
+		if !obs.Target.Up || !obs.GuardPresent || !obs.HelperPresent || !obs.HelperLoaded {
 			return nil, fmt.Errorf("WSS sidecar/ingress/kernel WireGuard are not concurrently ready")
 		}
 		if err := b.requireCompleteWSSOriginal(ctx, req.Link, obs.Target, name); err != nil {
