@@ -124,7 +124,7 @@ func (guidedMTUFake) CaptureNativeRemove(_ context.Context, _ domain.Link, _ int
 }
 
 func (guidedMTUFake) Apply(_ context.Context, _ backend.Request, _ bool,
-	_ []domain.ResourceClaim) (backend.Rollback, bool, error) {
+	_ []domain.ResourceClaim, _ int) (backend.Rollback, bool, error) {
 	return nil, false, nil
 }
 

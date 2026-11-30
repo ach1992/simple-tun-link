@@ -68,7 +68,7 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		menuOption(out, "4", "Connection details", "View both server settings")
 		menuActionOption(out, "5", "Remove this tunnel", "Local cleanup and saved private offer; confirm", "REMOVE")
 		menuActionOption(out, "6", "Delete receiver link", "Only the original menu-saved private offer", "DELETE")
-		if selected.Backend == domain.BackendIPsec {
+		if selected.Backend == domain.BackendIPsec && !selectedRecord.Paused {
 			menuActionOption(out, "7", "Connect IPsec", "Explicit IKEv2 initiation after peer import", "CONNECT")
 		}
 		if selected.Backend == domain.BackendSpoof {
@@ -164,6 +164,10 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			}
 			if selected.Backend != domain.BackendIPsec {
 				menuNotice(out, "WARNING", "Connect IPsec is available for saved IPsec tunnels only.")
+				break
+			}
+			if selectedRecord.Paused {
+				menuNotice(out, "WARNING", "Resume the paused tunnel before connecting.")
 				break
 			}
 			menuConnectIPsec(input, reader, out, errOut, options, selected)

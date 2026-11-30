@@ -434,19 +434,28 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 		return 0
 	}
 	if args[0] == "reconcile-ipsec" {
-		result, recoverErr := engine.ReconcileIPsecRemove(ctx, id)
+		result, recoverErr := engine.ReconcileIPsec(ctx, id)
 		if recoverErr != nil {
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(recoverErr), op, id,
-				"exact IPsec Remove reconciliation not confirmed; inspect its durable journal", recoverErr)
+				"exact IPsec transaction reconciliation not confirmed; inspect its durable journal", recoverErr)
 		}
 		if isJSON {
-			if err := json.NewEncoder(out).Encode(lifecycleResultResponse{
-				SchemaVersion: jsonSchemaVersion, Operation: op, LinkID: id, Changed: result.Changed, Removed: result.Removed}); err != nil {
-				fmt.Fprintln(errOut, "IPsec Remove reconciliation succeeded but result could not be encoded")
+			response := lifecycleResultResponse{
+				SchemaVersion: jsonSchemaVersion, Operation: op, LinkID: id, Changed: result.Changed, Removed: result.Removed}
+			if !result.Removed && result.LocalActivation != nil {
+				response.DesiredLifecycle = "paused"
+				response.LocalActivation = result.LocalActivation
+			}
+			if err := json.NewEncoder(out).Encode(response); err != nil {
+				fmt.Fprintln(errOut, "IPsec reconciliation succeeded but result could not be encoded")
 				return 1
 			}
 		} else {
-			fmt.Fprintf(out, "IPsec Remove reconciled for Link %s with committed exact ownership.\n", id)
+			if result.Removed {
+				fmt.Fprintf(out, "IPsec Remove reconciled for Link %s with committed exact ownership.\n", id)
+			} else {
+				fmt.Fprintf(out, "IPsec reconstruction reconciled for Link %s; saved intent remains paused. Resume explicitly if desired.\n", id)
+			}
 		}
 		return 0
 	}

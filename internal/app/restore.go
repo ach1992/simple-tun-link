@@ -298,6 +298,12 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 	if _, unresolved := fresh.FindMASQUEOperation(id); exists && unresolved {
 		return Result{}, true, stlerr.New(stlerr.CodeConflict, "restore", string(id), "masque", "unresolved MASQUE pre-effect journal blocks automatic Link replay")
 	}
+	if exists && record.Desired.Backend == domain.BackendIPsec {
+		if pending := ipsecRecoveryRequired(fresh, id); pending != nil {
+			return Result{}, true, stlerr.WithEvidence(pending, stlerr.OperationEvidence{
+				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
+		}
+	}
 	if exists && (record.WSSSupersededBy != "" || record.Paused) {
 		return Result{}, false, nil
 	}

@@ -77,3 +77,30 @@ func TestIPsecReapplyJournalRejectsOrphanAndUnsafeIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestIPsecPausedReapplyProvenanceRequiresExactPausedIntent(t *testing.T) {
+	for _, name := range []string{"valid-retained", "valid-creation-preparation", "active", "negative-index", "missing-digest", "malformed-digest"} {
+		t.Run(name, func(t *testing.T) {
+			s, l := committedIPsecRecoveryFixture(t)
+			s.Links[0].Paused = true
+			op := IPsecReapplyOperation{Intent: l, Nonce: strings.Repeat("b", 32), Phase: IPsecVICIPrepared, PausedPSKSHA256: strings.Repeat("a", 64), RetainedIfIndex: 42}
+			switch name {
+			case "valid-creation-preparation":
+				op.RetainedIfIndex = 0
+			case "active":
+				s.Links[0].Paused = false
+			case "negative-index":
+				op.RetainedIfIndex = -1
+			case "missing-digest":
+				op.PausedPSKSHA256 = ""
+			case "malformed-digest":
+				op.PausedPSKSHA256 = "invalid"
+			}
+			s.IPsecReapplyOperations = []IPsecReapplyOperation{op}
+			err := validateSnapshot(s)
+			if strings.HasPrefix(name, "valid-") != (err == nil) {
+				t.Fatalf("unexpected recovery provenance validation: %v", err)
+			}
+		})
+	}
+}

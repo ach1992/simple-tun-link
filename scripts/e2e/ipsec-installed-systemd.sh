@@ -121,6 +121,25 @@ echo "NATIVE_SYSTEMD_KERNEL_ESP_${encap}=PASS"
 /usr/local/bin/stl link diagnose "$link" --json | grep -q '"packets_received":5' ||
   { echo "ERROR: native CLI diagnostic packet probes failed" >&2; exit 1; }
 echo "NATIVE_SYSTEMD_STATUS_DIAGNOSE=PASS"
+# Use the actual installed production CLI and admitted native daemon.
+# A Link-local Restart must not restart this shared service.
+native_invocation=$(systemctl show simple-tun-link-ipsec.service -p InvocationID --value)
+[[ -n "$native_invocation" ]] || { echo "ERROR: native service invocation unavailable" >&2; exit 1; }
+/usr/local/bin/stl link pause "$link" --confirm "$link" --json | grep -q '"desired_lifecycle":"paused"'
+/usr/local/bin/stl link restore --all >/dev/null
+paused_status=$(/usr/local/bin/stl link status "$link" --json)
+printf '%s\n' "$paused_status" | grep -q '"desired_lifecycle":"paused"'
+printf '%s\n' "$paused_status" | grep -q '"local_activation":{"state":"down"'
+if /usr/local/bin/stl link connect-ipsec "$link" --confirm "$link" --json >/dev/null; then
+  echo "ERROR: paused IPsec Connect was not denied" >&2; exit 1
+fi
+/usr/local/bin/stl link resume "$link" --confirm "$link" --json | grep -q '"desired_lifecycle":"active"'
+ping -n -q -I 10.251.88.0 -c 3 -W 2 10.251.88.1
+/usr/local/bin/stl link restart "$link" --confirm "$link" --json | grep -q '"local_activation":{"state":"up"'
+ip netns exec stl-ipsec-native-b ping -n -q -I 10.251.88.1 -c 3 -W 2 10.251.88.0
+[[ "$(systemctl show simple-tun-link-ipsec.service -p InvocationID --value)" == "$native_invocation" ]] ||
+  { echo "ERROR: scoped IPsec activation restarted shared daemon" >&2; exit 1; }
+echo "NATIVE_SYSTEMD_IPSEC_LOCAL_ACTIVATION=PASS"
 native_preflight() {
   env STL_IPSEC_PREFLIGHT_OPERATION="$1"     /usr/local/bin/stl-ipsec-cli-test     -test.run '^TestIsolatedNativeExclusiveOperationalPreflight$' -test.v
 }

@@ -163,7 +163,7 @@ func run() (operationErr error) {
 		}),
 		XFRM:     ipsec.NewXFRMVacancyInspector("ip"),
 		SetAlias: linux.SetLinkAliasByIndex, AddAddr: linux.AddIPv4AddressByIndex,
-		SetUp: linux.SetLinkUpByIndex, Delete: linux.DeleteLinkByIndex,
+		SetUp: linux.SetLinkUpByIndex, SetAdmin: linux.SetLinkAdminByIndex, Delete: linux.DeleteLinkByIndex,
 	})
 	if err != nil {
 		return err

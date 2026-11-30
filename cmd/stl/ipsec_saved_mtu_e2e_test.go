@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"reflect"
 	"strconv"
 	"testing"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 const ipsecSavedMTUFinal = 1320
@@ -189,4 +193,187 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 	removeDevice()
 	set(ipsecSavedMTUFinal, false, true)
 	t.Log("IPSEC_SAVED_MTU_REPAIR_LIFECYCLE=PASS")
+	// The same not-yet-negotiated Link exercises peer-independent Resume
+	// through VICI-only and complete reconstruction; every sibling stays live.
+	activation := func(verb, wanted string, changed bool) {
+		t.Helper()
+		code, raw := run(verb, id, "--confirm", id, "--json")
+		var result lifecycleResultResponse
+		paused := verb == "pause"
+		if code != 0 || json.Unmarshal(raw, &result) != nil || result.Operation != "link_"+verb ||
+			result.LinkID != link.ID || result.Changed != changed || result.DesiredChanged == nil ||
+			*result.DesiredChanged != (record.Paused != paused) ||
+			result.LocalActivation == nil || result.LocalActivation.State != wanted {
+			t.Fatalf("IPsec reconstruction activation failed: action=%s code=%d", verb, code)
+		}
+		record.Paused = paused
+		want.Upsert(record)
+		assertState()
+	}
+	dropVICI := func() {
+		t.Helper()
+		if err := writer.UnloadConnection(ctx, profile); err != nil {
+			t.Fatal("fixture connection unload failed")
+		}
+		if err := writer.UnloadShared(ctx, profile); err != nil {
+			t.Fatal("fixture shared unload failed")
+		}
+	}
+	index = device(ipsecSavedMTUFinal)
+	activation("pause", "down", true)
+	dropVICI()
+	activation("resume", "up", true)
+	if device(ipsecSavedMTUFinal) != index {
+		t.Fatal("VICI-only Resume replaced the original XFRM device")
+	}
+	// Reconstruct missing VICI while the original XFRM remains paused.
+	// Inject both a lost administrative ACK and a failure before the final
+	// State publication; the durable VICI completion must remain recoverable.
+	for _, fault := range []string{"admin-ack", "commit", "visible-publication"} {
+		activation("pause", "down", true)
+		dropVICI()
+		var effects []bool
+		originalSetter := impl.SetAdmin
+		impl.SetAdmin = func(c context.Context, idx int, up bool) error {
+			if idx != index {
+				return errors.New("fixture attempted wrong XFRM generation")
+			}
+			effects = append(effects, up)
+			if err := originalSetter(c, idx, up); err != nil {
+				return err
+			}
+			if fault == "admin-ack" && len(effects) == 1 {
+				return errors.New("fixture lost administrative acknowledgement")
+			}
+			return nil
+		}
+		registry, err := backend.NewRegistry(impl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var transactionStore state.Store = store
+		if fault != "admin-ack" {
+			transactionStore = &ipsecResumePublicationFault{Store: store, id: link.ID, publish: fault == "visible-publication"}
+		}
+		engine, err := app.New(registry, transactionStore, state.NewLockManager(opts.stateRoot))
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.SetMTUManager(opts.mtuManager)
+		_, resumeErr := engine.ActivateSaved(ctx, link.ID, app.ActivationRequest{Action: "resume"})
+		impl.SetAdmin = originalSetter
+		ev := stlerr.EvidenceOf(resumeErr)
+		if resumeErr == nil || ev == nil || ev.HostMutation == "not_attempted" {
+			t.Fatalf("mixed Resume fault lacks post-effect evidence: %s", fault)
+		}
+		after, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, hasJournal := after.FindIPsecReapplyOperation(link.ID)
+		current, found := after.Find(link.ID)
+		if !found || current.Desired != link {
+			t.Fatal("mixed Resume lost exact intent")
+		}
+		iface, err := net.InterfaceByName(profile.InterfaceName)
+		if err != nil || iface.Index != index || iface.MTU != ipsecSavedMTUFinal {
+			t.Fatal("mixed Resume changed original device identity or MTU")
+		}
+		view, err := writer.Inspect(ctx, profile)
+		if err != nil || !view.ConnectionNamePresent || !view.SecretNamePresent {
+			t.Fatal("mixed Resume discarded completed scoped VICI effects")
+		}
+		if fault == "visible-publication" {
+			if ev.Stage != "state_commit" || ev.DesiredState != "visible_unconfirmed" ||
+				current.Paused || hasJournal || iface.Flags&net.FlagUp == 0 || !reflect.DeepEqual(effects, []bool{true}) {
+				t.Fatal("visible State publication was rolled back or reported as prior State")
+			}
+			record.Paused = false
+			want.Upsert(record)
+			assertState()
+			continue
+		}
+		stage, desired := "apply", "no_commit_attempted"
+		if fault == "commit" {
+			stage, desired = "state_commit", "prior_verified"
+		}
+		if ev.Stage != stage || ev.DesiredState != desired ||
+			stlerr.Public(resumeErr).ReasonCode != "ipsec_paused_reapply_recovery_required" ||
+			!current.Paused || !hasJournal || op.Phase != state.IPsecVICIConnectionSeen ||
+			op.RetainedIfIndex != index || op.PausedPSKSHA256 != digests[link.ID] ||
+			iface.Flags&net.FlagUp != 0 || !reflect.DeepEqual(effects, []bool{true, false}) {
+			t.Fatalf("mixed Resume failure did not retain paused original/recovery proof: %s %+v", fault, ev)
+		}
+		// An unrelated journal/State mutation must not hide behind recovery.
+		wantJournal := want
+		wantJournal.IPsecReapplyOperations = append([]state.IPsecReapplyOperation(nil), want.IPsecReapplyOperations...)
+		wantJournal.IPsecReapplyOperations = append(wantJournal.IPsecReapplyOperations, op)
+		if !reflect.DeepEqual(wantJournal, after) {
+			t.Fatal("mixed fault changed sibling State")
+		}
+		code, raw := run("reconcile-ipsec", id, "--confirm", id, "--json")
+		var reconciled lifecycleResultResponse
+		if code != 0 || json.Unmarshal(raw, &reconciled) != nil || reconciled.Removed ||
+			reconciled.DesiredLifecycle != "paused" || reconciled.LocalActivation == nil ||
+			reconciled.LocalActivation.State != "down" || reconciled.LocalActivation.IfIndex != index {
+			t.Fatalf("exact paused reapply reconciliation failed: %s code=%d", fault, code)
+		}
+		assertState()
+		code, raw = run("connect-ipsec", id, "--confirm", id, "--json")
+		var failure lifecycleFailureResponse
+		if code != 1 || json.Unmarshal(raw, &failure) != nil || failure.Error == nil ||
+			failure.Error.ReasonCode != "link_paused" || failure.Error.Evidence == nil ||
+			failure.Error.Evidence.HostMutation != "not_attempted" {
+			t.Fatal("paused Connect lacked a truthful pre-effect CLI denial")
+		}
+		activation("resume", "up", true)
+		if device(ipsecSavedMTUFinal) != index {
+			t.Fatal("recovered Resume replaced original XFRM")
+		}
+	}
+	t.Log("IPSEC_PAUSED_MIXED_RECONSTRUCTION_FAILURE_RECOVERY=PASS")
+	activation("pause", "down", true)
+	if err := linux.DeleteLinkByIndex(ctx, index); err != nil {
+		t.Fatal("fixture original XFRM deletion failed")
+	}
+	dropVICI()
+	if err := impl.XFRM.RequireVacant(ctx, profile); err != nil {
+		t.Fatal("fixture XFRM vacancy unverified")
+	}
+	activation("pause", "absent", false)
+	activation("resume", "up", true)
+	device(ipsecSavedMTUFinal)
+	t.Log("IPSEC_PAUSED_VICI_AND_XFRM_RECONSTRUCTION=PASS")
+}
+
+// Fault only the final paused-to-active publication after the real journal
+// has been prepared and advanced; never suppress earlier durability writes.
+type ipsecResumePublicationFault struct {
+	state.Store
+	id      domain.LinkID
+	publish bool
+}
+
+func (s *ipsecResumePublicationFault) Update(ctx context.Context, fn func(*state.Snapshot) error) error {
+	failed := false
+	err := s.Store.Update(ctx, func(snapshot *state.Snapshot) error {
+		prior, found := snapshot.Find(s.id)
+		_, journal := snapshot.FindIPsecReapplyOperation(s.id)
+		if err := fn(snapshot); err != nil {
+			return err
+		}
+		now, exists := snapshot.Find(s.id)
+		_, remaining := snapshot.FindIPsecReapplyOperation(s.id)
+		if found && prior.Paused && journal && exists && !now.Paused && !remaining {
+			failed = true
+			if !s.publish {
+				return errors.New("fixture final State publication denied")
+			}
+		}
+		return nil
+	})
+	if failed && s.publish && err == nil {
+		return &state.PublicationError{Cause: errors.New("fixture visible publication acknowledgement lost")}
+	}
+	return err
 }

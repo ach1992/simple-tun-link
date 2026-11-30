@@ -96,9 +96,12 @@ func (e *Engine) ConnectIPsec(ctx context.Context, id domain.LinkID) error {
 			func(a, b domain.ResourceClaim) bool { return a.Canonical() == b.Canonical() }) {
 		return stlerr.New(stlerr.CodeConflict, "ipsec_connect", string(id), "ipsec", "IPsec committed identity changed")
 	}
-	if _, uncertain := fresh.FindIPsecReapplyOperation(id); uncertain {
-		return stlerr.New(stlerr.CodeConflict, "ipsec_connect", string(id), "ipsec",
-			"interrupted IPsec reapply must be reconciled before IKE initiation")
+	preEffect := stlerr.OperationEvidence{Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"}
+	if pending := ipsecRecoveryRequired(fresh, id); pending != nil {
+		return stlerr.WithEvidence(pending, preEffect)
+	}
+	if exact.Paused {
+		return stlerr.WithEvidence(pausedLinkError("ipsec_connect", exact.Desired), preEffect)
 	}
 	impl, ok := e.backends.Get(domain.BackendIPsec)
 	if !ok {

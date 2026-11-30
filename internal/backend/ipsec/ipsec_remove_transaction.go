@@ -42,7 +42,7 @@ func (b *OperationalBackend) applyJournalledRemove(ctx context.Context, p operat
 			return nil, err
 		}
 		if device.Exists && (checkpoint.IfIndex <= 0 || device.Index != checkpoint.IfIndex ||
-			!device.matches(profile)) {
+			!device.matchesOwnedConfig(profile)) {
 			return nil, fmt.Errorf("IPsec interface is not the journal's original owned device")
 		}
 		if !device.Exists && checkpoint.IfIndex > 0 &&

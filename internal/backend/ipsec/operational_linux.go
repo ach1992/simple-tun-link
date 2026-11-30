@@ -19,9 +19,13 @@ type xfrmLink struct {
 }
 
 func (l xfrmLink) matches(p Profile) bool {
+	return l.Up && l.matchesOwnedConfig(p)
+}
+
+func (l xfrmLink) matchesOwnedConfig(p Profile) bool {
 	alias, err := domain.OwnerTag(p.Link.ID)
 	return err == nil && l.Exists && l.Index > 0 &&
-		l.ID == p.InterfaceID && l.Alias == alias && l.Up && l.HasAddress
+		l.ID == p.InterfaceID && l.Alias == alias && l.HasAddress
 }
 
 func (b *OperationalBackend) inspectDevice(ctx context.Context, p Profile) (xfrmLink, error) {
