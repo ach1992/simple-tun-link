@@ -40,7 +40,7 @@ func (p *plan) planManagedLocal(req core.Request, obs observation) {
 
 // A retained transition is journaled with its exact original index. A
 // cold-boot recreation uses the existing creation journal instead.
-func (p plan) WSSRetainedActivationIndex() int {
+func (p plan) ManagedRetainedActivationIndex() int {
 	if p.managedLocal {
 		return p.activationBefore.IfIndex
 	}

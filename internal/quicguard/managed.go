@@ -200,8 +200,8 @@ func (m *Managed) EnsureGuard(ctx context.Context, link domain.Link) (core.Rollb
 		return nil, err
 	}
 	op, _ := core.QUICManagedOperation(ctx)
-	if op.Managed.Operation != "ensure" {
-		return nil, fmt.Errorf("managed QUIC guard creation requires Ensure journal")
+	if op.Managed.Operation != "ensure" && !(op.Managed.Operation == "pause" && op.Managed.RetainedActivation) {
+		return nil, fmt.Errorf("managed QUIC guard creation requires Ensure or retained Pause journal")
 	}
 	present, err := m.GuardPresent(ctx, link)
 	if err != nil {

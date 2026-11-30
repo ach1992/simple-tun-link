@@ -80,8 +80,8 @@ func (b *Backend) planWSS(ctx context.Context, req core.Request, obs observation
 	claims = append(claims, path.CarrierClaims()...)
 	switch req.Operation {
 	case core.OperationPause:
-		if req.Link.Backend != domain.BackendWireGuardWSS || req.Prior == nil || *req.Prior != req.Link {
-			return nil, fmt.Errorf("managed pause requires exact committed WSS intent")
+		if req.Prior == nil || *req.Prior != req.Link {
+			return nil, fmt.Errorf("managed pause requires exact committed intent")
 		}
 		p.resources = append([]domain.ResourceClaim(nil), req.OwnedResources...)
 		p.planManagedLocal(req, obs)
@@ -91,7 +91,7 @@ func (b *Backend) planWSS(ctx context.Context, req core.Request, obs observation
 			return nil, err
 		}
 		p.resources = append(providerClaims, path.CarrierClaims()...)
-		if req.Link.Backend == domain.BackendWireGuardWSS && req.Prior != nil && obs.Target.Exists &&
+		if req.Prior != nil && obs.Target.Exists &&
 			(req.ResumePaused || req.RestartLocal || !obs.Target.Up) {
 			p.planManagedLocal(req, obs)
 			break
@@ -409,12 +409,9 @@ func (b *Backend) verifyWSS(ctx context.Context, req core.Request, obs observati
 	name, _ := InterfaceName(req.Link.ID)
 	switch req.Operation {
 	case core.OperationPause:
-		if req.Link.Backend != domain.BackendWireGuardWSS {
-			return nil, fmt.Errorf("managed pause verification is not qualified for this carrier")
-		}
 		a, err := b.observeManagedLocal(ctx, req.Link, req.OwnedResources, obs)
 		if err != nil || (a.State != "down" && a.State != "absent") {
-			return nil, fmt.Errorf("WSS quiescence unverified: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
+			return nil, fmt.Errorf("managed WireGuard quiescence unverified: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 		}
 	case core.OperationEnsure:
 		if !obs.Target.Up || !obs.GuardPresent || !obs.HelperPresent || !obs.HelperLoaded {

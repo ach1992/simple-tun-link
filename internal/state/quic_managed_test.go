@@ -171,3 +171,66 @@ func TestStateV4RejectsManagedQUICGrafts(t *testing.T) {
 		t.Fatal("invalid managed port fixture")
 	}
 }
+
+func TestManagedQUICRetainedCompletionKeepsExactProviderAndPriorIntent(t *testing.T) {
+	ctx := context.Background()
+	op, record := managedQUICStateFixture(t)
+	op.Nonce = strings.Repeat("b", 32)
+	op.Managed.Operation = "pause"
+	op.Managed.HadCommittedLink = true
+	op.Managed.RetainedActivation = true
+	op.Managed.OriginalGeneration = record.QUICGeneration
+	store := NewFileStore(t.TempDir())
+	if err := store.Update(ctx, func(s *Snapshot) error {
+		s.Upsert(record)
+		s.QUICCrashOperations = append(s.QUICCrashOperations, op)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, drift := range []func(*LinkRecord){
+		func(r *LinkRecord) { r.QUICGeneration.WGIfIndex++ },
+		func(r *LinkRecord) { r.QUICGeneration.NetworkNS = "net:[43]" },
+		func(r *LinkRecord) { r.QUICGeneration.Files.TLSKey = strings.Repeat("c", 64) },
+		func(r *LinkRecord) { r.QUICGeneration.ExecutableInode++ },
+	} {
+		if err := store.Update(ctx, func(s *Snapshot) error {
+			r := record
+			drift(&r)
+			r.Paused = true
+			s.Upsert(r)
+			s.DeleteQUICManagedOperation(r.Desired.ID)
+			return nil
+		}); err == nil {
+			t.Fatal("substituted retained provider/material consumed journal")
+		}
+	}
+	if err := store.Update(ctx, func(s *Snapshot) error {
+		r := record
+		r.Paused = true
+		s.Upsert(r)
+		return nil
+	}); err == nil {
+		t.Fatal("prior paused intent changed before journal consumption")
+	}
+	if err := store.Update(ctx, func(s *Snapshot) error {
+		r := record
+		r.Paused = true
+		// State accepts reattested guard handles, not a different provider.
+		// Runtime guard admission is separately responsible for the witness.
+		r.QUICGeneration.GuardTableHandle++
+		s.Upsert(r)
+		s.DeleteQUICManagedOperation(r.Desired.ID)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := loaded.Find(record.Desired.ID)
+	if !ok || !got.Paused || !got.QUICGeneration.SameRetainedProvider(record.QUICGeneration) || len(loaded.QUICCrashOperations) != 0 {
+		t.Fatal("exact retained completion not committed")
+	}
+}

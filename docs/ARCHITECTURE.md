@@ -1333,22 +1333,27 @@ file/service/kernel resource is mutated by the read-only vacancy command;
 `retire-wss` additionally checks the durable receipt's positive proof and
 original file SHA-256 identities.
 
-Retained managed-WSS local activation shares the native index-pinned WG
+Retained managed WSS and QUIC local activation share the native index-pinned WG
 administrative primitive, not a second supervisor or independent State.
 Pause collects the exact helper before WG down, retains the guard, live MTU
 and protected issuance. Missing protection on a surviving original requires
 guard-only admission and verified restoration; failure after quiescence
 preserves the journal rather than re-enabling an unguarded original.
 Verified old-kernel absence remains distinct. Resume/Restart verifies
-guard/ports (including the dial helper's released forwarding UDP endpoint)
+guard/ports (including the released helper UDP endpoint)
 before WG up and starts the helper last. The existing journal binds the
 original ifindex and prior paused intent before effects. Failed initial
 publication forbids Apply, preserves the attempted identity for exact
 detached readback, and distinguishes a visible matching journal, definite
 nonpublication and unresolved publication in typed recovery evidence. Original-object recovery for that
 journal kind reuses the same plan/validate/apply/verify path to restore saved
-intent, quiescing a superseded original instead of reactivating it.
-It consumes only that exact journal after readback and does not delete the
+intent, quiescing a superseded WSS original instead of reactivating it.
+QUIC extends its existing managed-operation journal with prior paused
+intent and retained-provider identity. The current kernel boot, namespace,
+ifindex, origin/material nonces, protected-file and executable identity
+remain exact. Independently attested handles may change only for a guard
+created in the current journal-bound scope; unknown replacement guards
+are not adopted. Both carrier recovery paths consume only the exact journal after readback and does not delete the
 provider, ingress guard or credentials. Existing creation/removal and
 trusted kernel-extinction proof remain separate. This does not claim
 atomic exclusion of arbitrary concurrent privileged host mutations.

@@ -446,7 +446,7 @@ and its final administrative-up acknowledgement fails, compensation checks
 the exact newly created generation and observed state before deleting it.
 A failed Resume does not clear paused intent; uncertain or changed ownership
 is reported for reconciliation rather than deleting a possible replacement.
-Managed WSS Pause collects the selected owned helper, then brings the
+Managed WSS and QUIC Pause collects the selected owned helper, then brings the
 original WG interface down. It retains the ingress guard, ifindex, live
 MTU, protected credentials, claims and pairing. If the original survives
 but its ingress guard is missing, Pause quiesces the selected Link and
@@ -454,19 +454,23 @@ restores verified protection through existing guard admission; an
 unrestored guard is not successful Pause or recovery. Verified old-kernel
 extinction with absent resources does not require creating a guard.
 Resume enables the guarded original WG before starting the helper;
-Restart collects the helper before the down/up cycle. A dial helper must
-reacquire its reserved local forwarding UDP port without conflicting
-all-state socket occupancy, rechecked after collection and before helper
-start. Retained-device activation needs no responding peer or
+Restart collects the helper before the down/up cycle. A helper must
+reacquire its reserved local UDP port (dial forwarding for WSS; listener
+or dial forwarding for QUIC) without conflicting all-state socket
+occupancy, rechecked after collection and before helper start. Retained-device activation needs no responding peer or
 route recalculation; actual reconstruction still requires the existing
 trusted kernel-extinction and host-admission rules. A loaded inactive helper
 is not a collected helper. An unresolved retained-activation journal blocks
 replay, including RestoreAll for a paused Link, without stopping independent
-siblings. Explicit `reconcile-wss-original ID --confirm ID --json` verifies
-the same generation and reconciles to the prior saved intent (quiescent if
-superseded), rather than deleting the device or committing an interrupted
-activation request. A later explicit Resume may be requested after recovery.
-QUIC still requires its own lifecycle qualification.
+siblings. Explicit `reconcile-wss-original ID --confirm ID --json` or
+`reconcile-quic-original ID --confirm ID --json` verifies the same original
+and reconciles to the prior saved intent (quiescent if superseded for WSS),
+rather than deleting the device or committing an interrupted request.
+QUIC additionally binds the original kernel boot, network namespace,
+protected material and executable identity, and exact verified guard
+handles. Only a guard created and attested in the retained transaction
+may update those handles. A later explicit Resume may be requested
+after recovery. The existing cold-boot recovery remains distinct.
 
 IPsec uses the same local administrative transition on the exact owned XFRM
 interface. Pause retains the protected PSK, scoped VICI connection and

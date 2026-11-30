@@ -186,14 +186,24 @@ and independent sibling operations; they are **not** a substitute for
 real privileged kernel/module, multi-distro or traffic/restart testing.
 Release-level privileged E2E is separately reproduced through the [cross-backend runbook](operations/CROSS-BACKEND-REAL-E2E.md) and recorded against the exact candidate.
 
-## Managed WSS: interrupted retained local activation
+## Managed carriers: interrupted retained local activation
 
 A retained activation journal records the original indexed WG and prior
 committed lifecycle intent. Inspect the saved Link and host resources, then
-use the existing explicitly confirmed `stl link reconcile-wss-original
-LINK_ID --confirm LINK_ID --json` operation. It verifies the original
-provider, helper, ingress guard and credentials before reconciling to saved
-intent, keeping a superseded original quiescent. Do not remove the guard,
+use the corresponding explicitly confirmed operation:
+
+- WSS: `stl link reconcile-wss-original LINK_ID --confirm LINK_ID --json`.
+- QUIC: `stl link reconcile-quic-original LINK_ID --confirm LINK_ID --json`.
+
+Each verifies the original provider, helper, ingress guard and credentials
+before reconciling to saved intent, keeping a superseded WSS original
+quiescent. QUIC requires the exact same kernel generation and namespace,
+original material/executable pins, and verified guard handles. A missing
+guard may be recreated through the retained journal; an unverified new
+guard left after interrupted creation remains quarantined. If the attempt
+kernel is demonstrably extinct and current resources vacant, the separate
+`reconcile-quic-cold-boot` path can consume the attempt and preserve prior
+saved intent. Do not remove the guard,
 delete the interface or erase the journal to recover an interrupted Pause,
 Resume or Restart. An unverified or missing original remains quarantined;
 use the existing verified cold-boot or independent replacement path.
@@ -206,6 +216,9 @@ For initial journal-publication errors, the typed reason distinguishes
 `wss_activation_journal_not_published` (prior owner and absence verified),
 `wss_activation_recovery_required` (matching journal observed), and
 `wss_activation_journal_publication_unverified` (outcome unresolved).
+QUIC uses the corresponding `quic_activation_journal_not_published`,
+`quic_activation_recovery_required`, and
+`quic_activation_journal_publication_unverified` reasons.
 No backend Apply is admitted on any of these initial failures. Do not
 delete an uncertain reservation; inspect protected State first.
 

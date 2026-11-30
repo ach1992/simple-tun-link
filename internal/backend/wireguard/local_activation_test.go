@@ -184,7 +184,7 @@ func TestNativeWireGuardActivationRejectsUnownedOrDriftedTarget(t *testing.T) {
 	if _, err := b.ObserveLocalActivation(ctx, l, r.OwnedResources); stlerr.CodeOf(err) != stlerr.CodeConflict {
 		t.Fatalf("foreign name reported absent: %v", err)
 	}
-	if !domain.BackendWireGuardWSS.SupportsLocalActivation() || domain.BackendWireGuardQUIC.SupportsLocalActivation() {
+	if !domain.BackendWireGuardWSS.SupportsLocalActivation() || !domain.BackendWireGuardQUIC.SupportsLocalActivation() {
 		t.Fatal("managed lifecycle qualification boundary changed")
 	}
 }

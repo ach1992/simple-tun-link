@@ -140,7 +140,8 @@ func validateQUICCrashOperations(s Snapshot) error {
 			if exists {
 				return fmt.Errorf("QUIC pre-effect Link ID already committed")
 			}
-		} else if exists != op.Managed.HadCommittedLink || (exists && (record.Desired != op.Managed.Intent || record.QUICGeneration != op.Managed.OriginalGeneration)) {
+		} else if exists != op.Managed.HadCommittedLink || (exists && (record.Desired != op.Managed.Intent || record.QUICGeneration != op.Managed.OriginalGeneration || record.Paused != op.Managed.PriorPaused ||
+			!slices.Equal(normalizeClaims(record.OwnedResources), normalizeClaims(op.Resources)))) {
 			return fmt.Errorf("managed QUIC journal original committed owner changed")
 		}
 		if _, exists := s.FindPendingSender(id); exists {

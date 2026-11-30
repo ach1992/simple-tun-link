@@ -536,7 +536,14 @@ func (h *quicNamespaceLabHost) HelperLoaded(ctx context.Context, link domain.Lin
 func (h *quicNamespaceLabHost) Preflight(ctx context.Context, link domain.Link, present bool) error {
 	err := h.guard.Preflight(ctx, link, present)
 	h.trace.check("guard_preflight", err)
-	return err
+	if err != nil {
+		return err
+	}
+	r, err := h.rpc(ctx, "observe", link, core.QUICOrigin(ctx))
+	if err != nil {
+		return err
+	}
+	return quichelper.NamespaceLabRequireHelperSocket(ctx, link, r.Active)
 }
 func (h *quicNamespaceLabHost) EnsureGuard(ctx context.Context, link domain.Link) (core.Rollback, error) {
 	return h.guard.EnsureGuard(ctx, link)
@@ -583,12 +590,22 @@ func (h *quicNamespaceLabHost) StartHelper(ctx context.Context, link domain.Link
 	if err := pin.Verify(ctx); err != nil {
 		return nil, err
 	}
+	observed, err := h.rpc(ctx, "observe", link, core.QUICOrigin(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if err := quichelper.NamespaceLabRequireHelperSocket(ctx, link, observed.Active); err != nil {
+		return nil, err
+	}
 	reply, err := h.rpc(ctx, "start", link, core.QUICOrigin(ctx))
 	if err != nil || !reply.Active {
 		return nil, fmt.Errorf("real official helper start unverified")
 	}
 	if err := pin.Verify(ctx); err != nil {
 		return nil, err
+	}
+	if op, ok := core.QUICManagedOperation(ctx); ok && op.Managed.RetainedActivation && os.Getenv("STL_QUIC_LAB_FAIL_AFTER_ACTIVATION_START") == "1" {
+		return nil, core.ErrIndeterminateHostEffect
 	}
 	return func(c context.Context) error { _, err := h.rpc(c, "stop", link, core.QUICOrigin(ctx)); return err }, nil
 }
@@ -602,13 +619,19 @@ func (h *quicNamespaceLabHost) StopHelper(ctx context.Context, link domain.Link)
 	return func(c context.Context) error { _, err := h.StartHelper(c, link); return err }, nil
 }
 func (h *quicNamespaceLabHost) Attest(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
+	return h.attest(ctx, link, false)
+}
+func (h *quicNamespaceLabHost) AttestPaused(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
+	return h.attest(ctx, link, true)
+}
+func (h *quicNamespaceLabHost) attest(ctx context.Context, link domain.Link, paused bool) (state.QUICGeneration, error) {
 	pin, expected, nonce, err := h.material(ctx, link)
 	if err != nil {
 		return state.QUICGeneration{}, err
 	}
 	defer pin.Close()
 	r, err := h.rpc(ctx, "observe", link, core.QUICOrigin(ctx))
-	if err != nil || !r.Active || r.PID <= 1 || r.StartTime == 0 {
+	if err != nil || (!paused && (!r.Active || r.PID <= 1 || r.StartTime == 0)) || (paused && r.Active) {
 		return state.QUICGeneration{}, fmt.Errorf("original test process unverified")
 	}
 	handles, err := h.guard.Attest(ctx, link)

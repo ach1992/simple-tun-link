@@ -115,8 +115,8 @@ func (e *Engine) reconcileWSSLocalActivation(ctx context.Context, snapshot state
 	if err != nil {
 		return err
 	}
-	retained, ok := plan.(interface{ WSSRetainedActivationIndex() int })
-	if !ok || retained.WSSRetainedActivationIndex() != op.ActivationIfIndex {
+	retained, ok := plan.(interface{ ManagedRetainedActivationIndex() int })
+	if !ok || retained.ManagedRetainedActivationIndex() != op.ActivationIfIndex {
 		return fmt.Errorf("WSS recovery is not a retained original transition")
 	}
 	if err := impl.Validate(ctx, req, observed, plan); err != nil {

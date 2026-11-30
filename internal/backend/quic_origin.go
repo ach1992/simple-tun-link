@@ -97,17 +97,19 @@ func HasQUICColdBootExtinctionWitness(ctx context.Context, id domain.LinkID) boo
 type ManagedQUICBackend interface {
 	BeginQUIC(context.Context, domain.Link, *state.QUICGeneration) (context.Context, func() error, error)
 	AttestQUIC(context.Context, domain.Link) (state.QUICGeneration, error)
+	AttestQUICPaused(context.Context, domain.Link) (state.QUICGeneration, error)
 	QUICHostVacant(context.Context, domain.Link) (bool, error)
 }
 
 type QUICDiagnostic struct {
-	Interface           string `json:"interface"`
-	IfIndex             int    `json:"ifindex"`
-	KernelPresent       bool   `json:"kernel_present"`
-	GuardActive         bool   `json:"guard_active"`
-	HelperActive        bool   `json:"helper_active"`
-	HelperLoaded        bool   `json:"helper_loaded"`
-	LatestHandshakeUnix int64  `json:"latest_handshake_unix"`
-	RXBytes             uint64 `json:"rx_bytes"`
-	TXBytes             uint64 `json:"tx_bytes"`
+	LocalActivation     *LocalActivation `json:"local_activation,omitempty"`
+	Interface           string           `json:"interface"`
+	IfIndex             int              `json:"ifindex"`
+	KernelPresent       bool             `json:"kernel_present"`
+	GuardActive         bool             `json:"guard_active"`
+	HelperActive        bool             `json:"helper_active"`
+	HelperLoaded        bool             `json:"helper_loaded"`
+	LatestHandshakeUnix int64            `json:"latest_handshake_unix"`
+	RXBytes             uint64           `json:"rx_bytes"`
+	TXBytes             uint64           `json:"tx_bytes"`
 }

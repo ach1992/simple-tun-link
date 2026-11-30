@@ -146,9 +146,8 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 			// kernel generation or a manual cold-boot witness.
 			continue
 		}
-		if _, unresolved := snapshot.FindQUICCrashOperation(record.Desired.ID); unresolved {
-			perLinkFailures = append(perLinkFailures, stlerr.New(stlerr.CodeConflict,
-				"restore", string(record.Desired.ID), "quic", "unresolved QUIC pre-effect journal blocks automatic Link replay"))
+		if blocked := quicRestoreRecoveryRequired(snapshot, record.Desired.ID); blocked != nil {
+			perLinkFailures = append(perLinkFailures, blocked)
 			continue
 		}
 		if blocked := WSSRecoveryRequired(snapshot, record.Desired.ID, "restore"); blocked != nil {
@@ -278,6 +277,19 @@ func KnownLocalDependents(snapshot state.Snapshot, id domain.LinkID) []domain.Li
 	return out
 }
 
+// Both the iteration snapshot and the locked refresh must reject every
+// pending QUIC operation before paused intent can make restore a no-op.
+func quicRestoreRecoveryRequired(snapshot state.Snapshot, id domain.LinkID) *stlerr.Error {
+	if blocked := QUICActivationRecoveryRequired(snapshot, id, "restore"); blocked != nil {
+		return blocked
+	}
+	if _, unresolved := snapshot.FindQUICCrashOperation(id); unresolved {
+		return stlerr.New(stlerr.CodeConflict, "restore", string(id), "quic",
+			"unresolved QUIC pre-effect journal blocks automatic Link replay")
+	}
+	return nil
+}
+
 // restorePersisted holds the per-Link lock while refreshing committed intent.
 // Unlike Ensure(userInput), it never replays stale intent captured before a
 // concurrent Remove or update. It calls the same normal executeLocked engine.
@@ -301,6 +313,9 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 			return Result{}, true, stlerr.WithEvidence(pending, stlerr.OperationEvidence{
 				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
 		}
+	}
+	if blocked := quicRestoreRecoveryRequired(fresh, id); blocked != nil {
+		return Result{}, true, blocked
 	}
 	if blocked := WSSRecoveryRequired(fresh, id, "restore"); exists && blocked != nil {
 		return Result{}, true, blocked

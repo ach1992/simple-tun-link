@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -20,6 +21,7 @@ import (
 // These are separately observed local facts. A running process never proves
 // QUIC authentication or private application traffic.
 type QUICLinkDiagnostics struct {
+	localActivation            *backend.LocalActivation
 	SchemaVersion              int                           `json:"schema_version"`
 	LinkID                     domain.LinkID                 `json:"link_id"`
 	Carrier                    string                        `json:"carrier"`
@@ -67,19 +69,13 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 	if !found || record.Desired != link {
 		return d, nil, quicHealthError(link, "quic_identity_unverified", "saved QUIC identity changed")
 	}
+	if blocked := app.QUICActivationRecoveryRequired(snapshot, link.ID, "quic_health"); blocked != nil {
+		return d, nil, blocked
+	}
 	if _, pending := snapshot.FindQUICCrashOperation(link.ID); pending {
 		return d, nil, quicHealthError(link, "quic_crash_quarantined", "QUIC generation has an unresolved operation; no healthy status or probe is asserted")
 	}
-	var observed app.QUICInspection
-	if options.quicObserver != nil {
-		observed, err = options.quicObserver(ctx, link.ID)
-	} else {
-		engine, buildErr := buildRuntimeEngine(options)
-		if buildErr != nil {
-			return d, nil, quicHealthError(link, "quic_observer_unavailable", "canonical QUIC observer unavailable")
-		}
-		observed, err = engine.InspectQUIC(ctx, link.ID)
-	}
+	observed, err := inspectQUICFromOptions(ctx, link.ID, options)
 	if err != nil {
 		return d, nil, quicHealthError(link, "quic_original_unverified", "original QUIC helper, guard or kernel generation is unverified")
 	}
@@ -89,6 +85,10 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 		return d, nil, quicHealthError(link, "quic_original_unverified", "QUIC public observation is inconsistent")
 	}
 	d.Interface, d.IfIndex = observed.Interface, observed.IfIndex
+	d.localActivation = observed.LocalActivation
+	if d.localActivation == nil {
+		d.localActivation = &backend.LocalActivation{State: "unknown"}
+	}
 	d.QUICHelperActive, d.QUICHelperLoaded = observed.HelperActive, observed.HelperLoaded
 	d.WGIngressGuardActive, d.KernelWireGuardPresent = observed.GuardActive, observed.KernelPresent
 	d.LastHandshakeUnix, d.RXBytes, d.TXBytes = observed.LatestHandshakeUnix, observed.RXBytes, observed.TXBytes
@@ -116,6 +116,17 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 		runner = linux.ExecRunner{}
 	}
 	return d, runner, nil
+}
+
+func inspectQUICFromOptions(ctx context.Context, id domain.LinkID, options runtimeOptions) (app.QUICInspection, error) {
+	if options.quicObserver != nil {
+		return options.quicObserver(ctx, id)
+	}
+	engine, err := buildRuntimeEngine(options)
+	if err != nil {
+		return app.QUICInspection{}, err
+	}
+	return engine.InspectQUIC(ctx, id)
 }
 
 func inspectQUICQuality(ctx context.Context, link domain.Link, options runtimeOptions, sampleInner bool) (linkDiagnostic, error) {

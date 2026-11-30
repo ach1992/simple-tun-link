@@ -27,6 +27,7 @@ type QUICHost interface {
 	RemoveGuard(context.Context, domain.Link) (core.Rollback, error)
 	Begin(context.Context, domain.Link, *state.QUICGeneration) (context.Context, func() error, error)
 	Attest(context.Context, domain.Link) (state.QUICGeneration, error)
+	AttestPaused(context.Context, domain.Link) (state.QUICGeneration, error)
 }
 
 func NewQUIC(opts Options) (*Backend, error) {
@@ -45,6 +46,15 @@ func (b *Backend) BeginQUIC(ctx context.Context, link domain.Link, prior *state.
 
 func (b *Backend) AttestQUIC(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
 	g, err := b.quicHost.Attest(ctx, link)
+	return b.attestQUICProvider(ctx, link, g, "up", err)
+}
+
+func (b *Backend) AttestQUICPaused(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
+	g, err := b.quicHost.AttestPaused(ctx, link)
+	return b.attestQUICProvider(ctx, link, g, "down", err)
+}
+
+func (b *Backend) attestQUICProvider(ctx context.Context, link domain.Link, g state.QUICGeneration, want string, err error) (state.QUICGeneration, error) {
 	if err != nil {
 		return state.QUICGeneration{}, err
 	}
@@ -53,6 +63,9 @@ func (b *Backend) AttestQUIC(ctx context.Context, link domain.Link) (state.QUICG
 		return state.QUICGeneration{}, err
 	}
 	observed := o.(observation)
+	if observed.LocalActivation().State != want {
+		return state.QUICGeneration{}, fmt.Errorf("managed QUIC local activation changed before generation attestation")
+	}
 	if err := b.requireCompleteQUICOriginal(ctx, link, observed.Target, observed.Target.Name); err != nil {
 		return state.QUICGeneration{}, err
 	}
@@ -109,7 +122,7 @@ func (b *Backend) managedHostVacant(ctx context.Context, link domain.Link, obser
 func (b *Backend) requireCompleteQUICOriginal(ctx context.Context, link domain.Link, wg observedLink, name string) error {
 	alias, err := linux.QUICWGOwnerTag(link.ID, core.QUICOrigin(ctx))
 	if err != nil || !wg.Exists || wg.IfIndex <= 0 || wg.Name != name || wg.Alias != alias ||
-		wg.Owner != link.ID || !wg.matches(link, name) || wg.FwMark != 0 {
+		wg.Owner != link.ID || !wg.matchesOwnedConfig(link, name) || wg.FwMark != 0 {
 		return fmt.Errorf("original QUIC WireGuard identity/configuration differs")
 	}
 	if prior, ok := core.QUICGenerationFromContext(ctx); ok && !core.HasQUICColdBootExtinctionWitness(ctx, link.ID) && wg.IfIndex != prior.WGIfIndex {
@@ -220,6 +233,9 @@ func (b *Backend) QUICRecoveryHostVacant(ctx context.Context, op state.QUICCrash
 }
 
 func (b *Backend) verifyQUIC(ctx context.Context, req core.Request, obs observation) (core.Observation, error) {
+	if req.Operation == core.OperationPause {
+		return b.verifyWSS(ctx, req, obs)
+	}
 	if req.Operation == core.OperationRemove {
 		vacant, err := b.QUICHostVacant(ctx, req.Link)
 		if err != nil || !vacant {
@@ -228,7 +244,7 @@ func (b *Backend) verifyQUIC(ctx context.Context, req core.Request, obs observat
 		return obs, nil
 	}
 	name, _ := InterfaceName(req.Link.ID)
-	if !obs.GuardPresent || !obs.HelperPresent {
+	if !obs.Target.Up || !obs.GuardPresent || !obs.HelperPresent || !obs.HelperLoaded {
 		return nil, fmt.Errorf("QUIC guard and helper are not concurrently ready")
 	}
 	if err := b.requireCompleteQUICOriginal(ctx, req.Link, obs.Target, name); err != nil {
@@ -311,6 +327,9 @@ func (b *Backend) QUICDiagnostic(ctx context.Context, link domain.Link) (core.QU
 	}
 	if err := b.requireCompleteQUICOriginal(ctx, link, obs.Target, name); err != nil {
 		return core.QUICDiagnostic{}, err
+	}
+	if !obs.Target.Up {
+		return d, nil
 	}
 	wg, err := b.DiagnosticState(ctx, link)
 	if err != nil {

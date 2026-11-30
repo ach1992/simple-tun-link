@@ -21,20 +21,33 @@ import (
 type managedQUICObservation struct {
 	claims []domain.ResourceClaim
 	index  int
+	down   bool
 }
 
+func (o managedQUICObservation) LocalActivation() backend.LocalActivation {
+	if o.index == 0 {
+		return backend.LocalActivation{State: "absent"}
+	}
+	state := "up"
+	if o.down {
+		state = "down"
+	}
+	return backend.LocalActivation{State: state, IfIndex: o.index}
+}
 func (o managedQUICObservation) ObservedResources() []domain.ResourceClaim { return o.claims }
 func (o managedQUICObservation) QUICOriginalIfIndex() int                  { return o.index }
 
 type managedQUICPlan struct {
-	claims []domain.ResourceClaim
-	empty  bool
-	index  int
+	claims   []domain.ResourceClaim
+	empty    bool
+	index    int
+	retained int
 }
 
-func (p managedQUICPlan) Empty() bool                       { return p.empty }
-func (p managedQUICPlan) Resources() []domain.ResourceClaim { return p.claims }
-func (p managedQUICPlan) QUICOriginalRemoveIndex() int      { return p.index }
+func (p managedQUICPlan) ManagedRetainedActivationIndex() int { return p.retained }
+func (p managedQUICPlan) Empty() bool                         { return p.empty }
+func (p managedQUICPlan) Resources() []domain.ResourceClaim   { return p.claims }
+func (p managedQUICPlan) QUICOriginalRemoveIndex() int        { return p.index }
 
 // This is an Engine ordering model, not a real host or reboot witness. Native
 // configuration, guard and helper implementations have their own acceptance.
@@ -74,6 +87,12 @@ func (b *managedQUICBackend) Plan(_ context.Context, req backend.Request, observ
 	if req.Operation == backend.OperationRemove {
 		return managedQUICPlan{claims: claims, empty: o.index == 0, index: o.index}, nil
 	}
+	if req.Operation == backend.OperationPause {
+		return managedQUICPlan{claims: claims, retained: o.index, empty: o.index == 0 || o.down}, nil
+	}
+	if o.index > 0 && (o.down || req.ResumePaused || req.RestartLocal) {
+		return managedQUICPlan{claims: claims, retained: o.index, empty: !o.down && !req.RestartLocal}, nil
+	}
 	return managedQUICPlan{claims: claims, empty: o.index > 0}, nil
 }
 func (b *managedQUICBackend) Validate(context.Context, backend.Request, backend.Observation, backend.Plan) error {
@@ -96,7 +115,15 @@ func (b *managedQUICBackend) Apply(ctx context.Context, req backend.Request, _ b
 	b.events = append(b.events, "apply")
 	b.applyCount++
 	before := b.owners[req.Link.ID]
-	if req.Operation == backend.OperationEnsure {
+	if req.Operation == backend.OperationPause {
+		beforeCopy := before
+		beforeCopy.down = true
+		b.owners[req.Link.ID] = beforeCopy
+	} else if req.Operation == backend.OperationEnsure && p.(managedQUICPlan).retained > 0 {
+		beforeCopy := before
+		beforeCopy.down = false
+		b.owners[req.Link.ID] = beforeCopy
+	} else if req.Operation == backend.OperationEnsure {
 		b.nextIndex++
 		b.owners[req.Link.ID] = managedQUICObservation{claims: p.Resources(), index: b.nextIndex}
 	} else {
@@ -122,7 +149,9 @@ func (b *managedQUICBackend) Apply(ctx context.Context, req backend.Request, _ b
 func (b *managedQUICBackend) Verify(_ context.Context, req backend.Request) (backend.Observation, error) {
 	b.events = append(b.events, "verify")
 	o := b.owners[req.Link.ID]
-	if (req.Operation == backend.OperationEnsure) != (o.index > 0) {
+	if (req.Operation == backend.OperationEnsure && (o.index == 0 || o.down)) ||
+		(req.Operation == backend.OperationPause && o.index > 0 && !o.down) ||
+		(req.Operation == backend.OperationRemove && o.index > 0) {
 		return nil, fmt.Errorf("unexpected fake host presence")
 	}
 	return o, nil
@@ -143,6 +172,12 @@ func (b *managedQUICBackend) BeginQUIC(ctx context.Context, link domain.Link, _ 
 		}
 		return nil
 	}, nil
+}
+func (b *managedQUICBackend) AttestQUICPaused(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
+	if !b.owners[link.ID].down {
+		return state.QUICGeneration{}, fmt.Errorf("fake original not paused")
+	}
+	return b.AttestQUIC(ctx, link)
 }
 func (b *managedQUICBackend) AttestQUIC(ctx context.Context, link domain.Link) (state.QUICGeneration, error) {
 	if !b.active {
@@ -528,5 +563,240 @@ func TestManagedQUICRepeatedImportCannotIgnoreDifferentPrivateKey(t *testing.T) 
 	after, _ := b.store.Load(context.Background())
 	if !reflect.DeepEqual(before, after) || b.applyCount != calls {
 		t.Fatal("bad repeat credential mutated committed owner")
+	}
+}
+
+func TestManagedQUICRetainedActivationAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	e, b, link := managedQUICEngineFixture(t)
+	createManagedQUIC(t, e, b, link)
+	snapshot, _ := b.store.Load(ctx)
+	original, _ := snapshot.Find(link.ID)
+	activate := func(action string) (Result, error) {
+		return e.ActivateSaved(ctx, link.ID, ActivationRequest{Action: action})
+	}
+	check := func(paused bool) {
+		t.Helper()
+		snap, err := b.store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, ok := snap.Find(link.ID)
+		_, pending := snap.FindQUICCrashOperation(link.ID)
+		if !ok || pending || r.Paused != paused || r.QUICGeneration != original.QUICGeneration || b.owners[link.ID].down != paused {
+			t.Fatalf("retained identity or saved lifecycle changed: paused=%t pending=%t", r.Paused, pending)
+		}
+	}
+	if _, err := activate("pause"); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	count := b.applyCount
+	if _, err := activate("pause"); err != nil || b.applyCount != count {
+		t.Fatalf("idempotent pause: %v", err)
+	}
+	if _, err := activate("restart"); err == nil {
+		t.Fatal("paused restart admitted")
+	}
+	b.uncertainApply = true
+	if _, err := activate("resume"); err == nil || stlerr.Public(err).ReasonCode != "quic_activation_recovery_required" {
+		t.Fatalf("missing recovery guidance: %v", err)
+	}
+	b.uncertainApply = false
+	snap, _ := b.store.Load(ctx)
+	op, ok := snap.FindQUICCrashOperation(link.ID)
+	if !ok || !op.Managed.RetainedActivation || !op.Managed.PriorPaused {
+		t.Fatal("original paused journal missing")
+	}
+	if _, err := e.ReconcileQUICOriginal(ctx, link.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if _, err := activate("resume"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if _, err := activate("restart"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	b.uncertainApply = true
+	if _, err := activate("pause"); err == nil {
+		t.Fatal("uncertain pause reported success")
+	}
+	b.uncertainApply = false
+	if _, err := e.ReconcileQUICOriginal(ctx, link.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestManagedQUICRetainedJournalPublicationUncertain(t *testing.T) {
+	ctx := context.Background()
+	e, b, link := managedQUICEngineFixture(t)
+	createManagedQUIC(t, e, b, link)
+	before, _ := b.store.Load(ctx)
+	original, _ := before.Find(link.ID)
+	calls := b.applyCount
+	e.store = &quicUncertainCommitStore{FileStore: b.store, fail: true}
+	_, err := e.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"})
+	if err == nil || stlerr.Public(err).ReasonCode != "quic_activation_recovery_required" || calls != b.applyCount {
+		t.Fatalf("uncertain preparation crossed Apply or lost recovery guidance: %v", err)
+	}
+	after, _ := b.store.Load(ctx)
+	owner, _ := after.Find(link.ID)
+	op, ok := after.FindQUICCrashOperation(link.ID)
+	if !sameQUICRecord(original, owner) || !ok || !op.Managed.RetainedActivation || op.Managed.PriorPaused {
+		t.Fatal("uncertain publication failed to preserve exact owner and journal")
+	}
+	if _, err := e.ReconcileQUICOriginal(ctx, link.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedQUICPauseAfterVerifiedKernelExtinction(t *testing.T) {
+	ctx := context.Background()
+	e, b, link := managedQUICEngineFixture(t)
+	createManagedQUIC(t, e, b, link)
+	before, _ := b.store.Load(ctx)
+	original, _ := before.Find(link.ID)
+	delete(b.owners, link.ID)
+	b.boot = testWSSBootAfter
+	calls := b.applyCount
+	if _, err := e.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RestoreAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := b.store.Load(ctx)
+	owner, ok := after.Find(link.ID)
+	if !ok || !owner.Paused || owner.QUICGeneration != original.QUICGeneration || b.applyCount != calls || len(after.QUICCrashOperations) != 0 {
+		t.Fatal("absent original was created or its prior generation altered")
+	}
+	if _, err := e.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Restore sees the initial paused owner, then a normal lifecycle operation
+// publishes its exact journal before Restore takes the Link lock.
+func TestRestoreRefreshesPausedQUICRecoveryJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, operation string
+		coldBoot, retained      bool
+	}{
+		{name: "remove", action: "remove", operation: "remove"},
+		{name: "cold_boot_resume", action: "resume", operation: "ensure", coldBoot: true},
+		{name: "retained_resume", action: "resume", operation: "ensure", retained: true},
+		{name: "healthy_paused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			e, b, link := managedQUICEngineFixture(t)
+			createManagedQUIC(t, e, b, link)
+			if _, err := e.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"}); err != nil {
+				t.Fatal(err)
+			}
+			siblingBackend := newFakeBackend()
+			registry, err := backend.NewRegistry(b, siblingBackend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.backends = registry
+			sibling := linkFor(t, "quic-restore-sibling", "10.96.21.0/31", "10.96.21.1/31")
+			// Ensure the affected Link precedes the sibling so a batch halt
+			// could not pass the sibling progress assertion.
+			sibling.ID = domain.LinkID("lnk_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+			if _, err := e.Ensure(ctx, sibling); err != nil {
+				t.Fatal(err)
+			}
+			delete(siblingBackend.present, sibling.ID)
+			siblingCalls := siblingBackend.applyCount
+			initial, err := b.store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior, found := initial.Find(link.ID)
+			if !found || !prior.Paused || len(initial.QUICCrashOperations) != 0 {
+				t.Fatal("invalid initial paused fixture")
+			}
+
+			var pending state.Snapshot
+			var events, applies int
+			var observed managedQUICObservation
+			restorer := *e
+			hook := &restoreSnapshotHookStore{Store: b.store}
+			hook.onInitialSnapshot = func() {
+				if tc.action != "" {
+					if tc.coldBoot {
+						delete(b.owners, link.ID)
+						b.boot = testWSSBootAfter
+					}
+					beforeApply := b.applyCount
+					b.uncertainApply = true
+					var interrupted error
+					if tc.action == "remove" {
+						_, interrupted = e.Remove(ctx, link.ID)
+					} else {
+						_, interrupted = e.ActivateSaved(ctx, link.ID, ActivationRequest{Action: tc.action})
+					}
+					b.uncertainApply = false
+					if interrupted == nil || b.applyCount != beforeApply+1 {
+						t.Fatalf("fixture did not interrupt a canonical Apply: %v", interrupted)
+					}
+				}
+				pending, err = b.store.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				owner, ok := pending.Find(link.ID)
+				op, journal := pending.FindQUICCrashOperation(link.ID)
+				if !ok || !reflect.DeepEqual(prior, owner) || journal != (tc.action != "") ||
+					journal && (op.Managed == nil || op.Managed.Operation != tc.operation ||
+						op.Managed.RetainedActivation != tc.retained || !op.Managed.PriorPaused ||
+						op.Managed.OriginalGeneration != prior.QUICGeneration) {
+					t.Fatal("concurrent action did not preserve paused owner and exact pending intent")
+				}
+				events, applies, observed = len(b.events), b.applyCount, b.owners[link.ID]
+			}
+			restorer.store = hook
+			results, restoreErr := restorer.RestoreAll(ctx)
+			if tc.action == "" {
+				if restoreErr != nil {
+					t.Fatalf("healthy paused Link failed restore: %v", restoreErr)
+				}
+			} else {
+				var failure *stlerr.Error
+				if stlerr.CodeOf(restoreErr) != stlerr.CodeApply ||
+					!errors.As(errors.Unwrap(restoreErr), &failure) ||
+					failure.Code != stlerr.CodeConflict || failure.ObjectID != string(link.ID) {
+					t.Errorf("RestoreAll concealed the refreshed QUIC journal: %v", restoreErr)
+				} else if tc.retained {
+					want := QUICActivationRecoveryRequired(pending, link.ID, "restore")
+					if want == nil || failure.ReasonCode != want.ReasonCode || failure.NextStep != want.NextStep {
+						t.Errorf("retained recovery guidance changed: %v", failure)
+					}
+				} else if failure.Detail != "unresolved QUIC pre-effect journal blocks automatic Link replay" {
+					t.Errorf("non-retained journal conflict changed: %v", failure)
+				}
+			}
+			if !hook.fired.Load() || len(results) != 1 || results[0].LinkID != sibling.ID ||
+				siblingBackend.applyCount != siblingCalls+1 {
+				t.Errorf("independent sibling was not restored: results=%+v err=%v", results, restoreErr)
+			}
+			after, err := b.store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, ok := after.Find(link.ID)
+			_, removed := after.FindRemovalReceipt(link.ID)
+			if !ok || !reflect.DeepEqual(prior, owner) ||
+				!reflect.DeepEqual(pending.QUICCrashOperations, after.QUICCrashOperations) ||
+				removed || e.quicRetirement.(*managedQUICRetirement).calls != 0 ||
+				len(b.events) != events || b.applyCount != applies || !reflect.DeepEqual(observed, b.owners[link.ID]) {
+				t.Fatal("RestoreAll replayed or retired a paused original or changed its journal")
+			}
+		})
 	}
 }

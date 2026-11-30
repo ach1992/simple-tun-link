@@ -369,6 +369,9 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "masque",
 			"unresolved MASQUE pre-effect operation requires original-resource reconciliation")
 	}
+	if blocked := QUICActivationRecoveryRequired(snapshot, id, "remove"); blocked != nil {
+		return Result{}, blocked
+	}
 	if _, pending := snapshot.FindQUICCrashOperation(id); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "quic",
 			"unresolved QUIC pre-effect journal blocks Remove without exact-owned reconciliation")
@@ -566,6 +569,9 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	if _, reserved := snapshot.FindMASQUERemovalReceipt(desired.ID); reserved {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), "masque",
 			"retired MASQUE Link identity cannot be reused")
+	}
+	if blocked := QUICActivationRecoveryRequired(snapshot, desired.ID, "ensure"); blocked != nil {
+		return Result{}, blocked
 	}
 	if _, pending := snapshot.FindQUICCrashOperation(desired.ID); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), "quic",
@@ -872,6 +878,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation),
 			string(link.ID), string(link.Backend), "MASQUE removed Link remains reserved")
 	}
+	if blocked := QUICActivationRecoveryRequired(fresh, link.ID, string(request.Operation)); blocked != nil {
+		return Result{}, blocked
+	}
 	if _, pending := fresh.FindQUICCrashOperation(link.ID); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation),
 			string(link.ID), string(link.Backend),
@@ -988,6 +997,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 					DesiredState: "no_commit_attempted", Rollback: "not_required", CredentialProvision: "attempted"})
 		}
 	}
+	var retainedManagedIndex int
+	if retained, ok := plan.(interface{ ManagedRetainedActivationIndex() int }); ok {
+		retainedManagedIndex = retained.ManagedRetainedActivationIndex()
+	}
 	var preparedQUIC state.QUICCrashOperation
 	var quicGeneration state.QUICGeneration
 	var quicRuntime backend.ManagedQUICBackend
@@ -1020,15 +1033,53 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		} else if plan.Empty() {
 			return Result{}, fmt.Errorf("fresh QUIC requires positive original creation")
 		}
-		ctx, preparedQUIC, err = e.prepareManagedQUIC(ctx, request, prior, resources, !plan.Empty())
-		if err != nil {
-			return Result{}, contextualize(err, stlerr.CodeState, "quic_prepare", link, "managed QUIC preparation failed; preserve any journal and material")
-		}
 		var original *state.QUICGeneration
 		if prior.Desired.ID == link.ID {
 			g := prior.QUICGeneration
 			original = &g
 		}
+		// A retained preflight is read-only and uses the same original
+		// descriptors as the later journal-bound validation. Reject an
+		// observed conflict before reserving a new operation.
+		if retainedManagedIndex > 0 {
+			evidence.Stage = "validate"
+			readScope, closeRead, readErr := quicRuntime.BeginQUIC(ctx, link, original)
+			if readErr != nil || closeRead == nil {
+				return Result{}, contextualize(errors.Join(readErr, fmt.Errorf("QUIC retained preflight scope unavailable")), stlerr.CodeValidate, string(request.Operation), link, "original scope unverified")
+			}
+			readErr = impl.Validate(readScope, request, observed, plan)
+			closeErr := closeRead()
+			if readErr != nil || closeErr != nil {
+				return Result{}, contextualize(errors.Join(readErr, closeErr), stlerr.CodeValidate, string(request.Operation), link, "QUIC retained preflight failed")
+			}
+		}
+		prepareCtx := ctx
+		var prepareErr error
+		evidence.Stage = "quic_prepare"
+		defer func() {
+			if err == nil || preparedQUIC.Managed == nil || !preparedQUIC.Managed.RetainedActivation {
+				return
+			}
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(prepareCtx), 30*time.Second)
+			defer cancel()
+			current, readErr := e.store.Load(readCtx)
+			op, found := current.FindQUICCrashOperation(link.ID)
+			if readErr == nil && found && sameQUICOperation(op, preparedQUIC) {
+				err = withRecoveryGuidance(err, QUICActivationRecoveryRequired(current, link.ID, string(request.Operation)))
+				return
+			}
+			if prepareErr != nil {
+				var publicationErr *state.PublicationError
+				definite := readErr == nil && !found && stateMatchesPrior(current, link.ID, prior) && !errors.As(prepareErr, &publicationErr)
+				err = withRecoveryGuidance(err, quicActivationPrepareGuidance(link.ID, definite))
+			}
+		}()
+		var preparedCtx context.Context
+		preparedCtx, preparedQUIC, prepareErr = e.prepareManagedQUIC(ctx, request, prior, resources, !plan.Empty(), retainedManagedIndex)
+		if prepareErr != nil {
+			return Result{}, contextualize(prepareErr, stlerr.CodeState, "quic_prepare", link, "managed QUIC preparation failed; preserve any journal and material")
+		}
+		ctx = preparedCtx
 		var closeScope func() error
 		ctx, closeScope, err = quicRuntime.BeginQUIC(ctx, link, original)
 		if err != nil {
@@ -1355,12 +1406,6 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 		}
 	}
-	var retainedWSSIndex int
-	if link.Backend == domain.BackendWireGuardWSS {
-		if retained, ok := plan.(interface{ WSSRetainedActivationIndex() int }); ok {
-			retainedWSSIndex = retained.WSSRetainedActivationIndex()
-		}
-	}
 	var preparedWSS state.WSSCrashOperation
 	postPreparePrior := prior
 	if changed && link.Backend == domain.BackendWireGuardWSS {
@@ -1389,7 +1434,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				err = withRecoveryGuidance(err, wssActivationPrepareGuidance(link.ID, definite))
 			}
 		}()
-		preparedWSS, prepareErr = e.prepareWSSCrash(ctx, request, prior, resources, manualWSSRestore, retainedWSSIndex)
+		preparedWSS, prepareErr = e.prepareWSSCrash(ctx, request, prior, resources, manualWSSRestore, retainedManagedIndex)
 		if prepareErr != nil {
 			return Result{}, prepareErr
 		}
@@ -1519,7 +1564,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	// state commit. Pure IPsec administrative activation retains the live
 	// MTU; neither a route lookup nor a policy recalculation is needed.
 	var mtuIPsecDevice state.IPsecXFRMOperation
-	if request.Operation == backend.OperationEnsure && !preserveIPsecMTU && !(localTransition && retainedWSSIndex > 0) &&
+	if request.Operation == backend.OperationEnsure && !preserveIPsecMTU && !(localTransition && retainedManagedIndex > 0) &&
 		(link.MTU.Mode == domain.MTUAuto || link.MTU.Mode == domain.MTUManual) {
 		evidence.Stage = "mtu_apply"
 		if e.mtuManager == nil {
@@ -1681,9 +1726,28 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if prior.Desired.ID == link.ID && (quicGeneration.Files != prior.QUICGeneration.Files || quicGeneration.OriginNonce != prior.QUICGeneration.OriginNonce || quicGeneration.MaterialNonce != prior.QUICGeneration.MaterialNonce) {
 				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "quic_generation", evidence.HostMutation, fmt.Errorf("committed QUIC material ownership changed"))
 			}
+			if retainedManagedIndex > 0 && !quicGeneration.SameRetainedProvider(prior.QUICGeneration) {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "quic_generation", evidence.HostMutation, fmt.Errorf("QUIC retained provider changed"))
+			}
 			boot, bootErr := e.kernelBootID()
 			if bootErr != nil || boot != quicGeneration.KernelBootID {
 				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "quic_boot", evidence.HostMutation, fmt.Errorf("QUIC host kernel generation changed"))
+			}
+		} else if request.Operation == backend.OperationPause {
+			if localActivation.State == "absent" {
+				vacant, vacancyErr := quicRuntime.QUICHostVacant(ctx, link)
+				boot, bootErr := e.kernelBootID()
+				if vacancyErr != nil || !vacant || bootErr != nil || !hostidentity.ValidBootID(boot) ||
+					boot == prior.QUICGeneration.KernelBootID || !backend.HasQUICColdBootExtinctionWitness(ctx, link.ID) {
+					return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "quic_generation", evidence.HostMutation, fmt.Errorf("QUIC absent paused original unverified"))
+				}
+				quicGeneration = prior.QUICGeneration
+			} else {
+				quicGeneration, err = quicRuntime.AttestQUICPaused(ctx, link)
+				currentBoot, bootErr := e.kernelBootID()
+				if err != nil || bootErr != nil || currentBoot != prior.QUICGeneration.KernelBootID || !quicGeneration.SameRetainedProvider(prior.QUICGeneration) {
+					return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "quic_generation", evidence.HostMutation, errors.Join(err, fmt.Errorf("QUIC paused generation readback failed")))
+				}
 			}
 		} else {
 			vacant, vacancyErr := quicRuntime.QUICHostVacant(verificationCtx, link)
@@ -1736,6 +1800,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 			paused := prior
 			paused.Paused = true
+			if link.Backend == domain.BackendWireGuardQUIC {
+				paused.QUICGeneration = quicGeneration
+			}
 			if preparedMASQUE.Nonce != "" {
 				paused.MASQUELastEffectNonce = preparedMASQUE.Nonce
 			}
@@ -1959,6 +2026,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			published = loadErr == nil && quicPublished(visible, request, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
+		if link.Backend == domain.BackendWireGuardQUIC && loadErr == nil {
+			op, exists := visible.FindQUICCrashOperation(link.ID)
+			oldState = oldState && (exists == (preparedQUIC.Managed != nil)) && (!exists || sameQUICOperation(op, preparedQUIC))
+		}
 		if link.Backend == domain.BackendWireGuardWSS && loadErr == nil {
 			op, exists := visible.FindWSSCrashOperation(link.ID)
 			published = published && !exists
