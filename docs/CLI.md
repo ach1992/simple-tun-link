@@ -439,7 +439,12 @@ port when paused. The Linux interface down transition releases its live UDP
 sockets; resuming or restarting must verify that the port can be reopened.
 Administrative activation does not guarantee a fresh peer handshake or
 connectivity. The existing `resume-wireguard` handoff retry does not override
-paused intent. WSS and QUIC require their own lifecycle transitions.
+paused intent. If Resume must recreate an absent native WireGuard interface
+and its final administrative-up acknowledgement fails, compensation checks
+the exact newly created generation and observed state before deleting it.
+A failed Resume does not clear paused intent; uncertain or changed ownership
+is reported for reconciliation rather than deleting a possible replacement.
+WSS and QUIC require their own lifecycle transitions.
 
 Restore skips paused Links, including after reboot; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still

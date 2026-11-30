@@ -461,8 +461,37 @@ func (b *Backend) rollbackCreatedInterface(ctx context.Context, link domain.Link
 		}
 		return nil
 	}
+	// A native creation can fail its final IFF_UP acknowledgement after
+	// the kernel has enabled the interface. Only this late step has a
+	// previously verified, fully configured down generation. Use the
+	// fresh admin observation for the local rollback comparison; do not
+	// turn uncertainty about earlier creation stages into ownership.
+	// Managed WSS/QUIC originals keep their strict journal-bound checks.
+	lateNativeActivation := b.Kind() == domain.BackendWireGuard &&
+		link.Backend == domain.BackendWireGuard && p.Created && p.Marked &&
+		p.OriginalAlias == "" && p.ConfigAttempted && p.ConfigConfirmed &&
+		p.AddressAttempted && p.AddressAssigned && p.UpAttempted && !p.UpConfirmed
+	if lateNativeActivation {
+		p.UpConfirmed = obs.Target.Up // value copy for comparison only, not an ACK
+	}
 	if !createdStateMatches(obs.Target, link, name, p) {
 		return fmt.Errorf("WireGuard state changed before rollback; preserving interface")
+	}
+	if lateNativeActivation {
+		// An externally changed mark or PSK is not part of the verified
+		// creation delta. Reuse the bounded, secret-safe removal check.
+		if err := b.requireNativeRemovalConfig(ctx, link, obs); err != nil {
+			return fmt.Errorf("native WireGuard creation rollback configuration unverified: %w", err)
+		}
+		// Recheck after the additional attestation before indexed deletion.
+		fresh, err := b.Inspect(ctx, link)
+		if err != nil {
+			return err
+		}
+		target := fresh.(observation).Target
+		if target.FwMark != 0 || !createdStateMatches(target, link, name, p) {
+			return fmt.Errorf("native WireGuard generation changed before rollback; preserving interface")
+		}
 	}
 	return b.deleteLink(ctx, p.IfIndex)
 }

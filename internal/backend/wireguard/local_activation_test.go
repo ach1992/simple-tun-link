@@ -220,3 +220,90 @@ func TestNativeWireGuardRemoveRejectsUnreconstructablePeerConfig(t *testing.T) {
 		})
 	}
 }
+
+// An absent committed paused interface takes the native creation path, not
+// ChangeLocalActivation's already-present device path. An activation ACK
+// failure is not proof that the newly created interface remains down.
+func TestNativeWireGuardAbsentResumeActivationACK(t *testing.T) {
+	for _, scenario := range []string{"after_effect", "without_effect", "replaced", "foreign_alias", "config_drift", "inspection_failure", "mark_drift", "preshared_drift"} {
+		t.Run(scenario, func(t *testing.T) {
+			e, b, l, keys, k, fw, store := engineFixture(t)
+			ctx := context.Background()
+			var writes []bool
+			var failUp bool
+			nativeAdminHook(b, k, &writes, &failUp)
+			if _, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule := fw.rule
+			k.target = observedLink{}
+			k.others = []observedLink{{Exists: true, IfIndex: 83, Name: "other-wg", Up: true, ListenPort: 65530, PublicKey: l.WireGuard.PeerPublicKey}}
+			siblings := append([]observedLink(nil), k.others...)
+			setUp := b.setUp
+			upAttempts := 0
+			var faulted observedLink
+			b.setUp = func(c context.Context, i int) error {
+				upAttempts++
+				if scenario != "without_effect" {
+					if err := setUp(c, i); err != nil {
+						return err
+					}
+				}
+				switch scenario {
+				case "replaced":
+					k.target.IfIndex = i + 1
+				case "foreign_alias":
+					k.target.Alias = "foreign"
+					k.target.Owner = ""
+				case "config_drift":
+					k.target.AllowedIPs = "0.0.0.0/0"
+				case "inspection_failure":
+					k.publicKeyOverride = "malformed"
+				case "mark_drift":
+					k.target.FwMark = 37
+				case "preshared_drift":
+					k.presharedDrift = true
+				}
+				faulted = k.target
+				return errors.New("synthetic native creation activation ACK failure")
+			}
+			result, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "resume"})
+			ev := stlerr.EvidenceOf(err)
+			if err == nil || result.DesiredChanged || upAttempts != 1 || ev == nil || ev.Stage != "apply" || ev.HostMutation != "attempted" || ev.DesiredState != "no_commit_attempted" {
+				t.Fatalf("incorrect failed Resume evidence: %+v %v %+v", result, err, ev)
+			}
+			recoverable := scenario == "after_effect" || scenario == "without_effect"
+			if recoverable {
+				if k.target.Exists || k.deletedInterfaces != 1 || ev.Rollback != "completed_unverified" || stlerr.CodeOf(err) != stlerr.CodeApply {
+					t.Fatalf("failed Resume left reconstructed interface: present=%t up=%t deletes=%d evidence=%+v err=%v", k.target.Exists, k.target.Up, k.deletedInterfaces, ev, err)
+				}
+			} else if k.deletedInterfaces != 0 || !reflect.DeepEqual(k.target, faulted) || ev.Rollback != "incomplete" || stlerr.CodeOf(err) != stlerr.CodeRollback {
+				t.Fatalf("unverified reconstruction was mutated or rollback misreported: %+v %v", ev, err)
+			}
+			after, err := store.Load(ctx)
+			if err != nil || !reflect.DeepEqual(before, after) || !fw.exists || fw.rule != rule || !reflect.DeepEqual(siblings, k.others) {
+				t.Fatal("failed Resume changed committed intent, firewall or sibling resources")
+			}
+			if pub, err := keys.LocalPublicIdentity(l.ID); err != nil || pub != l.WireGuard.LocalPublicKey || k.exposedSecret {
+				t.Fatal("protected identity changed or leaked")
+			}
+			if !recoverable {
+				return
+			}
+			b.setUp = setUp
+			if _, err = e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "resume"}); err != nil {
+				t.Fatal("subsequent explicit Resume failed", err)
+			}
+			after, err = store.Load(ctx)
+			saved, ok := after.Find(l.ID)
+			original, _ := before.Find(l.ID)
+			if err != nil || !ok || saved.Paused || saved.Desired != original.Desired || !reflect.DeepEqual(saved.OwnedResources, original.OwnedResources) || !k.target.matches(l, k.target.Name) || !reflect.DeepEqual(siblings, k.others) {
+				t.Fatal("explicit retry did not restore exact active Link")
+			}
+		})
+	}
+}
