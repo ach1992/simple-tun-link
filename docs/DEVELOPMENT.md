@@ -141,6 +141,26 @@ go test ./...
   two-server WAN/NAT acceptance is an Owner-controlled test,
   not inferred from isolated namespace/VM acceptance.
 
+### CI selection and evidence
+
+The always-present `go` gate runs formatting, vet, source tests,
+installer regressions and the AMD64 offline snapshot smoke.
+For a same-repository PR, [the CI planner](../scripts/ci/plan.py)
+compares the exact base and head Git commits and selects additional
+qualification only for known isolated changes. Shared Engine, State,
+kernel, CLI dispatch, dependency, CI and unknown changes select all
+suites; missing/divergent comparison or planner failure also runs the
+full qualification. Multiple changed areas select their union. A skipped
+suite is **not** an E2E pass. Check the plan log and the exact candidate
+results before acceptance.
+
+To request every suite for an otherwise narrow PR, apply the `full-ci`
+label before opening, reopening or updating it. This is an explicit
+override of the path selection, not permission to run privileged tests
+on a connected host. A new PR revision cancels superseded CI runs;
+main integration evidence is kept separate. The same-repository
+and disposable-host prerequisites still apply.
+
 **Privileged host/network operations require separate authorization
 and a dedicated disposable VM/guest**. The `STL_E2E_DISPOSABLE_HOST`
 opt-in flag is not authorization by itself. Never execute privileged

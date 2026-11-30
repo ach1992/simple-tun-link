@@ -5,27 +5,32 @@
 name: Disposable cross-backend release E2E
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/cross-backend-e2e.yml'
-      - 'scripts/e2e/**'
-      - 'cmd/stl/**'
-      - 'internal/**'
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   six-link-kernel:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
+        # Each guest is an independent native-kernel fixture. Four cells
+        # preserve the full existing matrix without serial distro runs.
+        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+        guest: [ubuntu, debian]
         include:
           - runner: ubuntu-22.04
             kernel_arch: x86_64
           - runner: ubuntu-24.04-arm
             kernel_arch: aarch64
+          - guest: ubuntu
+            image: ubuntu:24.04
+            tag: ubuntu24
+          - guest: debian
+            image: debian:trixie
+            tag: debian13
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -58,8 +63,6 @@ jobs:
           }
           echo "REAL_KERNEL_ARCH=$(uname -m)"
           echo "NATIVE_GOARCH=$(go env GOARCH)"
-      - name: Snapshot artifact and native offline installer acceptance
-        run: bash scripts/e2e/snapshot-install-smoke.sh
       - name: Ensure required tunnel modules on disposable VM
         run: |
           set -euo pipefail
@@ -76,17 +79,21 @@ jobs:
           done
           ip -json fou show
           ip -details -json link show type ipip
-      - name: Build isolated userspace images
+      - name: Build selected isolated userspace image
+        env:
+          BASE_IMAGE: ${{ matrix.image }}
+          GUEST_TAG: ${{ matrix.tag }}
         run: |
           set -euo pipefail
           docker build -f scripts/e2e/cross-backend.Dockerfile \
-            --build-arg BASE_IMAGE=ubuntu:24.04 -t stl-cross-six:ubuntu24 .
-          docker build -f scripts/e2e/cross-backend.Dockerfile \
-            --build-arg BASE_IMAGE=debian:trixie -t stl-cross-six:debian13 .
+            --build-arg BASE_IMAGE="$BASE_IMAGE" -t "stl-cross-six:$GUEST_TAG" .
       - name: Real six-Link GRE/WG/IKEv2 ESP/NAT-T matrix
+        env:
+          GUEST: ${{ matrix.guest }}
         run: |
           set -euo pipefail
           sudo env PATH="$PATH" STL_E2E_DISPOSABLE_HOST=approved \
+            STL_E2E_CROSS_DISTRO="$GUEST" \
             STL_E2E_IMAGE_UBUNTU=stl-cross-six:ubuntu24 \
             STL_E2E_IMAGE_DEBIAN=stl-cross-six:debian13 \
             bash scripts/e2e/cross-backend-docker.sh

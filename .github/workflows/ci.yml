@@ -5,10 +5,43 @@ on:
     branches: [main]
   pull_request:
 
+# A newer commit supersedes the old PR evidence. Main integrations keep
+# distinct groups, so an unrelated merge cannot cancel their verification.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  plan:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      cross_backend: ${{ steps.scope.outputs.cross_backend }}
+      ipsec: ${{ steps.scope.outputs.ipsec }}
+      l2tpv3: ${{ steps.scope.outputs.l2tpv3 }}
+      managed_wg: ${{ steps.scope.outputs.managed_wg }}
+      masque: ${{ steps.scope.outputs.masque }}
+      package: ${{ steps.scope.outputs.package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select additional qualification from exact Git comparison
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          args=(--base "$BASE" --head "$HEAD")
+          if [[ "$FULL" == true ]]; then args+=(--full); fi
+          python3 scripts/ci/plan.py "${args[@]}" >> "$GITHUB_OUTPUT"
+
   go:
     runs-on: ubuntu-latest
     steps:
@@ -62,6 +95,8 @@ jobs:
         run: |
           bash -n scripts/install.sh
           cmp -s scripts/install.sh cmd/stl/canonical-installer.sh
+      - name: CI qualification routing tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/test_plan.py
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -80,7 +115,8 @@ jobs:
   # No connected server is touched. Prove the literal service property on
   # disposable GitHub-hosted systemd 249 and a newer systemd environment.
   wss-reconnect-systemd:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.managed_wg != 'false')
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +140,8 @@ jobs:
   # WireGuard, nftables and pinned Hysteria are real; manager/boot attribution
   # is a tagged namespace adapter. Actual PID 1 is tested in the matrix above.
   quic-managed-kernel:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.managed_wg != 'false')
     strategy:
       fail-fast: false
       matrix:
@@ -190,7 +227,8 @@ jobs:
   # Actual systemd-managed H2/H3 TUNs, one isolated synthetic peer namespace.
   # The fixture owns its services and veth; never run on a connected server.
   masque-managed-systemd:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.masque != 'false')
     strategy:
       fail-fast: false
       matrix:
@@ -216,3 +254,23 @@ jobs:
           test -c /dev/net/tun
       - name: Real MASQUE managed lifecycle and sibling traffic
         run: bash scripts/e2e/masque-managed-lifecycle.sh
+
+  cross-backend:
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.cross_backend != 'false')
+    uses: ./.github/workflows/cross-backend-e2e.yml
+
+  ipsec-provision:
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.ipsec != 'false')
+    uses: ./.github/workflows/ipsec-provision-e2e.yml
+
+  l2tpv3:
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.l2tpv3 != 'false')
+    uses: ./.github/workflows/l2tpv3-e2e.yml
+
+  package-prepare:
+    needs: plan
+    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.package != 'false')
+    uses: ./.github/workflows/package-prepare-e2e.yml
