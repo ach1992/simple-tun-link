@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	masqueb "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 type managedMASQUEFakeHost struct {
@@ -363,5 +366,220 @@ func TestMASQUEH3AndH2IndependentRestoreAndPortOwnership(t *testing.T) {
 		if saved, ok := snapshot.Find(l.ID); !ok || saved.Desired != l || host.forLink(l).stops != 0 || !host.forLink(l).value.RuntimeReady {
 			t.Fatalf("sibling Link %s disturbed", l.ID)
 		}
+	}
+}
+
+// Interrupt exactly the State publication after the durable reservation;
+// never mistake failure to prepare the journal for a failed host commit.
+type masqueCommitFaultStore struct {
+	state.Store
+	publish bool
+	failed  bool
+}
+
+func (s *masqueCommitFaultStore) Update(ctx context.Context, fn func(*state.Snapshot) error) error {
+	before, err := s.Store.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if s.failed || len(before.MASQUEOperations) == 0 {
+		return s.Store.Update(ctx, fn)
+	}
+	s.failed = true
+	if s.publish {
+		if err := s.Store.Update(ctx, fn); err != nil {
+			return err
+		}
+		// An ordinary I/O error without a typed PublicationError still
+		// requires exact readback of the new effect nonce.
+		return errors.New("injected error after State publication")
+	}
+	return errors.New("injected error before State publication")
+}
+
+func TestMASQUEReapplyCommitFailureDistinguishesEffectGeneration(t *testing.T) {
+	for _, publish := range []bool{false, true} {
+		name := "before-publication"
+		if publish {
+			name = "after-publication"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			host := &managedMASQUEFakeHost{}
+			retirer := &managedMASQUERetirer{}
+			engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+			link := testMASQUEDesired()
+			if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior, _ := before.Find(link.ID)
+			host.value = masqueb.HostObservation{} // verified absent after local host loss
+			fault := &masqueCommitFaultStore{Store: store, publish: publish}
+			engine.store = fault
+			_, err = engine.Repair(ctx, link.ID, nil)
+			ev := stlerr.EvidenceOf(err)
+			if err == nil || !fault.failed || ev == nil || ev.Stage != "state_commit" {
+				t.Fatalf("expected State commit failure: %v, evidence=%+v", err, ev)
+			}
+			current, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, exists := current.Find(link.ID)
+			if !exists || record.Desired != prior.Desired || !slices.Equal(record.OwnedResources, prior.OwnedResources) {
+				t.Fatalf("committed original changed: %+v", record)
+			}
+			pending, reserved := current.FindMASQUEOperation(link.ID)
+			if publish {
+				if reserved || record.MASQUELastEffectNonce == prior.MASQUELastEffectNonce || !host.value.RuntimeReady ||
+					ev.DesiredState != "visible_unconfirmed" || ev.Rollback != "not_attempted" {
+					t.Fatalf("published repair was compensated or misclassified: %+v, %+v", current, ev)
+				}
+			} else {
+				if !reserved || pending.PriorEffectNonce != prior.MASQUELastEffectNonce ||
+					record.MASQUELastEffectNonce != prior.MASQUELastEffectNonce || host.value.UnitExists || host.value.InterfaceExists ||
+					ev.DesiredState != "prior_verified" || ev.Rollback != "completed_unverified" {
+					t.Fatalf("definitive failure did not preserve prior intent and compensate host: %+v, %+v", current, ev)
+				}
+				engine.store = store
+				rec, err := engine.ReconcileMASQUE(ctx, link.ID)
+				if err != nil || rec.Recovery != "committed_original_retained" || rec.OriginalRetired {
+					t.Fatalf("exact absence recovery failed: %+v %v", rec, err)
+				}
+			}
+			if retirer.calls != 0 {
+				t.Fatal("repair failure retired original credentials")
+			}
+		})
+	}
+}
+
+func TestMASQUERepeatedExactAbsenceRecoveryRetainsLatestReceiptAndSibling(t *testing.T) {
+	ctx := context.Background()
+	host := independentMASQUEFakeHost{}
+	retirer := &managedMASQUERetirer{}
+	engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+	link := testMASQUEDesired()
+	sibling := link
+	sibling.ID = "lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sibling.Addresses.Local = netip.MustParsePrefix("10.252.98.2/32")
+	sibling.Addresses.Peer = netip.MustParsePrefix("10.252.98.1/32")
+	for _, l := range []domain.Link{link, sibling} {
+		if _, err := engine.EnsureWithMASQUEProvision(ctx, l, func() error { return nil }, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previousReceipt := ""
+	for i := 0; i < 3; i++ {
+		before, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior, _ := before.Find(link.ID)
+		siblingBefore, _ := before.Find(sibling.ID)
+		h := host.forLink(link)
+		h.value = masqueb.HostObservation{}
+		h.failStart = true
+		if _, err := engine.Repair(ctx, link.ID, nil); err == nil {
+			t.Fatal("injected repair failure was successful")
+		}
+		pendingState, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, found := pendingState.FindMASQUEOperation(link.ID)
+		if !found || op.PriorEffectNonce != prior.MASQUELastEffectNonce || op.Nonce == previousReceipt {
+			t.Fatalf("new pending effect not bound to original: %+v", op)
+		}
+		// Neither a same-name foreign service nor an incomplete observation
+		// is absence; an old recovery receipt cannot clear this new journal.
+		h.value = masqueb.HostObservation{UnitExists: true}
+		if _, err := engine.ReconcileMASQUE(ctx, link.ID); err == nil {
+			t.Fatal("recovered through foreign service")
+		}
+		h.value = masqueb.HostObservation{}
+		recovered, err := engine.ReconcileMASQUE(ctx, link.ID)
+		if err != nil || recovered.Recovery != "committed_original_retained" || recovered.OriginalRetired {
+			t.Fatalf("cycle %d recovery failed: %+v %v", i, recovered, err)
+		}
+		after, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, found := after.FindMASQUERecoveryReceipt(link.ID)
+		record, present := after.Find(link.ID)
+		siblingAfter, siblingPresent := after.Find(sibling.ID)
+		if !found || rec.OriginalNonce != op.Nonce || len(after.MASQUERecoveryReceipts) != 1 ||
+			len(after.MASQUEOperations) != 0 || !present || !reflect.DeepEqual(record, prior) ||
+			!siblingPresent || !reflect.DeepEqual(siblingAfter, siblingBefore) ||
+			!host.forLink(sibling).value.RuntimeReady || retirer.calls != 0 {
+			t.Fatalf("cycle %d recovery altered original/sibling, retained stale history or retired material: %+v", i, after)
+		}
+		previousReceipt = rec.OriginalNonce
+		h.failStart = false
+		if _, err := engine.Repair(ctx, link.ID, nil); err != nil {
+			t.Fatalf("cycle %d cannot repair recovered original: %v", i, err)
+		}
+	}
+	if _, err := engine.Remove(ctx, link.ID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, exists := after.FindMASQUERemovalReceipt(link.ID)
+	if !exists || !retired.Retired || retirer.calls != 1 || len(after.Links) != 1 ||
+		!host.forLink(sibling).value.RuntimeReady {
+		t.Fatal("ordinary removal after repeated recovery did not preserve independent sibling")
+	}
+}
+
+func TestMASQUEPublicationReadbackRequiresExactNonceAndConsumedJournal(t *testing.T) {
+	ctx := context.Background()
+	host := &managedMASQUEFakeHost{}
+	engine, store := testMASQUEEngine(t, t.TempDir(), host, &managedMASQUERetirer{})
+	link := testMASQUEDesired()
+	if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, _ := snapshot.Find(link.ID)
+	req := core.Request{Link: link, Operation: core.OperationEnsure, Prior: &link, OwnedResources: prior.OwnedResources}
+	prepared, err := engine.prepareMASQUEOperation(ctx, req, prior, prior.OwnedResources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !masqueJournalMatches(pending, link.ID, prepared) || masquePublished(pending, req, prior, prior.OwnedResources, prepared) {
+		t.Fatal("prior committed record and pending journal mistaken for publication")
+	}
+	pending.DeleteMASQUEOperation(link.ID)
+	if masqueJournalMatches(pending, link.ID, prepared) || masquePublished(pending, req, prior, prior.OwnedResources, prepared) {
+		t.Fatal("missing journal and stale nonce mistaken for publication")
+	}
+	next := prior
+	next.MASQUELastEffectNonce = prepared.Nonce
+	pending.Upsert(next)
+	if !masquePublished(pending, req, prior, prior.OwnedResources, prepared) {
+		t.Fatal("exact new effect publication not recognized")
+	}
+	pending.MASQUEOperations = append(pending.MASQUEOperations, prepared)
+	if masquePublished(pending, req, prior, prior.OwnedResources, prepared) {
+		t.Fatal("publication admitted while journal still pending")
+	}
+	pending.MASQUEOperations[0].Nonce = strings.Repeat("1", 64)
+	if masqueJournalMatches(pending, link.ID, prepared) {
+		t.Fatal("different pending effect mistaken for original")
 	}
 }

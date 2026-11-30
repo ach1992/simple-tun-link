@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"slices"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -81,8 +80,7 @@ func (e *Engine) ReconcileMASQUE(ctx context.Context, id domain.LinkID) (result 
 		return result, errors.New("MASQUE original host absence changed before recovery commit")
 	}
 	previousRecord, hadCommitted := fresh.Find(id)
-	if pending.HadCommittedLink != hadCommitted ||
-		hadCommitted && previousRecord.Desired != pending.Intent {
+	if !pending.MatchesPrior(previousRecord, hadCommitted) {
 		return result, errors.New("MASQUE committed owner changed before recovery")
 	}
 	result = MASQUEReconcileResult{LinkID: id, Operation: pending.Operation}
@@ -93,9 +91,7 @@ func (e *Engine) ReconcileMASQUE(ctx context.Context, id domain.LinkID) (result 
 			return errors.New("MASQUE recovery journal changed before State publication")
 		}
 		stored, committed := snapshot.Find(id)
-		if committed != pending.HadCommittedLink ||
-			committed && (stored.Desired != previousRecord.Desired ||
-				!slices.Equal(stored.OwnedResources, previousRecord.OwnedResources)) {
+		if !pending.MatchesPrior(stored, committed) || !stateMatchesPrior(*snapshot, id, previousRecord) {
 			return errors.New("MASQUE original committed State differs from recovery intent")
 		}
 		if receipt, exists := snapshot.FindMASQUERemovalReceipt(id); exists {
@@ -109,11 +105,8 @@ func (e *Engine) ReconcileMASQUE(ctx context.Context, id domain.LinkID) (result 
 			snapshot.MASQUERemovalReceipts = append(snapshot.MASQUERemovalReceipts, state.MASQUERemovalReceipt{
 				Link: pending.Intent, MaterialSHA256: pending.Intent.MASQUE.MaterialSHA256, Purpose: purpose})
 		case pending.Operation == "ensure" && pending.HadCommittedLink:
-			if _, existing := snapshot.FindMASQUERecoveryReceipt(id); existing {
-				return errors.New("MASQUE committed original already has a recovery attestation")
-			}
 			result.Recovery = "committed_original_retained"
-			snapshot.MASQUERecoveryReceipts = append(snapshot.MASQUERecoveryReceipts, state.MASQUERecoveryReceipt{
+			snapshot.UpsertMASQUERecoveryReceipt(state.MASQUERecoveryReceipt{
 				LinkID: id, OriginalNonce: pending.Nonce, Outcome: "ensure_host_absent",
 				MaterialSHA256: pending.Intent.MASQUE.MaterialSHA256})
 		case pending.Operation == "remove" && pending.HadCommittedLink:

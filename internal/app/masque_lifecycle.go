@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
@@ -32,6 +33,7 @@ func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Req
 		Intent: request.Link, Operation: string(request.Operation),
 		HadCommittedLink: prior.Desired.ID == request.Link.ID,
 		Nonce:            hex.EncodeToString(random[:]), Resources: slices.Clone(resources),
+		PriorEffectNonce: prior.MASQUELastEffectNonce,
 	}
 	// Resource claims are already sorted/validated by the one Engine.
 	if err := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
@@ -42,11 +44,7 @@ func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Req
 			return errors.New("MASQUE removed Link identity cannot be reused")
 		}
 		existing, found := snapshot.Find(request.Link.ID)
-		if found != op.HadCommittedLink {
-			return errors.New("MASQUE original State presence changed during preparation")
-		}
-		if found && (existing.Desired != prior.Desired ||
-			!slices.Equal(existing.OwnedResources, prior.OwnedResources)) {
+		if !op.MatchesPrior(existing, found) {
 			return errors.New("MASQUE committed owner changed before preparing host effects")
 		}
 		if !found && request.Operation == backend.OperationRemove {
@@ -58,4 +56,37 @@ func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Req
 		return state.MASQUEOperation{}, fmt.Errorf("MASQUE pre-effect journal publication failed: %w", err)
 	}
 	return op, nil
+}
+
+// masqueJournalMatches also verifies absence when no backend effect was
+// planned. A missing or different pending journal is never proof of the
+// original transaction's pre-publication state.
+func masqueJournalMatches(snapshot state.Snapshot, id domain.LinkID, prepared state.MASQUEOperation) bool {
+	current, present := snapshot.FindMASQUEOperation(id)
+	if prepared.Nonce == "" {
+		return !present
+	}
+	return present && reflect.DeepEqual(current, prepared)
+}
+
+// masquePublished must distinguish a newly committed Ensure/Restore from
+// the identical desired Link that existed before it. Only the new effect
+// nonce and consumed journal prove publication of this transaction.
+func masquePublished(snapshot state.Snapshot, request backend.Request, prior state.LinkRecord, resources []domain.ResourceClaim, prepared state.MASQUEOperation) bool {
+	if _, pending := snapshot.FindMASQUEOperation(request.Link.ID); pending {
+		return false
+	}
+	record, present := snapshot.Find(request.Link.ID)
+	if request.Operation == backend.OperationRemove {
+		receipt, retired := snapshot.FindMASQUERemovalReceipt(request.Link.ID)
+		return !present && retired && receipt.Link == request.Link &&
+			receipt.MaterialSHA256 == request.Link.MASQUE.MaterialSHA256 && receipt.Purpose == "removed"
+	}
+	nonce := prior.MASQUELastEffectNonce
+	if prepared.Nonce != "" {
+		nonce = prepared.Nonce
+	}
+	return request.Operation == backend.OperationEnsure && present && nonce != "" &&
+		record.Desired == request.Link && !record.Paused && record.MASQUELastEffectNonce == nonce &&
+		slices.Equal(record.OwnedResources, resources)
 }

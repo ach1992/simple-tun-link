@@ -1592,6 +1592,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	evidence.DesiredState = "commit_attempted"
 	remaining := -1
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
+		if link.Backend == domain.BackendMASQUE &&
+			(!stateMatchesPrior(*snapshot, link.ID, prior) || !masqueJournalMatches(*snapshot, link.ID, preparedMASQUE)) {
+			return fmt.Errorf("MASQUE committed owner or pre-effect journal changed before State publication")
+		}
 		switch request.Operation {
 		case backend.OperationPause:
 			if !stateMatchesPrior(*snapshot, link.ID, prior) {
@@ -1786,16 +1790,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				return fmt.Errorf("WSS pre-effect journal cannot be consumed atomically")
 			}
 		}
-		if preparedMASQUE.Nonce != "" {
-			current, found := snapshot.FindMASQUEOperation(link.ID)
-			if !found || current.Intent != preparedMASQUE.Intent ||
-				current.Nonce != preparedMASQUE.Nonce ||
-				current.Operation != preparedMASQUE.Operation ||
-				current.HadCommittedLink != preparedMASQUE.HadCommittedLink ||
-				!slices.Equal(current.Resources, preparedMASQUE.Resources) ||
-				!snapshot.DeleteMASQUEOperation(link.ID) {
-				return fmt.Errorf("MASQUE original pre-effect journal changed before State commit")
-			}
+		if preparedMASQUE.Nonce != "" && !snapshot.DeleteMASQUEOperation(link.ID) {
+			return fmt.Errorf("MASQUE original pre-effect journal cannot be consumed atomically")
 		}
 		if err := consumeManagedQUIC(snapshot, preparedQUIC); err != nil {
 			return err
@@ -1828,6 +1824,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			published = loadErr == nil && quicPublished(visible, request, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
+		if link.Backend == domain.BackendMASQUE {
+			published = loadErr == nil && masquePublished(visible, request, prior, resources, preparedMASQUE)
+			oldState = oldState && masqueJournalMatches(visible, link.ID, preparedMASQUE)
+		}
 		var publicationErr *state.PublicationError
 		indeterminate := errors.As(commitErr, &publicationErr)
 		if published || indeterminate || !oldState {
@@ -2250,6 +2250,7 @@ func stateMatchesPrior(snapshot state.Snapshot, id domain.LinkID, prior state.Li
 		return !exists
 	}
 	return exists && record.Paused == prior.Paused && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
+		record.MASQUELastEffectNonce == prior.MASQUELastEffectNonce &&
 		record.WSSFiles == prior.WSSFiles && record.WSSOrigin == prior.WSSOrigin &&
 		record.WSSKernelBootID == prior.WSSKernelBootID &&
 		record.WSSKernelBootSource == prior.WSSKernelBootSource &&

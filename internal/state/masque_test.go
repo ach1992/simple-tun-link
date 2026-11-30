@@ -73,7 +73,7 @@ func TestMASQUEStateJournalAtomicCompletionAndRetirement(t *testing.T) {
 	if err != nil || len(loaded.MASQUEOperations) != 0 || len(loaded.Links) != 1 {
 		t.Fatalf("expected committed Link %v", err)
 	}
-	op = MASQUEOperation{Intent: link, Operation: "remove", Nonce: strings.Repeat("c", 64), HadCommittedLink: true, Resources: claims}
+	op = MASQUEOperation{Intent: link, Operation: "remove", Nonce: strings.Repeat("c", 64), HadCommittedLink: true, PriorEffectNonce: op.Nonce, Resources: claims}
 	if err := s.Update(ctx, func(doc *Snapshot) error { doc.MASQUEOperations = append(doc.MASQUEOperations, op); return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -139,5 +139,255 @@ func TestMASQUEStateRoundtripNoSecretAndStableOwners(t *testing.T) {
 	}
 	if !reflect.DeepEqual(restored.Links, s.Links) {
 		t.Fatal("MASQUE nonsecret Link model changed during State roundtrip")
+	}
+}
+
+func TestMASQUERecoveryReceiptReplacementRequiresExactNewJournal(t *testing.T) {
+	ctx := context.Background()
+	s := NewFileStore(t.TempDir())
+	link := masqueStateTestLink()
+	claims := normalizeClaims(masqueStateClaims(link))
+	priorNonce := strings.Repeat("b", 64)
+	if err := s.Update(ctx, func(doc *Snapshot) error {
+		doc.Upsert(LinkRecord{Desired: link, OwnedResources: claims, MASQUELastEffectNonce: priorNonce})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, ch := range []string{"c", "d", "e"} {
+		op := MASQUEOperation{Intent: link, Operation: "ensure", Nonce: strings.Repeat(ch, 64),
+			HadCommittedLink: true, PriorEffectNonce: priorNonce, Resources: claims}
+		receipt := MASQUERecoveryReceipt{LinkID: link.ID, OriginalNonce: op.Nonce, Outcome: "ensure_host_absent", MaterialSHA256: link.MASQUE.MaterialSHA256}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.MASQUEOperations = append(doc.MASQUEOperations, op)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for name, mutate := range map[string]func(*Snapshot){
+			"change-prior-nonce": func(doc *Snapshot) {
+				rec, _ := doc.Find(link.ID)
+				rec.MASQUELastEffectNonce = strings.Repeat("f", 64)
+				doc.Upsert(rec)
+			},
+			"change-prior-claims": func(doc *Snapshot) {
+				rec, _ := doc.Find(link.ID)
+				rec.OwnedResources = rec.OwnedResources[1:]
+				doc.Upsert(rec)
+			},
+			"consume-without-matching-receipt": func(doc *Snapshot) {
+				doc.DeleteMASQUEOperation(link.ID)
+			},
+			"consume-with-wrong-receipt": func(doc *Snapshot) {
+				bad := receipt
+				bad.OriginalNonce = strings.Repeat("f", 64)
+				doc.UpsertMASQUERecoveryReceipt(bad)
+				doc.DeleteMASQUEOperation(link.ID)
+			},
+			"consume-with-mutated-prior": func(doc *Snapshot) {
+				rec, _ := doc.Find(link.ID)
+				rec.MASQUELastEffectNonce = strings.Repeat("f", 64)
+				doc.Upsert(rec)
+				doc.UpsertMASQUERecoveryReceipt(receipt)
+				doc.DeleteMASQUEOperation(link.ID)
+			},
+		} {
+			if err := s.Update(ctx, func(doc *Snapshot) error { mutate(doc); return nil }); err == nil {
+				t.Fatalf("cycle %d admitted %s", i, name)
+			}
+		}
+		if i > 0 {
+			if err := s.Update(ctx, func(doc *Snapshot) error {
+				doc.UpsertMASQUERecoveryReceipt(receipt)
+				return nil
+			}); err == nil {
+				t.Fatal("replaced receipt without consuming new journal")
+			}
+		}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.UpsertMASQUERecoveryReceipt(receipt)
+			doc.DeleteMASQUEOperation(link.ID)
+			return nil
+		}); err != nil {
+			t.Fatalf("valid cycle %d: %v", i, err)
+		}
+		doc, err := s.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, exists := doc.FindMASQUERecoveryReceipt(link.ID)
+		if !exists || rec != receipt || len(doc.MASQUERecoveryReceipts) != 1 || len(doc.MASQUEOperations) != 0 {
+			t.Fatalf("receipt did not converge on latest verified recovery: %+v", doc)
+		}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.MASQUEOperations = append(doc.MASQUEOperations, op)
+			return nil
+		}); err == nil {
+			t.Fatal("reused completed recovery nonce as new effect")
+		}
+	}
+	if err := s.Update(ctx, func(doc *Snapshot) error {
+		rec, _ := doc.FindMASQUERecoveryReceipt(link.ID)
+		rec.OriginalNonce = strings.Repeat("f", 64)
+		doc.UpsertMASQUERecoveryReceipt(rec)
+		return nil
+	}); err == nil {
+		t.Fatal("rewrote latest receipt without a pending effect")
+	}
+}
+
+// A Store callback must not be able to manufacture its own original owner
+// while reserving a new effect. Only already persisted journals may lack
+// the prior generation field.
+func TestMASQUENewJournalBindsPersistedOwner(t *testing.T) {
+	ctx := context.Background()
+	link := masqueStateTestLink()
+	prior := LinkRecord{Desired: link, OwnedResources: normalizeClaims(masqueStateClaims(link)), MASQUELastEffectNonce: strings.Repeat("b", 64)}
+	for _, tc := range []struct {
+		name   string
+		change func(*Snapshot, *MASQUEOperation)
+	}{
+		{"unbound-ensure", func(_ *Snapshot, op *MASQUEOperation) { op.PriorEffectNonce = "" }},
+		{"unbound-remove", func(_ *Snapshot, op *MASQUEOperation) { op.Operation = "remove"; op.PriorEffectNonce = "" }},
+		{"reuse-committed-nonce", func(_ *Snapshot, op *MASQUEOperation) {
+			op.PriorEffectNonce = ""
+			op.Nonce = prior.MASQUELastEffectNonce
+		}},
+		{"reuse-bound-committed-nonce", func(_ *Snapshot, op *MASQUEOperation) { op.Nonce = prior.MASQUELastEffectNonce }},
+		{"replace-owner-generation", func(doc *Snapshot, op *MASQUEOperation) {
+			rec, _ := doc.Find(link.ID)
+			rec.MASQUELastEffectNonce = strings.Repeat("d", 64)
+			doc.Upsert(rec)
+			op.PriorEffectNonce = rec.MASQUELastEffectNonce
+		}},
+		{"replace-owner-claims", func(doc *Snapshot, op *MASQUEOperation) {
+			rec, _ := doc.Find(link.ID)
+			rec.OwnedResources[0].Key += "-changed"
+			doc.Upsert(rec)
+			op.Resources = normalizeClaims(rec.OwnedResources)
+		}},
+		{"replace-owner-intent", func(doc *Snapshot, op *MASQUEOperation) {
+			rec, _ := doc.Find(link.ID)
+			rec.Desired.MASQUE.TCPPort++
+			doc.Upsert(rec)
+			op.Intent = rec.Desired
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewFileStore(t.TempDir())
+			if err := s.Update(ctx, func(doc *Snapshot) error { doc.Upsert(prior); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(s.statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.Update(ctx, func(doc *Snapshot) error {
+				op := MASQUEOperation{Intent: link, Operation: "ensure", Nonce: strings.Repeat("c", 64), HadCommittedLink: true, PriorEffectNonce: prior.MASQUELastEffectNonce, Resources: normalizeClaims(prior.OwnedResources)}
+				tc.change(doc, &op)
+				doc.MASQUEOperations = append(doc.MASQUEOperations, op)
+				return nil
+			})
+			if err == nil {
+				t.Fatal("accepted new journal without exact persisted original generation")
+			}
+			after, err := os.ReadFile(s.statePath)
+			if err != nil || string(before) != string(after) {
+				t.Fatalf("rejected journal changed durable State: %v", err)
+			}
+		})
+	}
+	s := NewFileStore(t.TempDir())
+	if err := s.Update(ctx, func(doc *Snapshot) error { doc.Upsert(prior); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	op := MASQUEOperation{Intent: link, Operation: "ensure", Nonce: strings.Repeat("c", 64), HadCommittedLink: true, PriorEffectNonce: prior.MASQUELastEffectNonce, Resources: prior.OwnedResources}
+	if err := s.Update(ctx, func(doc *Snapshot) error { doc.MASQUEOperations = append(doc.MASQUEOperations, op); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(ctx, func(doc *Snapshot) error {
+		rec := prior
+		rec.MASQUELastEffectNonce = op.Nonce
+		doc.Upsert(rec)
+		doc.DeleteMASQUEOperation(link.ID)
+		return nil
+	}); err != nil {
+		t.Fatalf("valid committed Ensure failed: %v", err)
+	}
+	doc, err := s.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, present := doc.Find(link.ID)
+	if !present || rec.MASQUELastEffectNonce != op.Nonce || len(doc.MASQUEOperations) != 0 {
+		t.Fatal("valid Ensure did not publish new generation")
+	}
+}
+
+func TestMASQUEPersistedLegacyJournalRecovery(t *testing.T) {
+	ctx := context.Background()
+	link := masqueStateTestLink()
+	prior := LinkRecord{Desired: link, OwnedResources: normalizeClaims(masqueStateClaims(link)), MASQUELastEffectNonce: strings.Repeat("b", 64)}
+	for _, nonce := range []string{strings.Repeat("c", 64), prior.MASQUELastEffectNonce} {
+		t.Run("legacy-"+nonce[:1], func(t *testing.T) {
+			root := t.TempDir()
+			s := NewFileStore(root)
+			op := MASQUEOperation{Intent: link, Operation: "ensure", Nonce: nonce, HadCommittedLink: true, Resources: prior.OwnedResources}
+			fixture := EmptySnapshot()
+			fixture.Upsert(prior)
+			fixture.MASQUEOperations = []MASQUEOperation{op}
+			raw, err := json.Marshal(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "prior_effect_nonce") {
+				t.Fatal("fixture is not a legacy v8 journal")
+			}
+			// Model pre-upgrade durable state, not an authorized new insertion.
+			if err := os.WriteFile(s.statePath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			doc, err := s.Load(ctx)
+			if err != nil || !reflect.DeepEqual(doc.MASQUEOperations, fixture.MASQUEOperations) {
+				t.Fatalf("legacy journal unreadable: %v", err)
+			}
+			if err := s.Update(ctx, func(doc *Snapshot) error { return nil }); err != nil {
+				t.Fatalf("unchanged legacy journal not retained: %v", err)
+			}
+			receipt := MASQUERecoveryReceipt{LinkID: link.ID, OriginalNonce: nonce, Outcome: "ensure_host_absent", MaterialSHA256: link.MASQUE.MaterialSHA256}
+			if err := s.Update(ctx, func(doc *Snapshot) error { doc.DeleteMASQUEOperation(link.ID); return nil }); err == nil {
+				t.Fatal("unchanged prior record mistaken for a new effect")
+			}
+			for _, consume := range []bool{false, true} {
+				if err := s.Update(ctx, func(doc *Snapshot) error {
+					rec, _ := doc.Find(link.ID)
+					rec.MASQUELastEffectNonce = strings.Repeat("e", 64)
+					doc.Upsert(rec)
+					if consume {
+						doc.UpsertMASQUERecoveryReceipt(receipt)
+						doc.DeleteMASQUEOperation(link.ID)
+					}
+					return nil
+				}); err == nil {
+					t.Errorf("legacy journal allowed original generation rewrite (consume=%v)", consume)
+				}
+			}
+			if err := s.Update(ctx, func(doc *Snapshot) error {
+				doc.UpsertMASQUERecoveryReceipt(receipt)
+				doc.DeleteMASQUEOperation(link.ID)
+				return nil
+			}); err != nil {
+				t.Fatalf("legacy verified-absence recovery failed: %v", err)
+			}
+			doc, err = s.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, present := doc.Find(link.ID)
+			got, received := doc.FindMASQUERecoveryReceipt(link.ID)
+			if !present || !reflect.DeepEqual(rec, prior) || !received || got != receipt || len(doc.MASQUEOperations) != 0 {
+				t.Fatal("legacy recovery failed to retain original owner and exact receipt")
+			}
+		})
 	}
 }

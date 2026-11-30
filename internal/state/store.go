@@ -259,7 +259,12 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) er
 	// its original Link record. Another writer cannot silently reenable
 	// automatic WSS resurrection by rewriting the marker.
 	originalSupersessions := make(map[domain.LinkID]domain.LinkID)
+	// Capture the committed owners before the callback can mutate records
+	// or their claim slices in place. New MASQUE journals must bind these
+	// persisted owners, not owners manufactured in the resulting snapshot.
+	previousOwners := make(map[domain.LinkID]LinkRecord, len(snapshot.Links))
 	for _, record := range snapshot.Links {
+		previousOwners[record.Desired.ID] = cloneRecord(record)
 		if record.WSSSupersededBy != "" {
 			originalSupersessions[record.Desired.ID] = record.WSSSupersededBy
 		}
@@ -301,7 +306,7 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) er
 		return err
 	}
 
-	if err := validateMASQUEStateTransition(previousMASQUE, previousRetirements, previousMASQUERecoveries, snapshot); err != nil {
+	if err := validateMASQUEStateTransition(previousOwners, previousMASQUE, previousRetirements, previousMASQUERecoveries, snapshot); err != nil {
 		return err
 	}
 	if err := validateQUICAbandonmentTransition(originalQUICAbandonments, originalQUIC, snapshot); err != nil {

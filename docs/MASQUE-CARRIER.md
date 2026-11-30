@@ -320,8 +320,23 @@ shared terminal transcripts, Issues or logs.
 
 ## Crash and ownership boundaries
 
-- A pre-effect operation journal is durably published before starting any
-  systemd/TUN service; uncertain effects block blind automatic retry.
+- A pre-effect operation journal is durably published before starting or
+  stopping any systemd/TUN service; uncertain effects block blind automatic
+  retry. For a committed Link, the journal binds its exact saved resource
+  claims and prior effect nonce from the already persisted owner; the new
+  effect nonce must differ. A pending v8 journal written before this field
+  existed remains readable and eligible for verified-absence recovery, not
+  insertion of a new unbound journal or rewriting its loaded generation.
+  Commit readback distinguishes the unchanged
+  original Link from a newly published operation by the new effect nonce and
+  consumption of the journal. A definitive pre-publication failure may
+  compensate owned host effects; an uncertain publication must preserve them.
+- Explicit absence reconciliation of an interrupted committed Ensure/Repair
+  retains the original Link, claims and protected material. Repeated recovery
+  is supported: a new exact journal and fresh verified absence replace the
+  previous recovery receipt atomically, never using an old receipt as authority
+  for a new effect. No live or foreign resource is adopted or stopped by
+  reconciliation. After recovery, repair the same saved Link if desired.
 - Staged credential files are exact Link/role/digest-bound and no-clobber.
   After a pre-host interruption, an **identical, complete** staged generation
   may be reused; incomplete, altered or foreign material is **not repaired**
