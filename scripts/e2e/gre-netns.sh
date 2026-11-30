@@ -684,6 +684,86 @@ CONFIG
         run_cross_ipsec_side "$side" ensure d
       done
       run_cross_ipsec_side a diagnose d
+      cross_ipsec_udp() {
+        local sender="$1" receiver="$2" src="$3" dst="$4" expected="$5" recv_pid result
+        result="$workdir/ipsec-udp-result"
+        : > "$result"
+        ip netns exec "$receiver" python3 -c '
+import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind((sys.argv[1], 54231))
+    sock.settimeout(3)
+    print("READY", flush=True)
+    try:
+        if sock.recv(32) != b"stl-ipsec-fixture":
+            raise RuntimeError("unexpected synthetic payload")
+        print("DELIVERED", flush=True)
+    except TimeoutError:
+        print("ABSENT", flush=True)
+' "$dst" > "$result" &
+        recv_pid=$!
+        for _ in $(seq 1 50); do
+          grep -qx READY "$result" && break
+          sleep .03
+        done
+        if ! grep -qx READY "$result"; then
+          wait "$recv_pid" || true
+          echo 'FAIL: one-way private UDP receiver did not bind' >&2
+          return 1
+        fi
+        ip netns exec "$sender" python3 -c '
+import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind((sys.argv[1], 0))
+    try:
+        sock.sendto(b"stl-ipsec-fixture", (sys.argv[2], 54231))
+    except OSError:
+        if sys.argv[3] != "ABSENT":
+            raise
+' "$src" "$dst" "$expected"
+        wait "$recv_pid"
+        grep -qx "$expected" "$result"
+      }
+      # Exercise both real XFRM transports with the other five Links live.
+      # A fresh CLI invocation checks durable intent and exact ifindex/MTU.
+      for ipsec_suffix in c d; do
+        if [[ "$ipsec_suffix" == c ]]; then
+          local_ip=10.84.10.0; peer_ip=10.84.10.1
+          sibling_traffic=cross_natt_traffic; target_traffic=cross_ipsec_traffic
+        else
+          local_ip=10.84.20.0; peer_ip=10.84.20.1
+          sibling_traffic=cross_ipsec_traffic; target_traffic=cross_natt_traffic
+        fi
+        cross_ipsec_udp "$ns_a" "$ns_b" "$local_ip" "$peer_ip" DELIVERED
+        cross_ipsec_udp "$ns_b" "$ns_a" "$peer_ip" "$local_ip" DELIVERED
+        run_cross_ipsec_side a saved-activation-pause-fault "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-pause-commit-fault "$ipsec_suffix"
+        "$target_traffic"
+        run_cross_ipsec_side a saved-activation-pause "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-pause "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-paused-status "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-paused-denials "$ipsec_suffix"
+        if ip netns exec "$ns_a" ping -n -q -c 1 -W 1 -I "$local_ip" "$peer_ip" >/dev/null 2>&1 ||
+           ip netns exec "$ns_b" ping -n -q -c 1 -W 1 -I "$peer_ip" "$local_ip" >/dev/null 2>&1; then
+          echo 'FAIL: paused IPsec still delivered private bidirectional traffic' >&2; exit 1
+        fi
+        cross_ipsec_udp "$ns_a" "$ns_b" "$local_ip" "$peer_ip" ABSENT
+        cross_ipsec_udp "$ns_b" "$ns_a" "$peer_ip" "$local_ip" ABSENT
+        "$sibling_traffic"
+        for gre_mode in native fou gue; do select_mode "$gre_mode"; traffic; done
+        ip netns exec "$ns_a" ping -n -c 2 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
+        run_cross_ipsec_side a saved-activation-resume-fault "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-resume-commit-fault "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-paused-status "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-resume "$ipsec_suffix"
+        run_cross_ipsec_side a saved-activation-resume "$ipsec_suffix"
+        "$target_traffic"
+        run_cross_ipsec_side a saved-activation-restart "$ipsec_suffix"
+        "$target_traffic"
+        "$sibling_traffic"
+        assert_gre_firewall_unchanged
+        echo "REAL_IPSEC_LOCAL_ACTIVATION_AND_SIBLINGS=PASS link=$ipsec_suffix"
+      done
       for gre_mode in native fou gue; do select_mode "$gre_mode"; traffic; done
       ip netns exec "$ns_a" ping -n -c 2 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
       assert_gre_firewall_unchanged
@@ -817,6 +897,10 @@ CONFIG
   if [[ ${STL_E2E_CROSS_IPSEC:-} == approved ]]; then
     cross_ipsec_traffic
     if [[ ${STL_E2E_CROSS_NATT:-} == approved ]]; then cross_natt_traffic; fi
+    if [[ ${STL_E2E_CROSS_NATT:-} == approved ]]; then
+      run_cross_ipsec_side a saved-activation-pause c
+      cross_natt_traffic
+    fi
     run_cross_ipsec_side a remove
     run_cross_ipsec_side b remove
     if [[ ${STL_E2E_CROSS_NATT:-} == approved ]]; then

@@ -210,7 +210,7 @@ func TestIPsecCanonicalCLIRealIsolatedE2E(t *testing.T) {
 		}),
 		XFRM:     ipsec.NewXFRMVacancyInspector("ip"),
 		SetAlias: linux.SetLinkAliasByIndex, AddAddr: linux.AddIPv4AddressByIndex,
-		SetUp: linux.SetLinkUpByIndex, Delete: linux.DeleteLinkByIndex,
+		SetUp: linux.SetLinkUpByIndex, SetAdmin: linux.SetLinkAdminByIndex, Delete: linux.DeleteLinkByIndex,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -228,6 +228,13 @@ func TestIPsecCanonicalCLIRealIsolatedE2E(t *testing.T) {
 	opts := &runtimeOptions{stateRoot: stateRoot, backends: []backend.Backend{backendImpl},
 		probeRunner: runner, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	l := fixtureLinkForCLI(t, side, suffix, encap)
+	if strings.HasPrefix(op, "saved-activation-") {
+		if !crossMode {
+			t.Fatal("saved activation requires isolated cross-backend fixture")
+		}
+		testIPsecSavedActivation(ctx, t, opts, backendImpl, keys, l.ID, strings.TrimPrefix(op, "saved-activation-"))
+		return
+	}
 	if op == "saved-mtu-lifecycle" {
 		// Exercise only the new, not-yet-negotiated NAT-T fixture with all
 		// other cross-backend Links live. Existing disconnected guest,
@@ -583,7 +590,7 @@ func TestIsolatedNativeExclusiveOperationalPreflight(t *testing.T) {
 		}),
 		XFRM:     ipsec.NewXFRMVacancyInspector("ip"),
 		SetAlias: linux.SetLinkAliasByIndex, AddAddr: linux.AddIPv4AddressByIndex,
-		SetUp: linux.SetLinkUpByIndex, Delete: linux.DeleteLinkByIndex,
+		SetUp: linux.SetLinkUpByIndex, SetAdmin: linux.SetLinkAdminByIndex, Delete: linux.DeleteLinkByIndex,
 	})
 	if err != nil {
 		t.Fatal("native operational backend cannot be assembled")

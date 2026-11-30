@@ -444,7 +444,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		}
 		observed, err := inspector.DiagnosticState(ctx, record.Desired)
 		if err != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, err)
+			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selected, statusInspectionPublicError(ctx, err))
 		}
 		expected, _ := ipsecbackend.NewProfile(record.Desired)
 		if observed.Interface != expected.InterfaceName || observed.XFRMID != expected.InterfaceID ||
@@ -453,6 +453,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				"live IPsec interface or strongSwan identity is inconsistent")
 		}
 		response.IPsecState = &observed
+		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "IPsec"
 	case domain.BackendGRE:
 		inspector, ok := selected.(interface {

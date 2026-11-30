@@ -417,7 +417,7 @@ they do not re-pair the peer or verify delivered application traffic.
 ### Pause, resume and restart (local activation)
 
 The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP,
-native WireGuard, and managed MASQUE H2/H3 implement this transition. Other
+native WireGuard, IPsec ESP/NAT-T, and managed MASQUE H2/H3 implement this transition. Other
 backends currently expose `local_activation_supported:
 false`; do not emulate the transition with arbitrary interface or service
 commands. The menu exposes actions only where the adapter implements them.
@@ -447,6 +447,18 @@ the exact newly created generation and observed state before deleting it.
 A failed Resume does not clear paused intent; uncertain or changed ownership
 is reported for reconciliation rather than deleting a possible replacement.
 WSS and QUIC require their own lifecycle transitions.
+
+IPsec uses the same local administrative transition on the exact owned XFRM
+interface. Pause retains the protected PSK, scoped VICI connection and
+resource claims; the shared strongSwan daemon remains active and IKE/CHILD
+SAs may remain negotiated. It does not claim that IKE or the peer stopped.
+Connect is denied while saved intent is paused. Resume/Restart re-enable
+the original device or use the existing journaled reconstruction path
+when scoped VICI/XFRM resources are missing. They do not initiate an IKE
+exchange if no SA is negotiated: use Connect when the peer is ready.
+An uncertain VICI/XFRM reconstruction retains its original journal and
+saved intent; do not retry an uncertain daemon write or adopt a replacement.
+See [IPsec E2E](operations/IPSEC-REAL-E2E.md) for the packet and recovery tests.
 
 Native L2TPv3 retains the exact tunnel, session, Ethernet identity, address
 and firewall claim when paused. Linux may flush the permanent peer neighbor

@@ -36,6 +36,7 @@ type OperationalOptions struct {
 	SetAlias func(context.Context, int, string) error
 	AddAddr  func(context.Context, int, netip.Prefix) error
 	SetUp    func(context.Context, int) error
+	SetAdmin func(context.Context, int, bool) error
 	Delete   func(context.Context, int) error
 }
 
@@ -90,7 +91,7 @@ func NewOperationalBackend(opts OperationalOptions) (*OperationalBackend, error)
 			return iface.Index, nil
 		}
 	}
-	if opts.SetAlias == nil || opts.AddAddr == nil || opts.SetUp == nil || opts.Delete == nil {
+	if opts.SetAlias == nil || opts.AddAddr == nil || opts.SetUp == nil || opts.SetAdmin == nil || opts.Delete == nil {
 		return nil, fmt.Errorf("IPsec requires explicit index-pinned Linux netlink operations")
 	}
 	return &OperationalBackend{OperationalOptions: opts}, nil
@@ -193,18 +194,22 @@ func (o operationalObservation) ObservedResources() []domain.ResourceClaim {
 }
 
 type operationalPlan struct {
-	Profile Profile
-	Claims  []domain.ResourceClaim
-	Create  bool
-	Load    bool
-	Remove  bool
+	Profile          Profile
+	Claims           []domain.ResourceClaim
+	Create           bool
+	Load             bool
+	Remove           bool
+	ActivationBefore core.LocalActivation
+	ActivationChange bool
 	// CredentialAbsent is only set after exact local host vacancy and the
 	// protected PSK file's descriptor-verified absence; it never permits
 	// rollback-free teardown of a live or unknown owner-scoped resource.
 	CredentialAbsent bool
 }
 
-func (p operationalPlan) Empty() bool                 { return !p.Create && !p.Load && !p.Remove }
+func (p operationalPlan) Empty() bool {
+	return !p.Create && !p.Load && !p.Remove && !p.ActivationChange
+}
 func (p operationalPlan) NeedsIPsecVICILoad() bool    { return p.Load }
 func (p operationalPlan) NeedsIPsecXFRMCreate() bool  { return p.Create }
 func (p operationalPlan) IPsecCredentialAbsent() bool { return p.Remove && p.CredentialAbsent }
@@ -268,26 +273,42 @@ func (b *OperationalBackend) Plan(ctx context.Context, req core.Request, observe
 			return nil, fmt.Errorf("protected IPsec credential not available or unsafe")
 		}
 		key.Zeroize()
-		if o.Connection != o.Shared {
-			return nil, fmt.Errorf("ambiguous partial VICI object set; explicit reconciliation required")
-		}
-		if o.Iface.Exists && !o.Iface.matches(o.Profile) {
-			return nil, fmt.Errorf("existing IPsec interface is not provably owned")
-		}
+		// Disallow one-sided kernel/daemon adoption on first Ensure.
 		if (o.Iface.Exists || o.Connection) && req.Prior == nil {
 			return nil, fmt.Errorf("IPsec name occupied without a committed Link; no adoption")
 		}
-		if o.Connection && req.Prior != nil && !ipsecClaimsRecorded(req.OwnedResources, o.Profile) {
-			return nil, fmt.Errorf("committed IPsec daemon ownership claims are incomplete")
-		}
-		// Disallow one-sided kernel/daemon adoption on first Ensure.
 		p.Create = !o.Iface.Exists
 		p.Load = !o.Connection
+		if o.Iface.Exists {
+			p.ActivationBefore, err = b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+			if err != nil {
+				return nil, err
+			}
+			p.ActivationChange = !o.Iface.Up || req.RestartLocal
+		} else {
+			if o.Connection != o.Shared {
+				return nil, fmt.Errorf("ambiguous partial VICI object set; explicit reconciliation required")
+			}
+			if o.Connection && !ipsecClaimsRecorded(req.OwnedResources, o.Profile) {
+				return nil, fmt.Errorf("committed IPsec daemon ownership claims are incomplete")
+			}
+		}
+	case core.OperationPause:
+		if req.Prior == nil || *req.Prior != req.Link {
+			return nil, fmt.Errorf("IPsec Pause requires exact committed Link intent")
+		}
+		before, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+		if err != nil {
+			return nil, err
+		}
+		p.Claims = append([]domain.ResourceClaim(nil), req.OwnedResources...)
+		p.ActivationBefore = before
+		p.ActivationChange = before.State == "up"
 	case core.OperationRemove:
 		if req.Prior == nil || !ipsecClaimsRecorded(req.OwnedResources, o.Profile) {
 			return nil, fmt.Errorf("cannot remove IPsec resources without exact committed ownership")
 		}
-		if o.Iface.Exists && !o.Iface.matches(o.Profile) {
+		if o.Iface.Exists && !o.Iface.matchesOwnedConfig(o.Profile) {
 			return nil, fmt.Errorf("refusing removal of unowned IPsec interface")
 		}
 		if o.Connection != o.Shared && !req.IPsecRemoveRecovery {
@@ -366,6 +387,15 @@ func (b *OperationalBackend) Validate(ctx context.Context, req core.Request, obs
 		}
 	}
 
+	if p.ActivationBefore.State != "" {
+		current, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, fresh.(operationalObservation))
+		if err != nil {
+			return err
+		}
+		if current != p.ActivationBefore {
+			return fmt.Errorf("IPsec local activation identity changed during validation")
+		}
+	}
 	if p.Create {
 		if err := b.XFRM.RequireVacant(ctx, p.Profile); err != nil {
 			return fmt.Errorf("IPsec XFRM identity not vacant or inventory uncertain")
@@ -376,7 +406,7 @@ func (b *OperationalBackend) Validate(ctx context.Context, req core.Request, obs
 	// the peer/provider disappeared; deletion is guarded by exact committed
 	// resource claims, interface owner tag+ifindex and private VICI names,
 	// not by continued reachability to the remote endpoint.
-	if req.Operation == core.OperationEnsure {
+	if req.Operation == core.OperationEnsure && (p.Create || p.Load || (!req.ResumePaused && !req.RestartLocal)) {
 		route, err := b.resolveLocalUnderlay(ctx, req.Link)
 		if err != nil || route.Source != req.Link.Underlay.Local || route.Device == "" {
 			return stlerr.LocalUnderlayUnverified("ipsec_validate", string(req.Link.ID), string(req.Link.Backend), err)
@@ -398,7 +428,25 @@ func (b *OperationalBackend) Apply(ctx context.Context, req core.Request, observ
 	}
 	switch req.Operation {
 	case core.OperationEnsure:
-		return b.applyEnsure(ctx, p)
+		if !p.Create && !p.Load && p.ActivationChange {
+			return b.changeLocalActivation(ctx, req, p, true)
+		}
+		undo, err := b.applyEnsure(ctx, p)
+		if err != nil || !p.ActivationChange {
+			return undo, err
+		}
+		// Loading missing VICI objects remains journaled. If subsequent
+		// local activation fails, compensate only the exact interface;
+		// never undo an uncertain daemon mutation or clear its journal.
+		activationUndo, err := b.changeLocalActivation(ctx, req, p, true)
+		return func(c context.Context) error {
+			if activationUndo == nil {
+				return undo(c)
+			}
+			return errors.Join(activationUndo(c), undo(c))
+		}, err
+	case core.OperationPause:
+		return b.changeLocalActivation(ctx, req, p, false)
 	case core.OperationRemove:
 		return b.applyRemove(ctx, p)
 	default:
@@ -416,6 +464,14 @@ func (b *OperationalBackend) Verify(ctx context.Context, req core.Request) (core
 	case core.OperationEnsure:
 		if !o.Iface.matches(o.Profile) || !o.Connection || !o.Shared {
 			return nil, fmt.Errorf("IPsec interface or private VICI profile could not be verified")
+		}
+	case core.OperationPause:
+		observed, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, o)
+		if err != nil {
+			return nil, err
+		}
+		if observed.State == "up" {
+			return nil, fmt.Errorf("IPsec interface still active after Pause")
 		}
 	case core.OperationRemove:
 		if o.Iface.Exists || o.Connection || o.Shared {

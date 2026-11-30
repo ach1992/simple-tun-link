@@ -112,6 +112,7 @@ Required fixture markers:
 - `NATIVE_SYSTEMD_REAL_IPSEC_E2E=PASS encapsulation=esp`
   (or `nat-t`);
 - `NATIVE_SYSTEMD_ACTUAL_UNIT_RESTART_RESTORE=PASS`;
+- `NATIVE_SYSTEMD_IPSEC_LOCAL_ACTIVATION=PASS`;
 - `NATIVE_SYSTEMD_PROTECTED_PSK_RETIREMENT=PASS`.
 
 The test must attest private config/unit origin, effective
@@ -122,6 +123,27 @@ a real restart of the **guest STL-only** service and
 canonical `stl link restore --all`, then verify scoped
 SA/VICI/XFRM and PSK retirement. A **container** service
 restart is not a full Linux OS reboot.
+
+## Saved local activation with independent live Links
+
+The [cross-backend E2E](../../scripts/e2e/cross-backend-docker.sh) invokes
+fresh canonical CLI processes in disconnected Debian and Ubuntu fixtures.
+For both ESP and NAT-T, the selected XFRM device is paused, resumed,
+restarted, and checked through actual packets while the other IPsec Link
+and GRE/WireGuard siblings remain live. A failed echo round trip alone
+is insufficient: test one-way UDP delivery in both directions while up
+and its absence while paused. The tests retain exact ifindex, live MTU,
+protected credential digest and sibling State; repeat activation and
+inject a lost netlink acknowledgement after the real administrative
+effect and a State failure before publication. The pre-negotiation NAT-T fixture also reconstructs missing VICI
+and XFRM resources from paused intent. The installed systemd fixture
+checks paused Restore/Connect and the unchanged shared daemon invocation.
+
+Required markers include
+`REAL_IPSEC_LOCAL_ACTIVATION_AND_SIBLINGS=PASS` for both Links,
+`IPSEC_PAUSED_VICI_AND_XFRM_RECONSTRUCTION=PASS` and
+`NATIVE_SYSTEMD_IPSEC_LOCAL_ACTIVATION=PASS`. These are scoped
+local activation proofs, not evidence that IKE has been shut down.
 
 ## Fault and crash-recovery contract
 

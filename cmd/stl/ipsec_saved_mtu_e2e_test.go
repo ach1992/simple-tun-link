@@ -189,4 +189,49 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 	removeDevice()
 	set(ipsecSavedMTUFinal, false, true)
 	t.Log("IPSEC_SAVED_MTU_REPAIR_LIFECYCLE=PASS")
+	// The same not-yet-negotiated Link exercises peer-independent Resume
+	// through VICI-only and complete reconstruction; every sibling stays live.
+	activation := func(verb, wanted string, changed bool) {
+		t.Helper()
+		code, raw := run(verb, id, "--confirm", id, "--json")
+		var result lifecycleResultResponse
+		paused := verb == "pause"
+		if code != 0 || json.Unmarshal(raw, &result) != nil || result.Operation != "link_"+verb ||
+			result.LinkID != link.ID || result.Changed != changed || result.DesiredChanged == nil ||
+			*result.DesiredChanged != (record.Paused != paused) ||
+			result.LocalActivation == nil || result.LocalActivation.State != wanted {
+			t.Fatalf("IPsec reconstruction activation failed: action=%s code=%d", verb, code)
+		}
+		record.Paused = paused
+		want.Upsert(record)
+		assertState()
+	}
+	dropVICI := func() {
+		t.Helper()
+		if err := writer.UnloadConnection(ctx, profile); err != nil {
+			t.Fatal("fixture connection unload failed")
+		}
+		if err := writer.UnloadShared(ctx, profile); err != nil {
+			t.Fatal("fixture shared unload failed")
+		}
+	}
+	index = device(ipsecSavedMTUFinal)
+	activation("pause", "down", true)
+	dropVICI()
+	activation("resume", "up", true)
+	if device(ipsecSavedMTUFinal) != index {
+		t.Fatal("VICI-only Resume replaced the original XFRM device")
+	}
+	activation("pause", "down", true)
+	if err := linux.DeleteLinkByIndex(ctx, index); err != nil {
+		t.Fatal("fixture original XFRM deletion failed")
+	}
+	dropVICI()
+	if err := impl.XFRM.RequireVacant(ctx, profile); err != nil {
+		t.Fatal("fixture XFRM vacancy unverified")
+	}
+	activation("pause", "absent", false)
+	activation("resume", "up", true)
+	device(ipsecSavedMTUFinal)
+	t.Log("IPSEC_PAUSED_VICI_AND_XFRM_RECONSTRUCTION=PASS")
 }

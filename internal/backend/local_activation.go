@@ -33,7 +33,10 @@ func ChangeLocalActivation(ctx context.Context, before LocalActivation, up, rest
 		wanted = "up"
 	}
 	fresh, err := observe(ctx)
-	if err != nil || fresh != before {
+	if err != nil {
+		return nil, fmt.Errorf("local activation inspection failed: %w", err)
+	}
+	if fresh != before {
 		return nil, fmt.Errorf("local interface changed before activation transition")
 	}
 	if before.State == wanted && !restart {
@@ -41,7 +44,10 @@ func ChangeLocalActivation(ctx context.Context, before LocalActivation, up, rest
 	}
 	undo := func(c context.Context) error {
 		now, e := observe(c)
-		if e != nil || now.IfIndex != before.IfIndex || (now.State != "up" && now.State != "down") {
+		if e != nil {
+			return fmt.Errorf("local activation rollback inspection failed: %w", e)
+		}
+		if now.IfIndex != before.IfIndex || (now.State != "up" && now.State != "down") {
 			return fmt.Errorf("original local interface unavailable for activation rollback")
 		}
 		if now.State == before.State {
@@ -51,7 +57,10 @@ func ChangeLocalActivation(ctx context.Context, before LocalActivation, up, rest
 			return fmt.Errorf("local activation rollback failed: %w", e)
 		}
 		after, e := observe(c)
-		if e != nil || after != before {
+		if e != nil {
+			return fmt.Errorf("local activation rollback readback failed: %w", e)
+		}
+		if after != before {
 			return fmt.Errorf("local activation rollback unverified")
 		}
 		return nil
@@ -61,7 +70,10 @@ func ChangeLocalActivation(ctx context.Context, before LocalActivation, up, rest
 			return fmt.Errorf("local activation effect failed or uncertain: %w", e)
 		}
 		got, e := observe(ctx)
-		if e != nil || got.IfIndex != before.IfIndex || got.State != to {
+		if e != nil {
+			return fmt.Errorf("local activation readback failed: %w", e)
+		}
+		if got.IfIndex != before.IfIndex || got.State != to {
 			return fmt.Errorf("local activation readback unverified")
 		}
 		return nil

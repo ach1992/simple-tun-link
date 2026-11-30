@@ -513,6 +513,13 @@ Default backend.
   socket ownership. Failed admission blocks only IPsec. See
   [ADR-0005](decisions/ADR-0005-scoped-vici-ipsec.md) for the
   exact safety/consent contract.
+- Local activation reuses the canonical saved-intent transaction and
+  ifindex-pinned administrative transition. Device ownership is independent
+  of its UP flag; an existing down XFRM device remains removable. Pure
+  administrative effects do not stage a VICI reconstruction journal.
+  Missing devices/profiles retain existing XFRM/VICI issuing journals.
+  See [CLI local activation](CLI.md#pause-resume-and-restart-local-activation)
+  for the distinction from IKE/peer connectivity and shared daemon lifetime.
 - Create/Import/Connect/Ensure/Status/Diagnose/Restore/Remove and protected
   PSK retirement are exercised on real isolated Debian/Ubuntu traffic;
   an actual STL systemd service restart/restore passed in disposable Ubuntu.

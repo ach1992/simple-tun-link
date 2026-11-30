@@ -1189,6 +1189,14 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			return Result{}, stlerr.New(stlerr.CodeState, "ipsec_activate", string(link.ID), "ipsec", "IPsec activation journal could not be durably prepared; no backend Apply invoked")
 		}
 	}
+	// Administrative state changes on an existing IPsec interface have
+	// index-verified compensation, not VICI/XFRM creation semantics.
+	requiresIPsecDevice := false
+	if link.Backend == domain.BackendIPsec && request.Operation == backend.OperationEnsure {
+		if currentPlan, ok := plan.(interface{ NeedsIPsecXFRMCreate() bool }); ok {
+			requiresIPsecDevice = currentPlan.NeedsIPsecXFRMCreate()
+		}
+	}
 	reapplyIPsec := link.Backend == domain.BackendIPsec && request.Operation == backend.OperationEnsure &&
 		!activateIPsec && changed
 	requiresVICILoad := false
@@ -1199,6 +1207,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		} else {
 			requiresVICILoad = specialized.NeedsIPsecVICILoad()
 		}
+		if _, operational := impl.(*ipsec.OperationalBackend); operational {
+			reapplyIPsec = requiresVICILoad || requiresIPsecDevice
+		}
+	}
+	if reapplyIPsec {
 		// The recovery journal is bound to the exact committed Link,
 		// whereas MTU editing submits a new desired policy. Do not stage
 		// an incompatible journal or combine two different transitions.
@@ -1239,12 +1252,6 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}
 	// Persist a per-Link XFRM creation journal before invoking the kernel.
 	// The device's original ifindex is later fsynced while still unaliased.
-	requiresIPsecDevice := false
-	if link.Backend == domain.BackendIPsec && request.Operation == backend.OperationEnsure {
-		if currentPlan, ok := plan.(interface{ NeedsIPsecXFRMCreate() bool }); ok {
-			requiresIPsecDevice = currentPlan.NeedsIPsecXFRMCreate()
-		}
-	}
 	if requiresIPsecDevice {
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
