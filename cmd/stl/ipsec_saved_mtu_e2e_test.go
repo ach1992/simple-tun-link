@@ -305,8 +305,10 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 			t.Fatalf("mixed Resume failure did not retain paused original/recovery proof: %s %+v", fault, ev)
 		}
 		// An unrelated journal/State mutation must not hide behind recovery.
-		after.DeleteIPsecReapplyOperation(link.ID)
-		if !reflect.DeepEqual(want, after) {
+		wantJournal := want
+		wantJournal.IPsecReapplyOperations = append([]state.IPsecReapplyOperation(nil), want.IPsecReapplyOperations...)
+		wantJournal.IPsecReapplyOperations = append(wantJournal.IPsecReapplyOperations, op)
+		if !reflect.DeepEqual(wantJournal, after) {
 			t.Fatal("mixed fault changed sibling State")
 		}
 		code, raw := run("reconcile-ipsec", id, "--confirm", id, "--json")
