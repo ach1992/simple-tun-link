@@ -141,3 +141,97 @@ func TestMASQUEStateRoundtripNoSecretAndStableOwners(t *testing.T) {
 		t.Fatal("MASQUE nonsecret Link model changed during State roundtrip")
 	}
 }
+
+func TestMASQUERecoveryReceiptReplacementRequiresExactNewJournal(t *testing.T) {
+	ctx := context.Background()
+	s := NewFileStore(t.TempDir())
+	link := masqueStateTestLink()
+	claims := normalizeClaims(masqueStateClaims(link))
+	priorNonce := strings.Repeat("b", 64)
+	if err := s.Update(ctx, func(doc *Snapshot) error {
+		doc.Upsert(LinkRecord{Desired: link, OwnedResources: claims, MASQUELastEffectNonce: priorNonce})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, ch := range []string{"c", "d", "e"} {
+		op := MASQUEOperation{Intent: link, Operation: "ensure", Nonce: strings.Repeat(ch, 64),
+			HadCommittedLink: true, PriorEffectNonce: priorNonce, Resources: claims}
+		receipt := MASQUERecoveryReceipt{LinkID: link.ID, OriginalNonce: op.Nonce, Outcome: "ensure_host_absent", MaterialSHA256: link.MASQUE.MaterialSHA256}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.MASQUEOperations = append(doc.MASQUEOperations, op)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for name, mutate := range map[string]func(*Snapshot){
+			"change-prior-nonce": func(doc *Snapshot) {
+				rec, _ := doc.Find(link.ID)
+				rec.MASQUELastEffectNonce = strings.Repeat("f", 64)
+				doc.Upsert(rec)
+			},
+			"change-prior-claims": func(doc *Snapshot) {
+				rec, _ := doc.Find(link.ID)
+				rec.OwnedResources = rec.OwnedResources[1:]
+				doc.Upsert(rec)
+			},
+			"consume-without-matching-receipt": func(doc *Snapshot) {
+				doc.DeleteMASQUEOperation(link.ID)
+			},
+			"consume-with-wrong-receipt": func(doc *Snapshot) {
+				bad := receipt
+				bad.OriginalNonce = strings.Repeat("f", 64)
+				doc.UpsertMASQUERecoveryReceipt(bad)
+				doc.DeleteMASQUEOperation(link.ID)
+			},
+			"consume-with-mutated-prior": func(doc *Snapshot) {
+				rec, _ := doc.Find(link.ID)
+				rec.MASQUELastEffectNonce = strings.Repeat("f", 64)
+				doc.Upsert(rec)
+				doc.UpsertMASQUERecoveryReceipt(receipt)
+				doc.DeleteMASQUEOperation(link.ID)
+			},
+		} {
+			if err := s.Update(ctx, func(doc *Snapshot) error { mutate(doc); return nil }); err == nil {
+				t.Fatalf("cycle %d admitted %s", i, name)
+			}
+		}
+		if i > 0 {
+			if err := s.Update(ctx, func(doc *Snapshot) error {
+				doc.UpsertMASQUERecoveryReceipt(receipt)
+				return nil
+			}); err == nil {
+				t.Fatal("replaced receipt without consuming new journal")
+			}
+		}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.UpsertMASQUERecoveryReceipt(receipt)
+			doc.DeleteMASQUEOperation(link.ID)
+			return nil
+		}); err != nil {
+			t.Fatalf("valid cycle %d: %v", i, err)
+		}
+		doc, err := s.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, exists := doc.FindMASQUERecoveryReceipt(link.ID)
+		if !exists || rec != receipt || len(doc.MASQUERecoveryReceipts) != 1 || len(doc.MASQUEOperations) != 0 {
+			t.Fatalf("receipt did not converge on latest verified recovery: %+v", doc)
+		}
+		if err := s.Update(ctx, func(doc *Snapshot) error {
+			doc.MASQUEOperations = append(doc.MASQUEOperations, op)
+			return nil
+		}); err == nil {
+			t.Fatal("reused completed recovery nonce as new effect")
+		}
+	}
+	if err := s.Update(ctx, func(doc *Snapshot) error {
+		rec, _ := doc.FindMASQUERecoveryReceipt(link.ID)
+		rec.OriginalNonce = strings.Repeat("f", 64)
+		doc.UpsertMASQUERecoveryReceipt(rec)
+		return nil
+	}); err == nil {
+		t.Fatal("rewrote latest receipt without a pending effect")
+	}
+}

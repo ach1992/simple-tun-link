@@ -21,12 +21,23 @@ type MASQUEOperation struct {
 	Operation        string                 `json:"operation"`
 	Nonce            string                 `json:"nonce"`
 	HadCommittedLink bool                   `json:"had_committed_link"`
+	PriorEffectNonce string                 `json:"prior_effect_nonce,omitempty"`
 	Resources        []domain.ResourceClaim `json:"resources"`
 }
 
-// MASQUERecoveryReceipt persists operator-confirmed, read-only absence
-// evidence for a committed Link's interrupted Ensure before the corresponding
-// pre-effect journal is consumed. It does not authorize foreign object deletion.
+// MatchesPrior binds a pending journal to the original committed Link and
+// claims. The optional prior nonce also pins the generation for new journals;
+// existing pending v8 records remain recoverable without inventing that proof.
+func (op MASQUEOperation) MatchesPrior(rec LinkRecord, present bool) bool {
+	return present == op.HadCommittedLink && (!present ||
+		rec.Desired == op.Intent && slices.Equal(rec.OwnedResources, op.Resources) &&
+			(op.PriorEffectNonce == "" || rec.MASQUELastEffectNonce == op.PriorEffectNonce))
+}
+
+// MASQUERecoveryReceipt retains the latest operator-confirmed, read-only
+// absence attestation for a committed Link's interrupted Ensure. Replacement
+// requires consumption of a new exact journal, not a change to history.
+// It does not authorize foreign object deletion.
 type MASQUERecoveryReceipt struct {
 	LinkID         domain.LinkID `json:"link_id"`
 	OriginalNonce  string        `json:"original_nonce"`
@@ -52,6 +63,19 @@ func (s Snapshot) FindMASQUERecoveryReceipt(id domain.LinkID) (MASQUERecoveryRec
 	}
 	return MASQUERecoveryReceipt{}, false
 }
+
+// UpsertMASQUERecoveryReceipt does not accumulate obsolete evidence. The
+// Store validates any replacement against the exact consumed operation.
+func (s *Snapshot) UpsertMASQUERecoveryReceipt(receipt MASQUERecoveryReceipt) {
+	for i, r := range s.MASQUERecoveryReceipts {
+		if r.LinkID == receipt.LinkID {
+			s.MASQUERecoveryReceipts[i] = receipt
+			return
+		}
+	}
+	s.MASQUERecoveryReceipts = append(s.MASQUERecoveryReceipts, receipt)
+}
+
 func (s Snapshot) FindMASQUEOperation(id domain.LinkID) (MASQUEOperation, bool) {
 	for _, op := range s.MASQUEOperations {
 		if op.Intent.ID == id {
@@ -106,8 +130,9 @@ func validateMASQUELifecycle(s Snapshot) error {
 		}
 		ops[op.Intent.ID] = struct{}{}
 		rec, present := s.Find(op.Intent.ID)
-		if op.HadCommittedLink != present || op.Operation == "remove" && !present ||
-			present && rec.Desired != op.Intent {
+		if !op.MatchesPrior(rec, present) || op.Operation == "remove" && !present ||
+			!present && op.PriorEffectNonce != "" ||
+			op.PriorEffectNonce != "" && (!validMASQUEDigest(op.PriorEffectNonce) || op.PriorEffectNonce == op.Nonce) {
 			return errors.New("MASQUE pending operation original State identity changed")
 		}
 		for i, c := range op.Resources {
@@ -127,6 +152,9 @@ func validateMASQUELifecycle(s Snapshot) error {
 		}
 		if _, exists := recoveries[r.LinkID]; exists {
 			return errors.New("duplicate MASQUE recovery receipt")
+		}
+		if pending, exists := s.FindMASQUEOperation(r.LinkID); exists && pending.Nonce == r.OriginalNonce {
+			return errors.New("MASQUE pending effect reuses a completed recovery nonce")
 		}
 		record, present := s.Find(r.LinkID)
 		if present {
@@ -220,6 +248,13 @@ func rejectLegacyMASQUEFields(raw []byte) error {
 // permits journal consumption ONLY with the exact desired-state publication
 // or removal receipt in that same atomic update. A later manual recovery
 // requires a separate reviewed transition proof, not a nil/empty overwrite.
+func (op MASQUEOperation) recoveryMatches(next Snapshot, receipt MASQUERecoveryReceipt) bool {
+	record, present := next.Find(op.Intent.ID)
+	return op.Operation == "ensure" && op.HadCommittedLink && op.MatchesPrior(record, present) &&
+		receipt.LinkID == op.Intent.ID && receipt.OriginalNonce == op.Nonce &&
+		receipt.Outcome == "ensure_host_absent" && receipt.MaterialSHA256 == op.Intent.MASQUE.MaterialSHA256
+}
+
 func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQUERemovalReceipt, recoveries []MASQUERecoveryReceipt, next Snapshot) error {
 	for _, old := range operations {
 		current, exists := next.FindMASQUEOperation(old.Intent.ID)
@@ -241,9 +276,7 @@ func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQ
 					continue
 				}
 				recovery, recovered := next.FindMASQUERecoveryReceipt(old.Intent.ID)
-				if old.HadCommittedLink && recovered && recovery.OriginalNonce == old.Nonce &&
-					recovery.MaterialSHA256 == old.Intent.MASQUE.MaterialSHA256 && found &&
-					record.Desired == old.Intent {
+				if recovered && old.recoveryMatches(next, recovery) {
 					continue
 				}
 			} else if old.Operation == "remove" {
@@ -260,8 +293,22 @@ func validateMASQUEStateTransition(operations []MASQUEOperation, receipts []MASQ
 	}
 	for _, old := range recoveries {
 		current, found := next.FindMASQUERecoveryReceipt(old.LinkID)
-		if !found || current != old {
-			return fmt.Errorf("MASQUE original recovery receipt cannot be altered")
+		if !found {
+			return fmt.Errorf("MASQUE original recovery receipt cannot be discarded")
+		}
+		if current == old {
+			continue
+		}
+		replaced := false
+		for _, op := range operations {
+			_, pending := next.FindMASQUEOperation(op.Intent.ID)
+			if !pending && op.Intent.ID == old.LinkID && op.recoveryMatches(next, current) {
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			return fmt.Errorf("MASQUE recovery receipt replacement lacks exact consumed journal")
 		}
 	}
 	for _, old := range receipts {
