@@ -296,6 +296,10 @@ func executeSenderResume(link domain.Link, digest string, isJSON bool, out, errO
 			"cannot open protected sender KeyStore for exact Resume")
 	}
 	result, err := runtime.ResumeWireGuardSender(ctx, link, digest, keys)
+	if err != nil && stlerr.CodeOf(err) == stlerr.CodeConflict && stlerr.Public(err).ReasonCode == "link_paused" {
+		return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeConflict, "link_resume_wireguard", &result,
+			"Link is intentionally paused; sender retry cannot reactivate it", stlerr.EvidenceOf(err), err)
+	}
 	if err != nil || result.LinkID != link.ID || result.Removed {
 		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeState, link.ID, "sender retry unconfirmed; reconcile persisted Link and protected local credential")
 	}

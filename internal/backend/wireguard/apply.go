@@ -102,6 +102,22 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		if err := b.requireRecreationCredential(req.Link); err != nil {
 			return nil, err
 		}
+		// Before the first destructive effect, independently recheck the
+		// exact selected object and any unreconstructable settings.
+		current, err := b.Inspect(ctx, req.Link)
+		if err != nil {
+			return nil, err
+		}
+		fresh := current.(observation)
+		if _, err = b.checkLocalActivation(ctx, req.Link, req.OwnedResources, fresh); err != nil {
+			return nil, err
+		}
+		if fresh.Target.IfIndex != original.Target.IfIndex || fresh.Target.Up != original.Target.Up {
+			return nil, fmt.Errorf("native WireGuard Remove observation changed")
+		}
+		if err = b.requireNativeRemovalConfig(ctx, req.Link, fresh); err != nil {
+			return nil, err
+		}
 	}
 	removedFirewall, deleteAttempted := false, false
 	rollback := func(undoCtx context.Context) error {
@@ -135,6 +151,9 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		if !state.matchesOwnedConfig(req.Link, p.name) || state.IfIndex <= 0 ||
 			state.IfIndex != original.Target.IfIndex || state.Up != original.Target.Up {
 			return rollback, fmt.Errorf("WireGuard interface identity changed before removal")
+		}
+		if err := b.requireNativeRemovalConfig(ctx, req.Link, fresh); err != nil {
+			return rollback, err
 		}
 		deleteAttempted = true
 		if err := b.deleteLink(ctx, state.IfIndex); err != nil {

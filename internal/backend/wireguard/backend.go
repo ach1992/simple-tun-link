@@ -534,6 +534,9 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 			if _, err := b.checkLocalActivation(ctx, req.Link, req.OwnedResources, obs); err != nil {
 				return err
 			}
+			if err := b.requireNativeRemovalConfig(ctx, req.Link, obs); err != nil {
+				return err
+			}
 			if err := b.requireRecreationCredential(req.Link); err != nil {
 				return err
 			}

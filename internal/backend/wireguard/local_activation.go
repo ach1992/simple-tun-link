@@ -120,3 +120,17 @@ func (b *Backend) changeLocalActivation(ctx context.Context, req core.Request, b
 	}
 	return core.ChangeLocalActivation(ctx, before, up, restart, observe, set)
 }
+
+// Remove may need to recreate the selected native kernel object from
+// committed intent. A mark or externally supplied PSK is not represented
+// by that intent and cannot be silently discarded during compensation.
+// The PSK absence check is confined to mutation admission, not status.
+func (b *Backend) requireNativeRemovalConfig(ctx context.Context, l domain.Link, obs observation) error {
+	if obs.Target.FwMark != 0 {
+		return stlerr.New(stlerr.CodeConflict, "wireguard_remove", string(l.ID), string(l.Backend), "unsupported WireGuard firewall mark would be lost during removal compensation")
+	}
+	if err := b.requireNoPresharedKey(ctx, obs.Target); err != nil {
+		return stlerr.Wrap(stlerr.CodeConflict, "wireguard_remove", string(l.ID), string(l.Backend), "native WireGuard peer PSK configuration cannot be safely reconstructed", err)
+	}
+	return nil
+}

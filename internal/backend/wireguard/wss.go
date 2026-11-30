@@ -59,7 +59,7 @@ func (b *Backend) requireCompleteWSSOriginal(ctx context.Context, link domain.Li
 		!slices.Equal(address, wg.IPv4Addresses) {
 		return fmt.Errorf("original WSS WireGuard address metadata drift")
 	}
-	if err := b.requireOriginalWSSNoPSK(ctx, wg); err != nil {
+	if err := b.requireNoPresharedKey(ctx, wg); err != nil {
 		return err
 	}
 	return ctx.Err()

@@ -188,3 +188,35 @@ func TestNativeWireGuardActivationRejectsUnownedOrDriftedTarget(t *testing.T) {
 		t.Fatal("managed composition inherited native activation")
 	}
 }
+
+func TestNativeWireGuardRemoveRejectsUnreconstructablePeerConfig(t *testing.T) {
+	for _, drift := range []string{"mark", "preshared_key"} {
+		t.Run(drift, func(t *testing.T) {
+			e, b, l, _, k, fw, store := engineFixture(t)
+			ctx := context.Background()
+			var writes []bool
+			var failUp bool
+			nativeAdminHook(b, k, &writes, &failUp)
+			if _, err := e.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: "pause"}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if drift == "mark" {
+				k.target.FwMark = 44
+			} else {
+				k.presharedDrift = true
+			}
+			original := k.target
+			if _, err = e.Remove(ctx, l.ID); stlerr.CodeOf(err) != stlerr.CodeConflict {
+				t.Fatalf("unreconstructable config was admitted: %v", err)
+			}
+			after, err := store.Load(ctx)
+			if err != nil || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(original, k.target) || !fw.exists || k.deletedInterfaces != 0 {
+				t.Fatal("denied Remove mutated saved or live resources")
+			}
+		})
+	}
+}

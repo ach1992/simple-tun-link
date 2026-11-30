@@ -170,7 +170,9 @@ func (e *Engine) ResumeWireGuardSender(ctx context.Context, desired domain.Link,
 	pending, hasPending := snapshot.FindPendingSender(desired.ID)
 	committed, hasCommitted := snapshot.Find(desired.ID)
 	if hasCommitted && committed.Paused {
-		return Result{}, pausedLinkError("resume_wireguard", desired)
+		return Result{}, stlerr.WithEvidence(pausedLinkError("resume_wireguard", desired), stlerr.OperationEvidence{
+			Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required",
+		})
 	}
 	if hasPending {
 		if pending.Link != desired || pending.HandoffSHA256 != digest || hasCommitted {

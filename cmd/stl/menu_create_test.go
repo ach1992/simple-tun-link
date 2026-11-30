@@ -116,6 +116,13 @@ func (b *guidedTestBackend) DiagnosticState(_ context.Context, link domain.Link)
 // HostMTUManager tests; this adapter never touches the test host network.
 type guidedMTUFake struct{}
 
+// The guided CLI fixture simulates an exact native MTU capture/restore.
+// Real generation and MTU readback are tested by the managedmtu package
+// and disposable kernel fixtures, not by this menu-only fake.
+func (guidedMTUFake) CaptureNativeRemove(_ context.Context, _ domain.Link, _ int, _ []domain.ResourceClaim) (func(context.Context, int) error, error) {
+	return func(context.Context, int) error { return nil }, nil
+}
+
 func (guidedMTUFake) Apply(_ context.Context, _ backend.Request, _ bool,
 	_ []domain.ResourceClaim) (backend.Rollback, bool, error) {
 	return nil, false, nil
