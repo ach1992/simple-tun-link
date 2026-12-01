@@ -1644,6 +1644,16 @@ with verified Remove reconstruction, rollback captures the actual live
 managed settings rather than recalculating them. Neither path is host-global
 tuning or automatic optimization.
 
+Spoof Direct TUN reuses the indexed queue transaction without restarting
+its healthy helper or changing its separate adaptive MTU owner. A managed
+queue mutation/readback proves the selected original process, executable,
+namespace, cgroup and exclusive TUN descriptor. The immutable protected
+helper topology is unchanged: startup reads only the committed endpoint-
+local queue policy after exact topology matching. A per-Link startup lock
+serializes TUN creation with live queue mutation and State publication.
+The same exclusive-TUN creation queue/readback helper is used by MASQUE
+and Spoof; no new carrier, packet-path logic or background supervisor.
+
 See [MASQUE Carrier](MASQUE-CARRIER.md) and
 [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142) for
 post-publication two-server acceptance status (not inferred from release).

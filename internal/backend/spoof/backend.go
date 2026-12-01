@@ -171,6 +171,32 @@ func (b *Backend) ObserveLocalActivation(ctx context.Context, link domain.Link, 
 	}
 	return core.LocalActivation{State: "unknown"}, nil
 }
+func (o observation) LocalActivation() core.LocalActivation {
+	if o.host.RuntimeReady && o.host.UnitOwned && o.host.UnitActive && o.host.InterfaceOwned && o.host.PeerRoute && o.host.InterfaceIndex > 0 {
+		return core.LocalActivation{State: "up", IfIndex: o.host.InterfaceIndex}
+	}
+	if !o.host.UnitExists && !o.host.InterfaceExists {
+		return core.LocalActivation{State: "absent"}
+	}
+	return core.LocalActivation{State: "unknown"}
+}
+
+// ObserveLocalQueue is scoped to the committed exact claims and the live
+// helper holding the original exclusive descriptor, not just its name/alias.
+func (b *Backend) ObserveLocalQueue(ctx context.Context, link domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
+	expected, err := expectedClaims(link)
+	if err != nil || !exactOwned(core.Request{Link: link, Prior: &link, OwnedResources: claims}, expected) {
+		return core.LocalActivation{}, errors.New("Spoof queue ownership claims unverified")
+	}
+	host, ok := b.host.(interface {
+		ObserveQueueTarget(context.Context, domain.Link) (core.LocalActivation, error)
+	})
+	if !ok {
+		return core.LocalActivation{}, errors.New("Spoof exact queue observer unavailable")
+	}
+	return host.ObserveQueueTarget(ctx, link)
+}
+
 func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observation, error) {
 	if err := ValidateTopology(link); err != nil {
 		return nil, err

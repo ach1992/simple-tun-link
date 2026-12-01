@@ -101,6 +101,20 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Spoof local TUN queue and readiness (no carrier traffic)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          go test -c -o "$fixture/spoofhost.test" ./internal/spoofhost
+          sudo modprobe tun
+          sudo unshare --mount --net --fork bash -euo pipefail -c '
+            mount --make-rprivate /
+            mount -t sysfs sysfs /sys
+            STL_SPOOF_STARTUP_ACCEPTANCE=1 "$1" -test.run "^TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute$" -test.v
+          ' bash "$fixture/spoofhost.test"
       - name: Mixed WSS and QUIC guard provenance fixtures
         run: go test -tags stl_e2e_lab ./internal/linux -run TestManagedWGIngressSiblings -count=1
       - name: Offline installer regression

@@ -43,6 +43,9 @@ func (e *Engine) applyKernelQueue(ctx context.Context, req backend.Request, poli
 			}
 			return current.LocalActivation(), nil
 		}
+		if queueObserver, ok := impl.(backend.LocalQueueObserver); ok {
+			return queueObserver.ObserveLocalQueue(c, req.Link, claims)
+		}
 		return observer.ObserveLocalActivation(c, req.Link, claims)
 	}
 	// An intentionally paused, absent Link can save policy for its next

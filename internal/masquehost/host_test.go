@@ -7,7 +7,6 @@ import (
 
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
-	"golang.org/x/sys/unix"
 )
 
 func TestProvisionalMASQUEAgentTunCannotAdoptForeignResource(t *testing.T) {
@@ -82,45 +81,5 @@ func TestMASQUEUnitExactCommandAndVacancy(t *testing.T) {
 	delete(vac, "MainPID")
 	if _, _, _, err := h.verifyUnitProperties(link, vac); err == nil {
 		t.Fatal("incomplete vacancy accepted")
-	}
-}
-
-func TestMASQUETunFDInfoMustNameExactInterface(t *testing.T) {
-	for _, tc := range []struct {
-		raw string
-		ok  bool
-	}{
-		{"pos:\t0\nflags:\t04002\niff:\tstlm0123456789a\n", true},
-		{"iff:\tstlm0123456789b\n", false},
-		{"iff:\tstlm0123456789a\niff:\tstlm0123456789a\n", false},
-		{"pos:\t0\n", false},
-	} {
-		if got := tunFDInfoMatches([]byte(tc.raw), "stlm0123456789a"); got != tc.ok {
-			t.Fatalf("fdinfo match %v != %v", got, tc.ok)
-		}
-	}
-}
-
-func TestMASQUEExactExecutableAcrossAtomicUpdate(t *testing.T) {
-	const path = "/usr/local/bin/stl"
-	installed := unix.Stat_t{Mode: unix.S_IFREG | 0755, Uid: 0, Dev: 1, Ino: 2, Nlink: 1}
-	old := installed
-	old.Ino, old.Nlink = 1, 0
-	if !matchesRunningExecutable(path, path, installed, installed) ||
-		!matchesRunningExecutable(path, path+" (deleted)", old, installed) {
-		t.Fatal("canonical current or atomically replaced running binary rejected")
-	}
-	for _, name := range []string{path, "/tmp/stl (deleted)", path + "-other (deleted)"} {
-		if matchesRunningExecutable(path, name, old, installed) {
-			t.Fatalf("unrelated inode or path %q accepted", name)
-		}
-	}
-	old.Nlink = 1
-	if matchesRunningExecutable(path, path+" (deleted)", old, installed) {
-		t.Fatal("linked replacement masqueraded as unlinked original")
-	}
-	old.Nlink, old.Uid = 0, 1000
-	if matchesRunningExecutable(path, path+" (deleted)", old, installed) {
-		t.Fatal("untrusted original executable accepted")
 	}
 }

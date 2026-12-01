@@ -39,7 +39,7 @@ const (
 
 // SupportsLocalMTUEdit reports implemented retained and helper-owned transitions.
 func (b Backend) SupportsLocalMTUEdit() bool {
-	return b == BackendMASQUE || b.UsesKernelTXQueue()
+	return b == BackendMASQUE || (b != BackendSpoof && b.UsesKernelTXQueue())
 }
 
 // SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
@@ -52,7 +52,7 @@ func (b Backend) SupportsLocalTXQueueEdit() bool {
 func (b Backend) UsesKernelTXQueue() bool {
 	switch b {
 	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec,
-		BackendWireGuardWSS, BackendWireGuardQUIC:
+		BackendWireGuardWSS, BackendWireGuardQUIC, BackendSpoof:
 		return true
 	default:
 		return false

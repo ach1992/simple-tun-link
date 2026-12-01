@@ -388,6 +388,11 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			Runtime: runtime}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 			InterfaceVerified: host.RuntimeReady, Connectivity: connectivity, SpoofState: &projection}
+		selected := selectReadBackend(options, record.Desired.Backend)
+		target := observeSavedLocalActivation(ctx, record, selected)
+		queue := projectKernelQueue(ctx, record, selected, target)
+		response.TXQueue = &queue
+
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				fmt.Fprintln(stderr, "cannot encode Spoof status")
@@ -397,6 +402,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			fmt.Fprintf(stdout, "Link %s: Spoof helper=%t, private route=%t, state=%s, authenticated bilateral=%t, private ICMP=%s, tx/rx=%d/%d private packets (application success not implied)\n",
 				id, host.RuntimeReady, host.PeerRoute, runtime.State,
 				connectivity == "authenticated_bilateral", runtime.PrivateL3Status, runtime.SentPrivatePackets, runtime.ReceivedPrivatePackets)
+			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 		}
 		return 0
 	}

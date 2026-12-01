@@ -1846,6 +1846,29 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 		}
 	}
+	// The Spoof helper is the nonpersistent TUN creator. Hold its narrow
+	// startup lock through the queue edit and durable publication. If the
+	// service exits concurrently, its next creation reads committed State
+	// only after this transaction completes; no automatic policy reset.
+	if link.Backend == domain.BackendSpoof && request.Operation == backend.OperationEnsure &&
+		(queueEdit || publicationRequest.Link.TXQueue.Managed) {
+		releaseQueue, lockErr := e.locks.Acquire(ctx, []domain.ResourceClaim{state.SpoofQueueStartupClaim(link.ID)})
+		if lockErr != nil {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "spoof_queue_startup_lock", evidence.HostMutation, lockErr)
+		}
+		defer releaseQueue()
+		observer, ok := impl.(backend.LocalQueueObserver)
+		witness, witnessOK := verifiedObservation.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok || !witnessOK {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "spoof_queue_owner", evidence.HostMutation, fmt.Errorf("Spoof queue owner proof unavailable"))
+		}
+		current, observeErr := observer.ObserveLocalQueue(verificationCtx, link, resources)
+		if observeErr != nil || current != witness.LocalActivation() || current.State != "up" || current.IfIndex <= 0 {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, "spoof_queue_owner", evidence.HostMutation, errors.Join(fmt.Errorf("Spoof original queue target changed: %w", backend.ErrIndeterminateHostEffect), observeErr))
+		}
+	}
 	if link.Backend.UsesKernelTXQueue() && publicationRequest.Link.TXQueue.Managed && (queueEdit || (request.Operation == backend.OperationEnsure && (!mtuEdit || !plan.Empty()))) {
 		evidence.Stage = "tx_queue_apply"
 		// QUIC's protected helper and retained provider must have been

@@ -142,6 +142,47 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 	if device(first) != index {
 		t.Fatal("healthy MTU edit replaced the interface")
 	}
+	// Exercise the same retained interface with the common queue transaction.
+	initialQueue, err := linux.ReadLinkTXQueueByIndex(ctx, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editQueue := func(raw string, p domain.TXQueuePolicy, wantEffective uint32) lifecycleResultResponse {
+		t.Helper()
+		code, data := run("set-tx-queue", id, raw, "--confirm", id, "--json")
+		var result lifecycleResultResponse
+		if code != 0 || json.Unmarshal(data, &result) != nil || result.TXQueuePolicy == nil || *result.TXQueuePolicy != p ||
+			result.LocalActivation == nil || result.LocalActivation.IfIndex != index {
+			t.Fatalf("IPsec queue edit failed code=%d response=%s", code, data)
+		}
+		link.TXQueue = p
+		record.Desired = link
+		want.Upsert(record)
+		assertState()
+		got, err := linux.ReadLinkTXQueueByIndex(ctx, index)
+		if err != nil || got != wantEffective || device(first) != index {
+			t.Fatalf("IPsec queue readback differs: %d %v", got, err)
+		}
+		return result
+	}
+	originalQueue := link.TXQueue
+	for _, n := range []uint32{0, 257} {
+		p := domain.TXQueuePolicy{Managed: true, Packets: n}
+		raw := strconv.FormatUint(uint64(n), 10)
+		editQueue(raw, p, n)
+		if repeat := editQueue(raw, p, n); repeat.Changed || repeat.DesiredChanged == nil || *repeat.DesiredChanged {
+			t.Fatal("matching IPsec queue edit changed host")
+		}
+	}
+	editQueue(strconv.FormatUint(uint64(initialQueue), 10), domain.TXQueuePolicy{Managed: true, Packets: initialQueue}, initialQueue)
+	if !originalQueue.Managed {
+		if result := editQueue("unmanaged", originalQueue, initialQueue); result.Changed {
+			t.Fatal("unmanaged IPsec queue reset kernel")
+		}
+	} else {
+		editQueue(strconv.FormatUint(uint64(originalQueue.Packets), 10), originalQueue, originalQueue.Packets)
+	}
+	t.Log("IPSEC_REAL_LOCAL_QUEUE_ZERO_NOOP_UNMANAGED=PASS")
 	// Lost VICI configuration, with the XFRM interface still intact.
 	if err := writer.UnloadConnection(ctx, profile); err != nil {
 		t.Fatal("fixture connection unload failed")

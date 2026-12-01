@@ -68,6 +68,9 @@ func kernelQueueIO() linktuning.QueueIO {
 
 func projectKernelQueue(ctx context.Context, record state.LinkRecord, selected backend.Backend, expected backend.LocalActivation) diagnostics.TXQueueStatus {
 	value, err := kernelQueueIO().ObserveQueue(ctx, expected, func(c context.Context) (backend.LocalActivation, error) {
+		if observer, ok := selected.(backend.LocalQueueObserver); ok {
+			return observer.ObserveLocalQueue(c, record.Desired, record.OwnedResources)
+		}
 		return observeSavedLocalActivation(c, record, selected), nil
 	})
 	var effective *uint32
@@ -150,6 +153,13 @@ func previewTXQueue(id domain.LinkID, policy domain.TXQueuePolicy, options *runt
 		}
 	} else if err == nil {
 		activation = observeSavedLocalActivation(ctx, record, selected)
+		if observer, ok := selected.(backend.LocalQueueObserver); ok {
+			if strong, strongErr := observer.ObserveLocalQueue(ctx, record.Desired, record.OwnedResources); strongErr == nil {
+				activation = strong
+			} else {
+				activation = backend.LocalActivation{State: "unknown"}
+			}
+		}
 		queue = projectKernelQueue(ctx, record, selected, activation)
 		if activation.State == "up" {
 			impact = "in_place"

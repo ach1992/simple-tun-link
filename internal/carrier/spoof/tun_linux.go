@@ -55,6 +55,20 @@ func runPrivateIP(ctx context.Context, args ...string) error {
 // failed setup or service exit closes its descriptor and removes only its
 // private route/device. It does not modify default routes or other Links.
 func OpenPrivateTUN(ctx context.Context, id domain.LinkID, mtu int, local, peer netip.Addr) (*PrivateTUN, error) {
+	return OpenPrivateTUNWithQueue(ctx, id, mtu, local, peer, domain.TXQueuePolicy{}, nil)
+}
+
+// OpenPrivateTUNWithQueue extends only local device creation. The caller
+// supplies the shared indexed creation helper, never a second packet path.
+func OpenPrivateTUNWithQueue(ctx context.Context, id domain.LinkID, mtu int, local, peer netip.Addr, queue domain.TXQueuePolicy,
+	configure func(context.Context, int, string, domain.TXQueuePolicy) (func() error, error)) (*PrivateTUN, error) {
+	if err := queue.Validate(); err != nil {
+		return nil, err
+	}
+	if queue.Managed && configure == nil {
+		return nil, errors.New("managed Spoof TUN queue writer unavailable")
+	}
+
 	name, err := TunnelName(id)
 	if err != nil {
 		return nil, err
@@ -81,6 +95,14 @@ func OpenPrivateTUN(ctx context.Context, id domain.LinkID, mtu int, local, peer 
 		f.Close()
 		return nil, fmt.Errorf("Spoof exclusive Linux TUN creation: %w", err)
 	}
+	var verifyQueue func() error
+	if queue.Managed {
+		verifyQueue, err = configure(ctx, fd, name, queue)
+		if err != nil || verifyQueue == nil {
+			f.Close()
+			return nil, fmt.Errorf("Spoof owned TUN queue setup failed: %v", err)
+		}
+	}
 	for _, args := range [][]string{
 		{"link", "set", "dev", name, "mtu", fmt.Sprint(mtu)},
 		{"link", "set", "dev", name, "alias", "stl:spoof:" + string(id)},
@@ -104,6 +126,12 @@ func OpenPrivateTUN(ctx context.Context, id domain.LinkID, mtu int, local, peer 
 	if err != nil || strings.TrimSpace(string(alias)) != "stl:spoof:"+string(id) {
 		f.Close()
 		return nil, errors.New("owned Spoof TUN alias unverified after creation")
+	}
+	if verifyQueue != nil {
+		if err := verifyQueue(); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("Spoof owned TUN queue readback failed: %w", err)
+		}
 	}
 	owned := &PrivateTUN{file: f, name: name, ifIndex: current.Index, ownerLink: id, local: local, peer: peer}
 	owned.mtu.Store(int32(mtu))

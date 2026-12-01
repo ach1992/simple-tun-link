@@ -185,57 +185,10 @@ func createPrivateTun(name string, mtu int, own, peer netip.Addr, owner domain.L
 	}
 	// The exclusive nonpersistent TUN descriptor pins this creation until
 	// setup finishes. A rejected or unverified queue write closes it.
-	var verifyQueue func() error
-	if queue.Managed {
-		checkTun := func() error {
-			got, err := unix.NewIfreq(name)
-			if err != nil {
-				return err
-			}
-			if err := unix.IoctlIfreq(fd, unix.TUNGETIFF, got); err != nil {
-				return err
-			}
-			if got.Name() != name {
-				return fmt.Errorf("exclusive TUN identity changed")
-			}
-			return nil
-		}
-		if err := checkTun(); err != nil {
-			file.Close()
-			return nil, err
-		}
-		iface, err := net.InterfaceByName(name)
-		if err == nil {
-			verifyQueue = func() error {
-				if err := checkTun(); err != nil {
-					return err
-				}
-				current, err := net.InterfaceByIndex(iface.Index)
-				if err != nil || current.Name != name {
-					return fmt.Errorf("exclusive TUN index changed")
-				}
-				c, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-				defer cancel()
-				value, err := linux.ReadLinkTXQueueByIndex(c, iface.Index)
-				if err != nil {
-					return err
-				}
-				if value != queue.Packets {
-					return fmt.Errorf("requested TX queue length not retained")
-				}
-				return checkTun()
-			}
-			c, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-			err = linux.SetLinkTXQueueByIndex(c, iface.Index, queue.Packets)
-			cancel()
-			if err == nil {
-				err = verifyQueue()
-			}
-		}
-		if err != nil {
-			file.Close()
-			return nil, fmt.Errorf("MASQUE owned TUN TX queue setup: %w", err)
-		}
+	verifyQueue, err := linux.ConfigureExclusiveTUNQueue(context.Background(), fd, name, queue)
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("MASQUE owned TUN TX queue setup: %w", err)
 	}
 	runIP := func(args ...string) error {
 		c, cancel := context.WithTimeout(context.Background(), 7*time.Second)

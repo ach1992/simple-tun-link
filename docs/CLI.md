@@ -665,6 +665,11 @@ sudo stl link set-tx-queue YOUR_LINK_ID 2000 --confirm YOUR_LINK_ID --json
 The numbers above are examples, not recommended defaults. GRE, IPIP,
 L2TPv3, native WireGuard, IPsec and WSS/QUIC use the retained kernel interface: a
 healthy active Link does not need a forced restart for a queue-only edit.
+Spoof Direct TUN also uses a live, verified original helper-owned interface
+for queue changes without changing its adaptive MTU or carrier settings.
+Its helper reads committed local queue policy on TUN creation; the
+publication/startup lock prevents automatic recreation from racing a
+selected policy edit. This does not add Spoof Pause/Resume capability.
 If local repair is necessary, the normal lifecycle and dependent-Link
 checks still apply. MASQUE H2/H3 applies the setting through its helper;
 a changed active policy can recreate the helper and TUN, changing its
@@ -673,7 +678,7 @@ is a no-op. A paused edit retains the administrative state: apply to a
 verified down retained interface, or save only after verified absence.
 Unmanaged means no further queue writes, not restoration of a guessed
 value. Managed policy is reapplied by Resume, Repair and Restore as
-applicable, or by the MASQUE helper on its own recreation. Status reports
+applicable, or by the MASQUE and Spoof helpers on their own recreation. Status reports
 saved policy and effective packet count (unknown if unverified); MASQUE
 also reports these in diagnose. Queue length is not backlog or measured
 goodput. No throughput improvement is implied.

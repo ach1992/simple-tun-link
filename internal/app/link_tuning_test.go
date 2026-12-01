@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -308,5 +309,84 @@ func TestSavedMTUPausedLifecycleAndIndependentQueue(t *testing.T) {
 	}
 	if _, err := e.ActivateSaved(ctx, l.ID, ActivationRequest{Action: "resume"}); err != nil || mtu.current != 1300 || b.queues[b.interfaces[l.ID].IfIndex] != 123 {
 		t.Fatalf("resume lost policy: %v", err)
+	}
+}
+
+// Spoof uses the common indexed transaction, with a distinct startup lock
+// shared by its own helper. Model only the local TUN and no carrier traffic.
+type spoofQueueFixture struct {
+	*queueTestBackend
+}
+
+func (*spoofQueueFixture) Kind() domain.Backend { return domain.BackendSpoof }
+func (b *spoofQueueFixture) ObserveLocalQueue(ctx context.Context, l domain.Link, claims []domain.ResourceClaim) (backend.LocalActivation, error) {
+	return b.ObserveLocalActivation(ctx, l, claims)
+}
+
+func TestSpoofQueueSelectedLocalTransaction(t *testing.T) {
+	ctx := context.Background()
+	b := &queueTestBackend{interfaces: make(map[domain.LinkID]backend.LocalActivation), queues: make(map[int]uint32), nextIndex: 10}
+	reg, err := backend.NewRegistry(&spoofQueueFixture{b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store := state.NewFileStore(root)
+	e, err := New(reg, store, state.NewLockManager(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := provisioningSpoofLink(t, "spoof-queue", "10.88.10.1/32", "10.88.10.2/32")
+	l.Spoof.PrivateMTU = domain.MTUPolicy{Mode: domain.MTUAuto}
+	sibling := provisioningSpoofLink(t, "spoof-queue-sibling", "10.88.11.1/32", "10.88.11.2/32")
+	sibling.Spoof.ListenPort++
+	sibling.Spoof.PeerPort++
+	for _, link := range []domain.Link{l, sibling} {
+		if _, err := e.EnsureWithSpoofProvision(ctx, link, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ix := b.interfaces[l.ID].IfIndex
+	siblingIndex := b.interfaces[sibling.ID].IfIndex
+	e.SetQueueIO(linktuning.QueueIO{
+		Read: func(_ context.Context, i int) (uint32, error) { return b.queues[i], nil },
+		Write: func(_ context.Context, i int, n uint32) error {
+			// A different lock manager must be unable to acquire the startup
+			// gate while the live edit is being applied or compensated.
+			wait, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+			defer cancel()
+			if release, err := state.NewLockManager(root).Acquire(wait, []domain.ResourceClaim{state.SpoofQueueStartupClaim(l.ID)}); err == nil {
+				_ = release()
+				return errors.New("startup lock not held through live edit")
+			}
+			b.queueWrites++
+			b.queues[i] = n
+			return nil
+		},
+	})
+	zero := domain.TXQueuePolicy{Managed: true}
+	if r, err := e.SetTXQueue(ctx, l.ID, zero, ActivationRequest{}); err != nil || !r.Changed || !r.DesiredChanged || b.queues[ix] != 0 {
+		t.Fatalf("zero queue transaction: %+v %v", r, err)
+	}
+	if r, err := e.SetTXQueue(ctx, l.ID, zero, ActivationRequest{}); err != nil || r.Changed || r.DesiredChanged || b.queueWrites != 1 {
+		t.Fatalf("no-op queue transaction: %+v %v", r, err)
+	}
+	e.store = &rejectCommitStore{Store: store}
+	if _, err := e.SetTXQueue(ctx, l.ID, domain.TXQueuePolicy{Managed: true, Packets: 77}, ActivationRequest{}); err == nil || b.queues[ix] != 0 {
+		t.Fatalf("failed publication did not compensate: %v", err)
+	}
+	e.store = store
+	writes := b.queueWrites
+	if r, err := e.SetTXQueue(ctx, l.ID, domain.TXQueuePolicy{}, ActivationRequest{}); err != nil || r.Changed || !r.DesiredChanged || b.queueWrites != writes || b.queues[ix] != 0 {
+		t.Fatalf("unmanaged queue performed a write: %+v %v", r, err)
+	}
+	s, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Find(l.ID)
+	other, _ := s.Find(sibling.ID)
+	if got.Desired != l || other.Desired != sibling || b.queues[siblingIndex] != 1000 || b.topologyWrites != 2 || b.interfaces[l.ID].IfIndex != ix {
+		t.Fatal("queue edit disturbed original adaptive policy, sibling or helper generation")
 	}
 }

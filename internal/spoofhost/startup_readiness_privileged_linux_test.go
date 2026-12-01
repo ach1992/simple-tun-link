@@ -16,6 +16,7 @@ import (
 
 	carrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"golang.org/x/sys/unix"
 )
 
@@ -124,6 +125,44 @@ func TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute(t *testing.T) {
 			exists, owned, addressReady, peerRoute, err)
 	}
 	t.Log("owned TUN and exact private peer route became ready")
+	// Queue configuration uses the exact live exclusive descriptor. Verify
+	// zero and nonzero values from the kernel, without transmitting packets.
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialQueue, err := linux.ReadLinkTXQueueByIndex(ctx, iface.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, packets := range []uint32{0, 257} {
+		verify, err := linux.ConfigureExclusiveTUNQueue(ctx, fd, name, domain.TXQueuePolicy{Managed: true, Packets: packets})
+		if err != nil || verify == nil {
+			t.Fatalf("TUN queue setup %d: %v", packets, err)
+		}
+		if err := verify(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := linux.ReadLinkTXQueueByIndex(ctx, iface.Index)
+		if err != nil || got != packets {
+			t.Fatalf("actual TUN queue want=%d got=%d %v", packets, got, err)
+		}
+		owner, err := linux.ProcessOwnsExclusiveTUN(os.Getpid(), name, iface.Index)
+		if err != nil || !owner {
+			t.Fatalf("original TUN fd ownership unverified: %v", err)
+		}
+	}
+	verify, err := linux.ConfigureExclusiveTUNQueue(ctx, fd, name, domain.TXQueuePolicy{})
+	if err != nil || verify != nil {
+		t.Fatal("unmanaged requested a write")
+	}
+	if got, err := linux.ReadLinkTXQueueByIndex(ctx, iface.Index); err != nil || got != 257 {
+		t.Fatal("unmanaged reset queue")
+	}
+	if err := linux.SetLinkTXQueueByIndex(ctx, iface.Index, initialQueue); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("SPOOF_EXCLUSIVE_TUN_REAL_QUEUE_ZERO_MANAGED_UNMANAGED=PASS")
 
 	// A cancelled inspection is an actual execution failure, not route absence.
 	cancelled, stop := context.WithCancel(context.Background())

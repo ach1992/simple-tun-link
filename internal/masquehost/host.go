@@ -414,7 +414,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 		return nil, errors.New("MASQUE original host generation changed before stop")
 	}
 	if !prior.UnitOwned || prior.InterfaceExists && !prior.InterfaceOwned ||
-		(prior.UnitActive && (pin == nil || !pin.alive())) ||
+		(prior.UnitActive && (pin == nil || !pin.Alive())) ||
 		(!prior.UnitActive && prior.UnitState != "inactive/dead" && prior.UnitState != "failed/failed") {
 		return nil, errors.New("MASQUE stop cannot prove original service/interface identity")
 	}
@@ -431,7 +431,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 		return nil, fmt.Errorf("MASQUE referenced stop did not prove original unit quiescence: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
 	if pin != nil {
-		gone, err := pin.exited()
+		gone, err := pin.Exited()
 		if err != nil || !gone {
 			return nil, errors.Join(errors.New("MASQUE original process exit unverified"), err, core.ErrIndeterminateHostEffect)
 		}

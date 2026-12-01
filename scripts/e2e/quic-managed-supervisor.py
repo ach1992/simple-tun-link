@@ -976,6 +976,8 @@ def run_lab():
         if (identity(peer, first_id) != original[peer] or r.get("paused", False) != paused or
                 iface["ifindex"] != generation["wg_ifindex"] or iface["mtu"] != expected_mtu or
                 ("UP" in iface["flags"]) == paused or
+                iface.get("txqlen") != 257 or
+                status.get("tx_queue", {}).get("effective_packets") != 257 or
                 activation.get("state") != ("down" if paused else "up") or
                 activation.get("ifindex") != generation["wg_ifindex"] or
                 (active_helper_identity(test_rpc(peer, r, "observe")) is None) != paused):
@@ -1026,9 +1028,41 @@ def run_lab():
     mtu = 1337
     for peer in ("alpha", "beta"):
         name = initial_diagnostics[peer]["interface"]
-        command(peer, ["ip", "link", "set", "dev", name, "mtu", str(mtu)])
+        # Tune the actual retained provider through the public CLI, never
+        # replace its protected material or service generation.
+        previous = record(peer, first_id)
+        helper = active_helper_identity(test_rpc(peer, previous, "observe"))
+        cli(peer, ["set-mtu", first_id, str(mtu), "--confirm", first_id, "--json"])
+        cli(peer, ["set-tx-queue", first_id, "257", "--confirm", first_id, "--json"])
+        repeated = cli(peer, ["set-tx-queue", first_id, "257", "--confirm", first_id, "--json"])
+        if repeated.get("changed") is not False or repeated.get("desired_changed") is not False:
+            reject("matching QUIC queue was not a no-op")
+        current = record(peer, first_id)
+        desired = dict(current["desired"])
+        old_desired = dict(previous["desired"])
+        for key in ("mtu", "tx_queue"):
+            desired.pop(key, None)
+            old_desired.pop(key, None)
+        if (desired != old_desired or current["quic_generation"] != previous["quic_generation"] or
+                current["owned_resources"] != previous["owned_resources"] or
+                active_helper_identity(test_rpc(peer, current, "observe")) != helper):
+            reject("QUIC live tuning changed original provider/material/helper")
+        original[peer] = identity(peer, first_id)
+        retained(peer, False, mtu)
         cli(peer, ["pause", first_id, "--confirm", first_id, "--json"])
         retained(peer, True, mtu)
+        cli(peer, ["set-tx-queue", first_id, "0", "--confirm", first_id, "--json"])
+        status = cli(peer, ["status", first_id, "--json"])
+        if status.get("tx_queue", {}).get("effective_packets") != 0 or status.get("local_activation", {}).get("state") != "down":
+            reject("paused QUIC queue zero was not verified")
+        cli(peer, ["set-tx-queue", first_id, "257", "--confirm", first_id, "--json"])
+        cli(peer, ["set-mtu", first_id, "1320", "--confirm", first_id, "--json"])
+        iface = json.loads(command(peer, ["ip", "-j", "link", "show", "dev", name]).stdout)[0]
+        if iface["mtu"] != 1320 or "UP" in iface["flags"]:
+            reject("paused QUIC MTU changed administrative intent")
+        cli(peer, ["set-mtu", first_id, str(mtu), "--confirm", first_id, "--json"])
+        retained(peer, True, mtu)
+        print("QUIC_MANAGED_REAL_MTU_QUEUE_ACTIVE_PAUSED=PASS peer=" + peer, flush=True)
         repeated = cli(peer, ["pause", first_id, "--confirm", first_id, "--json"])
         if repeated.get("changed") is not False:
             reject("idempotent retained Pause dispatched changes")
