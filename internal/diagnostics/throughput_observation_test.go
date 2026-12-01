@@ -143,7 +143,7 @@ func TestInterfaceIntervalUsesObservationTimeAndPreservesUnknown(t *testing.T) {
 	after.CaptureStart = now.Add(2 * time.Second)
 	after.Counters.RXBytes = counter(99)
 	r = ComparePrivateInterfaceSamples(before, after)
-	if r.CounterStatus != "interface_counters_reset" || r.Rates != (InterfaceRates{}) || r.CounterDeltas != (InterfaceCounters{}) {
+	if r.CounterStatus != "interface_counters_reset" || r.RateStatus != "interface_counters_reset" || r.Rates != (InterfaceRates{}) || r.CounterDeltas != (InterfaceCounters{}) {
 		t.Fatal("counter reset fabricated measurement")
 	}
 	after.IfIndex++

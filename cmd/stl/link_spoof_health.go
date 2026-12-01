@@ -71,5 +71,5 @@ func inspectSpoofQuality(ctx context.Context, link domain.Link, opts runtimeOpti
 		failure.NextStep = "Inspect peer private routes, ICMP policy and current Spoof status; the probe failure is not proof that the carrier has disconnected."
 		return linkDiagnostic{}, failure
 	}
-	return linkDiagnostic{report: report, mtu: report.MTU, quality: report.Quality}, nil
+	return linkDiagnostic{report: report, interfaceIndex: host.InterfaceIndex, mtu: report.MTU, quality: report.Quality}, nil
 }

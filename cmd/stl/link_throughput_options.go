@@ -38,7 +38,9 @@ func (o throughputOptions) directions() []string {
 func (o throughputOptions) budget() time.Duration {
 	extra := time.Duration(0)
 	if o.observeLoad {
-		extra = time.Duration(len(o.directions())) * 2 * throughputObservationSnapshotBudget
+		// Reserve one additional optional preflight witness read for WSS.
+		// The backend is not known when the outer context is constructed.
+		extra = time.Duration(1+2*len(o.directions())) * throughputObservationSnapshotBudget
 	}
 	return extra + throughputOperationBudget(o.seconds) +
 		time.Duration(len(o.directions())-1)*(time.Duration(o.seconds)*time.Second+throughputBenchmarkOverhead+throughputPreparationReserve)

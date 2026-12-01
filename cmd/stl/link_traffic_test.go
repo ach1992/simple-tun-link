@@ -71,6 +71,12 @@ func (r *passiveTrafficRunner) Run(_ context.Context, name string, args ...strin
 		}
 	case "ip -4 -json address show dev " + r.iface:
 		// Additional queue identity check, not a counter sample.
+		if r.mode == "ancillary_error" {
+			return linux.CommandResult{}, errors.New("private command error")
+		}
+		if r.mode == "ancillary_conflict" {
+			index++
+		}
 	case "ip -4 -json route get " + r.link.Addresses.Peer.Addr().String():
 		if r.mode == "bad_route" {
 			return linux.CommandResult{Stdout: []byte(`[{"dev":"foreign0","prefsrc":"192.0.2.1"}]`)}, nil
@@ -111,7 +117,7 @@ func trafficFixture(t *testing.T, mode string) (domain.Link, *runtimeOptions, *p
 	return link, opts, r, store
 }
 func TestTrafficSampleCLIAndJSON(t *testing.T) {
-	for _, mode := range []string{"measured", "zero", "partial", "reset", "no_tc", "replaced", "unavailable", "bad_route"} {
+	for _, mode := range []string{"measured", "zero", "partial", "reset", "no_tc", "replaced", "unavailable", "bad_route", "ancillary_error", "ancillary_conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			link, opts, runner, store := trafficFixture(t, mode)
 			before, err := store.Load(t.Context())
@@ -126,7 +132,7 @@ func TestTrafficSampleCLIAndJSON(t *testing.T) {
 			if err := json.Unmarshal([]byte(raw), &r); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "replaced" || mode == "unavailable" || mode == "bad_route" {
+			if mode == "replaced" || mode == "unavailable" || mode == "bad_route" || mode == "ancillary_conflict" {
 				var failure linkReadErrorResponse
 				if code == 0 || json.Unmarshal([]byte(raw), &failure) != nil || failure.Error == nil || failure.Error.ReasonCode != "sample_interface_unverified" || strings.Contains(raw, "traffic_observation") {
 					t.Fatalf("unverified stats exposed: %d %s", code, raw)
@@ -137,7 +143,7 @@ func TestTrafficSampleCLIAndJSON(t *testing.T) {
 				}
 				o := r.Observation
 				switch mode {
-				case "measured", "zero", "no_tc":
+				case "measured", "zero", "no_tc", "ancillary_error":
 					if o.Rates == nil || o.Rates.RXBitsPerSecond == nil || o.Rates.TXBitsPerSecond == nil || o.Deltas == nil || o.Totals == nil || o.TXQueuePackets == nil || *o.TXQueuePackets != 0 {
 						t.Fatal("missing measured fields")
 					}
@@ -147,7 +153,7 @@ func TestTrafficSampleCLIAndJSON(t *testing.T) {
 					if mode == "measured" && (o.Qdisc.Status != "observed" || len(o.Qdisc.Queues) != 1 || o.Qdisc.Queues[0].DropDelta == nil || *o.Qdisc.Queues[0].DropDelta != 1 || len(o.Findings) != 2) {
 						t.Fatalf("queue/diagnosis missing: %+v", o)
 					}
-					if mode == "no_tc" && o.Qdisc.Status != "unavailable" {
+					if (mode == "no_tc" || mode == "ancillary_error") && o.Qdisc.Status != "unavailable" {
 						t.Fatal("missing tc reported as zero queue")
 					}
 				case "partial":

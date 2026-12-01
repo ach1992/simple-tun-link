@@ -1087,7 +1087,8 @@ observation times. Queue identities are matched by kind, handle, parent
 and root; no parent/child sum is calculated. An observed drop-counter
 reset or unmatched queue has no comparable delta. A same-identifier
 unobserved queue replacement cannot be excluded. Missing queue evidence
-does not imply zero drops. This is local activity, not receiver goodput,
+does not imply zero drops or erase independently verified interface counters.
+A positively observed conflicting interface or route invalidates attribution. This is local activity, not receiver goodput,
 capacity, a remote counter or a continuous graph.
 
 ### Explicit benchmark
@@ -1162,6 +1163,9 @@ not guaranteed idle. Interface deltas include all traffic on the Link,
 not just the benchmark; unavailable or reset counters are not zero.
 Only verified completed echoes count; an interrupted echo is not loss.
 The optional observer does not alter MTU, queues, pacing or routes.
+It binds the initial statistics snapshot to the backend-verified interface
+index; an unavailable or changed identity suppresses attributed load
+evidence without discarding independently valid receiver goodput.
 The same passive projection appears as
 `load_observation.local_interface_traffic`, with its own actual counter
 window distinct from the client invocation and sender/receiver windows.

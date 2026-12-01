@@ -172,6 +172,9 @@ func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) Privat
 		}
 		return out
 	}
+	if status == "interface_counters_reset" {
+		return out
+	}
 	available := 0
 	fields := []struct {
 		delta  *uint64

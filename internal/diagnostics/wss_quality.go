@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -12,7 +13,19 @@ import (
 // already owner-verified private Link without sending traffic.
 func VerifyPrivateLinkIdentity(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (int, error) {
 	tunnel, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
-	return tunnel.MTU, err
+	if err != nil {
+		return 0, err
+	}
+	return tunnel.MTU, nil
+}
+
+// A decoded conflicting observation is distinct from a failed command or
+// incomplete inventory. Optional callers may retain prior primary evidence
+// only in the latter case.
+var errPrivateInterfaceConflict = errors.New("private interface identity changed")
+
+func privateInterfaceInventoryComplete(row linuxProbeInterfaceJSON) bool {
+	return row.IfName != "" && row.IfIndex > 0 && row.MTU > 0 && row.Flags != nil && row.AddrInfo != nil
 }
 
 func verifyPrivateLinkInterface(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (linuxProbeInterfaceJSON, error) {
@@ -22,19 +35,22 @@ func verifyPrivateLinkInterface(ctx context.Context, link domain.Link, iface str
 	}
 	// Confirm the exact private address, UP interface, and selected route to
 	// the saved peer before sending even a single ICMP packet. No host changes.
-	tunnel, err := inspectLinuxInterface(ctx, runner, "ip", true, iface)
+	tunnel, err := readLinuxInterface(ctx, runner, "ip", true, iface)
 	if err != nil {
 		return linuxProbeInterfaceJSON{}, err
 	}
+	if !privateInterfaceInventoryComplete(tunnel) {
+		return tunnel, fmt.Errorf("private interface inventory incomplete")
+	}
 	if !matchesPrivateInterface(tunnel, link, iface) {
-		return linuxProbeInterfaceJSON{}, fmt.Errorf("selected private interface address does not match saved Link")
+		return tunnel, fmt.Errorf("selected private interface address does not match saved Link: %w", errPrivateInterfaceConflict)
 	}
 	route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, link.Addresses.Peer.Addr())
 	if err != nil {
-		return linuxProbeInterfaceJSON{}, err
+		return tunnel, err
 	}
 	if route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() {
-		return linuxProbeInterfaceJSON{}, fmt.Errorf("private peer route or source identity changed")
+		return tunnel, fmt.Errorf("private peer route or source identity changed: %w", errPrivateInterfaceConflict)
 	}
 	return tunnel, nil
 }

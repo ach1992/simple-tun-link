@@ -45,13 +45,19 @@ func loadInterfaceSnapshot(ctx context.Context, link domain.Link, iface string, 
 	return capturePrivateTraffic(child, link, iface, runner)
 }
 
-func prepareThroughputObserver(ctx context.Context, link domain.Link, iface string, runner linux.Runner, quality diagnostics.QualityResult) *throughputObserver {
+func prepareThroughputObserver(ctx context.Context, link domain.Link, iface string, expectedIfIndex int, runner linux.Runner, quality diagnostics.QualityResult) *throughputObserver {
 	o := &throughputObserver{link: link, iface: iface, runner: runner,
 		report: throughputLoadObservation{Window: "iperf_client_invocation", PreflightQuality: quality, CounterStatus: "unavailable"}}
+	// Do not turn an unverified/reused name into attributed load evidence.
+	// Benchmark admission and receiver measurement remain independent.
+	if expectedIfIndex <= 0 {
+		o.report.Reason = "interface_before_unverified"
+		return o
+	}
 	var err error
 	o.before, err = loadInterfaceSnapshot(ctx, link, iface, runner)
-	o.hasBefore = err == nil
-	if err != nil {
+	o.hasBefore = err == nil && o.before.IfIndex == expectedIfIndex
+	if !o.hasBefore {
 		o.report.Reason = "interface_before_unverified"
 	}
 	return o

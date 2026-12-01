@@ -93,7 +93,7 @@ type linuxProbeInterfaceJSON struct {
 	} `json:"addr_info"`
 }
 
-func inspectLinuxInterface(ctx context.Context, runner linux.Runner, binary string, address bool, name string) (linuxProbeInterfaceJSON, error) {
+func readLinuxInterface(ctx context.Context, runner linux.Runner, binary string, address bool, name string) (linuxProbeInterfaceJSON, error) {
 	args := []string{"-json", "link", "show", "dev", name}
 	if address {
 		args = []string{"-4", "-json", "address", "show", "dev", name}
@@ -106,13 +106,23 @@ func inspectLinuxInterface(ctx context.Context, runner linux.Runner, binary stri
 	if err := json.Unmarshal(result.Stdout, &rows); err != nil {
 		return linuxProbeInterfaceJSON{}, fmt.Errorf("parse Linux interface inspection: %w", err)
 	}
-	if len(rows) != 1 || rows[0].IfName != name || rows[0].IfIndex <= 0 ||
-		rows[0].MTU < MinIPv4MTU {
+	if len(rows) != 1 {
 		return linuxProbeInterfaceJSON{}, fmt.Errorf("Linux interface observation is unavailable or inconsistent")
 	}
-	for _, flag := range rows[0].Flags {
+	return rows[0], nil
+}
+
+func inspectLinuxInterface(ctx context.Context, runner linux.Runner, binary string, address bool, name string) (linuxProbeInterfaceJSON, error) {
+	row, err := readLinuxInterface(ctx, runner, binary, address, name)
+	if err != nil {
+		return linuxProbeInterfaceJSON{}, err
+	}
+	if row.IfName != name || row.IfIndex <= 0 || row.MTU < MinIPv4MTU {
+		return linuxProbeInterfaceJSON{}, fmt.Errorf("Linux interface observation is unavailable or inconsistent")
+	}
+	for _, flag := range row.Flags {
 		if flag == "UP" {
-			return rows[0], nil
+			return row, nil
 		}
 	}
 	return linuxProbeInterfaceJSON{}, fmt.Errorf("Linux interface is not up")

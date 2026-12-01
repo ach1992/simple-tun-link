@@ -141,7 +141,7 @@ func inspectQUICQuality(ctx context.Context, link domain.Link, options runtimeOp
 	if err != nil {
 		return linkDiagnostic{}, quicHealthError(link, "quic_quality_unverified", "private QUIC peer quality observation is unavailable")
 	}
-	return linkDiagnostic{report: report, mtu: report.MTU, quality: report.Quality,
+	return linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality,
 		rx: observed.RXBytes, tx: observed.TXBytes, counterUnit: "bytes", handshakeUTC: observed.LastHandshakeUnix}, nil
 }
 

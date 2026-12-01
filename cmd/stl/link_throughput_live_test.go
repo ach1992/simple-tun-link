@@ -99,7 +99,11 @@ func TestThroughputLiveObservation(t *testing.T) {
 		t.Fatal("refusing live observer outside disconnected namespace")
 	}
 	link := fixtureReadLink("lnk_1234567890abcdef1234567890abcdef", "10.90.19.1/30", "10.90.19.2/30", domain.BackendGRE)
-	o := prepareThroughputObserver(ctx, link, "stltdataa", r, diagnostics.QualityResult{})
+	iface, err := net.InterfaceByName("stltdataa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := prepareThroughputObserver(ctx, link, iface.Name, iface.Index, r, diagnostics.QualityResult{})
 	if !o.hasBefore {
 		t.Fatal("real interface snapshot failed")
 	}

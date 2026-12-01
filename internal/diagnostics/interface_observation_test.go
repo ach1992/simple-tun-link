@@ -14,9 +14,13 @@ import (
 
 type queueTestRunner struct {
 	statsRunner
-	queues   string
-	index    int
-	queueErr error
+	queues          string
+	index           int
+	queueErr        error
+	identityErr     error
+	identityJSON    string
+	identityTimeout bool
+	routeErr        error
 }
 
 func (r queueTestRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
@@ -24,7 +28,21 @@ func (r queueTestRunner) Run(ctx context.Context, name string, args ...string) (
 	switch cmd {
 	case "tc -s -j qdisc show dev stltest0":
 		return linux.CommandResult{Stdout: []byte(r.queues)}, r.queueErr
+	case "ip -4 -json route get 10.80.20.1":
+		if r.routeErr != nil {
+			return linux.CommandResult{}, r.routeErr
+		}
 	case "ip -4 -json address show dev stltest0":
+		if r.identityTimeout {
+			<-ctx.Done()
+			return linux.CommandResult{}, ctx.Err()
+		}
+		if r.identityErr != nil {
+			return linux.CommandResult{}, r.identityErr
+		}
+		if r.identityJSON != "" {
+			return linux.CommandResult{Stdout: []byte(r.identityJSON)}, nil
+		}
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":%d,"ifname":"stltest0","ifalias":"owner","mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":"10.80.20.0","prefixlen":31}]}]`, r.index))}, nil
 	}
 	return r.statsRunner.Run(ctx, name, args...)
@@ -78,6 +96,46 @@ func TestQueueObservationDoesNotSumHierarchyOrExposeOptions(t *testing.T) {
 	r.queueErr = errors.New("private command failure")
 	if q, err := ReadOptionalPrivateQueues(ctx, link, "stltest0", r, s); err != nil || q.Status != "unavailable" {
 		t.Fatal("optional failure invalidated independent counters")
+	}
+}
+
+func TestOptionalQueueVerificationDistinguishesUnavailableFromConflict(t *testing.T) {
+	base := queueTestRunner{index: 7, queues: `[{"kind":"fq_codel","handle":"1:","root":true,"drops":2}]`, statsRunner: statsRunner{route: `[{"dev":"stltest0","prefsrc":"10.80.20.0"}]`}}
+	sample := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner"}
+	valid := `[{"ifindex":7,"ifname":"stltest0","ifalias":"owner","mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":"10.80.20.0","prefixlen":31}]}]`
+	for _, tc := range []struct {
+		name     string
+		alter    func(*queueTestRunner)
+		conflict bool
+	}{
+		{"inventory_error", func(r *queueTestRunner) { r.identityErr = errors.New("inventory failed") }, false},
+		{"inventory_timeout", func(r *queueTestRunner) { r.identityTimeout = true }, false},
+		{"malformed_inventory", func(r *queueTestRunner) { r.identityJSON = "{" }, false},
+		{"incomplete_inventory", func(r *queueTestRunner) { r.identityJSON = `[{"ifname":"stltest0"}]` }, false},
+		{"incomplete_inventory_with_changed_index", func(r *queueTestRunner) { r.identityJSON = `[{"ifname":"stltest0","ifindex":8}]` }, true},
+		{"route_error", func(r *queueTestRunner) { r.routeErr = errors.New("route read failed") }, false},
+		{"index", func(r *queueTestRunner) { r.index = 8 }, true},
+		{"index_even_when_route_unavailable", func(r *queueTestRunner) { r.index = 8; r.routeErr = errors.New("route read failed") }, true},
+		{"alias", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `"owner"`, `"foreign"`, 1) }, true},
+		{"mtu", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `1400`, `1300`, 1) }, true},
+		{"address", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `10.80.20.0`, `10.80.20.4`, 1) }, true},
+		{"down", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `["UP"]`, `[]`, 1) }, true},
+		{"route", func(r *queueTestRunner) { r.route = `[{"dev":"foreign0","prefsrc":"10.80.20.0"}]` }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := base
+			tc.alter(&r)
+			ctx := t.Context()
+			if r.identityTimeout {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+				defer cancel()
+			}
+			q, err := ReadOptionalPrivateQueues(ctx, diagnosticLink(), "stltest0", r, sample)
+			if q.Status != "unavailable" || len(q.Queues) != 0 || (err != nil) != tc.conflict {
+				t.Fatalf("unexpected ancillary disposition: %+v %v", q, err)
+			}
+		})
 	}
 }
 

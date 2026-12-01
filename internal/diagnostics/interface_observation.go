@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"time"
@@ -90,11 +91,17 @@ func ReadOptionalPrivateQueues(ctx context.Context, link domain.Link, iface stri
 			QueueCounters: QueueCounters{Drops: row.Drops, BacklogBytes: row.Backlog, QueuedPackets: row.QLen, Overlimits: row.Overlimits, Requeues: row.Requeues}})
 	}
 	current, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
-	if ctx.Err() != nil {
-		return unavailable, nil
-	}
-	if err != nil || current.IfIndex != sample.IfIndex || current.IfAlias != sample.Alias || current.MTU != sample.MTU {
+	// A successful interface read can establish a mismatch even if the
+	// subsequent route query fails. A failed inventory alone cannot.
+	if errors.Is(err, errPrivateInterfaceConflict) ||
+		(current.IfIndex > 0 && current.IfIndex != sample.IfIndex) ||
+		(current.IfName != "" && current.IfName != iface) ||
+		(current.MTU > 0 && current.MTU != sample.MTU) ||
+		((privateInterfaceInventoryComplete(current) || current.IfAlias != "") && current.IfAlias != sample.Alias) {
 		return unavailable, fmt.Errorf("private interface changed during queue observation")
+	}
+	if err != nil || ctx.Err() != nil {
+		return unavailable, nil
 	}
 	return out, nil
 }

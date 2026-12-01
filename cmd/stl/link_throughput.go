@@ -252,8 +252,22 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		measurement = *preflight
 	} else {
+		var wssIndex int
+		if o.observeLoad && record.Desired.Backend == domain.BackendWireGuardWSS {
+			// This backend's legacy diagnostic does not retain a kernel index.
+			// Take the existing exact-owner activation witness before diagnostics,
+			// under the current Link lease. No recursive QUIC inspection.
+			witnessCtx, endWitness := context.WithTimeout(ctx, throughputObservationSnapshotBudget)
+			if a := observeSavedLocalActivation(witnessCtx, record, selectReadBackend(opts, record.Desired.Backend)); a.State == "up" {
+				wssIndex = a.IfIndex
+			}
+			endWitness()
+		}
 		diagnoseCtx, endDiagnose := context.WithTimeout(ctx, diagnoseOperationTimeout)
 		observed, inspectErr := inspectLinkDiagnostic(diagnoseCtx, record.Desired, *opts, 0, false)
+		if record.Desired.Backend == domain.BackendWireGuardWSS {
+			observed.interfaceIndex = wssIndex
+		}
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
 		if inspectErr != nil || diagnoseErr != nil || ctx.Err() != nil {
@@ -374,7 +388,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		var observer *throughputObserver
 		if o.observeLoad {
-			observer = prepareThroughputObserver(ctx, record.Desired, iface, runner, measurement.quality)
+			observer = prepareThroughputObserver(ctx, record.Desired, iface, measurement.interfaceIndex, runner, measurement.quality)
 		}
 		// Recheck after local tool inspection and optional statistics sampling.
 		route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
