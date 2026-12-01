@@ -1177,6 +1177,34 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, contextualize(err, stlerr.CodeValidate, string(request.Operation), link, "backend validation failed")
 	}
 
+	// A retained native device and a verified vacant native device are
+	// different admissions. Capture the locked, validated observation before
+	// Apply, including nonempty plans that only repair ancillary resources.
+	var nativeMTUEditBefore backend.LocalActivation
+	if mtuEdit && request.Operation == backend.OperationEnsure &&
+		(link.Backend.SupportsNativeRemoveMTURestore() || link.Backend == domain.BackendIPsec) &&
+		(publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual) {
+		witness, ok := observed.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok {
+			return Result{}, fmt.Errorf("native MTU edit requires a validated interface observation")
+		}
+		nativeMTUEditBefore = witness.LocalActivation()
+		switch nativeMTUEditBefore.State {
+		case "up", "down":
+			if nativeMTUEditBefore.IfIndex <= 0 {
+				return Result{}, fmt.Errorf("native MTU edit original interface index unverified")
+			}
+		case "absent":
+			if nativeMTUEditBefore.IfIndex != 0 || plan.Empty() {
+				return Result{}, fmt.Errorf("native MTU edit reconstruction not established")
+			}
+		default:
+			return Result{}, fmt.Errorf("native MTU edit original interface state unverified")
+		}
+	}
+
 	// Capture actual endpoint-local values before a native destructive
 	// transition. Only the adapter's verified restoration may authorize
 	// compensation on the recreated interface.
@@ -1620,7 +1648,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		!(queueEdit && link.Backend.UsesKernelTXQueue() && plan.Empty()) &&
 		(mtuEdit || (!preserveIPsecMTU && !(localTransition && retainedManagedIndex > 0))) &&
 		(publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual)
-	deferMTU := managedWG || request.Operation == backend.OperationPause
+	// An absent native target has no original index. Verify its reconstructed
+	// topology first, then use that exact new generation. IPsec instead has
+	// an explicit XFRM creation journal and keeps its existing ordering.
+	reconstructedNativeMTUEdit := link.Backend.SupportsNativeRemoveMTURestore() && nativeMTUEditBefore.State == "absent"
+	deferMTU := managedWG || request.Operation == backend.OperationPause || reconstructedNativeMTUEdit
 	applyMTUAtIndex := func(c context.Context, index int) error {
 		evidence.Stage = "mtu_apply"
 		if e.mtuManager == nil {
@@ -1655,24 +1687,16 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return nil
 	}
 	var mtuIPsecDevice state.IPsecXFRMOperation
-	retainedNativeMTUEditIndex := 0
 	if applyMTU && !deferMTU {
 		evidence.Stage = "mtu_apply"
 		mtuIndex := retainedIPsecIndex
-		// A policy-only native edit has no topology Apply to establish a
-		// new generation. Bind the writer to the validated original.
-		if mtuEdit && link.Backend.UsesKernelTXQueue() && plan.Empty() {
-			witness, ok := observed.(interface {
-				LocalActivation() backend.LocalActivation
-			})
-			if !ok || witness.LocalActivation().State != "up" || witness.LocalActivation().IfIndex <= 0 {
-				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("retained MTU edit target is unverified"))
-			}
-			retainedNativeMTUEditIndex = witness.LocalActivation().IfIndex
-			if mtuIndex > 0 && mtuIndex != retainedNativeMTUEditIndex {
+		// Bind every retained native edit to the admitted original index,
+		// even when the plan also repaired activation, firewall or mappings.
+		if nativeMTUEditBefore.IfIndex > 0 {
+			if mtuIndex > 0 && mtuIndex != nativeMTUEditBefore.IfIndex {
 				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
 			}
-			mtuIndex = retainedNativeMTUEditIndex
+			mtuIndex = nativeMTUEditBefore.IfIndex
 		}
 		if requiresIPsecDevice {
 			current, loadErr := e.store.Load(ctx)
@@ -1746,7 +1770,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			request.Operation == backend.OperationEnsure && value.State != "up" {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, fmt.Errorf("verified local activation does not match requested intent"))
 		}
-		if retainedNativeMTUEditIndex > 0 && value.IfIndex != retainedNativeMTUEditIndex {
+		if nativeMTUEditBefore.IfIndex > 0 && value.IfIndex != nativeMTUEditBefore.IfIndex {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
 		}
 		localActivation = &value
@@ -1862,6 +1886,18 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 			if err := applyMTUAtIndex(verificationCtx, target.IfIndex); err != nil {
 				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, err)
+			}
+			if reconstructedNativeMTUEdit {
+				// The first Verify established the new target; a later
+				// replacement must not publish the selected MTU as applied.
+				final, finalErr := impl.Verify(verificationCtx, request)
+				current, ok := final.(interface {
+					LocalActivation() backend.LocalActivation
+				})
+				if finalErr != nil || !ok || current.LocalActivation() != target {
+					return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, "mtu_verify", evidence.HostMutation,
+						errors.Join(fmt.Errorf("reconstructed MTU target changed or is unverified: %w", backend.ErrIndeterminateHostEffect), finalErr))
+				}
 			}
 		}
 	}

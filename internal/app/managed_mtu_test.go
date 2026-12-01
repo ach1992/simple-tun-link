@@ -11,11 +11,9 @@ import (
 
 type engineMTUStub struct {
 	current, calls, undos int
-	lastIndex             int
 }
 
-func (m *engineMTUStub) Apply(_ context.Context, req backend.Request, _ bool, _ []domain.ResourceClaim, index int) (backend.Rollback, bool, error) {
-	m.lastIndex = index
+func (m *engineMTUStub) Apply(_ context.Context, req backend.Request, _ bool, _ []domain.ResourceClaim, _ int) (backend.Rollback, bool, error) {
 	if req.Link.MTU.Mode == domain.MTUUnmanaged {
 		return nil, false, errors.New("unmanaged MTU incorrectly passed to writer")
 	}

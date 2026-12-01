@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strconv"
@@ -130,6 +132,85 @@ func qualifyNativeTXQueue(t *testing.T, root string, id domain.LinkID, impl back
 		t.Fatalf("queue qualification changed original/sibling saved intent: %v", err)
 	}
 	t.Logf("NATIVE_LOCAL_TX_QUEUE_REAL_CLI=PASS backend=%s encap=%s lifecycle=%s", impl.Kind(), prior.Desired.Encapsulation, target.State)
+	// On the active invocation, also qualify a retained but externally
+	// down device: SetMTU must repair activation and keep the original
+	// ifindex. A deliberately rejected publication leaves the original
+	// actual MTU, down state and saved intent intact.
+	if target.State == "up" {
+		qualifyNativeMTURetainedRepair(t, root, prior, impl, target)
+	}
+}
+
+func qualifyNativeMTURetainedRepair(t *testing.T, root string, prior state.LinkRecord, impl backend.Backend, target backend.LocalActivation) {
+	t.Helper()
+	ctx := t.Context()
+	store := state.NewFileStore(root)
+	before, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nic, err := net.InterfaceByIndex(target.IfIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := nic.MTU
+	want := 1300
+	if initial == want {
+		want = 1296
+	}
+	if err := linux.SetLinkAdminByIndex(ctx, target.IfIndex, false); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := backend.NewRegistry(impl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := state.NewLockManager(root)
+	failed, err := app.New(registry, &backendtest.PrePublicationFailureStore{Store: store, Reject: true}, locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes []int
+	failed.SetMTUManager(managedmtu.HostMTUManager{Runner: linux.ExecRunner{}, SetByIndex: func(c context.Context, index, value int) error {
+		if index != target.IfIndex {
+			return fmt.Errorf("retained repair attempted different ifindex %d", index)
+		}
+		writes = append(writes, value)
+		return linux.SetLinkMTUByIndex(c, index, value)
+	}})
+	failed.SetQueueIO(kernelQueueIO())
+	_, err = failed.SetMTU(ctx, prior.Desired.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: want})
+	ev := stlerr.EvidenceOf(err)
+	if err == nil || ev == nil || ev.Stage != "state_commit" || !slices.Equal(writes, []int{want, initial}) {
+		t.Fatalf("native retained MTU repair did not reach guarded publication rollback: %v evidence=%+v writes=%v", err, ev, writes)
+	}
+	observer := impl.(backend.LocalActivationObserver)
+	got, err := observer.ObserveLocalActivation(ctx, prior.Desired, prior.OwnedResources)
+	if err != nil || got != (backend.LocalActivation{State: "down", IfIndex: target.IfIndex}) {
+		t.Fatalf("retained MTU repair did not restore original down interface: %+v %v", got, err)
+	}
+	nic, err = net.InterfaceByIndex(target.IfIndex)
+	if err != nil || nic.MTU != initial {
+		t.Fatalf("rollback lost actual MTU: %v", err)
+	}
+	after, err := store.Load(ctx)
+	if err != nil || !reflect.DeepEqual(before.Links, after.Links) {
+		t.Fatal("failed repair changed durable intent or sibling")
+	}
+	e, err := app.New(registry, store, locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SetMTUManager(managedmtu.HostMTUManager{Runner: linux.ExecRunner{}, SetByIndex: linux.SetLinkMTUByIndex})
+	e.SetQueueIO(kernelQueueIO())
+	if _, err := e.Repair(ctx, prior.Desired.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err = observer.ObserveLocalActivation(ctx, prior.Desired, prior.OwnedResources)
+	if err != nil || got != target {
+		t.Fatalf("canonical repair lost retained generation: %+v %v", got, err)
+	}
+	t.Logf("NATIVE_RETAINED_MTU_REPAIR_INDEX_AND_ROLLBACK=PASS backend=%s encap=%s", impl.Kind(), prior.Desired.Encapsulation)
 }
 
 func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.LinkID, impl backend.Backend, locks *state.LockManager, effects *nativeCompensationEffects) {

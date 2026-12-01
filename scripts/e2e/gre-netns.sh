@@ -526,7 +526,11 @@ if [[ -v STL_E2E_CROSS_WG && "$STL_E2E_CROSS_WG" == approved ]]; then
   [[ "$(ip -n "$ns_a" -d link show dev "$wg_dev")" == *"alias stl:$wg_id"* ]]
   ip -n "$ns_a" link delete dev "$wg_dev"
   run_cross_wg_side a active-absent-status
-  run_cross_wg_side a activate-resume
+  # Saved MTU edit may reconstruct a genuinely vacant original. The
+  # writer must be bound to the newly verified interface, not its old index.
+  run_cross_wg_side a set-mtu
+  ip -n "$ns_a" -j link show dev "$wg_dev" | jq -e '.[0].mtu==1300 and .[0].ifindex>0' >/dev/null
+  echo NATIVE_ABSENT_MTU_RECONSTRUCTION_REAL_CLI=PASS
   ip netns exec "$ns_a" ping -n -c 3 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
   ip netns exec "$ns_b" ping -n -c 3 -W 3 -I 10.83.10.1 10.83.10.0 >/dev/null
   assert_stl_firewall_rule_count "$ns_a" "$wg_id" 1

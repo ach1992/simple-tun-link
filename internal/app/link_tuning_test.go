@@ -32,6 +32,8 @@ type queueTestBackend struct {
 	queues                                 map[int]uint32
 	nextIndex, topologyWrites, queueWrites int
 	failWrite, replaceOnWrite              bool
+	repairAncillary                        bool
+	afterApply, beforeVerify               func(domain.LinkID)
 }
 
 func (b *queueTestBackend) Kind() domain.Backend { return domain.BackendGRE }
@@ -58,7 +60,7 @@ func (b *queueTestBackend) Plan(_ context.Context, req backend.Request, observed
 	p := fakePlan{resources: []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: req.Link.DisplayName}}}
 	switch req.Operation {
 	case backend.OperationEnsure:
-		p.empty = a.State == "up" && !req.RestartLocal
+		p.empty = a.State == "up" && !req.RestartLocal && !b.repairAncillary
 	case backend.OperationPause:
 		p.empty = a.State == "down" || a.State == "absent"
 	case backend.OperationRemove:
@@ -91,6 +93,9 @@ func (b *queueTestBackend) Apply(_ context.Context, req backend.Request, o backe
 		delete(b.queues, prior.IfIndex)
 		delete(b.interfaces, req.Link.ID)
 	}
+	if b.afterApply != nil {
+		b.afterApply(req.Link.ID)
+	}
 	return func(context.Context) error {
 		switch {
 		case prior.IfIndex == 0:
@@ -104,6 +109,9 @@ func (b *queueTestBackend) Apply(_ context.Context, req backend.Request, o backe
 	}, nil
 }
 func (b *queueTestBackend) Verify(ctx context.Context, req backend.Request) (backend.Observation, error) {
+	if b.beforeVerify != nil {
+		b.beforeVerify(req.Link.ID)
+	}
 	return b.Inspect(ctx, req.Link)
 }
 
@@ -259,21 +267,138 @@ func TestKernelQueueLifecycleAndCompensation(t *testing.T) {
 	}
 }
 
+// Use the shared indexed transaction against an injected generation witness.
+// The real HostMTUManager also verifies the ifindex/owner on every read/write.
+type nativeMTUEditManager struct {
+	b                    *queueTestBackend
+	values               map[int]int
+	index, writes, undos int
+}
+
+func (m *nativeMTUEditManager) Apply(ctx context.Context, req backend.Request, _ bool, _ []domain.ResourceClaim, index int) (backend.Rollback, bool, error) {
+	m.index = index
+	observe := func(context.Context) (int, error) {
+		if index <= 0 || m.b.interfaces[req.Link.ID].IfIndex != index {
+			return 0, backend.ErrIndeterminateHostEffect
+		}
+		if v, ok := m.values[index]; ok {
+			return v, nil
+		}
+		return 1500, nil
+	}
+	old, err := observe(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return backend.ChangeIndexedSetting(ctx, "MTU", old, req.Link.MTU.Bytes, observe, func(_ context.Context, value int) error {
+		m.writes++
+		if value == old {
+			m.undos++
+		}
+		m.values[index] = value
+		return nil
+	})
+}
+
 func TestSavedActiveMTUEditUsesVerifiedNativeIndex(t *testing.T) {
-	ctx := context.Background()
-	e, _, b := newQueueTestEngine(t)
-	mtu := &engineMTUStub{current: 1500}
-	e.SetMTUManager(mtu)
-	l := linkFor(t, "mtu-active", "10.90.86.0/31", "10.90.86.1/31")
-	if _, err := e.Ensure(ctx, l); err != nil {
-		t.Fatal(err)
-	}
-	index, before := b.interfaces[l.ID].IfIndex, b.topologyWrites
-	if _, err := e.SetMTU(ctx, l.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1350}); err != nil {
-		t.Fatal(err)
-	}
-	if mtu.lastIndex != index || mtu.current != 1350 || b.topologyWrites != before {
-		t.Fatalf("MTU edit did not bind to retained original: index %d, expected %d", mtu.lastIndex, index)
+	for _, tc := range []struct {
+		name                                                            string
+		repair, down, absent, replaceBefore, replaceAfter, rejectCommit bool
+	}{
+		{name: "healthy"},
+		{name: "ancillary repair", repair: true},
+		{name: "activation repair", down: true},
+		{name: "replacement after repair before MTU", repair: true, replaceBefore: true},
+		{name: "replacement before final verification", repair: true, replaceAfter: true},
+		{name: "absent reconstruction", absent: true},
+		{name: "reconstructed replacement before final verification", absent: true, replaceAfter: true},
+		{name: "retained commit rollback", repair: true, rejectCommit: true},
+		{name: "reconstructed commit rollback", absent: true, rejectCommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			e, store, b := newQueueTestEngine(t)
+			m := &nativeMTUEditManager{b: b, values: make(map[int]int)}
+			e.SetMTUManager(m)
+			l := linkFor(t, "mtu-active", "10.90.86.0/31", "10.90.86.1/31")
+			if _, err := e.Ensure(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			original := b.interfaces[l.ID]
+			m.values[original.IfIndex] = 1500
+			b.repairAncillary = tc.repair
+			if tc.down {
+				b.interfaces[l.ID] = backend.LocalActivation{State: "down", IfIndex: original.IfIndex}
+			}
+			if tc.absent {
+				delete(b.interfaces, l.ID)
+				delete(b.queues, original.IfIndex)
+			}
+			if tc.replaceBefore {
+				b.afterApply = func(id domain.LinkID) { b.newInterface(id, "up") }
+			}
+			if tc.replaceAfter {
+				// For reconstruction, let the first Verify establish the
+				// new generation; inject a change at the final Verify.
+				first := tc.absent
+				b.beforeVerify = func(id domain.LinkID) {
+					if first {
+						first = false
+						return
+					}
+					b.newInterface(id, "up")
+					b.beforeVerify = nil
+				}
+			}
+			if tc.rejectCommit {
+				e.store = &rejectCommitStore{Store: store}
+			}
+			topology := b.topologyWrites
+			p := domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1350}
+			result, err := e.SetMTU(ctx, l.ID, nil, p)
+			if (err != nil) != (tc.replaceBefore || tc.replaceAfter || tc.rejectCommit) {
+				t.Fatalf("unexpected outcome: %+v %v", result, err)
+			}
+			if !tc.absent && m.index != original.IfIndex {
+				t.Fatalf("retained target index=%d want=%d", m.index, original.IfIndex)
+			}
+			if tc.absent && (m.index <= 0 || m.index == original.IfIndex) {
+				t.Fatalf("reconstruction reused stale index %d", m.index)
+			}
+			if tc.replaceBefore || tc.replaceAfter {
+				replacement := b.interfaces[l.ID].IfIndex
+				if replacement == original.IfIndex || m.values[replacement] != 0 || m.undos != 0 {
+					t.Fatal("replacement was tuned or rolled back")
+				}
+				if tc.replaceBefore && m.writes != 0 {
+					t.Fatal("MTU written after replacement before Apply")
+				}
+				if tc.replaceAfter && m.writes != 1 {
+					t.Fatal("expected original write but no compensation on replacement")
+				}
+			}
+			if tc.rejectCommit && (m.undos != 1 || m.values[m.index] != 1500) {
+				t.Fatal("failed publication did not compensate exact applied MTU")
+			}
+			if tc.rejectCommit && tc.absent && b.interfaces[l.ID].IfIndex != 0 {
+				t.Fatal("failed reconstructed edit retained new interface")
+			}
+			s, loadErr := store.Load(ctx)
+			rec, ok := s.Find(l.ID)
+			want := l
+			if err == nil {
+				want.MTU = p
+				if m.values[m.index] != p.Bytes || b.interfaces[l.ID].IfIndex != m.index || !result.DesiredChanged {
+					t.Fatal("successful MTU edit did not bind the published generation")
+				}
+				if !tc.repair && !tc.down && !tc.absent && b.topologyWrites != topology {
+					t.Fatal("healthy edit mutated topology")
+				}
+			}
+			if loadErr != nil || !ok || rec.Desired != want {
+				t.Fatalf("wrong durable intent: %v", loadErr)
+			}
+		})
 	}
 }
 
