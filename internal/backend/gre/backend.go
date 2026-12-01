@@ -360,6 +360,10 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 }
 
 func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) error {
+	return b.validate(ctx, req, observed, candidate, false, nil)
+}
+
+func (b *Backend) validate(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan, freshTarget bool, release *core.AddressRelease) error {
 	obs, ok := observed.(observation)
 	if !ok {
 		return fmt.Errorf("unexpected GRE observation type")
@@ -445,7 +449,10 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		return fmt.Errorf("inspect GRE resource collisions: %w", err)
 	}
 	for _, conflict := range conflicts {
-		if conflict.Owner != req.Link.ID {
+		if freshTarget && release != nil && release.ContainsObservation(conflict.Interface, conflict.Alias, conflict.Claim) {
+			continue // prospective only; ordinary Validate never receives a projection
+		}
+		if freshTarget || conflict.Owner != req.Link.ID {
 			return stlerr.New(stlerr.CodeConflict, "gre_validate", string(req.Link.ID), string(req.Link.Backend), "GRE host resource conflicts with existing state")
 		}
 	}

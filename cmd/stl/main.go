@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -35,7 +36,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/version"
 )
 
-const usage = "simple-tun-link (stl)\n\nUsage:\n  stl help\n  stl menu\n  stl update (--local /root/stl/FILENAME | --mirror https://trusted.example/install.sh) --sha256 TRUSTED_SHA256\n  stl update --signed-mirror https://trusted.example/install.sh\n  stl update --url https://trusted.example/path/stl_vX.Y.Z_linux_ARCH_local-install.sh\n  stl mirror-key enroll --file /root/stl/publisher.pem --fingerprint TRUSTED_SHA256 [--rotate]\n  stl version [--json]\n  stl license\n  stl link list [--json]\n  stl link status <link-id> [--json]\n  stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]\n  stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]\n  " + throughputUsage + "\n  stl link preview --stdin [--json]\n  stl link import --stdin --confirm <preview-token> [--json]\n  stl link export <link-id> [--json]\n  stl link create-wireguard --stdin --output <private-file> [--json]\n  stl link create-wss --stdin --output <private-file> [--json]\n  stl link create-quic --stdin --output <private-file> [--json]\n  stl link create-masque --stdin --output <private-file> [--certificate-file PATH --private-key-file PATH] [--web-origin URL] [--json]\n  stl link create-spoof --creator IPv4:PORT --recipient IPv4:PORT --creator-private IPv4 --recipient-private IPv4 --sources FILE --output PRIVATE-FILE [--device IFACE] [--json]\n  stl link import-spoof --setup PRIVATE-FILE --sources FILE [--device IFACE] [--json]\n  stl link resume-spoof --setup PRIVATE-FILE --sources FILE [--device IFACE] [--json]\n  stl link spoof-status <link-id> [--json]\n  stl link rp-filter plan <link-id> --mode (loose|off) [--interface NIC] [--json]\n  stl link rp-filter apply <link-id> --mode (loose|off) --confirm <link-id> [--interface NIC] [--json]\n  stl link rp-filter restore <link-id> --confirm <link-id> [--json]\n  stl link retire-spoof <link-id> --confirm <link-id> [--json]\n  stl link preview-masque --stdin [--json]\n  stl link import-masque --stdin --confirm <preview-sha256> [--certificate-file PATH --private-key-file PATH] [--web-origin URL] [--json]\n  stl link resume-masque --stdin --confirm <preview-sha256> [--json]\n  stl link reconcile-masque <link-id> --confirm <link-id> [--json]\n  stl link retire-masque <link-id> --confirm <link-id> [--json]\n  stl link preview-quic --stdin [--json]\n  stl link import-quic --stdin --confirm <preview-sha256> [--json]\n  stl link resume-quic --stdin --confirm <preview-sha256> [--json]\n  stl link diagnose-quic <link-id> [--json]\n  stl link diagnose-masque <link-id> [--json]\n  stl link retire-quic <link-id> --confirm <link-id> [--json]\n  stl link reconcile-quic-original <link-id> --confirm <link-id> [--json]\n  stl link reconcile-quic-cold-boot <link-id> --confirm <link-id> [--json]\n  stl link preview-wss --stdin [--json]\n  stl link diagnose-wss <link-id> [--json]\n  stl link plan-wss-replacement <old-link-id> [--json]\n  stl link supersede-wss <old-id> --replacement <new-id> --confirm <old-id> [--json]\n  stl link retire-wss <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-vacant <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-removed <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-repair-vacant <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-original <link-id> --confirm <link-id> [--json]\n  stl link arm-wss-cold-boot <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-cold-boot <link-id> --confirm <link-id> [--json]\n  stl link import-wss --stdin --confirm <preview-sha256> [--json]\n  stl link resume-wss --stdin --confirm <preview-sha256> [--json]\n  stl link create-ipsec --stdin --output <private-file> [--json]\n  stl link activate-ipsec <link-id> --confirm <link-id> [--json]\n  stl link connect-ipsec <link-id> --confirm <link-id> [--json]\n  stl link retire-ipsec <link-id> --confirm <link-id> [--json]\n  stl link reconcile-ipsec <link-id> --confirm <link-id> [--json]\n  stl link reconcile-xfrm-ipsec <link-id> --confirm <link-id> [--json]\n  stl link resume-wireguard --stdin --confirm <setup-digest> [--json]\n  stl link recover-handoff --source <private-temp> --output <private-file> --confirm <link-id> [--json]\n  stl link credential retire <link-id> --confirm <link-id> --public-key <local-public-key> [--json]\n  stl link ensure --stdin [--json]\n  stl link repair <link-id> --confirm <link-id> [--json]\n  stl link pause <link-id> --confirm <link-id> [--allow-dependent] [--json]\n  stl link resume <link-id> --confirm <link-id> [--json]\n  stl link restart <link-id> --confirm <link-id> [--allow-dependent] [--json]\n  stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]\n  stl link set-tx-queue <link-id> <unmanaged|packets> --preview [--json]\n  stl link set-tx-queue <link-id> <unmanaged|packets> --confirm <link-id> [--allow-dependent] [--json]\n  stl link remove <link-id> --confirm <link-id> [--json]\n  stl link restore --all\n  stl doctor ipsec [--json]\n  stl maintenance pre-uninstall --json\n\nAdditional Link commands will be added through tracked GitHub Issues.\n"
+const usage = "simple-tun-link (stl)\n\nUsage:\n  stl help\n  stl menu\n  stl update (--local /root/stl/FILENAME | --mirror https://trusted.example/install.sh) --sha256 TRUSTED_SHA256\n  stl update --signed-mirror https://trusted.example/install.sh\n  stl update --url https://trusted.example/path/stl_vX.Y.Z_linux_ARCH_local-install.sh\n  stl mirror-key enroll --file /root/stl/publisher.pem --fingerprint TRUSTED_SHA256 [--rotate]\n  stl version [--json]\n  stl license\n  stl link list [--json]\n  stl link status <link-id> [--json]\n  stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]\n  stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]\n  " + throughputUsage + "\n  stl link preview --stdin [--json]\n  stl link import --stdin --confirm <preview-token> [--json]\n  stl link export <link-id> [--json]\n  stl link create-wireguard --stdin --output <private-file> [--json]\n  stl link create-wss --stdin --output <private-file> [--json]\n  stl link create-quic --stdin --output <private-file> [--json]\n  stl link create-masque --stdin --output <private-file> [--certificate-file PATH --private-key-file PATH] [--web-origin URL] [--json]\n  stl link create-spoof --creator IPv4:PORT --recipient IPv4:PORT --creator-private IPv4 --recipient-private IPv4 --sources FILE --output PRIVATE-FILE [--device IFACE] [--json]\n  stl link import-spoof --setup PRIVATE-FILE --sources FILE [--device IFACE] [--json]\n  stl link resume-spoof --setup PRIVATE-FILE --sources FILE [--device IFACE] [--json]\n  stl link spoof-status <link-id> [--json]\n  stl link rp-filter plan <link-id> --mode (loose|off) [--interface NIC] [--json]\n  stl link rp-filter apply <link-id> --mode (loose|off) --confirm <link-id> [--interface NIC] [--json]\n  stl link rp-filter restore <link-id> --confirm <link-id> [--json]\n  stl link retire-spoof <link-id> --confirm <link-id> [--json]\n  stl link preview-masque --stdin [--json]\n  stl link import-masque --stdin --confirm <preview-sha256> [--certificate-file PATH --private-key-file PATH] [--web-origin URL] [--json]\n  stl link resume-masque --stdin --confirm <preview-sha256> [--json]\n  stl link reconcile-masque <link-id> --confirm <link-id> [--json]\n  stl link retire-masque <link-id> --confirm <link-id> [--json]\n  stl link preview-quic --stdin [--json]\n  stl link import-quic --stdin --confirm <preview-sha256> [--json]\n  stl link resume-quic --stdin --confirm <preview-sha256> [--json]\n  stl link diagnose-quic <link-id> [--json]\n  stl link diagnose-masque <link-id> [--json]\n  stl link retire-quic <link-id> --confirm <link-id> [--json]\n  stl link reconcile-quic-original <link-id> --confirm <link-id> [--json]\n  stl link reconcile-quic-cold-boot <link-id> --confirm <link-id> [--json]\n  stl link preview-wss --stdin [--json]\n  stl link diagnose-wss <link-id> [--json]\n  stl link plan-wss-replacement <old-link-id> [--json]\n  stl link supersede-wss <old-id> --replacement <new-id> --confirm <old-id> [--json]\n  stl link retire-wss <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-vacant <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-removed <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-repair-vacant <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-original <link-id> --confirm <link-id> [--json]\n  stl link arm-wss-cold-boot <link-id> --confirm <link-id> [--json]\n  stl link reconcile-wss-cold-boot <link-id> --confirm <link-id> [--json]\n  stl link import-wss --stdin --confirm <preview-sha256> [--json]\n  stl link resume-wss --stdin --confirm <preview-sha256> [--json]\n  stl link create-ipsec --stdin --output <private-file> [--json]\n  stl link activate-ipsec <link-id> --confirm <link-id> [--json]\n  stl link connect-ipsec <link-id> --confirm <link-id> [--json]\n  stl link retire-ipsec <link-id> --confirm <link-id> [--json]\n  stl link reconcile-ipsec <link-id> --confirm <link-id> [--json]\n  stl link reconcile-xfrm-ipsec <link-id> --confirm <link-id> [--json]\n  stl link resume-wireguard --stdin --confirm <setup-digest> [--json]\n  stl link recover-handoff --source <private-temp> --output <private-file> --confirm <link-id> [--json]\n  stl link credential retire <link-id> --confirm <link-id> --public-key <local-public-key> [--json]\n  stl link ensure --stdin [--json]\n  stl link repair <link-id> --confirm <link-id> [--json]\n  " + replacementUsage + "\n  stl link pause <link-id> --confirm <link-id> [--allow-dependent] [--json]\n  stl link resume <link-id> --confirm <link-id> [--json]\n  stl link restart <link-id> --confirm <link-id> [--allow-dependent] [--json]\n  stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]\n  stl link set-tx-queue <link-id> <unmanaged|packets> --preview [--json]\n  stl link set-tx-queue <link-id> <unmanaged|packets> --confirm <link-id> [--allow-dependent] [--json]\n  stl link remove <link-id> --confirm <link-id> [--json]\n  stl link restore --all\n  stl doctor ipsec [--json]\n  stl maintenance pre-uninstall --json\n\nAdditional Link commands will be added through tracked GitHub Issues.\n"
 
 const jsonSchemaVersion = 1
 
@@ -45,6 +46,7 @@ const restoreOperationTimeout = 30 * time.Minute
 
 type runtimeOptions struct {
 	stateRoot   string
+	stateStore  state.Store // test-only publication failure injection
 	backends    []backend.Backend
 	probeRunner linux.Runner
 	// Test-only owner-scoped WSS host observation seam. Nil uses real nft,
@@ -180,6 +182,9 @@ func runWithRuntimeInput(args []string, input io.Reader, stdout, stderr io.Write
 		fmt.Fprintf(stdout, "stl %s (commit %s, built %s)\n", version.Version, version.Commit, version.Date)
 		return 0
 	case "link":
+		if len(args) >= 2 && args[1] == "replace" {
+			return linkReplacementCommand(args[2:], input, stdout, stderr, options)
+		}
 		if len(args) >= 2 && (args[1] == "list" || args[1] == "status") {
 			return linkReadCommand(args[1:], stdout, stderr, options)
 		}
@@ -343,8 +348,11 @@ func assembleRuntimeOptions(stateRoot string) (*runtimeOptions, error) {
 // for a Remove. An unrelated unavailable helper, credential store or
 // optional runtime cannot prevent cleanup of an independently owned Link.
 // A missing selected backend still fails closed in the canonical Engine.
-func assembleRuntimeBackendOptions(stateRoot string, selected domain.Backend) (*runtimeOptions, error) {
-	if selected != "" {
+func assembleRuntimeBackendOptions(stateRoot string, selectedBackends ...domain.Backend) (*runtimeOptions, error) {
+	for _, selected := range selectedBackends {
+		if selected == "" {
+			continue
+		}
 		switch selected {
 		case domain.BackendGRE, domain.BackendIPIP, domain.BackendL2TPv3,
 			domain.BackendWireGuard, domain.BackendWireGuardWSS,
@@ -354,7 +362,9 @@ func assembleRuntimeBackendOptions(stateRoot string, selected domain.Backend) (*
 			return nil, runtimeInitFailure(runtimeInitSelection, fmt.Errorf("unknown saved backend"))
 		}
 	}
-	wants := func(kind domain.Backend) bool { return selected == "" || selected == kind }
+	wants := func(kind domain.Backend) bool {
+		return len(selectedBackends) == 0 || slices.Contains(selectedBackends, "") || slices.Contains(selectedBackends, kind)
+	}
 	options := &runtimeOptions{stateRoot: stateRoot}
 	runner := linux.ExecRunner{}
 	options.mtuManager = managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}
@@ -507,7 +517,11 @@ func assembleRuntimeBackendOptions(stateRoot string, selected domain.Backend) (*
 }
 
 func assembleRuntimeOptionsForBackend(stateRoot string, selected domain.Backend) (*runtimeOptions, error) {
-	options, err := assembleRuntimeBackendOptions(stateRoot, selected)
+	return assembleRuntimeOptionsForBackends(stateRoot, selected)
+}
+
+func assembleRuntimeOptionsForBackends(stateRoot string, selected ...domain.Backend) (*runtimeOptions, error) {
+	options, err := assembleRuntimeBackendOptions(stateRoot, selected...)
 	if err != nil {
 		return nil, err
 	}
@@ -543,7 +557,10 @@ func buildRuntimeEngine(options runtimeOptions) (*app.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := state.NewFileStore(options.stateRoot)
+	var store state.Store = state.NewFileStore(options.stateRoot)
+	if options.stateStore != nil {
+		store = options.stateStore
+	}
 	locks := state.NewLockManager(options.stateRoot)
 	var engine *app.Engine
 	if options.restorePersistence != nil {

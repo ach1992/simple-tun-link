@@ -24,7 +24,7 @@ func outstandingSpoofRecovery(s state.Snapshot) int {
 }
 
 func outstandingRestoreObligations(s state.Snapshot) int {
-	return len(s.Links) + len(s.QUICCrashOperations) + len(s.WSSCrashOperations) +
+	return len(s.Links) + len(s.Replacements) + len(s.QUICCrashOperations) + len(s.WSSCrashOperations) +
 		len(s.MASQUEOperations) + outstandingSpoofRecovery(s)
 }
 

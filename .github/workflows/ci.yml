@@ -249,10 +249,11 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_REPOSITORY" = ach1992/simple-tun-link
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iptables
+          sudo modprobe ip_gre
           if ! test -c /dev/net/tun; then sudo modprobe tun; fi
           test -c /dev/net/tun
-      - name: Real MASQUE managed lifecycle and sibling traffic
+      - name: Real MASQUE managed lifecycle, replacement and sibling traffic
         run: bash scripts/e2e/masque-managed-lifecycle.sh
 
   cross-backend:

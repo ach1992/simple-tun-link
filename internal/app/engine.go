@@ -15,7 +15,6 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
-	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -365,6 +364,11 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "remove", string(id), "", "cannot load local state", err)
 	}
+	return e.removeLocked(ctx, id, expected, reconcileIPsec, snapshot)
+}
+
+// Shared canonical Remove once the caller holds the maintenance/Link locks.
+func (e *Engine) removeLocked(ctx context.Context, id domain.LinkID, expected *domain.Link, reconcileIPsec bool, snapshot state.Snapshot) (Result, error) {
 	if _, pending := snapshot.FindMASQUEOperation(id); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "masque",
 			"unresolved MASQUE pre-effect operation requires original-resource reconciliation")
@@ -406,6 +410,13 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 	if err != nil {
 		return result, err
 	}
+	return e.finishRemovalLocked(ctx, prior, result)
+}
+
+// Post-commit cleanup is shared with explicit replacement finalization.
+// It never runs before the canonical Remove has durably removed its owner.
+func (e *Engine) finishRemovalLocked(ctx context.Context, prior domain.Link, result Result) (Result, error) {
+	id := prior.ID
 	// The Link-specific receipt must NOT be created during an indeterminate
 	// publication, backend rollback or unsuccessful restore-unit cleanup.
 	// Only a successful, durable canonical Remove reaches this point.
@@ -545,6 +556,10 @@ func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, s
 
 func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
 	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission, activation backend.Request) (Result, error) {
+	if _, _, err := replacementAdmission(ctx, snapshot, desired, backend.OperationEnsure); err != nil {
+		return Result{}, err
+	}
+
 	if desired.Backend == domain.BackendIPsec {
 		if pending := ipsecRecoveryRequired(snapshot, desired.ID); pending != nil {
 			return Result{}, pending
@@ -849,6 +864,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, string(request.Operation), string(link.ID), string(link.Backend), "cannot reload local state", err)
 	}
+	if _, _, err := replacementAdmission(ctx, fresh, link, request.Operation); err != nil {
+		return Result{}, err
+	}
 	if localTransition && !stateMatchesPrior(fresh, link.ID, prior) {
 		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "committed lifecycle intent changed under resource locks")
 	}
@@ -974,7 +992,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_activate", string(link.ID), "ipsec", "prior IPsec daemon transaction needs explicit reconciliation")
 			}
 		}
-		if err := rejectResourceConflicts(fresh, link.ID, resources); err != nil {
+		if err := rejectEnsureResourceConflicts(ctx, fresh, link, resources); err != nil {
 			return Result{}, err
 		}
 		if entry, pending := fresh.FindPendingSender(link.ID); pending {
@@ -1122,7 +1140,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 	}
 	evidence.Stage = "validate"
-	if err := impl.Validate(ctx, request, observed, plan); err != nil {
+	if err := e.validateReplacementEffect(ctx, fresh, request, impl, observed, plan, resources); err != nil {
 		return Result{}, contextualize(err, stlerr.CodeValidate, string(request.Operation), link, "backend validation failed")
 	}
 
@@ -1868,7 +1886,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			} else if _, staged := snapshot.FindPendingIPsec(link.ID); staged {
 				return fmt.Errorf("IPsec credential intent reserves Link identity")
 			}
-			if err := rejectResourceConflicts(*snapshot, link.ID, resources); err != nil {
+			if err := rejectEnsureResourceConflicts(ctx, *snapshot, link, resources); err != nil {
 				return err
 			}
 			if pending, exists := snapshot.FindPendingSender(link.ID); exists {
@@ -2196,158 +2214,6 @@ func rollbackStatus(undo backend.Rollback, persistenceCompensated bool, operatio
 	}
 	// Neither successful callback alone proves full host convergence.
 	return "completed_unverified"
-}
-
-// reservationClaimsForConflict includes compatibility-only reservations
-// derivable from committed intent. Old GRE state lacks the shared gre/rx claim,
-// but its desired tunnel still reserves that receive identity even when the
-// kernel interface is absent (e.g., before recovery). Never persist or use
-// these inferred claims as ownership proof for Remove or rollback.
-func reservationClaimsForConflict(record state.LinkRecord) []domain.ResourceClaim {
-	claims := record.OwnedResources
-	if record.Desired.Backend == domain.BackendGRE {
-		receive := domain.GREReceiveClaim(record.Desired.Underlay, record.Desired.GRE)
-		if !slices.Contains(claims, receive) {
-			claims = append(slices.Clone(claims), receive)
-		}
-	}
-	return claims
-}
-
-func rejectResourceConflicts(snapshot state.Snapshot, id domain.LinkID, wanted []domain.ResourceClaim) error {
-	for _, record := range snapshot.Links {
-		if record.Desired.ID == id {
-			continue
-		}
-		for _, wantedClaim := range wanted {
-			for _, ownedClaim := range reservationClaimsForConflict(record) {
-				conflict, err := domain.ResourceClaimsConflict(wantedClaim, ownedClaim)
-				if err != nil {
-					return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "", "cannot compare resource ownership", err)
-				}
-				if conflict {
-					return stlerr.New(
-						stlerr.CodeConflict,
-						"validate_resources",
-						string(id),
-						"",
-						fmt.Sprintf("resource %s conflicts with Link %s", wantedClaim.Kind, record.Desired.ID),
-					)
-				}
-			}
-		}
-	}
-	// An interrupted WSS transaction still reserves ALL planned addresses,
-	// listeners, interface identities and host effects. Otherwise a
-	// different Link could reuse those resources before reconciliation.
-	for _, pending := range snapshot.MASQUEOperations {
-		if pending.Intent.ID == id {
-			continue
-		}
-		for _, wantedClaim := range wanted {
-			for _, reserved := range pending.Resources {
-				conflict, err := domain.ResourceClaimsConflict(wantedClaim, reserved)
-				if err != nil {
-					return fmt.Errorf("cannot compare MASQUE pre-effect reservations: %w", err)
-				}
-				if conflict {
-					return stlerr.New(stlerr.CodeConflict, "validate_resources", string(id), "",
-						"resource reserved by unresolved MASQUE operation")
-				}
-			}
-		}
-	}
-	for _, pending := range snapshot.WSSCrashOperations {
-		if pending.Intent.ID == id {
-			continue
-		}
-		for _, wantedClaim := range wanted {
-			for _, reserved := range pending.Resources {
-				conflict, err := domain.ResourceClaimsConflict(wantedClaim, reserved)
-				if err != nil {
-					return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "",
-						"cannot compare interrupted WSS resource reservation", err)
-				}
-				if conflict {
-					return stlerr.New(stlerr.CodeConflict, "validate_resources", string(id), "",
-						"resource reserved by unresolved WSS crash operation")
-				}
-			}
-		}
-	}
-	// An uncommitted QUIC transaction is not a healthy Link, but its full
-	// local WG/helper/interface/address resources remain reserved across
-	// process restarts until exact-owned recovery is available. Never infer
-	// that a missing live listener makes its intent dispensable.
-	for _, pending := range snapshot.QUICCrashOperations {
-		if pending.Plan.Local.LinkID == id {
-			continue
-		}
-		for _, wantedClaim := range wanted {
-			for _, reserved := range pending.Resources {
-				conflict, err := domain.ResourceClaimsConflict(wantedClaim, reserved)
-				if err != nil {
-					return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "",
-						"cannot compare interrupted QUIC resource reservation", err)
-				}
-				if conflict {
-					return stlerr.New(stlerr.CodeConflict, "validate_resources", string(id), "",
-						"resource reserved by unresolved QUIC crash operation")
-				}
-			}
-		}
-	}
-	// Uncommitted IPsec PSK reservations are canonical public Link intents.
-	// Their claims must block all other backends until an explicit, owned
-	// activation/reconciliation path exists; file names alone grant no rights.
-	for _, pending := range snapshot.PendingIPsec {
-		if pending.Link.ID == id {
-			continue
-		}
-		profile, err := ipsec.NewProfile(pending.Link)
-		if err != nil {
-			return stlerr.New(stlerr.CodeState, "validate_resources", string(id), "", "invalid reserved IPsec resource identity")
-		}
-		for _, wantedClaim := range wanted {
-			for _, pendingClaim := range profile.ResourceClaims() {
-				conflict, err := domain.ResourceClaimsConflict(wantedClaim, pendingClaim)
-				if err != nil {
-					return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "", "cannot compare reserved IPsec ownership", err)
-				}
-				if conflict {
-					return stlerr.New(stlerr.CodeConflict, "validate_resources", string(id), "", "resource reserved by pending IPsec Link")
-				}
-			}
-		}
-	}
-	// An uncommitted WireGuard sender reserves its full public provider
-	// identity: interface name, Link addresses/subnet, UDP socket and public
-	// key. Reservation precedes even a receiver handoff publication.
-	for _, pending := range snapshot.PendingSenders {
-		if pending.Link.ID == id {
-			continue
-		}
-		reserved, err := composition.WireGuardProviderClaims(pending.Link.ID,
-			pending.Link.Addresses.Local, pending.Link.WireGuard)
-		if err != nil {
-			return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "",
-				"cannot inspect reserved WireGuard sender claims", err)
-		}
-		for _, wantedClaim := range wanted {
-			for _, reservation := range reserved {
-				conflict, err := domain.ResourceClaimsConflict(wantedClaim, reservation)
-				if err != nil {
-					return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "",
-						"cannot compare reserved WireGuard sender claims", err)
-				}
-				if conflict {
-					return stlerr.New(stlerr.CodeConflict, "validate_resources", string(id), "",
-						"resource reserved by pending WireGuard sender")
-				}
-			}
-		}
-	}
-	return nil
 }
 
 func contextualize(err error, fallback stlerr.Code, operation string, link domain.Link, detail string) error {

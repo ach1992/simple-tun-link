@@ -216,3 +216,23 @@ func TestLiveUDPVacancyFailsClosedOnMalformedOrPartialAllStateInventory(t *testi
 		})
 	}
 }
+
+func TestCollisionInventoryRetainsMASQUEAttributionWithoutGrantingNativeOwnership(t *testing.T) {
+	alias := "stl:masque:lnk_0123456789abcdef0123456789abcdef"
+	runner := resourceRunner{output: map[string]string{
+		"ip -json link show":            fmt.Sprintf(`[{"ifname":"stlm0123456789a","ifalias":%q}]`, alias),
+		"ip -json address show":         `[{"ifname":"stlm0123456789a","addr_info":[{"local":"10.80.20.2","prefixlen":32}]}]`,
+		"ip -json route show table all": `[{"dst":"10.80.20.1","dev":"stlm0123456789a"}]`,
+		"ss -H -u -a -n":                "",
+	}}
+	i := CollisionInspector{Snapshotter: HostSnapshotter{Runner: runner}}
+	got, err := i.Inspect(context.Background(), []domain.ResourceClaim{{Kind: domain.ResourceLinkSubnet, Key: "10.80.20.0/30"}})
+	if err != nil || len(got) != 3 {
+		t.Fatalf("observations: %+v %v", got, err)
+	}
+	for _, r := range got {
+		if r.Owner != "" || r.Interface != "stlm0123456789a" || r.Alias != alias {
+			t.Fatalf("attribution changed ownership: %+v", r)
+		}
+	}
+}

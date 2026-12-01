@@ -62,9 +62,16 @@ func summarizeRecord(record state.LinkRecord) linkSummary {
 	return s
 }
 
+type replacementSummary struct {
+	Original  domain.LinkID          `json:"original_id"`
+	Successor domain.LinkID          `json:"successor_id"`
+	Phase     state.ReplacementPhase `json:"phase"`
+}
+
 type linkListResponse struct {
-	SchemaVersion int           `json:"schema_version"`
-	Links         []linkSummary `json:"links"`
+	Replacements  []replacementSummary `json:"replacements,omitempty"`
+	SchemaVersion int                  `json:"schema_version"`
+	Links         []linkSummary        `json:"links"`
 }
 
 // InterfaceVerified is true only after a live identity/counter check.
@@ -200,8 +207,12 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			summary := summarizeRecord(item)
 			items = append(items, summary)
 		}
+		var replacements []replacementSummary
+		for _, op := range snapshot.Replacements {
+			replacements = append(replacements, replacementSummary{Original: op.Original.Desired.ID, Successor: op.Successor.ID, Phase: op.Phase})
+		}
 		if jsonOutput {
-			if err := json.NewEncoder(stdout).Encode(linkListResponse{SchemaVersion: jsonSchemaVersion, Links: items}); err != nil {
+			if err := json.NewEncoder(stdout).Encode(linkListResponse{SchemaVersion: jsonSchemaVersion, Links: items, Replacements: replacements}); err != nil {
 				fmt.Fprintln(stderr, "cannot encode link list")
 				return 1
 			}
@@ -219,6 +230,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			fmt.Fprintln(stdout)
 		}
 		fmt.Fprintf(stdout, "%d configured link(s)\n", len(items))
+		for _, op := range replacements {
+			fmt.Fprintf(stdout, "Replacement %s -> %s (%s); inspect: stl link replace status %s\n", op.Original, op.Successor, op.Phase, op.Original)
+		}
 		return 0
 	}
 	id := domain.LinkID(args[1])

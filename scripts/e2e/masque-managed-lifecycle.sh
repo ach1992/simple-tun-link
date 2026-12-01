@@ -29,4 +29,4 @@ sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
   GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
   GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
   GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" STL_MASQUE_MANAGED_LAB="$scratch" \
-  "$scratch/stl.test" -test.run '^TestMASQUEManagedLocalLifecycleLab$' -test.v -test.count=1 -test.timeout=340s
+  "$scratch/stl.test" -test.run '^TestMASQUEManagedLocalLifecycleLab$' -test.v -test.count=1 -test.timeout=430s

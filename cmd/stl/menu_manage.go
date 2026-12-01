@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +46,14 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 	if !found {
 		return 1
 	}
+	// Either participant can recover the recorded transaction, including a
+	// committed successor whose original has already been removed.
+	if snapshot, err := state.NewFileStore(createStateRoot(options)).Load(context.Background()); err == nil {
+		if _, pending := snapshot.FindReplacement(id); pending {
+			return menuReplacement(input, reader, out, errOut, options, id)
+		}
+	}
+	replacementAvailable := menuReplacementSourceAvailable(options, selected.Backend)
 	// Keep the selection visible on every subsequent screen. Never require
 	// a human to memorize the opaque Link ID across submenus.
 	for {
@@ -91,6 +100,9 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		}
 		if selected.Backend.SupportsLocalTXQueueEdit() {
 			menuActionOption(out, "13", "Edit TX Queue", "Local transmit queue (packets); confirm", "APPLY")
+		}
+		if replacementAvailable {
+			menuActionOption(out, "14", "Replace transport", "Stage a fresh successor; keep original until verified commit", "STAGE")
 		}
 		menuOption(out, "0", "Back", "Main menu")
 		fmt.Fprint(out, "Choose an action: ")
@@ -174,6 +186,12 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				break
 			}
 			menuConnectIPsec(input, reader, out, errOut, options, selected)
+		case "14":
+			if !replacementAvailable {
+				menuNotice(out, "WARNING", "Selected backend has no qualified reversible replacement transition.")
+				break
+			}
+			return menuReplacement(input, reader, out, errOut, options, id)
 		case "8", "9", "10", "11", "12", "13":
 			editMTU := action == "9"
 			code := 0

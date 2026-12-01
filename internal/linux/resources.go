@@ -17,6 +17,9 @@ type ObservedResource struct {
 	Claim  domain.ResourceClaim
 	Owner  domain.LinkID
 	Source string
+	// Interface and Alias are read-only attribution, not ownership authority.
+	Interface string
+	Alias     string
 }
 
 // ResourceProbe handles one collision-sensitive resource kind whose Linux
@@ -96,7 +99,7 @@ func (s HostSnapshotter) Snapshot(ctx context.Context) (hostSnapshot, error) {
 			ownersByInterface[row.IfName] = parsed
 		}
 		claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: row.IfName}
-		interfaces[row.IfName] = ObservedResource{Claim: claim, Owner: owner, Source: "ip-link"}
+		interfaces[row.IfName] = ObservedResource{Claim: claim, Owner: owner, Source: "ip-link", Interface: row.IfName, Alias: row.IfAlias}
 	}
 
 	addressesResult, err := s.Runner.Run(ctx, ipBinary, "-json", "address", "show")
@@ -117,8 +120,8 @@ func (s HostSnapshotter) Snapshot(ctx context.Context) (hostSnapshot, error) {
 			}
 			prefix := netip.PrefixFrom(addr, info.PrefixLen).Masked()
 			addresses = append(addresses,
-				ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkAddress, Key: addr.String()}, Owner: owner, Source: "ip-address"},
-				ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()}, Owner: owner, Source: "ip-address"},
+				ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkAddress, Key: addr.String()}, Owner: owner, Source: "ip-address", Interface: row.IfName, Alias: interfaces[row.IfName].Alias},
+				ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()}, Owner: owner, Source: "ip-address", Interface: row.IfName, Alias: interfaces[row.IfName].Alias},
 			)
 		}
 	}
@@ -156,9 +159,10 @@ func (s HostSnapshotter) Snapshot(ctx context.Context) (hostSnapshot, error) {
 			continue
 		}
 		routes = append(routes, ObservedResource{
-			Claim:  domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()},
-			Owner:  ownersByInterface[row.Device],
-			Source: "ip-route",
+			Claim:     domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()},
+			Owner:     ownersByInterface[row.Device],
+			Source:    "ip-route",
+			Interface: row.Device, Alias: interfaces[row.Device].Alias,
 		})
 	}
 

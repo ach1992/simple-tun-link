@@ -272,6 +272,9 @@ type interruptedMenuMASQUEHost struct {
 func (h *interruptedMenuMASQUEHost) Inspect(context.Context, domain.Link) (masquebackend.HostObservation, error) {
 	return h.observed, nil
 }
+func (*interruptedMenuMASQUEHost) CheckReplacementAddresses(context.Context, core.AddressRelease, bool) error {
+	return nil
+}
 func (*interruptedMenuMASQUEHost) Preflight(context.Context, domain.Link, bool) error { return nil }
 func (h *interruptedMenuMASQUEHost) Start(_ context.Context, link domain.Link, _ masquebackend.HostObservation) (masquebackend.HostObservation, core.Rollback, error) {
 	before := h.observed

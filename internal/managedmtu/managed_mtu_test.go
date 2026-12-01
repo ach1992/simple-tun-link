@@ -519,3 +519,32 @@ func TestMASQUEManagedMTURefusesForeignOrDriftedOriginal(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedMTUReadOnlyPreflightAndVerification(t *testing.T) {
+	ctx := context.Background()
+	m, r, l, claims := managerFixture(t)
+	if err := m.ValidateDesired(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	req := backend.Request{Operation: backend.OperationEnsure, Link: l, Prior: &l}
+	if err := m.Verify(ctx, req, claims, 91); err == nil {
+		t.Fatal("drifted MTU verified")
+	}
+	if r.ifaces[claims[0].Key].MTU != 1500 {
+		t.Fatal("verification mutated MTU")
+	}
+	if _, _, err := m.Apply(ctx, req, true, claims, 91); err != nil {
+		t.Fatal(err)
+	}
+	m.SetByIndex = func(context.Context, int, int) error { t.Fatal("verification attempted mutation"); return nil }
+	if err := m.Verify(ctx, req, claims, 91); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Verify(ctx, req, claims, 92); err == nil {
+		t.Fatal("changed interface generation verified")
+	}
+	r.routeMTU = 1200
+	if err := m.ValidateDesired(ctx, l); err == nil {
+		t.Fatal("unsafe local MTU preflight accepted")
+	}
+}

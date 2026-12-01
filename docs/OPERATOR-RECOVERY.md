@@ -791,3 +791,67 @@ resolution of the specific uncertain resources; the CLI does not manufacture
 proof. If State publication itself is reported uncertain, reload and inspect
 the exact protected result before another action. A successful reconciliation
 is not a claim of private connectivity or released-artifact acceptance.
+
+
+## Interrupted staged transport replacement
+
+Use `stl link list --json` and `stl link replace status OLD_ID --json`
+to identify the exact recorded participants, phase and token. Never
+replace or discard the original journal just because its last command
+failed. A visible State write after a publication error is not proof of
+durable publication; continuation reconfirms it.
+
+- **staged:** original intent is retained. Recheck both endpoints and
+  cut over explicitly, or cancel with rollback. If the plan/dependencies
+  changed, cancel and preview the new plan.
+- **switching:** original Pause or successor Ensure may be incomplete.
+  Use continue or rollback with the recorded token. The ordinary
+  exact-owned MASQUE journal reconciliation remains available when a
+  pending source effect has a positively verified absence:
+  `stl link reconcile-masque OLD_ID --confirm OLD_ID --json`.
+  If the fresh successor has an uncommitted/ambiguous kernel object,
+  automatic adoption or deletion is not authorized. Inspect its
+  ownership and the actual conflicting resources; preserve the journal
+  and obtain exact-owned reconciliation before retrying.
+- **trial:** verify local state, test bilateral private traffic, and
+  choose commit or rollback. Continue may repair the committed successor
+  without retiring the original.
+- **committing:** the decision is already recorded. Continue retries
+  the exact retirement/finalization, not another cutover. Once the
+  original removal receipt is committed and its material retired, a
+  failure of the separately saved menu offer cleanup can be retried with
+  `stl link retire-masque OLD_ID --confirm OLD_ID --json`. Operator-owned
+  exported files remain untouched.
+- **rolling_back:** continue only after any reported foreign address,
+  unresolved source journal or ambiguous target effect is reconciled.
+  The original credentials are retained; absence of the target name
+  alone does not prove safe restoration of the original's addresses.
+
+If the terminal write fails, keep the returned `terminal` object and
+`recovery_token`. The canonical effects may already be complete even
+though `completed` is false. A definite pre-publication failure leaves
+the journal present; a post-rename failure may leave it visibly absent.
+
+- If present, use the recorded confirmation and action: staged
+  cancellation uses rollback, committing/rolling_back use continue.
+  Do not change the recorded decision.
+- If absent, run the exact command from `error.next_step`, using
+  `stl link replace continue OLD_ID --confirm RECOVERY_TOKEN --json`.
+  Under the existing participant locks this matches the exact surviving
+  records and original retirement receipt, then republishes the
+  unchanged State. A changed participant or present journal is rejected;
+  this cannot authorize a new host effect or delete a live journal.
+  A confirmed result attests State durability, not current connectivity.
+- For a committed original MASQUE removal, the existing exact receipt
+  governs any remaining private menu handoff cleanup. Re-attestation
+  retries that cleanup; if it fails use `stl link retire-masque OLD_ID
+  --confirm OLD_ID --json`. Operator-owned exports are untouched.
+- If the recovery token was lost or the participant State changed, inspect
+  the actual current records and receipts. Journal absence alone is not
+  proof of the earlier transition or its publication; do not invent a
+  historical result or replay the old transition.
+
+Do not infer remote completion from local success; coordinate the
+independently recorded decisions on both endpoints. Keep a management
+path independent of the tunnel being switched. This workflow does not
+promise atomic two-host cutover or zero packet loss.
