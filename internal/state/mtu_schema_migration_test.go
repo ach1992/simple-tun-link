@@ -169,3 +169,24 @@ func TestCurrentStateV3RejectsUnknownNestedMTUFields(t *testing.T) {
 		t.Fatalf("unknown nested MTU field was accepted: %v", err)
 	}
 }
+
+func TestPreTXQueueStateRejectsGraftedPolicyAndMigratesUnmanaged(t *testing.T) {
+	for _, key := range []string{"tx_queue", "TX_QUEUE"} {
+		root := t.TempDir()
+		raw := mtuStateTestDocument(t, preTXQueueSchemaVersion, key, "{}", "committed")
+		if err := os.WriteFile(filepath.Join(root, "state.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewFileStore(root).Load(context.Background()); err == nil || !strings.Contains(err.Error(), "pre-TX-queue") {
+			t.Fatalf("legacy queue graft accepted: %v", err)
+		}
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "state.json"), mtuStateTestDocument(t, preTXQueueSchemaVersion, "", "", "committed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := NewFileStore(root).Load(context.Background())
+	if err != nil || got.SchemaVersion != SchemaVersion || len(got.Links) != 1 || got.Links[0].Desired.TXQueue != (domain.TXQueuePolicy{}) {
+		t.Fatalf("unmanaged migration: %+v %v", got, err)
+	}
+}

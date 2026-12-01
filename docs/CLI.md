@@ -367,6 +367,8 @@ stl link pause <link-id> --confirm <link-id> [--allow-dependent] [--json]
 stl link resume <link-id> --confirm <link-id> [--json]
 stl link restart <link-id> --confirm <link-id> [--allow-dependent] [--json]
 stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]
+stl link set-tx-queue <link-id> <unmanaged|packets> --preview [--json]
+stl link set-tx-queue <link-id> <unmanaged|packets> --confirm <link-id> [--allow-dependent] [--json]
 stl link remove <link-id> --confirm <link-id> [--json]
 stl link restore --all
 stl doctor ipsec [--json]
@@ -524,6 +526,30 @@ whereas interrupted Resume or Restart retains the previously saved intent.
 Remove of a paused Link retires its exact protected generation without
 starting the helper. Local activation is not a peer traffic measurement.
 
+#### Edit TX Queue (MASQUE H2/H3)
+
+Choose **My tunnels -> Edit TX Queue**. Enter an explicit packet count
+(including zero where the kernel accepts it), or **unmanaged**. Review saved,
+effective and requested values, possible interruption and known dependent
+Links; then confirm. This changes only the selected endpoint. It does not
+modify the peer, pairing, protected TLS material or global kernel defaults.
+
+~~~sh
+sudo stl link set-tx-queue YOUR_LINK_ID 2000 --preview --json
+sudo stl link set-tx-queue YOUR_LINK_ID 2000 --confirm YOUR_LINK_ID --json
+~~~
+
+The numbers above are examples, not recommended defaults. A changed active
+policy recreates the selected managed helper and TUN; its private interface
+index and active connections can change. A healthy identical policy is a
+no-op; explicit reapplication may recreate a drifted or absent active Link.
+A paused edit saves intent without activating it, after verified local
+absence. Unmanaged means no queue write on recreation, not restoration of a
+guessed value. The same saved policy applies during helper-only recreation
+and normal restore. Status and diagnose report saved policy and effective
+packet count (unknown if unverified), not queue backlog or measured goodput.
+No throughput improvement is implied.
+
 Restore skips healthy paused Links, including after reboot, but reports unresolved recovery obligations; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
 works for a paused Link using exact ownership. Managed MTU compensation for
@@ -534,10 +560,12 @@ reconstructs the original administrative state without bringing an
 originally down interface up. An interruption before a durable commit can
 leave the previous saved intent and a different local state; inspect status
 and reconcile explicitly. External host
-changes are not continuously supervised. State v8 adds endpoint-local
-pause intent; older saved State migrates as active, not paused. The
-pairing format and desired-link request format do not acquire pause
-intent. An older binary cannot safely consume new State.
+changes are not continuously supervised. State v8 introduced endpoint-local
+pause intent; older saved State migrates as active, not paused. State v9
+adds endpoint-local TX queue policy for MASQUE; older State migrates as
+unmanaged (no queue writes). Neither policy is supplied by the peer handoff.
+The desired-link request format remains unchanged. An older binary cannot
+safely consume new State.
 
 For pause/restart, review potential traffic interruption, including
 dependent tunnels and the current session. A known configured dependency
@@ -584,7 +612,7 @@ confirm `REMOVE`; a separate Link's resources are not selected.
 `throughput` explicitly generates TCP or UDP traffic. `export` deliberately
 discloses a plaintext Setup Link and must never be treated as an ordinary
 diagnostic result. **Host/credential mutation** is explicit in create,
-import, pause, resume, restart, activate/connect, ensure, repair, set-mtu, remove, restore, retire or
+import, pause, resume, restart, activate/connect, ensure, repair, set-mtu, set-tx-queue, remove, restore, retire or
 reconciliation commands; recovery of an original private handoff
 mutates only its verified protected file, not network state.
 
@@ -609,13 +637,15 @@ exit codes, not the English text of the terminal menu.
 | `link repair` | Same local lifecycle result; existing saved Link only |
 | `link pause/resume/restart` | Same result plus `desired_changed`, `desired_lifecycle` (active/paused), verified `local_activation` (up/down/absent and ifindex if present), optional `known_dependent_links` |
 | `link set-mtu` | Same result plus `desired_changed`, independent of `changed` (local resource effects); an unmanaged opt-out may change only desired state |
+| `link set-tx-queue --preview` | Read-only `current` (saved/effective queue), `requested`, desired lifecycle, expected impact and known dependent Links |
+| `link set-tx-queue --confirm` | Local lifecycle result with `tx_queue_policy`, desired_changed, changed and verified local activation |
 | IPsec doctor | Backend, `runtime_mode: "native_exclusive"`, classified checks and `activation_allowed`; successful admission is not peer traffic |
 
 The existing `changed` flag describes Link-resource effects (including
 managed MTU writes), not independent host restore-unit persistence
 publication. A successful operation can restore that persistence
-while returning `changed: false`. `desired_changed` on `link set-mtu`
-reports the saved policy transition separately.
+while returning `changed: false`. Policy edits report `desired_changed`
+separately. MASQUE status/diagnose add `tx_queue` with `saved`, `effective_packets` (null when unknown), and `state` (unmanaged, matched, drift or unknown).
 
 List/status/health entries add `desired_lifecycle` (active, paused or
 superseded) and `local_activation_supported` (implemented adapter

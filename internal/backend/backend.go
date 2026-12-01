@@ -30,8 +30,10 @@ type Request struct {
 	// may observe a partially unloaded daemon and continue scoped cleanup.
 	IPsecRemoveRecovery bool
 	// These flags are issued only by the saved-Link Engine lifecycle.
-	ResumePaused   bool
-	RestartLocal   bool
+	ResumePaused bool
+	RestartLocal bool
+	// EditTXQueue is issued only by the selected saved-Link policy operation.
+	EditTXQueue    bool
 	AllowDependent bool
 	// Optional exact snapshot of known dependent IDs, used by interactive preview.
 	ExpectedDependents *[]domain.LinkID

@@ -79,6 +79,7 @@ type linkStatusResponse struct {
 	GREState          *grebackend.DiagnosticState   `json:"gre_state,omitempty"`
 	IPIPState         *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
 	L2TPv3State       *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
+	TXQueue           *diagnostics.TXQueueStatus    `json:"tx_queue,omitempty"`
 	MASQUEState       *masqueLinkStatus             `json:"masque_state,omitempty"`
 	SpoofState        *spoofLinkStatus              `json:"spoof_state,omitempty"`
 	WireGuardState    *wgbackend.DiagnosticState    `json:"wireguard_state,omitempty"`
@@ -148,6 +149,9 @@ func writeReadFailure(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.
 		fmt.Fprintln(stderr, public.Error())
 		if status != nil && status.LocalActivation != nil {
 			writeLocalActivationSummary(stderr, *status)
+		}
+		if status != nil && status.TXQueue != nil {
+			fmt.Fprintln(stderr, "TX Queue:", status.TXQueue.Summary())
 		}
 		fmt.Fprintf(stderr, "Reason: %s\nNext: %s\n", public.ReasonCode, public.NextStep)
 	}
@@ -248,16 +252,28 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 					observation = *inspected.LocalActivation
 				}
 			}
-		} else if err == nil {
+		} else if err == nil && record.Desired.Backend != domain.BackendMASQUE {
 			observation = observeSavedLocalActivation(ctx, record, selectReadBackend(options, record.Desired.Backend))
 		}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &observation}
+		if record.Desired.Backend == domain.BackendMASQUE {
+			observed, inspectErr := inspectMASQUEHost(ctx, record.Desired, options)
+			_, pending := snapshot.FindMASQUEOperation(id)
+			if inspectErr == nil && !pending {
+				observation = masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
+			}
+			queue := projectMASQUEQueue(record, observed, inspectErr == nil && !pending)
+			response.TXQueue = &queue
+		}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
 				return 1
 			}
 		} else {
 			writeLocalActivationSummary(stdout, response)
+			if response.TXQueue != nil {
+				fmt.Fprintln(stdout, "TX Queue:", response.TXQueue.Summary())
+			}
 			if observation.State == "up" {
 				fmt.Fprintln(stdout, "WARNING: local state differs from paused intent; inspect and explicitly pause again.")
 			}
@@ -329,23 +345,17 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		return 0
 	}
 	if record.Desired.Backend == domain.BackendMASQUE {
-		var inspector interface {
-			DiagnosticState(context.Context, domain.Link) (masquebackend.HostObservation, error)
-		}
-		for _, impl := range options.backends {
-			if impl != nil && impl.Kind() == domain.BackendMASQUE {
-				inspector, _ = impl.(interface {
-					DiagnosticState(context.Context, domain.Link) (masquebackend.HostObservation, error)
-				})
-				break
-			}
-		}
-		if inspector == nil {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "managed MASQUE inspector unavailable")
-		}
-		observed, inspectErr := inspector.DiagnosticState(ctx, record.Desired)
+		observed, inspectErr := inspectMASQUEHost(ctx, record.Desired, options)
+		_, pending := snapshot.FindMASQUEOperation(id)
+		queue := projectMASQUEQueue(record, observed, inspectErr == nil && !pending)
 		if inspectErr != nil {
-			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
+			unknown := backend.LocalActivation{State: "unknown"}
+			response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &unknown, TXQueue: &queue}
+			public := statusInspectionPublicError(ctx, inspectErr)
+			if stlerr.CodeOf(inspectErr) == stlerr.CodeUnsupported {
+				public = stlerr.Public(inspectErr)
+			}
+			return writeReadFailure(stdout, stderr, jsonOutput, public, &response)
 		}
 		private := ""
 		if observed.LocalAddress.IsValid() {
@@ -365,7 +375,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}
 		activation := masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation}
+			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				fmt.Fprintln(stderr, "cannot encode MASQUE status")
@@ -375,6 +385,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			fmt.Fprintf(stdout, "Link %s: MASQUE locally ready=%t, owned unit=%t active=%t, owned TUN=%t, private route=%t (authenticated peer traffic not measured)\n",
 				id, projection.RuntimeReady, projection.UnitOwned, projection.UnitActive, projection.InterfaceOwned, projection.PeerRoute)
 			writeLocalActivationSummary(stdout, response)
+			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 			if activation.State == "absent" {
 				fmt.Fprintln(stdout, "WARNING: local state differs from active intent; inspect and explicitly repair or resume.")
 			}

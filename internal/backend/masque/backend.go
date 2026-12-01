@@ -36,7 +36,9 @@ type HostObservation struct {
 	PeerRoute      bool
 	// RuntimeReady denotes an active original per-Link helper, exact
 	// protected credential identity and the expected owned TUN/route.
-	RuntimeReady bool
+	RuntimeReady   bool
+	TXQueueKnown   bool
+	TXQueuePackets uint32
 }
 
 // Host is deliberately an injected, nonpublic lifecycle adapter. Production
@@ -81,6 +83,19 @@ func (o observation) ObservedResources() []domain.ResourceClaim {
 		r = append(r, domain.ResourceClaim{Kind: domain.ResourceBackendID, Key: "masque/unit/" + string(o.link.ID)})
 	}
 	return r
+}
+
+// Queue observation does not confer ownership or redefine runtime readiness.
+func (h HostObservation) MatchesTXQueue(policy domain.TXQueuePolicy) bool {
+	return !policy.Managed || (h.TXQueueKnown && h.TXQueuePackets == policy.Packets)
+}
+
+// SameRuntime compares exact ownership/lifecycle witnesses. Queue length is
+// volatile local tuning, not an additional authority to stop a unit.
+func (h HostObservation) SameRuntime(other HostObservation) bool {
+	h.TXQueueKnown, other.TXQueueKnown = false, false
+	h.TXQueuePackets, other.TXQueuePackets = 0, 0
+	return h == other
 }
 
 func (h HostObservation) absent() bool {
@@ -201,10 +216,24 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 	return observation{link: link, host: observed}, nil
 }
 
+func observedLink(req core.Request) domain.Link {
+	if req.EditTXQueue && req.Prior != nil {
+		return *req.Prior
+	}
+	return req.Link
+}
+
+func needsRestart(req core.Request, h HostObservation) bool {
+	if !req.RestartLocal {
+		return false
+	}
+	return !req.EditTXQueue || req.Prior == nil || req.Prior.TXQueue != req.Link.TXQueue || !h.MatchesTXQueue(req.Link.TXQueue)
+}
+
 func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Observation) (core.Plan, error) {
 	_ = ctx
 	o, ok := observed.(observation)
-	if !ok || o.link != req.Link {
+	if !ok || o.link != observedLink(req) {
 		return nil, errors.New("MASQUE observed Link identity changed")
 	}
 	if err := validateLink(req.Link); err != nil {
@@ -217,8 +246,8 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 	p := &plan{link: req.Link, resources: claims, before: o.host, after: o.host}
 	switch req.Operation {
 	case core.OperationEnsure:
-		p.start = !o.host.RuntimeReady || req.RestartLocal
-		p.stop = req.RestartLocal && o.host.RuntimeReady
+		p.start = !o.host.RuntimeReady || needsRestart(req, o.host)
+		p.stop = needsRestart(req, o.host) && o.host.RuntimeReady
 	case core.OperationPause:
 		p.stop = !o.host.absent()
 	case core.OperationRemove:
@@ -230,7 +259,8 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 }
 
 func exactCommittedClaims(req core.Request, expected []domain.ResourceClaim) bool {
-	if req.Prior == nil || *req.Prior != req.Link {
+	if req.Prior == nil || (*req.Prior != req.Link &&
+		!(req.EditTXQueue && req.Prior.SameExceptTXQueue(req.Link))) {
 		return false
 	}
 	copyExpected := slices.Clone(expected)
@@ -243,7 +273,7 @@ func exactCommittedClaims(req core.Request, expected []domain.ResourceClaim) boo
 func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) error {
 	o, ok := observed.(observation)
 	p, pok := candidate.(*plan)
-	if !ok || !pok || o.link != req.Link || p.link != req.Link {
+	if !ok || !pok || o.link != observedLink(req) || p.link != req.Link {
 		return errors.New("MASQUE stale host plan")
 	}
 	expected, err := expectedClaims(req.Link)
@@ -251,10 +281,17 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		return errors.New("MASQUE resource claims differ from intended Link")
 	}
 	h := o.host
-	if p.before != h {
+	if !p.before.SameRuntime(h) {
 		return errors.New("MASQUE host generation changed since planning")
 	}
 	local := req.Operation == core.OperationPause || req.ResumePaused || req.RestartLocal
+	if req.EditTXQueue && (req.Prior == nil || !req.Prior.SameExceptTXQueue(req.Link) ||
+		(req.Operation != core.OperationPause && !(req.Operation == core.OperationEnsure && req.RestartLocal))) {
+		return errors.New("MASQUE TX queue edit does not bind exact prior intent")
+	}
+	if req.EditTXQueue && req.Operation == core.OperationPause && !h.absent() {
+		return errors.New("paused MASQUE queue edit requires verified vacancy")
+	}
 	if local {
 		if !exactCommittedClaims(req, expected) {
 			return errors.New("MASQUE local activation requires exact committed owner claims")
@@ -297,7 +334,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		if h.UnitActive && !h.RuntimeReady {
 			return errors.New("MASQUE partial active runtime requires reconciliation")
 		}
-		if p.start != (!h.RuntimeReady || req.RestartLocal) || p.stop != (req.RestartLocal && h.RuntimeReady) {
+		if p.start != (!h.RuntimeReady || needsRestart(req, h)) || p.stop != (needsRestart(req, h) && h.RuntimeReady) {
 			return errors.New("MASQUE start plan stale")
 		}
 		return b.host.Preflight(ctx, req.Link, false)
@@ -320,17 +357,17 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
 	o, ok := observed.(observation)
 	p, pok := candidate.(*plan)
-	if !ok || !pok || o.link != req.Link || p.link != req.Link {
+	if !ok || !pok || o.link != observedLink(req) || p.link != req.Link {
 		return nil, errors.New("MASQUE stale Apply")
 	}
 	if p.Empty() {
 		return nil, errors.New("MASQUE Apply invoked with empty plan")
 	}
-	if p.before != o.host {
+	if !p.before.SameRuntime(o.host) {
 		return nil, errors.New("MASQUE stale Apply generation")
 	}
 	if p.stop && p.start && req.Operation == core.OperationEnsure && req.RestartLocal {
-		restore, err := b.host.Stop(ctx, req.Link, o.host)
+		restore, err := b.host.Stop(ctx, observedLink(req), o.host)
 		if err != nil {
 			return restore, err
 		}
@@ -382,7 +419,7 @@ func (p *plan) VerifyAppliedObservation(verified core.Observation) error {
 	}
 	if p.after.RuntimeReady {
 		if !o.host.RuntimeReady || o.host.UnitGeneration != p.after.UnitGeneration ||
-			(p.after.UnitGeneration == "" && o.host != p.after) {
+			(p.after.UnitGeneration == "" && !o.host.SameRuntime(p.after)) {
 			return errors.Join(errors.New("MASQUE verified unit owner differs from applied generation"), core.ErrIndeterminateHostEffect)
 		}
 	} else if !o.host.absent() {
@@ -399,6 +436,9 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 	h := o.(observation).host
 	switch req.Operation {
 	case core.OperationEnsure:
+		if !h.MatchesTXQueue(req.Link.TXQueue) {
+			return nil, errors.New("MASQUE requested TX queue value not verified; inspect or explicitly restart the selected Link")
+		}
 		if !h.RuntimeReady || !h.UnitOwned || !h.UnitActive || !h.InterfaceOwned ||
 			!h.InterfaceExists || !h.PeerRoute || h.LocalAddress != req.Link.Addresses.Local {
 			return nil, errors.New("MASQUE owned service/TUN/route not fully ready")

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"golang.org/x/sys/unix"
 )
 
@@ -156,7 +157,10 @@ func readPrivateFile(path string, maxBytes int64) ([]byte, error) {
 	return raw, nil
 }
 
-func createPrivateTun(name string, mtu int, own, peer netip.Addr, owner domain.LinkID) (*os.File, error) {
+func createPrivateTun(name string, mtu int, own, peer netip.Addr, owner domain.LinkID, queue domain.TXQueuePolicy) (*os.File, error) {
+	if err := queue.Validate(); err != nil {
+		return nil, err
+	}
 	if _, err := net.InterfaceByName(name); err == nil {
 		return nil, errors.New("MASQUE owned interface already exists")
 	} else if !errors.Is(err, net.ErrClosed) {
@@ -179,6 +183,60 @@ func createPrivateTun(name string, mtu int, own, peer netip.Addr, owner domain.L
 		file.Close()
 		return nil, fmt.Errorf("MASQUE exclusive TUN creation failed: %w", err)
 	}
+	// The exclusive nonpersistent TUN descriptor pins this creation until
+	// setup finishes. A rejected or unverified queue write closes it.
+	var verifyQueue func() error
+	if queue.Managed {
+		checkTun := func() error {
+			got, err := unix.NewIfreq(name)
+			if err != nil {
+				return err
+			}
+			if err := unix.IoctlIfreq(fd, unix.TUNGETIFF, got); err != nil {
+				return err
+			}
+			if got.Name() != name {
+				return fmt.Errorf("exclusive TUN identity changed")
+			}
+			return nil
+		}
+		if err := checkTun(); err != nil {
+			file.Close()
+			return nil, err
+		}
+		iface, err := net.InterfaceByName(name)
+		if err == nil {
+			verifyQueue = func() error {
+				if err := checkTun(); err != nil {
+					return err
+				}
+				current, err := net.InterfaceByIndex(iface.Index)
+				if err != nil || current.Name != name {
+					return fmt.Errorf("exclusive TUN index changed")
+				}
+				c, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+				defer cancel()
+				value, err := linux.ReadLinkTXQueueByIndex(c, iface.Index)
+				if err != nil {
+					return err
+				}
+				if value != queue.Packets {
+					return fmt.Errorf("requested TX queue length not retained")
+				}
+				return checkTun()
+			}
+			c, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+			err = linux.SetLinkTXQueueByIndex(c, iface.Index, queue.Packets)
+			cancel()
+			if err == nil {
+				err = verifyQueue()
+			}
+		}
+		if err != nil {
+			file.Close()
+			return nil, fmt.Errorf("MASQUE owned TUN TX queue setup: %w", err)
+		}
+	}
 	runIP := func(args ...string) error {
 		c, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 		defer cancel()
@@ -200,6 +258,12 @@ func createPrivateTun(name string, mtu int, own, peer netip.Addr, owner domain.L
 			return nil, err
 		}
 	}
+	if verifyQueue != nil {
+		if err := verifyQueue(); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("MASQUE owned TUN TX queue final verification: %w", err)
+		}
+	}
 	return file, nil
 }
 
@@ -207,7 +271,7 @@ func createPrivateTun(name string, mtu int, own, peer netip.Addr, owner domain.L
 // Engine: the only persistent owner is the STL Engine which provisions and
 // supervises the exact per-Link service/config. No default route, nft rule,
 // forwarding policy or unrelated interface is changed.
-func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
+func RunDialAgent(ctx context.Context, cfg DialAgentConfig, queue domain.TXQueuePolicy) error {
 	own, peer, err := cfg.Validate()
 	if err != nil {
 		return err
@@ -271,7 +335,7 @@ func RunDialAgent(ctx context.Context, cfg DialAgentConfig) error {
 	// down or the underlay is temporarily unavailable. Create exactly one
 	// exclusive TUN first, then reconnect the authenticated capsule stream
 	// without destroying the local route or misreporting peer connectivity.
-	file, err := createPrivateTun(cfg.Interface, cfg.MTU, own, peer, cfg.LinkID)
+	file, err := createPrivateTun(cfg.Interface, cfg.MTU, own, peer, cfg.LinkID, queue)
 	if err != nil {
 		return err
 	}

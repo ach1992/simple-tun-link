@@ -1,0 +1,262 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+
+	"github.com/ach1992/simple-tun-link/internal/app"
+	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
+	"github.com/ach1992/simple-tun-link/internal/diagnostics"
+	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
+)
+
+func parseTXQueuePolicy(raw string) (domain.TXQueuePolicy, error) {
+	if raw == "unmanaged" {
+		return domain.TXQueuePolicy{}, nil
+	}
+	n, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return domain.TXQueuePolicy{}, err
+	}
+	return domain.TXQueuePolicy{Managed: true, Packets: uint32(n)}, nil
+}
+
+func humanTXQueuePolicy(p domain.TXQueuePolicy) string {
+	if !p.Managed {
+		return "unmanaged"
+	}
+	return fmt.Sprintf("%d packets", p.Packets)
+}
+
+func inspectMASQUEHost(ctx context.Context, link domain.Link, options *runtimeOptions) (masquebackend.HostObservation, error) {
+	inspector, ok := selectReadBackend(options, domain.BackendMASQUE).(interface {
+		DiagnosticState(context.Context, domain.Link) (masquebackend.HostObservation, error)
+	})
+	if !ok {
+		return masquebackend.HostObservation{}, stlerr.New(stlerr.CodeUnsupported, "masque_inspect", string(link.ID), "masque", "managed MASQUE inspector unavailable")
+	}
+	return inspector.DiagnosticState(ctx, link)
+}
+
+func projectMASQUEQueue(record state.LinkRecord, observed masquebackend.HostObservation, verified bool) diagnostics.TXQueueStatus {
+	p := record.Desired.TXQueue
+	result := diagnostics.TXQueueStatus{Saved: p, State: "unknown"}
+	if verified && masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State == "up" && observed.TXQueueKnown {
+		value := observed.TXQueuePackets
+		result.EffectivePackets = &value
+		if p.Managed {
+			result.State = "matched"
+			if p.Packets != value {
+				result.State = "drift"
+			}
+		}
+	}
+	if !p.Managed {
+		result.State = "unmanaged"
+	}
+	return result
+}
+
+// The CLI and menu share this read-only preview. State and observed generation
+// are snapshots; only the Engine can authorize a subsequent mutation.
+type txQueuePreview struct {
+	SchemaVersion    int                       `json:"schema_version"`
+	LinkID           domain.LinkID             `json:"link_id"`
+	Current          diagnostics.TXQueueStatus `json:"current"`
+	Requested        domain.TXQueuePolicy      `json:"requested"`
+	DesiredLifecycle string                    `json:"desired_lifecycle"`
+	Impact           string                    `json:"impact"`
+	DependentLinks   []domain.LinkID           `json:"known_dependent_links"`
+}
+
+func previewTXQueue(id domain.LinkID, policy domain.TXQueuePolicy, options *runtimeOptions, expected *state.LinkRecord) (txQueuePreview, state.LinkRecord, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), readOperationTimeout)
+	defer cancel()
+	root := createStateRoot(options)
+	store := state.NewFileStore(root)
+	s, err := store.Load(ctx)
+	if err != nil {
+		return txQueuePreview{}, state.LinkRecord{}, stlerr.New(stlerr.CodeState, "link_set_tx_queue", string(id), "", "Cannot read saved Link state")
+	}
+	record, ok := s.Find(id)
+	if !ok {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "", "Link is not committed")
+	}
+	if !record.Desired.Backend.SupportsLocalTXQueueEdit() {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeUnsupported, "link_set_tx_queue", string(id), string(record.Desired.Backend), "TX Queue editing is not qualified for this backend")
+	}
+	if _, pending := s.FindMASQUEOperation(id); pending {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Unresolved MASQUE operation; reconcile before editing")
+	}
+	if expected != nil && (record.Desired != expected.Desired || record.Paused != expected.Paused) {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Saved Link changed; select it again")
+	}
+	if options == nil {
+		options, err = assembleRuntimeOptionsForBackend(root, domain.BackendMASQUE)
+	}
+	var observed masquebackend.HostObservation
+	if err == nil {
+		observed, err = inspectMASQUEHost(ctx, record.Desired, options)
+	}
+	valid := err == nil
+	queue := projectMASQUEQueue(record, observed, valid)
+	impact, lifecycle := "may_recreate", "active"
+	if record.Paused {
+		impact, lifecycle = "save_only", "paused"
+		if !valid || masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State != "absent" {
+			impact = "verify_paused"
+		}
+	} else if valid && record.Desired.TXQueue == policy && masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State == "up" && observed.MatchesTXQueue(policy) {
+		impact = "no_change"
+	}
+	// Do not reuse a preview if the saved generation changed while reading.
+	fresh, err := store.Load(ctx)
+	now, present := fresh.Find(id)
+	_, pending := fresh.FindMASQUEOperation(id)
+	if err != nil || !present || pending || now.Desired != record.Desired || now.Paused != record.Paused || now.MASQUELastEffectNonce != record.MASQUELastEffectNonce || !slices.Equal(now.OwnedResources, record.OwnedResources) {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Saved Link or pending operation changed during preview")
+	}
+	return txQueuePreview{SchemaVersion: jsonSchemaVersion, LinkID: id, Current: queue, Requested: policy, DesiredLifecycle: lifecycle, Impact: impact, DependentLinks: app.KnownLocalDependents(fresh, id)}, record, nil
+}
+
+func txQueueImpactText(p txQueuePreview) string {
+	switch p.Impact {
+	case "save_only":
+		return "Save local policy; the Link stays paused. Resume applies it."
+	case "no_change":
+		return "Already matches the observed local policy; no restart expected unless local state changes."
+	case "verify_paused":
+		return "Local absence is not verified. The edit can save only while the original Link is absent; it never resumes a paused Link."
+	default:
+		return "The selected local helper/TUN may be recreated. Traffic and dependent tunnels may be interrupted."
+	}
+}
+
+func linkTXQueueCommand(args []string, out, errOut io.Writer, options *runtimeOptions) int {
+	jsonOutput := slices.Contains(args, "--json")
+	fail := func(detail string) int {
+		return readCommandError(out, errOut, jsonOutput, stlerr.CodeInvalid, "link_set_tx_queue", detail)
+	}
+	const usage = "usage: stl link set-tx-queue <id> <unmanaged|packets> (--preview | --confirm <id> [--allow-dependent]) [--json]"
+	if len(args) < 4 {
+		return fail(usage)
+	}
+	id := domain.LinkID(args[1])
+	policy, err := parseTXQueuePolicy(args[2])
+	if id.Validate() != nil || err != nil {
+		return fail("Choose a saved Link ID and unmanaged or a valid non-negative packet count.")
+	}
+	if args[3] == "--preview" {
+		if len(args) != 4 && !(len(args) == 5 && args[4] == "--json") {
+			return fail(usage)
+		}
+		p, _, err := previewTXQueue(id, policy, options, nil)
+		if err != nil {
+			return readCommandPublicError(out, errOut, jsonOutput, stlerr.Public(err))
+		}
+		if jsonOutput {
+			if json.NewEncoder(out).Encode(p) != nil {
+				return 1
+			}
+			return 0
+		}
+		fmt.Fprintf(out, "Link %s: TX Queue preview (no changes)\n%s\nRequested: %s\n%s\n", id, p.Current.Summary(), humanTXQueuePolicy(policy), txQueueImpactText(p))
+		if len(p.DependentLinks) > 0 {
+			fmt.Fprintf(out, "Known configured dependent Links: %v\n", p.DependentLinks)
+		}
+		return 0
+	}
+	if len(args) < 5 || args[3] != "--confirm" || args[4] != string(id) {
+		return fail(usage)
+	}
+	choice := app.ActivationRequest{Action: "set-tx-queue"}
+	seenJSON := false
+	for _, flag := range args[5:] {
+		switch {
+		case flag == "--json" && !seenJSON:
+			seenJSON = true
+		case flag == "--allow-dependent" && !choice.AllowDependent:
+			choice.AllowDependent = true
+		default:
+			return fail(usage)
+		}
+	}
+	return executeLinkMutationWithActivation("link_set_tx_queue", domain.Link{TXQueue: policy}, id, jsonOutput, out, errOut, options, nil, nil, &choice)
+}
+
+func menuSavedTXQueue(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, options *runtimeOptions, selected state.LinkRecord) int {
+	stdin, ok := input.(*os.File)
+	stdout, okOut := out.(*os.File)
+	if !ok || !okOut || !terminalIsInteractive(stdin) || !terminalIsInteractive(stdout) {
+		fmt.Fprintln(errOut, "Edit TX Queue requires an interactive terminal; use stl link set-tx-queue for automation. No changes made.")
+		return 2
+	}
+	l := selected.Desired
+	menuActionSection(out, "Edit TX Queue / preview", "APPLY")
+	menuCopyLine(out, "Link ID", string(l.ID))
+	menuField(out, "Saved TX Queue", humanTXQueuePolicy(l.TXQueue))
+	menuProse(out, "Packets in this endpoint's transmit queue setting. Unmanaged lets the kernel choose on recreation; it does not set a guessed default.")
+	var policy domain.TXQueuePolicy
+	for {
+		fmt.Fprint(out, "New TX Queue (unmanaged or packets; Enter cancels): ")
+		raw, err := readMenuAnswer(reader)
+		if errors.Is(err, io.EOF) || err == nil && raw == "" {
+			menuNotice(out, "INFO", "Edit cancelled. No changes made.")
+			return 0
+		}
+		if err != nil {
+			menuNotice(out, "WARNING", "Invalid input. No changes made.")
+			return 2
+		}
+		policy, err = parseTXQueuePolicy(raw)
+		if err == nil {
+			break
+		}
+		menuNotice(out, "WARNING", "Choose unmanaged or a valid non-negative packet count.")
+	}
+	p, record, err := previewTXQueue(l.ID, policy, options, &selected)
+	if err != nil {
+		menuNotice(out, "WARNING", stlerr.Public(err).Detail+"; no changes made.")
+		return 1
+	}
+	menuField(out, "Current TX Queue", p.Current.Summary())
+	menuField(out, "Requested TX Queue", humanTXQueuePolicy(policy))
+	menuProse(out, txQueueImpactText(p))
+	choice := app.ActivationRequest{Action: "set-tx-queue", Expected: &record.Desired, ExpectedPaused: &record.Paused, ExpectedDependents: &p.DependentLinks}
+	token := "APPLY"
+	// A matching preview may drift before the locked plan. Do not grant
+	// dependent disruption unless the operator explicitly acknowledges it.
+	if !record.Paused && len(p.DependentLinks) > 0 {
+		menuProse(out, "Known configured dependent Links (not a complete topology):")
+		for _, dep := range p.DependentLinks {
+			menuCopyLine(out, "Dependent", string(dep))
+		}
+		menuNotice(out, "WARNING", "If recreation is needed, these Links may lose connectivity.")
+		choice.AllowDependent = true
+		token += " DEPENDENTS"
+	}
+	if err := clearQueuedMenuConfirmation(input, reader); err != nil {
+		fmt.Fprintln(errOut, "Cannot establish fresh confirmation; no changes made.")
+		return 2
+	}
+	fmt.Fprintf(out, "To confirm, type %s (Enter cancels): ", menuActionToken(out, token))
+	answer, err := readMenuAnswer(reader)
+	if errors.Is(err, io.EOF) || err == nil && answer != token {
+		menuNotice(out, "INFO", "Operation cancelled. No changes made.")
+		return 0
+	}
+	if err != nil {
+		menuNotice(out, "WARNING", "Invalid confirmation. No changes made.")
+		return 2
+	}
+	return executeLinkMutationWithActivation("link_set_tx_queue", domain.Link{TXQueue: policy}, l.ID, false, out, errOut, options, &record.Desired, nil, &choice)
+}

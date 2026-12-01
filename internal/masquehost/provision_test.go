@@ -401,3 +401,42 @@ func TestMASQUEH3WebOriginBoundLocallyAndRetryStable(t *testing.T) {
 		t.Fatal("changed config used old digest")
 	}
 }
+
+func TestMASQUEQueuePolicyDoesNotRewriteCredentialGeneration(t *testing.T) {
+	l, d := generateTestLinks(t)
+	issue, err := masque.GeneratePair(l.ID, l.MASQUE.TLSServerName, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer issue.Clear()
+	root := t.TempDir()
+	for _, link := range []domain.Link{l, d} {
+		original, files, err := BuildMaterial(root, link, issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := original
+		edited.TXQueue = domain.TXQueuePolicy{Managed: true}
+		if err := VerifyMaterialBundle(root, edited, files); err != nil {
+			t.Fatal(err)
+		}
+		rebuilt, more, err := BuildMaterial(root, edited, issue)
+		if err != nil || rebuilt.MASQUE.MaterialSHA256 != original.MASQUE.MaterialSHA256 || !bytes.Equal(files["agent.json"], more["agent.json"]) {
+			t.Fatal("queue policy altered original protected material")
+		}
+		ClearFiles(files)
+		ClearFiles(more)
+		h, err := New(root, "/usr/local/bin/stl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, err := h.helperArgs(edited)
+		if err != nil || len(args) != 6 || args[4] != "--tx-queue-length" || args[5] != "0" {
+			t.Fatalf("zero queue not bound to exact unit argv: %v %v", args, err)
+		}
+		args, err = h.helperArgs(original)
+		if err != nil || len(args) != 4 {
+			t.Fatal("unmanaged changed legacy unit argv")
+		}
+	}
+}

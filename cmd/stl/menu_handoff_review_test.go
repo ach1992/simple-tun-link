@@ -277,7 +277,8 @@ func (h *interruptedMenuMASQUEHost) Start(_ context.Context, link domain.Link, _
 	before := h.observed
 	h.observed = masquebackend.HostObservation{UnitExists: true, UnitOwned: true,
 		UnitActive: true, InterfaceExists: true, InterfaceOwned: true, InterfaceIndex: 29,
-		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true}
+		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true,
+		TXQueueKnown: true, TXQueuePackets: link.TXQueue.Packets}
 	return h.observed, func(context.Context) error { h.observed = before; return nil }, nil
 }
 func (h *interruptedMenuMASQUEHost) Stop(context.Context, domain.Link, masquebackend.HostObservation) (core.Rollback, error) {
@@ -825,5 +826,46 @@ func TestMASQUEInterruptedRemoveCleanupFailureReportsCommittedTruth(t *testing.T
 	}
 	if actual, err := os.ReadFile(fixture.offerPath); err != nil || string(actual) != unrelated {
 		t.Fatal("receipt-bound continuation erased substituted private offer", err)
+	}
+}
+
+func TestMASQUELocalQueueEditPreservesOriginalHandoff(t *testing.T) {
+	fixture := newMenuMASQUEFixture(t, false)
+	ctx := context.Background()
+	var selected domain.Link
+	// Model an already committed local policy edit without changing the
+	// immutable handoff or material generation.
+	if err := fixture.store.Update(ctx, func(s *state.Snapshot) error {
+		record, ok := s.Find(fixture.id)
+		if !ok {
+			return errors.New("missing original Link")
+		}
+		record.Desired.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
+		selected = record.Desired
+		s.Upsert(record)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := validatedSavedProtectedMenuOffer(fixture.options, selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validatedExternalMASQUEMenuOffer(fixture.options, selected, fixture.cliOutput); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareOriginalMASQUEHandoffForRemoval(fixture.options, selected.ID, selected)
+	if err != nil || prepared == nil {
+		t.Fatalf("original handoff retirement not available: %v", err)
+	}
+	offer, private, err := decodeMASQUEOffer(strings.NewReader(raw), fixture.options.stateRoot)
+	defer clear(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offer.Clear()
+	offer.Receiver.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
+	if err := offer.Validate(fixture.options.stateRoot); err == nil {
+		t.Fatal("peer handoff acquired a local queue policy")
 	}
 }

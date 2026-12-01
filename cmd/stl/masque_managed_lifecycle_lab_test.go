@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,6 +30,21 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
+
+// Capture the original safe inspection error at its source: the public CLI
+// deliberately redacts raw backend causes. This wrapper is fixture-only.
+type masqueLabInspectionHost struct {
+	*masquehost.Host
+	lastInspectError error
+}
+
+func (h *masqueLabInspectionHost) Inspect(ctx context.Context, link domain.Link) (masquebackend.HostObservation, error) {
+	observed, err := h.Host.Inspect(ctx, link)
+	if err != nil {
+		h.lastInspectError = err
+	}
+	return observed, err
+}
 
 // This fixture owns a disposable hosted PR runner's veth pair, peer network
 // namespace, synthetic credentials and per-Link systemd transient services.
@@ -80,7 +97,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil || string(pid1) != "systemd\n" {
 		t.Fatal("requires real systemd PID1")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cmd := func(args ...string) {
 		t.Helper()
@@ -123,7 +140,8 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	impl, err := masquebackend.New(host)
+	traceHost := &masqueLabInspectionHost{Host: host}
+	impl, err := masquebackend.New(traceHost)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +190,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	startPeer := func(f *fixture) {
 		t.Helper()
 		config := filepath.Join(f.peerRoot, "masque", string(f.peer.ID), "agent.json")
-		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", "dial", "--config", config)
+		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", "dial", "--config", config, "--tx-queue-length", strconv.FormatUint(uint64(f.peer.TXQueue.Packets), 10))
 		f.proc.Stdout, f.proc.Stderr = os.Stdout, os.Stderr
 		if err := f.proc.Start(); err != nil {
 			t.Fatal(err)
@@ -186,20 +204,29 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		_ = f.proc.Wait()
 		f.proc = nil
 	}
-	traffic := func(f *fixture) {
+	trafficWithin := func(f *fixture, budget time.Duration) {
 		t.Helper()
-		deadline := time.Now().Add(18 * time.Second)
+		deadline := time.Now().Add(budget)
 		for time.Now().Before(deadline) {
 			peer := f.link.Addresses.Peer.Addr().String()
 			own := f.link.Addresses.Local.Addr().String()
 			if exec.CommandContext(ctx, "ping", "-q", "-c", "1", "-W", "1", "-I", own, peer).Run() == nil &&
 				exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, "ping", "-q", "-c", "1", "-W", "1", "-I", peer, own).Run() == nil {
+				iface, _ := masque.AgentInterfaceName(f.peer.ID)
+				output, err := exec.CommandContext(ctx, "/usr/bin/ip", "-n", ns, "-json", "link", "show", "dev", iface).Output()
+				var rows []struct {
+					TXQueue *uint32 `json:"txqlen"`
+				}
+				if err != nil || json.Unmarshal(output, &rows) != nil || len(rows) != 1 || rows[0].TXQueue == nil || *rows[0].TXQueue != f.peer.TXQueue.Packets {
+					t.Fatalf("peer-local dial queue not retained: %v %s", err, output)
+				}
 				return
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
-		t.Fatalf("bilateral private traffic not recovered for %s", f.link.MASQUE.TransportName())
+		t.Fatalf("bilateral private traffic not recovered for %s within %s", f.link.MASQUE.TransportName(), budget)
 	}
+	traffic := func(f *fixture) { t.Helper(); trafficWithin(f, 18*time.Second) }
 	observe := func(f *fixture) masquebackend.HostObservation {
 		t.Helper()
 		o, e := host.Inspect(ctx, f.link)
@@ -224,8 +251,9 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		t.Helper()
 		var out, errOut bytes.Buffer
 		id := string(f.link.ID)
+		traceHost.lastInspectError = nil
 		if code := linkLifecycleCommand([]string{name, id, "--confirm", id, "--json"}, nil, &out, &errOut, opts); code != 0 {
-			t.Fatalf("%s failed: %s %s", name, out.String(), errOut.String())
+			t.Fatalf("%s failed: %s %s; exact backend Inspect error: %v", name, out.String(), errOut.String(), traceHost.lastInspectError)
 		}
 		var result lifecycleResultResponse
 		if json.Unmarshal(out.Bytes(), &result) != nil || result.Changed != changed || result.LocalActivation == nil || result.LocalActivation.State != want {
@@ -240,6 +268,51 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		if json.Unmarshal(out.Bytes(), &status) != nil || status.LocalActivation == nil || status.LocalActivation.State != want ||
 			!status.Link.LocalActivationSupported || status.Connectivity != "not_measured" {
 			t.Fatalf("invalid local status: %s", out.String())
+		}
+	}
+	editQueue := func(f *fixture, policy domain.TXQueuePolicy, wantState string, changed, desiredChanged bool) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		id := string(f.link.ID)
+		raw := "unmanaged"
+		if policy.Managed {
+			raw = strconv.FormatUint(uint64(policy.Packets), 10)
+		}
+		if code := linkLifecycleCommand([]string{"set-tx-queue", id, raw, "--preview", "--json"}, nil, &out, &errOut, opts); code != 0 {
+			t.Fatalf("queue preview: %s %s", out.String(), errOut.String())
+		}
+		var preview txQueuePreview
+		if json.Unmarshal(out.Bytes(), &preview) != nil || preview.LinkID != f.link.ID || preview.Requested != policy || preview.Current.Saved != f.link.TXQueue {
+			t.Fatal("queue preview projection differs from saved/requested intent")
+		}
+		out.Reset()
+		errOut.Reset()
+		traceHost.lastInspectError = nil
+		if code := linkLifecycleCommand([]string{"set-tx-queue", id, raw, "--confirm", id, "--json"}, nil, &out, &errOut, opts); code != 0 {
+			t.Fatalf("queue edit: %s %s; exact backend Inspect error: %v", out.String(), errOut.String(), traceHost.lastInspectError)
+		}
+		var result lifecycleResultResponse
+		if json.Unmarshal(out.Bytes(), &result) != nil || result.Operation != "link_set_tx_queue" || result.Changed != changed || result.DesiredChanged == nil || *result.DesiredChanged != desiredChanged || result.TXQueuePolicy == nil || *result.TXQueuePolicy != policy || result.LocalActivation == nil || result.LocalActivation.State != wantState {
+			t.Fatalf("unexpected queue edit result: %s", out.String())
+		}
+		f.link.TXQueue = policy
+		if got := saved(f); got.Desired != f.link || got.Paused != (wantState == "absent") {
+			t.Fatal("queue edit changed unrelated saved intent")
+		}
+		out.Reset()
+		errOut.Reset()
+		if code := linkReadCommand([]string{"status", id, "--json"}, &out, &errOut, opts); code != 0 {
+			t.Fatalf("queue status: %s %s", out.String(), errOut.String())
+		}
+		var status linkStatusResponse
+		if json.Unmarshal(out.Bytes(), &status) != nil || status.TXQueue == nil || status.TXQueue.Saved != policy {
+			t.Fatal("saved queue status missing")
+		}
+		if wantState == "absent" && status.TXQueue.EffectivePackets != nil {
+			t.Fatal("absent TUN acquired a measured queue")
+		}
+		if wantState == "up" && policy.Managed && (status.TXQueue.EffectivePackets == nil || *status.TXQueue.EffectivePackets != policy.Packets || status.TXQueue.State != "matched") {
+			t.Fatal("managed queue status not verified")
 		}
 	}
 	for i, transport := range []string{"h2", "h3"} {
@@ -260,6 +333,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		peer := link
 		peer.MASQUE.Role = "dial"
+		peer.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: uint32(777 + i)}
 		peer.Underlay.Local, peer.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
 		peer.Addresses.Local, peer.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
 		pair, err := masque.GeneratePair(id, link.MASQUE.TLSServerName, 7)
@@ -451,6 +525,8 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			t.Fatal("paused state not committed")
 		}
 		action(f, "pause", "absent", false)
+		policy := domain.TXQueuePolicy{Managed: true, Packets: uint32(513 + i)}
+		editQueue(f, policy, "absent", false, true)
 		if _, err := engine.Repair(ctx, f.link.ID, nil); err == nil {
 			t.Fatal("ordinary repair resumed paused Link")
 		}
@@ -463,6 +539,9 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		traffic(sibling)
 		action(f, "resume", "up", true)
 		resumed := observe(f)
+		if !resumed.MatchesTXQueue(policy) {
+			t.Fatal("Resume did not restore saved local queue")
+		}
 		if resumed.InvocationID == original.InvocationID || resumed.InvocationID == "" {
 			t.Fatal("Resume did not establish a new exact systemd invocation")
 		}
@@ -471,8 +550,21 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		traffic(f)
 		action(f, "resume", "up", false)
+		editQueue(f, policy, "up", false, false)
+		if observe(f) != resumed {
+			t.Fatal("identical queue edit restarted the selected Link")
+		}
+		policy.Packets += 100
+		editQueue(f, policy, "up", true, true)
+		if got := observe(f); !got.MatchesTXQueue(policy) || got.UnitGeneration == resumed.UnitGeneration {
+			t.Fatal("queue edit did not verify a new owned definition")
+		}
+		traffic(f)
 		action(f, "restart", "up", true)
 		restarted := observe(f)
+		if !restarted.MatchesTXQueue(policy) {
+			t.Fatal("Restart lost local queue policy")
+		}
 		if restarted.InvocationID == resumed.InvocationID || restarted.InvocationID == "" {
 			t.Fatal("Restart did not establish a new exact systemd invocation")
 		}
@@ -482,6 +574,46 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		traffic(sibling)
 		t.Logf("MASQUE_MANAGED_%s_PAUSE_RESUME_RESTART_TRAFFIC_SIBLING=PASS", strings.ToUpper(string(f.link.MASQUE.TransportName())))
+	}
+	// Reuse the exact process-failure fixture to verify that a manager-only
+	// reincarnation reapplies the immutable local queue without an Engine call.
+	for i := range links {
+		f = links[i]
+		sibling := links[1-i]
+		prior, siblingPrior := observe(f), observe(sibling)
+		priorSaved := saved(f)
+		next := reincarnate(prior)
+		if !next.MatchesTXQueue(f.link.TXQueue) || !reflect.DeepEqual(saved(f), priorSaved) || observe(sibling) != siblingPrior {
+			t.Fatal("manager-only recreation lost queue, changed State or disturbed sibling")
+		}
+		// A SIGKILL of H3 does not send CONNECTION_CLOSE. The existing
+		// QUIC idle timeout is 75s; allow its normal reconnect/backoff
+		// here, unlike a graceful lifecycle transition. No product timer
+		// is changed, and the original peer process stays running.
+		budget := 18 * time.Second
+		if f.link.MASQUE.TransportName() == domain.MASQUETransportH3 {
+			budget = 110 * time.Second
+		}
+		trafficWithin(f, budget)
+		if _, err := host.Stop(ctx, f.link, next); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.RestoreAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !observe(f).MatchesTXQueue(f.link.TXQueue) {
+			t.Fatal("RestoreAll did not recreate saved queue")
+		}
+		traffic(f)
+		// The driver may give zero a distinct datapath effect. Validate
+		// configuration/readback, not throughput or delivery at zero.
+		editQueue(f, domain.TXQueuePolicy{Managed: true}, "up", true, true)
+		if !observe(f).MatchesTXQueue(domain.TXQueuePolicy{Managed: true}) {
+			t.Fatal("explicit zero not accepted by this TUN")
+		}
+		editQueue(f, domain.TXQueuePolicy{}, "up", true, true)
+		traffic(f)
+		t.Logf("MASQUE_%s_TX_QUEUE_RECREATION_ZERO_UNMANAGED=PASS", strings.ToUpper(f.link.MASQUE.TransportName()))
 	}
 	for _, f := range links {
 		action(f, "pause", "absent", true)
