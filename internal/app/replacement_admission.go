@@ -32,6 +32,7 @@ func replacementContext(ctx context.Context, op state.ReplacementOperation, subj
 func replacementBusy(id domain.LinkID) error {
 	err := stlerr.New(stlerr.CodeConflict, "replacement", string(id), "", "Link participates in an unfinished replacement; use its recorded continuation, commit or rollback")
 	err.ReasonCode = "replacement_pending"
+	err.NextStep = "Inspect stl link list --json for the original replacement ID; use stl link replace status ORIGINAL_ID --json."
 	return err
 }
 
@@ -67,7 +68,7 @@ func replacementAdmission(ctx context.Context, s state.Snapshot, link domain.Lin
 		if operation == backend.OperationPause && op.Phase == state.ReplacementSwitching && !nextPresent {
 			return op, true, nil
 		}
-		if operation == backend.OperationEnsure && op.Phase == state.ReplacementRollingBack && !nextPresent && !op.Original.Paused {
+		if operation == backend.OperationEnsure && (op.Phase == state.ReplacementRollingBack || op.Phase == state.ReplacementStaged) && !nextPresent && !op.Original.Paused {
 			return op, true, nil
 		}
 		if operation == backend.OperationRemove && op.Phase == state.ReplacementCommitting && old.Paused && nextPresent && op.MatchesSuccessor(next) {
@@ -95,7 +96,7 @@ func rejectEnsureResourceConflicts(ctx context.Context, s state.Snapshot, link d
 	}
 	release := replacementRelease(op)
 	return visitResourceConflicts(s, link.ID, wanted, func(c resourceConflict) error {
-		if link.ID == op.Successor.ID && c.Origin == committedReservation && release.Contains(c.Owner, c.Reserved) {
+		if link.ID == op.Successor.ID && (c.Origin == committedReservation || c.Origin == replacementReservation) && release.Contains(c.Owner, c.Reserved) {
 			return nil
 		}
 		if link.ID == op.Original.Desired.ID && c.Origin == replacementReservation && c.Owner == op.Successor.ID && release.Contains(link.ID, c.Wanted) {
@@ -158,7 +159,12 @@ func (e *Engine) validateReplacementEffect(ctx context.Context, s state.Snapshot
 			if !slices.Equal(resources, op.Original.OwnedResources) {
 				return fmt.Errorf("replacement original resource plan changed")
 			}
-			if err := receiver.VerifyReplacementVacancy(ctx, op.Successor); err != nil {
+			if op.Phase != state.ReplacementStaged {
+				if err := receiver.VerifyReplacementVacancy(ctx, op.Successor); err != nil {
+					return err
+				}
+			}
+			if err := releaser.ValidateReplacementResume(ctx, replacementPauseRequest(op.Original), observed); err != nil {
 				return err
 			}
 		}

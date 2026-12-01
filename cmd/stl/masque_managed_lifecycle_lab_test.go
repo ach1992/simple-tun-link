@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -20,12 +21,14 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
+	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/managedmtu"
 	"github.com/ach1992/simple-tun-link/internal/masquehost"
+	"github.com/ach1992/simple-tun-link/internal/pairing"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
@@ -97,7 +100,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil || string(pid1) != "systemd\n" {
 		t.Fatal("requires real systemd PID1")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 390*time.Second)
 	defer cancel()
 	cmd := func(args ...string) {
 		t.Helper()
@@ -145,8 +148,17 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: localRoot, backends: []backend.Backend{impl},
-		masqueRetirementHost: host, mtuManager: managedmtu.HostMTUManager{Runner: linux.ExecRunner{}}}
+	runner := linux.ExecRunner{}
+	gre, err := grebackend.New(grebackend.Options{
+		Runner: runner, Routes: linux.RouteResolver{Runner: runner},
+		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: state.NewLockManager(localRoot)},
+		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: localRoot, backends: []backend.Backend{impl, gre},
+		masqueRetirementHost: host, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	engine, err := buildRuntimeEngine(*opts)
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +202,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	startPeer := func(f *fixture) {
 		t.Helper()
 		config := filepath.Join(f.peerRoot, "masque", string(f.peer.ID), "agent.json")
-		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", "dial", "--config", config, "--tx-queue-length", strconv.FormatUint(uint64(f.peer.TXQueue.Packets), 10))
+		f.proc = exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, executable, "masque-helper", f.peer.MASQUE.Role, "--config", config, "--tx-queue-length", strconv.FormatUint(uint64(f.peer.TXQueue.Packets), 10))
 		f.proc.Stdout, f.proc.Stderr = os.Stdout, os.Stderr
 		if err := f.proc.Start(); err != nil {
 			t.Fatal(err)
@@ -204,21 +216,23 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		_ = f.proc.Wait()
 		f.proc = nil
 	}
+	pingBoth := func(link domain.Link) bool {
+		peer, own := link.Addresses.Peer.Addr().String(), link.Addresses.Local.Addr().String()
+		return exec.CommandContext(ctx, "ping", "-q", "-c", "1", "-W", "1", "-I", own, peer).Run() == nil &&
+			exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, "ping", "-q", "-c", "1", "-W", "1", "-I", peer, own).Run() == nil
+	}
 	trafficWithin := func(f *fixture, budget time.Duration) {
 		t.Helper()
 		deadline := time.Now().Add(budget)
 		for time.Now().Before(deadline) {
-			peer := f.link.Addresses.Peer.Addr().String()
-			own := f.link.Addresses.Local.Addr().String()
-			if exec.CommandContext(ctx, "ping", "-q", "-c", "1", "-W", "1", "-I", own, peer).Run() == nil &&
-				exec.CommandContext(ctx, "/usr/bin/ip", "netns", "exec", ns, "ping", "-q", "-c", "1", "-W", "1", "-I", peer, own).Run() == nil {
+			if pingBoth(f.link) {
 				iface, _ := masque.AgentInterfaceName(f.peer.ID)
 				output, err := exec.CommandContext(ctx, "/usr/bin/ip", "-n", ns, "-json", "link", "show", "dev", iface).Output()
 				var rows []struct {
 					TXQueue *uint32 `json:"txqlen"`
 				}
 				if err != nil || json.Unmarshal(output, &rows) != nil || len(rows) != 1 || rows[0].TXQueue == nil || *rows[0].TXQueue != f.peer.TXQueue.Packets {
-					t.Fatalf("peer-local dial queue not retained: %v %s", err, output)
+					t.Fatalf("peer-local queue not retained: %v %s", err, output)
 				}
 				return
 			}
@@ -315,7 +329,8 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			t.Fatal("managed queue status not verified")
 		}
 	}
-	for i, transport := range []string{"h2", "h3"} {
+	newFixture := func(i int, transport, role string) *fixture {
+		t.Helper()
 		id, err := domain.NewLinkID()
 		if err != nil {
 			t.Fatal(err)
@@ -331,8 +346,20 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			link.MASQUE.TCPPort = 0
 			link.MASQUE.UDPPort = 59443
 		}
+		if role == "dial" {
+			link.MASQUE.Role = "dial"
+			link.MASQUE.TLSServerName = "198.51.100.22"
+			if transport == "h3" {
+				link.MASQUE.UDPPort++
+			} else {
+				link.MASQUE.TCPPort++
+			}
+		}
 		peer := link
 		peer.MASQUE.Role = "dial"
+		if role == "dial" {
+			peer.MASQUE.Role = "listen"
+		}
 		peer.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: uint32(777 + i)}
 		peer.Underlay.Local, peer.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
 		peer.Addresses.Local, peer.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
@@ -340,7 +367,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		peerRoot := filepath.Join(root, "peer-"+transport)
+		peerRoot := filepath.Join(root, "peer-"+transport+"-"+role)
 		if err := os.Mkdir(peerRoot, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -372,6 +399,10 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		startPeer(f)
 		traffic(f)
+		return f
+	}
+	for i, transport := range []string{"h2", "h3"} {
+		newFixture(i, transport, "listen")
 	}
 	// Simulate the installer's atomic executable swap with identical
 	// fixture bytes. Existing invocations retain the now-unlinked inode;
@@ -615,7 +646,135 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		traffic(f)
 		t.Logf("MASQUE_%s_TX_QUEUE_RECREATION_ZERO_UNMANAGED=PASS", strings.ToUpper(f.link.MASQUE.TransportName()))
 	}
-	for _, f := range links {
+	// Exercise the replacement through the same CLI action dispatcher used
+	// by automation and the PTY menu. The disposable peer namespace stands
+	// in for the independent server, with actual bilateral private packets.
+	exerciseReplacement := func(f, sibling *fixture, commit, foreignCollision bool) {
+		t.Helper()
+		id, err := domain.NewLinkID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := domain.Link{ID: id, Backend: domain.BackendGRE, Encapsulation: domain.EncapNative,
+			Underlay: f.link.Underlay, MTU: f.link.MTU,
+			Addresses: domain.LinkAddresses{Local: netip.PrefixFrom(f.link.Addresses.Local.Addr(), 30), Peer: netip.PrefixFrom(f.link.Addresses.Peer.Addr(), 30)},
+			GRE:       domain.GREOptions{KeyEnabled: true, Key: 4201}}
+		siblingBefore, siblingSaved := observe(sibling), saved(sibling)
+		run := func(action, confirmation string, peer bool) replacementResponse {
+			t.Helper()
+			r, err := executeReplacementAction(ctx, opts, action, f.link.ID, next, confirmation, false, peer)
+			if err != nil {
+				t.Fatalf("replacement %s (%s/%s): %v", action, f.link.MASQUE.TransportName(), f.link.MASQUE.Role, err)
+			}
+			return r
+		}
+		// An overlapping route in a separate, unused table exercises live
+		// foreign inventory without modifying the runner's routing policy.
+		foreign := func(action string) {
+			cmd("route", action, f.link.Addresses.Peer.String(), "dev", localIF, "table", "17234")
+		}
+		if foreignCollision {
+			foreign("add")
+			if _, err := engine.PreviewReplacement(ctx, f.link.ID, next); err == nil {
+				t.Fatal("foreign overlap admitted in preview")
+			}
+			foreign("del")
+		}
+		p := run("preview", "", false)
+		originalRuntime := observe(f)
+		r := run("stage", p.Confirmation, false)
+		if r.Phase != state.ReplacementStaged || observe(f) != originalRuntime {
+			t.Fatal("staging changed active original")
+		}
+		traffic(f)
+		offer := run("peer-setup", "", false)
+		decoded, err := pairing.DecodeSetupLink(offer.SetupLink)
+		if err != nil || decoded.IsSensitive() || decoded.ReceiverLink().Addresses.Local != next.Addresses.Peer || decoded.ReceiverLink().MTU != (domain.MTUPolicy{}) {
+			t.Fatal("invalid replacement peer handoff")
+		}
+		peer := decoded.ReceiverLink()
+		// Local cutover is not peer verification. The remote original is
+		// deliberately stopped before the local successor is applied.
+		stopPeer(f)
+		r = run("cutover", p.Confirmation, false)
+		if r.Phase != state.ReplacementTrial || !r.LocalVerified || r.PeerConnectivity != "not_measured" || !vacancy(observe(f)) {
+			t.Fatal("incorrect offline cutover evidence")
+		}
+		material := filepath.Join(localRoot, "masque", string(f.link.ID), "agent.json")
+		if _, err := os.Stat(material); err != nil {
+			t.Fatal("original protected material missing in trial", err)
+		}
+		name, err := grebackend.InterfaceName(next.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nic, err := net.InterfaceByName(name); err != nil || nic.MTU != next.MTU.Bytes {
+			t.Fatal("successor local MTU not preserved", err)
+		}
+		peerName := "stgpeer"
+		cmd("-n", ns, "link", "add", peerName, "type", "gre", "local", peer.Underlay.Local.String(), "remote", peer.Underlay.Peer.String(), "key", strconv.FormatUint(uint64(peer.GRE.Key), 10))
+		cmd("-n", ns, "addr", "add", peer.Addresses.Local.String(), "dev", peerName)
+		cmd("-n", ns, "link", "set", peerName, "mtu", "1280", "up")
+		deadline := time.Now().Add(18 * time.Second)
+		for !pingBoth(next) {
+			if time.Now().After(deadline) {
+				t.Fatal("bilateral successor GRE traffic failed")
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if !run("verify", p.Confirmation, false).LocalVerified {
+			t.Fatal("trial verification not confirmed")
+		}
+		if commit {
+			r = run("commit", p.Confirmation, true)
+			s, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, ok := s.FindMASQUERemovalReceipt(f.link.ID)
+			if !r.Completed || !ok || !receipt.Retired || len(s.Replacements) != 0 || !pingBoth(next) {
+				t.Fatal("commit not verified")
+			}
+			if _, err := os.Stat(material); !os.IsNotExist(err) {
+				t.Fatal("committed material not retired")
+			}
+			if _, err := engine.Remove(ctx, next.ID); err != nil {
+				t.Fatal(err)
+			}
+			cmd("-n", ns, "link", "delete", peerName)
+		} else {
+			cmd("-n", ns, "link", "delete", peerName)
+			if foreignCollision {
+				foreign("add")
+				if _, err := engine.AdvanceReplacement(ctx, f.link.ID, p.Confirmation, "rollback", false); err == nil || !vacancy(observe(f)) {
+					t.Fatal("rollback restored onto foreign route")
+				}
+				foreign("del")
+				r = run("continue", p.Confirmation, false)
+			} else {
+				r = run("rollback", p.Confirmation, false)
+			}
+			if !r.Completed || saved(f).Paused || saved(f).Desired != f.link {
+				t.Fatal("original intent not restored")
+			}
+			startPeer(f)
+			traffic(f)
+		}
+		if observe(sibling) != siblingBefore || !reflect.DeepEqual(saved(sibling), siblingSaved) {
+			t.Fatal("replacement affected unrelated sibling")
+		}
+		traffic(sibling)
+		t.Logf("STL_REPLACEMENT_%s_%s_COMMIT_%t_BILATERAL=PASS", strings.ToUpper(string(f.link.MASQUE.TransportName())), strings.ToUpper(f.link.MASQUE.Role), commit)
+	}
+	// Existing listener fixtures cover reversible transfer/rollback for both
+	// transports. Complement with dial originals and explicit final retirement.
+	exerciseReplacement(links[0], links[1], false, true)
+	exerciseReplacement(links[1], links[0], false, false)
+	for i, transport := range []string{"h2", "h3"} {
+		dial := newFixture(i+2, transport, "dial")
+		exerciseReplacement(dial, links[0], true, false)
+	}
+	for _, f := range links[:2] {
 		action(f, "pause", "absent", true)
 		if _, err := engine.Remove(ctx, f.link.ID); err != nil {
 			t.Fatal(err)

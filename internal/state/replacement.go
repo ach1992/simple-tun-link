@@ -12,6 +12,7 @@ import (
 type ReplacementPhase string
 
 const (
+	ReplacementStaged      ReplacementPhase = "staged"
 	ReplacementSwitching   ReplacementPhase = "switching"
 	ReplacementTrial       ReplacementPhase = "trial"
 	ReplacementCommitting  ReplacementPhase = "committing"
@@ -161,6 +162,10 @@ func validateReplacements(s Snapshot) error {
 			return fmt.Errorf("replacement successor has unrelated retained identity")
 		}
 		switch op.Phase {
+		case ReplacementStaged:
+			if !originalPresent || old.Paused != op.Original.Paused || successorPresent {
+				return fmt.Errorf("staged replacement must retain original intent without active successor")
+			}
 		case ReplacementSwitching, ReplacementRollingBack:
 			if !originalPresent {
 				return fmt.Errorf("replacement requires retained original")
@@ -191,7 +196,7 @@ func validateReplacementTransition(previous map[domain.LinkID]LinkRecord, oldOps
 			next, nextPresent := s.Find(op.Successor.ID)
 			switch {
 			case op.Phase == ReplacementCommitting && !oldPresent && nextPresent && op.MatchesSuccessor(next):
-			case op.Phase == ReplacementRollingBack && oldPresent && op.MatchesOriginal(old) && old.Paused == op.Original.Paused && !nextPresent:
+			case (op.Phase == ReplacementStaged || op.Phase == ReplacementRollingBack) && oldPresent && op.MatchesOriginal(old) && old.Paused == op.Original.Paused && !nextPresent:
 			default:
 				return fmt.Errorf("replacement journal cannot disappear before terminal State")
 			}
@@ -206,6 +211,7 @@ func validateReplacementTransition(previous map[domain.LinkID]LinkRecord, oldOps
 			continue
 		}
 		switch {
+		case op.Phase == ReplacementStaged && phase == ReplacementSwitching:
 		case op.Phase == ReplacementSwitching && (phase == ReplacementTrial || phase == ReplacementRollingBack):
 		case op.Phase == ReplacementTrial && (phase == ReplacementCommitting || phase == ReplacementRollingBack):
 		default:
@@ -226,7 +232,7 @@ func validateReplacementTransition(previous map[domain.LinkID]LinkRecord, oldOps
 		record, found := previous[op.Original.Desired.ID]
 		_, targetAlreadyCommitted := previous[op.Successor.ID]
 		_, targetNowCommitted := s.Find(op.Successor.ID)
-		if !found || !reflect.DeepEqual(record, op.Original) || op.Phase != ReplacementSwitching || targetAlreadyCommitted || targetNowCommitted {
+		if !found || !reflect.DeepEqual(record, op.Original) || op.Phase != ReplacementStaged || targetAlreadyCommitted || targetNowCommitted {
 			return fmt.Errorf("replacement must begin with exact committed original and fresh successor")
 		}
 	}

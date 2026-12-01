@@ -248,6 +248,79 @@ func (m HostMTUManager) verifyMASQUE(ctx context.Context, req backend.Request, o
 	return nil
 }
 
+// ValidateDesired checks the existing local ceiling calculation before any
+// replacement cuts traffic. It is not remote PMTU measurement.
+func (m HostMTUManager) ValidateDesired(ctx context.Context, link domain.Link) error {
+	if link.MTU.Mode != domain.MTUAuto && link.MTU.Mode != domain.MTUManual {
+		return nil
+	}
+	if err := link.MTU.Validate(); err != nil {
+		return err
+	}
+	_, overhead, err := mtuIdentity(link)
+	if err != nil {
+		return err
+	}
+	_, err = m.desired(ctx, link, overhead)
+	return err
+}
+
+func (m HostMTUManager) inspectNativeTarget(ctx context.Context, req backend.Request, observedBefore bool, claims []domain.ResourceClaim, expectedIfIndex int) (mtuInterface, int, error) {
+	name, overhead, err := mtuIdentity(req.Link)
+	if err != nil {
+		return mtuInterface{}, 0, err
+	}
+	if !claimsHaveInterface(claims, name) {
+		return mtuInterface{}, 0, fmt.Errorf("MTU Link interface is not part of the exact resource plan")
+	}
+	// A first Ensure must not treat an already-existing, not-yet-committed
+	// interface as its own simply because a marker/name matches.
+	if req.Prior == nil && observedBefore {
+		return mtuInterface{}, 0, fmt.Errorf("MTU cannot adopt an uncommitted interface")
+	}
+	wanted, err := m.desired(ctx, req.Link, overhead)
+	if err != nil {
+		return mtuInterface{}, 0, err
+	}
+	old, err := m.inspect(ctx, name)
+	if err != nil {
+		return mtuInterface{}, 0, err
+	}
+	alias, err := linux.OwnerTag(req.Link.ID)
+	if req.Link.Backend == domain.BackendWireGuardQUIC {
+		alias, err = linux.QUICWGOwnerTag(req.Link.ID, backend.QUICOrigin(ctx))
+	}
+	if err != nil || old.IfAlias != alias {
+		return mtuInterface{}, 0, fmt.Errorf("MTU target is not an exactly owner-marked STL Link")
+	}
+	if expectedIfIndex > 0 && old.IfIndex != expectedIfIndex {
+		return mtuInterface{}, 0, fmt.Errorf("MTU target differs from the original verified interface generation: %w", backend.ErrIndeterminateHostEffect)
+	}
+	return old, wanted, nil
+}
+
+// Verify checks the committed local policy without changing MTU or acquiring
+// a new ownership claim. The caller holds the canonical resource locks.
+func (m HostMTUManager) Verify(ctx context.Context, req backend.Request, claims []domain.ResourceClaim, expectedIfIndex int) error {
+	if req.Link.MTU.Mode != domain.MTUAuto && req.Link.MTU.Mode != domain.MTUManual {
+		return nil
+	}
+	if req.Prior == nil || *req.Prior != req.Link || expectedIfIndex <= 0 {
+		return fmt.Errorf("MTU readback requires a verified committed interface")
+	}
+	if req.Link.Backend == domain.BackendMASQUE {
+		return m.verifyMASQUE(ctx, req, true, claims)
+	}
+	got, wanted, err := m.inspectNativeTarget(ctx, req, true, claims, expectedIfIndex)
+	if err != nil {
+		return err
+	}
+	if got.MTU != wanted {
+		return fmt.Errorf("committed managed MTU differs from the local policy")
+	}
+	return ctx.Err()
+}
+
 func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observedBefore bool, claims []domain.ResourceClaim, expectedIfIndex int) (backend.Rollback, bool, error) {
 	if req.Operation != backend.OperationEnsure ||
 		(req.Link.MTU.Mode != domain.MTUAuto && req.Link.MTU.Mode != domain.MTUManual) {
@@ -265,36 +338,11 @@ func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observed
 	if req.Link.Backend == domain.BackendIPsec && expectedIfIndex <= 0 {
 		return nil, false, fmt.Errorf("managed IPsec MTU requires the validated original XFRM ifindex")
 	}
-	name, overhead, err := mtuIdentity(req.Link)
+	old, wanted, err := m.inspectNativeTarget(ctx, req, observedBefore, claims, expectedIfIndex)
 	if err != nil {
 		return nil, false, err
 	}
-	if !claimsHaveInterface(claims, name) {
-		return nil, false, fmt.Errorf("MTU Link interface is not part of the exact resource plan")
-	}
-	// A first Ensure must not treat an already-existing, not-yet-committed
-	// interface as its own simply because a marker/name matches.
-	if req.Prior == nil && observedBefore {
-		return nil, false, fmt.Errorf("MTU cannot adopt an uncommitted interface")
-	}
-	wanted, err := m.desired(ctx, req.Link, overhead)
-	if err != nil {
-		return nil, false, err
-	}
-	old, err := m.inspect(ctx, name)
-	if err != nil {
-		return nil, false, err
-	}
-	alias, err := linux.OwnerTag(req.Link.ID)
-	if req.Link.Backend == domain.BackendWireGuardQUIC {
-		alias, err = linux.QUICWGOwnerTag(req.Link.ID, backend.QUICOrigin(ctx))
-	}
-	if err != nil || old.IfAlias != alias {
-		return nil, false, fmt.Errorf("MTU target is not an exactly owner-marked STL Link")
-	}
-	if expectedIfIndex > 0 && old.IfIndex != expectedIfIndex {
-		return nil, false, fmt.Errorf("MTU target differs from the original verified interface generation: %w", backend.ErrIndeterminateHostEffect)
-	}
+	name, alias := old.IfName, old.IfAlias
 	if old.MTU == wanted {
 		return nil, false, nil
 	}

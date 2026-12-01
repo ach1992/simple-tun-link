@@ -211,7 +211,7 @@ func restoreDependencyOrder(saved []state.LinkRecord) []state.LinkRecord {
 		underlay := record.Desired.Underlay
 		key := endpoints{local: underlay.Local.String(), peer: underlay.Peer.String()}
 		for _, producer := range parents[key] {
-			if producer == i || saved[producer].WSSSupersededBy != "" {
+			if producer == i || saved[producer].Paused || saved[producer].WSSSupersededBy != "" {
 				continue
 			}
 			degrees[i]++
@@ -309,11 +309,17 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		// Reboot must never infer a finalization/rollback decision. A stable
 		// trial restores only its committed successor, with fresh vacancy
 		// proof in the canonical Ensure; interrupted phases need continuation.
-		if op.Phase != state.ReplacementTrial {
+		if op.Phase != state.ReplacementTrial && op.Phase != state.ReplacementStaged && op.Phase != state.ReplacementCommitting {
 			return Result{}, true, replacementBusy(id)
 		}
-		if id == op.Original.Desired.ID {
+		if ((op.Phase == state.ReplacementTrial || op.Phase == state.ReplacementCommitting) && id == op.Original.Desired.ID) || (op.Phase == state.ReplacementStaged && id == op.Successor.ID) {
 			return Result{}, false, nil
+		}
+		if record.Paused {
+			return Result{}, false, nil
+		}
+		if err := e.confirmReplacement(ctx, op); err != nil {
+			return Result{}, true, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "replacement journal durability not confirmed", err)
 		}
 		ctx = replacementContext(ctx, op, id, backend.OperationEnsure)
 	}

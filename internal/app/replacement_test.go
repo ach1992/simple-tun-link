@@ -97,10 +97,17 @@ func TestReplacementTrialRollbackAndCommit(t *testing.T) {
 			if err != nil || again.Confirmation != preview.Confirmation || host.stops != 0 || target.applyCount != 1 {
 				t.Fatalf("preview not read-only/stable: %v", err)
 			}
-			if _, err := e.BeginReplacement(ctx, old.ID, next, "stale", false); err == nil {
+			if _, err := e.StageReplacement(ctx, old.ID, next, "stale", false); err == nil {
 				t.Fatal("stale confirmation accepted")
 			}
-			p, err := e.BeginReplacement(ctx, old.ID, next, preview.Confirmation, false)
+			p, err := e.StageReplacement(ctx, old.ID, next, preview.Confirmation, false)
+			if err != nil || p.Phase != state.ReplacementStaged || host.stops != 0 {
+				t.Fatalf("stage: %+v %v", p, err)
+			}
+			if _, err := e.RestoreAll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			p, err = e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, "cutover", false)
 			if err != nil || p.Phase != state.ReplacementTrial || !p.LocalVerified {
 				t.Fatalf("begin: %+v %v", p, err)
 			}
@@ -173,8 +180,11 @@ func TestReplacementFailedSwitchRetainsRecoveryAndRejectsUnknownTarget(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.StageReplacement(ctx, old.ID, next, preview.Confirmation, false); err != nil {
+		t.Fatal(err)
+	}
 	target.failVerifyOnce = true
-	if _, err := e.BeginReplacement(ctx, old.ID, next, preview.Confirmation, false); err == nil {
+	if _, err := e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, "cutover", false); err == nil {
 		t.Fatal("expected target verification failure")
 	}
 	s, err := store.Load(ctx)
@@ -198,5 +208,98 @@ func TestReplacementFailedSwitchRetainsRecoveryAndRejectsUnknownTarget(t *testin
 	p, err := e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, "continue", false)
 	if err != nil || !p.Completed || host.starts != 2 || retirement.calls != 0 {
 		t.Fatalf("resume recorded rollback: %+v %v", p, err)
+	}
+}
+
+func TestReplacementRollbackRechecksOriginalAddressVacancy(t *testing.T) {
+	ctx := context.Background()
+	e, store, host, target, retire, old, next := replacementFixture(t)
+	p, err := e.PreviewReplacement(ctx, old.ID, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StageReplacement(ctx, old.ID, next, p.Confirmation, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "cutover", false); err != nil {
+		t.Fatal(err)
+	}
+	host.replacementAddressError = errors.New("foreign address collision")
+	if _, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "rollback", false); err == nil {
+		t.Fatal("restored original over foreign address")
+	}
+	s, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, ok := s.FindReplacement(old.ID)
+	r, found := s.Find(old.ID)
+	if !ok || op.Phase != state.ReplacementRollingBack || !found || !r.Paused || host.starts != 1 || retire.calls != 0 || target.present[next.ID] != nil {
+		t.Fatal("failed rollback lost original or journal")
+	}
+	host.replacementAddressError = nil
+	if out, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "continue", false); err != nil || !out.Completed || host.starts != 2 {
+		t.Fatalf("resume after proven vacancy: %+v %v", out, err)
+	}
+}
+
+func TestReplacementStagedDependencyChangeAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	e, store, host, _, retire, old, next := replacementFixture(t)
+	p, err := e.PreviewReplacement(ctx, old.ID, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StageReplacement(ctx, old.ID, next, p.Confirmation, false); err != nil {
+		t.Fatal(err)
+	}
+	dep := linkFor(t, "new dependent", "10.252.100.1/30", "10.252.100.2/30")
+	dep.Underlay.Local, dep.Underlay.Peer = old.Addresses.Local.Addr(), old.Addresses.Peer.Addr()
+	if _, err := e.Ensure(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "cutover", false); err == nil || host.stops != 0 {
+		t.Fatal("unconfirmed changed dependency allowed cutover")
+	}
+	if out, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "rollback", false); err != nil || !out.Completed {
+		t.Fatalf("cancel: %+v %v", out, err)
+	}
+	s, err := store.Load(ctx)
+	if err != nil || len(s.Replacements) != 0 || retire.calls != 0 || host.stops != 0 {
+		t.Fatal("cancel affected original")
+	}
+}
+
+func TestReplacementVisibleButUnconfirmedPublicationRequiresDurability(t *testing.T) {
+	ctx := context.Background()
+	e, store, host, target, _, old, next := replacementFixture(t)
+	p, err := e.PreviewReplacement(ctx, old.ID, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &wssUncertainPublicationStore{Store: store, failures: 1}
+	e.store = w
+	if _, err := e.StageReplacement(ctx, old.ID, next, p.Confirmation, false); err == nil || host.stops != 0 || target.applyCount != 0 {
+		t.Fatal("uncertain staged publication performed effects")
+	}
+	if _, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "continue", false); err == nil || host.stops != 0 {
+		t.Fatal("staging did not require explicit cutover")
+	}
+	w.failures = 1
+	if _, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "cutover", false); err == nil || host.stops != 0 || target.applyCount != 0 {
+		t.Fatal("unconfirmed cutover phase performed effects")
+	}
+	s, err := store.Load(ctx)
+	op, ok := s.FindReplacement(old.ID)
+	if err != nil || !ok || op.Phase != state.ReplacementSwitching {
+		t.Fatal("expected visible switching intent", err)
+	}
+	w.failures = 1
+	if _, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "continue", false); err == nil || host.stops != 0 || target.applyCount != 0 {
+		t.Fatal("retry trusted merely visible intent")
+	}
+	r, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "continue", false)
+	if err != nil || r.Phase != state.ReplacementTrial || !r.LocalVerified {
+		t.Fatalf("durable retry failed: %+v %v", r, err)
 	}
 }

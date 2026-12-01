@@ -22,13 +22,13 @@ type ReplacementProgress struct {
 	Completed     bool
 }
 
-// BeginReplacement publishes the exact confirmed intent before any host
+// StageReplacement publishes the exact confirmed intent before any host
 // effect. Both Link locks remain held across canonical lifecycle operations;
 // durable claims cover the gap between their existing resource lock scopes.
-func (e *Engine) BeginReplacement(ctx context.Context, original domain.LinkID, successor domain.Link, confirmation string, allowDependent bool) (out ReplacementProgress, err error) {
+func (e *Engine) StageReplacement(ctx context.Context, original domain.LinkID, successor domain.Link, confirmation string, allowDependent bool) (out ReplacementProgress, err error) {
 	err = e.withReplacementLinks(ctx, original, successor.ID, func() error {
 		var op state.ReplacementOperation
-		_, err := e.previewReplacementLocked(ctx, original, successor, func(p ReplacementPlan) error {
+		_, err := e.previewReplacementLocked(ctx, original, successor, nil, func(p ReplacementPlan) error {
 			if confirmation == "" || p.Confirmation != confirmation {
 				return replacementError(stlerr.CodeConflict, original, "replacement preview changed; review and confirm again")
 			}
@@ -38,7 +38,7 @@ func (e *Engine) BeginReplacement(ctx context.Context, original domain.LinkID, s
 			op = state.ReplacementOperation{
 				Original: p.Original, Successor: p.Successor, SuccessorClaims: slices.Clone(p.SuccessorClaims),
 				ReleasedAddresses: slices.Clone(p.Release.Claims), ConfirmedDependents: slices.Clone(p.Dependents),
-				Confirmation: confirmation, Phase: state.ReplacementSwitching,
+				Confirmation: confirmation, Phase: state.ReplacementStaged,
 			}
 			return e.store.Update(ctx, func(s *state.Snapshot) error {
 				if !stateMatchesPrior(*s, original, p.Original) || replacementIdentityOccupied(*s, successor.ID) ||
@@ -50,6 +50,9 @@ func (e *Engine) BeginReplacement(ctx context.Context, original domain.LinkID, s
 				}
 				if _, pending := s.FindMASQUEOperation(original); pending {
 					return replacementBusy(original)
+				}
+				if err := visitResourceConflicts(*s, original, p.Release.Claims, func(c resourceConflict) error { return c.rejection(original) }); err != nil {
+					return err
 				}
 				if err := visitResourceConflicts(*s, successor.ID, p.SuccessorClaims, func(c resourceConflict) error {
 					if c.Origin == committedReservation && p.Release.Contains(c.Owner, c.Reserved) {
@@ -66,8 +69,8 @@ func (e *Engine) BeginReplacement(ctx context.Context, original domain.LinkID, s
 		if err != nil {
 			return err
 		}
-		out, err = e.advanceReplacementLocked(ctx, op, "continue", false)
-		return err
+		out = ReplacementProgress{Original: original, Successor: successor.ID, Phase: op.Phase}
+		return nil
 	})
 	return out, err
 }
@@ -77,7 +80,7 @@ func (e *Engine) BeginReplacement(ctx context.Context, original domain.LinkID, s
 // Confirmation is the original preview digest, not a newly supplied intent.
 func (e *Engine) AdvanceReplacement(ctx context.Context, original domain.LinkID, confirmation, action string, peerConfirmed bool) (out ReplacementProgress, err error) {
 	switch action {
-	case "continue", "verify", "commit", "rollback":
+	case "cutover", "continue", "verify", "commit", "rollback":
 	default:
 		return out, replacementError(stlerr.CodeInvalid, original, "unknown replacement action")
 	}
@@ -121,6 +124,16 @@ func (e *Engine) replacementPhase(ctx context.Context, op *state.ReplacementOper
 	return nil
 }
 
+func (e *Engine) confirmReplacement(ctx context.Context, op state.ReplacementOperation) error {
+	return e.store.Update(ctx, func(s *state.Snapshot) error {
+		current, ok := s.FindReplacement(op.Original.Desired.ID)
+		if !ok || !reflect.DeepEqual(current, op) {
+			return replacementBusy(op.Original.Desired.ID)
+		}
+		return nil
+	})
+}
+
 func (e *Engine) finishReplacement(ctx context.Context, op state.ReplacementOperation) error {
 	return e.store.Update(ctx, func(s *state.Snapshot) error {
 		current, ok := s.FindReplacement(op.Original.Desired.ID)
@@ -135,6 +148,41 @@ func (e *Engine) finishReplacement(ctx context.Context, op state.ReplacementOper
 func (e *Engine) advanceReplacementLocked(ctx context.Context, op state.ReplacementOperation, action string, peerConfirmed bool) (out ReplacementProgress, err error) {
 	out = ReplacementProgress{Original: op.Original.Desired.ID, Successor: op.Successor.ID, Phase: op.Phase}
 	defer func() { out.Phase = op.Phase }()
+	if op.Phase == state.ReplacementStaged {
+		switch action {
+		case "rollback":
+			// Nothing was applied: cancel only the durable reservation.
+			if err := e.finishReplacement(ctx, op); err != nil {
+				return out, err
+			}
+			out.Completed = true
+			return out, nil
+		case "cutover":
+			_, err := e.previewReplacementLocked(ctx, out.Original, op.Successor, &op, func(p ReplacementPlan) error {
+				if !op.MatchesOriginal(p.Original) || p.Original.Paused != op.Original.Paused ||
+					!slices.Equal(p.SuccessorClaims, op.SuccessorClaims) || !slices.Equal(p.Release.Claims, op.ReleasedAddresses) ||
+					!slices.Equal(p.Dependents, op.ConfirmedDependents) {
+					return replacementError(stlerr.CodeConflict, out.Original, "staged plan changed; cancel and preview again")
+				}
+				return e.replacementPhase(ctx, &op, state.ReplacementSwitching)
+			})
+			if err != nil {
+				return out, err
+			}
+		default:
+			return out, replacementError(stlerr.CodeConflict, out.Original, "staged replacement awaits explicit cutover or cancellation")
+		}
+	} else if action == "cutover" {
+		return out, replacementBusy(out.Original)
+	}
+	// A prior rename may have been visible without durable publication.
+	// Before repeating an effect from a recorded phase, confirm the exact
+	// current reservation using the same atomic State writer.
+	if action == "continue" || action == "commit" && op.Phase == state.ReplacementCommitting || action == "rollback" && op.Phase == state.ReplacementRollingBack {
+		if err := e.confirmReplacement(ctx, op); err != nil {
+			return out, err
+		}
+	}
 	if action == "verify" {
 		if op.Phase != state.ReplacementTrial {
 			return out, replacementBusy(out.Original)
@@ -175,6 +223,13 @@ func (e *Engine) advanceReplacementLocked(ctx context.Context, op state.Replacem
 		}
 		out.LocalVerified = true
 	case state.ReplacementTrial:
+		s, loadErr := e.store.Load(ctx)
+		if loadErr != nil {
+			return out, loadErr
+		}
+		if _, err := e.executeEnsureLocked(replacementContext(ctx, op, op.Successor.ID, backend.OperationEnsure), op.Successor, s, true, nil, nil); err != nil {
+			return out, err
+		}
 		err = e.verifyReplacementTrial(ctx, op)
 		out.LocalVerified = err == nil
 	case state.ReplacementCommitting:
@@ -214,9 +269,7 @@ func (e *Engine) switchReplacement(ctx context.Context, op state.ReplacementOper
 	if err != nil {
 		return err
 	}
-	if _, committed := s.Find(op.Successor.ID); committed {
-		return nil
-	}
+
 	_, err = e.executeEnsureLocked(replacementContext(ctx, op, op.Successor.ID, backend.OperationEnsure), op.Successor, s, true, nil, nil)
 	return err
 }
@@ -264,8 +317,26 @@ func (e *Engine) verifyReplacementTrial(ctx context.Context, op state.Replacemen
 		return err
 	}
 	l := next.Desired
-	_, err = target.Verify(ctx, backend.Request{Operation: backend.OperationEnsure, Link: l, Prior: &l, OwnedResources: next.OwnedResources})
-	return err
+	req := backend.Request{Operation: backend.OperationEnsure, Link: l, Prior: &l, OwnedResources: next.OwnedResources}
+	observed, err := target.Verify(ctx, req)
+	if err != nil {
+		return err
+	}
+	if l.MTU.Mode == domain.MTUManual || l.MTU.Mode == domain.MTUAuto {
+		manager, ok := e.mtuManager.(interface {
+			Verify(context.Context, backend.Request, []domain.ResourceClaim, int) error
+		})
+		activation, available := observed.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok || !available {
+			return replacementError(stlerr.CodeUnsupported, l.ID, "successor managed MTU readback unavailable")
+		}
+		if err := manager.Verify(ctx, req, next.OwnedResources, activation.LocalActivation().IfIndex); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Engine) commitReplacement(ctx context.Context, op state.ReplacementOperation) error {

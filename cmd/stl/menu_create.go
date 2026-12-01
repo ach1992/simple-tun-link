@@ -137,6 +137,18 @@ func randomGREKey() (uint32, error) {
 	return binary.BigEndian.Uint32(raw[:]), nil
 }
 
+func automaticGREOptions(mode domain.Encapsulation) (domain.GREOptions, error) {
+	key, err := randomGREKey()
+	if err != nil {
+		return domain.GREOptions{}, err
+	}
+	options := domain.GREOptions{KeyEnabled: true, Key: key}
+	if mode != domain.EncapNative {
+		options.UDPPort = uint16(49152 + key%16384)
+	}
+	return options, nil
+}
+
 func persistedGREReceiveConflict(snapshot state.Snapshot, link domain.Link) bool {
 	wanted := domain.GREReceiveClaim(link.Underlay, link.GRE)
 	for _, record := range snapshot.Links {
@@ -324,14 +336,13 @@ func menuCreatePlain(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 			}
 			link.GRE = key
 		} else {
-			key, err := randomGREKey()
+			options, err := automaticGREOptions(mode)
 			if err != nil {
 				fmt.Fprintln(errOut, "Cannot generate a tunnel receive identifier; no changes applied.")
 				return 1
 			}
-			link.GRE = domain.GREOptions{KeyEnabled: true, Key: key}
+			link.GRE = options
 			if mode != domain.EncapNative {
-				link.GRE.UDPPort = uint16(49152 + key%16384)
 				fmt.Fprintf(out, "Automatic UDP tunnel port: %d (check your provider firewall)\n", link.GRE.UDPPort)
 			}
 		}

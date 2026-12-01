@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
@@ -82,7 +83,7 @@ func (e *Engine) PreviewReplacement(ctx context.Context, original domain.LinkID,
 	var preview ReplacementPlan
 	err := e.withReplacementLinks(ctx, original, successor.ID, func() error {
 		var err error
-		preview, err = e.previewReplacementLocked(ctx, original, successor, nil)
+		preview, err = e.previewReplacementLocked(ctx, original, successor, nil, nil)
 		return err
 	})
 	return preview, err
@@ -91,7 +92,7 @@ func (e *Engine) PreviewReplacement(ctx context.Context, original domain.LinkID,
 // The caller holds both Link locks and the maintenance lease. We build a
 // canonical adapter plan before acquiring its resource locks, then re-read
 // State and re-plan under those locks as for ordinary lifecycle admission.
-func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain.LinkID, successor domain.Link, prepare func(ReplacementPlan) error) (ReplacementPlan, error) {
+func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain.LinkID, successor domain.Link, staged *state.ReplacementOperation, prepare func(ReplacementPlan) error) (ReplacementPlan, error) {
 	if err := successor.Validate(); err != nil {
 		return ReplacementPlan{}, err
 	}
@@ -99,15 +100,22 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	if err != nil {
 		return ReplacementPlan{}, err
 	}
-	if _, busy := snapshot.FindReplacement(originalID); busy {
-		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, originalID, "original has an unfinished replacement")
+	identitiesAvailable := func(s state.Snapshot) bool {
+		if staged == nil {
+			_, busy := s.FindReplacement(originalID)
+			return !busy && !replacementIdentityOccupied(s, successor.ID)
+		}
+		op, found := s.FindReplacement(originalID)
+		_, committed := s.Find(successor.ID)
+		return found && reflect.DeepEqual(op, *staged) && op.Phase == state.ReplacementStaged &&
+			op.Successor == successor && !committed && !s.RetainedIdentity(successor.ID)
 	}
 	original, ok := snapshot.Find(originalID)
 	if !ok {
 		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, originalID, "original Link is not committed")
 	}
-	if replacementIdentityOccupied(snapshot, successor.ID) {
-		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, successor.ID, "successor Link ID is already committed, pending or retired; choose a fresh identity")
+	if !identitiesAvailable(snapshot) {
+		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, successor.ID, "replacement participants are not available")
 	}
 	// A prior uncertain effect cannot authorize a new transfer. Reuse the
 	// existing recovery admissions, even when the adapter is otherwise eligible.
@@ -162,7 +170,7 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	if err != nil {
 		return ReplacementPlan{}, err
 	}
-	if !stateMatchesPrior(fresh, originalID, original) || replacementIdentityOccupied(fresh, successor.ID) {
+	if !stateMatchesPrior(fresh, originalID, original) || !identitiesAvailable(fresh) {
 		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, originalID, "replacement identities changed while acquiring resource locks")
 	}
 	pause := replacementPauseRequest(original)
@@ -191,6 +199,12 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	if pausePlan == nil {
 		return ReplacementPlan{}, fmt.Errorf("original adapter returned no Pause plan")
 	}
+	if err := releaser.PreflightReplacementSource(ctx, pause); err != nil {
+		return ReplacementPlan{}, err
+	}
+	if err := releaser.ValidateReplacementResume(ctx, pause, observedSource); err != nil {
+		return ReplacementPlan{}, err
+	}
 	if err := source.Validate(ctx, pause, observedSource, pausePlan); err != nil {
 		return ReplacementPlan{}, err
 	}
@@ -206,11 +220,21 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	if !slices.Equal(refreshedClaims, candidateClaims) {
 		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, successor.ID, "successor resources changed while acquiring locks; preview again")
 	}
+	// Reserve the original's complete reversible address projection even
+	// when the successor requests disjoint addresses.
+	if err := visitResourceConflicts(fresh, originalID, release.Claims, func(c resourceConflict) error {
+		if staged != nil && c.Origin == replacementReservation && c.Owner == successor.ID {
+			return nil
+		}
+		return c.rejection(originalID)
+	}); err != nil {
+		return ReplacementPlan{}, err
+	}
 	if err := visitResourceConflicts(fresh, successor.ID, candidateClaims, func(c resourceConflict) error {
 		// Only the exact committed original address reservation is a
 		// prospective transfer. Pending, foreign, port, interface and other
 		// claims are never discounted, even when their Link ID matches.
-		if c.Origin == committedReservation && release.Contains(c.Owner, c.Reserved) {
+		if (c.Origin == committedReservation || staged != nil && c.Origin == replacementReservation) && release.Contains(c.Owner, c.Reserved) {
 			return nil
 		}
 		return c.rejection(successor.ID)
@@ -219,6 +243,17 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	}
 	if err := receiver.ValidateReplacementTarget(ctx, req, observed, plan, &release); err != nil {
 		return ReplacementPlan{}, err
+	}
+	if successor.MTU.Mode == domain.MTUAuto || successor.MTU.Mode == domain.MTUManual {
+		manager, ok := e.mtuManager.(interface {
+			ValidateDesired(context.Context, domain.Link) error
+		})
+		if !ok {
+			return ReplacementPlan{}, replacementError(stlerr.CodeUnsupported, successor.ID, "successor managed MTU preflight unavailable")
+		}
+		if err := manager.ValidateDesired(ctx, successor); err != nil {
+			return ReplacementPlan{}, err
+		}
 	}
 	activation := backend.LocalActivation{State: "unknown"}
 	if observer, ok := observedSource.(interface {

@@ -128,6 +128,9 @@ func visitResourceConflicts(snapshot state.Snapshot, id domain.LinkID, wanted []
 		}
 	}
 	for _, op := range snapshot.Replacements {
+		if err := compare(op.Original.Desired.ID, op.ReleasedAddresses, replacementReservation, "cannot compare original replacement reservations", "address reserved by pending Link replacement"); err != nil {
+			return err
+		}
 		// A committed successor already reserves exactly these claims.
 		if _, committed := snapshot.Find(op.Successor.ID); committed {
 			continue

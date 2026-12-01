@@ -416,6 +416,90 @@ requirements; Repair is not a bypass.
 These operations may restore missing owned resources or interrupt traffic;
 they do not re-pair the peer or verify delivered application traffic.
 
+### Replace transport without losing the original (Issue #284)
+
+In **My tunnels**, select the original and choose **Replace transport**.
+The initial reversible source is managed MASQUE (H2/H3); the successor
+adapter is GRE. Native GRE preserves the two private host addresses using
+suitable native prefixes. FOU/GUE use the existing GRE configuration and
+host admission. Other transitions require the relevant adapter capabilities,
+not another menu-specific transition implementation. The original Link ID
+and material remain intact until the operator explicitly commits. The
+successor uses a fresh Link ID. For independent tunnels on disjoint
+addresses, ordinary Create / Import remains available.
+
+Review the two endpoint addresses/prefixes, physical underlay, GRE receive
+identity, local MTU/queue policy, dependencies, and security change. MASQUE
+authenticates and encrypts the carrier; GRE does neither, including keyed
+GRE. Cutover can interrupt the original and dependent applications. This is
+a local workflow, not a two-host transaction or a seamless migration.
+
+Automation uses the same Engine and versioned desired-Link input as Ensure:
+
+```bash
+stl link replace preview OLD_ID --stdin --json < successor.json
+stl link replace stage OLD_ID --stdin --confirm PREVIEW_TOKEN --json < successor.json
+stl link replace peer-setup OLD_ID
+```
+
+Use the exact token returned by preview. If reported configured dependents
+may be disrupted, review their identities and pass `--allow-dependent`
+to stage. Stage records the plan and reserves resources without switching
+the live tunnel. Share the returned ordinary, credential-free Setup Link
+with the other server. On that server, select its own original, pass the
+Setup Link through `--setup-stdin` instead of `--stdin` for preview and
+stage, and confirm its own token. Each endpoint keeps its own saved MTU
+policy by default. An explicit supported desired MTU policy can override
+it. The Setup Link does not transfer the sender's endpoint-local tuning.
+
+When both servers are ready, perform the following on each, with its own
+original ID and token:
+
+```bash
+stl link replace cutover OLD_ID --confirm TOKEN --json
+stl link replace verify OLD_ID --confirm TOKEN --json
+```
+
+Cutover revalidates the staged topology, current reservations, original
+material, and live host resources. It pauses the original and establishes
+the successor. The trial retains all original protected material. Verify
+checks positive local ownership and activation, including managed MTU
+where applicable. Test actual traffic from **both** servers using the
+normal connection diagnostics or applications. The response always
+reports `peer_connectivity: "not_measured"`; a successful local transition
+does not prove peer reachability.
+
+After bilateral checks and an explicit decision, use:
+
+```bash
+stl link replace commit OLD_ID --confirm TOKEN --peer-confirmed --json
+# OR, before a commit decision:
+stl link replace rollback OLD_ID --confirm TOKEN --json
+```
+
+Commit durably records the decision, verifies the successor and retires
+the original using the existing ownership/credential cleanup path. It is
+not reversible. Rollback removes only the proven committed successor and
+re-establishes the original's saved intent (including originally paused
+intent), after checking actual resource vacancy. Canceling a staged plan
+does not cut traffic. Coordinate rollback on both endpoints as needed.
+
+Use `stl link list --json` to discover pending replacements and
+`stl link replace status OLD_ID --json` for their recorded phase and token,
+even when the original has been removed during finalization. The menu
+routes either committed participant to the same progress screen. Continue
+only the recorded operation with `stl link replace continue OLD_ID --confirm
+TOKEN --json`. A staged plan requires explicit cutover or cancellation.
+See [operator recovery](OPERATOR-RECOVERY.md#interrupted-staged-transport-replacement)
+for partial outcomes and uncertain host effects.
+
+JSON uses the normal versioned error envelope. Error evidence prefixed
+`replacement_suboperation:` describes the last canonical Engine
+sub-operation, **not** the whole multi-step handover. Always read the current
+replacement phase before retry. Successful responses distinguish local
+verification, action completion and the recorded phase; none is a
+measurement of peer traffic.
+
 ### Pause, resume and restart (local activation)
 
 The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP,

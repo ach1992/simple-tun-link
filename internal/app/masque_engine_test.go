@@ -18,12 +18,13 @@ import (
 )
 
 type managedMASQUEFakeHost struct {
-	value           masqueb.HostObservation
-	starts          int
-	stops           int
-	failStart       bool
-	failStop        bool
-	configuredQueue domain.TXQueuePolicy
+	value                   masqueb.HostObservation
+	starts                  int
+	stops                   int
+	failStart               bool
+	failStop                bool
+	replacementAddressError error
+	configuredQueue         domain.TXQueuePolicy
 }
 
 func (h *managedMASQUEFakeHost) Inspect(_ context.Context, link domain.Link) (masqueb.HostObservation, error) {
@@ -32,6 +33,9 @@ func (h *managedMASQUEFakeHost) Inspect(_ context.Context, link domain.Link) (ma
 		o.UnitOwned, o.RuntimeReady = false, false
 	}
 	return o, nil
+}
+func (h *managedMASQUEFakeHost) CheckReplacementAddresses(context.Context, core.AddressRelease, bool) error {
+	return h.replacementAddressError
 }
 func (h *managedMASQUEFakeHost) Preflight(context.Context, domain.Link, bool) error { return nil }
 func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {

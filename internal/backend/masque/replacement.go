@@ -33,12 +33,41 @@ func (b *Backend) ReleaseProjection(req core.Request) (core.AddressRelease, erro
 	return release, nil
 }
 
+// Retaining the old public intent is insufficient if its original material or
+// local underlay cannot be reused. Check existing host preflight before cutover.
+func (b *Backend) PreflightReplacementSource(ctx context.Context, req core.Request) error {
+	if _, err := b.ReleaseProjection(req); err != nil {
+		return err
+	}
+	return b.host.Preflight(ctx, req.Link, false)
+}
+
 func (b *Backend) VerifyReplacementRelease(ctx context.Context, req core.Request) error {
 	if _, err := b.ReleaseProjection(req); err != nil {
 		return err
 	}
 	_, err := b.Verify(ctx, req)
 	return err
+}
+
+// A source resume uses the same live host address/route inventory as other
+// adapters. A paused State record or an absent successor is not address vacancy.
+func (b *Backend) ValidateReplacementResume(ctx context.Context, req core.Request, observed core.Observation) error {
+	release, err := b.ReleaseProjection(req)
+	if err != nil {
+		return err
+	}
+	o, ok := observed.(observation)
+	if !ok || o.link != req.Link {
+		return errors.New("original MASQUE observation not available")
+	}
+	inventory, ok := b.host.(interface {
+		CheckReplacementAddresses(context.Context, core.AddressRelease, bool) error
+	})
+	if !ok {
+		return errors.New("original address vacancy inspection unavailable")
+	}
+	return inventory.CheckReplacementAddresses(ctx, release, o.host.RuntimeReady && o.host.UnitOwned && o.host.InterfaceOwned)
 }
 
 var _ core.ReplacementSource = (*Backend)(nil)

@@ -37,7 +37,9 @@ func (r AddressRelease) ContainsObservation(name, alias string, claim domain.Res
 // ReleaseProjection is read-only and requires the original committed claims.
 type ReplacementSource interface {
 	ReleaseProjection(Request) (AddressRelease, error)
+	PreflightReplacementSource(context.Context, Request) error
 	VerifyReplacementRelease(context.Context, Request) error
+	ValidateReplacementResume(context.Context, Request, Observation) error
 }
 
 // ReplacementTarget describes an independently provisionable successor. It

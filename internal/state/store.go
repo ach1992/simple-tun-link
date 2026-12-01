@@ -399,13 +399,7 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 		if containsStateField(document, "replacement_operations") {
 			return Snapshot{}, fmt.Errorf("pre-replacement State cannot carry replacement authority")
 		}
-	}
-	if snapshot.SchemaVersion <= preTXQueueSchemaVersion {
-		var document any
-		if err := json.Unmarshal(raw, &document); err != nil {
-			return Snapshot{}, err
-		}
-		if containsStateField(document, "tx_queue", "queue_edit", "prior_tx_queue") {
+		if snapshot.SchemaVersion <= preTXQueueSchemaVersion && containsStateField(document, "tx_queue", "queue_edit", "prior_tx_queue") {
 			return Snapshot{}, fmt.Errorf("pre-TX-queue State cannot contain queue policy or edit authority")
 		}
 	}

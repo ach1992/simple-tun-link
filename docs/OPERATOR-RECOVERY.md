@@ -791,3 +791,43 @@ resolution of the specific uncertain resources; the CLI does not manufacture
 proof. If State publication itself is reported uncertain, reload and inspect
 the exact protected result before another action. A successful reconciliation
 is not a claim of private connectivity or released-artifact acceptance.
+
+
+## Interrupted staged transport replacement
+
+Use `stl link list --json` and `stl link replace status OLD_ID --json`
+to identify the exact recorded participants, phase and token. Never
+replace or discard the original journal just because its last command
+failed. A visible State write after a publication error is not proof of
+durable publication; continuation reconfirms it.
+
+- **staged:** original intent is retained. Recheck both endpoints and
+  cut over explicitly, or cancel with rollback. If the plan/dependencies
+  changed, cancel and preview the new plan.
+- **switching:** original Pause or successor Ensure may be incomplete.
+  Use continue or rollback with the recorded token. The ordinary
+  exact-owned MASQUE journal reconciliation remains available when a
+  pending source effect has a positively verified absence:
+  `stl link reconcile-masque OLD_ID --confirm OLD_ID --json`.
+  If the fresh successor has an uncommitted/ambiguous kernel object,
+  automatic adoption or deletion is not authorized. Inspect its
+  ownership and the actual conflicting resources; preserve the journal
+  and obtain exact-owned reconciliation before retrying.
+- **trial:** verify local state, test bilateral private traffic, and
+  choose commit or rollback. Continue may repair the committed successor
+  without retiring the original.
+- **committing:** the decision is already recorded. Continue retries
+  the exact retirement/finalization, not another cutover. Once the
+  original removal receipt is committed and its material retired, a
+  failure of the separately saved menu offer cleanup can be retried with
+  `stl link retire-masque OLD_ID --confirm OLD_ID --json`. Operator-owned
+  exported files remain untouched.
+- **rolling_back:** continue only after any reported foreign address,
+  unresolved source journal or ambiguous target effect is reconciled.
+  The original credentials are retained; absence of the target name
+  alone does not prove safe restoration of the original's addresses.
+
+Do not infer remote completion from local success; coordinate the
+independently recorded decisions on both endpoints. Keep a management
+path independent of the tunnel being switched. This workflow does not
+promise atomic two-host cutover or zero packet loss.

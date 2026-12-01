@@ -392,6 +392,45 @@ unit after confirmed final-Link removal. The installer does not
 manage Link/network/systemd resources as a second lifecycle.
 Hosts without systemd may use nonpersistent/manual operation.
 
+### Staged transport replacement
+
+State schema v10 adds `replacement_operations` to the canonical snapshot.
+Valid older State remains readable; pre-v10 documents cannot grant
+replacement authority by supplying the new field. An older executable
+must not be used to reinterpret a v10 snapshot. The same State writer
+validates immutable participant identities and phase transitions.
+
+The replacement Engine reuses maintenance, sorted Link and resource
+locks, the shared reservation scanner, native plans, Pause/Ensure/Remove,
+and existing receipt-bound retirement. The source adapter projects only
+the exact resources it can release reversibly; the target adapter
+reuses its ordinary planner/validator with a strictly prospective
+address attribution at preview. Actual Apply receives no preview
+collision exception. Both participants' desired and reserved resources
+remain protected by the durable journal between sub-operations; only
+the exact recorded address transfer can bypass the original's retained
+State reservation, after positive host proof.
+
+The phase graph is staged → switching → trial → committing; switching
+or trial may instead move to rolling_back. Staged cancellation has no
+host effect. A continuation confirms durable publication before repeating
+an effect. A stable staged restore uses the original, while trial and
+committing restore only the committed successor. Interrupted switching
+and rolling_back require explicit continuation; unrelated Links still
+use the normal restore ordering. Ambiguous fresh target objects are not
+adopted or removed by name. Original retirement occurs only after a
+durable explicit commit decision and positive local verification.
+Peer verification is an external operator fact, never inferred from
+local convergence.
+
+This capability boundary is intentionally shared across source/target
+adapters. MASQUE's nonpersistent TUN and protected material enable
+reversible release; native GRE supplies fresh-admission and vacancy
+proof. An administrative-down interface retaining private addresses
+does not satisfy the release contract. Additional mechanisms can use
+the same journal/Engine when their reversible lifecycle is established.
+See [CLI](CLI.md#replace-transport-without-losing-the-original-issue-284).
+
 ### Restore-unit publication trust
 
 Only the canonical trusted root-owned `stl` binary and exact

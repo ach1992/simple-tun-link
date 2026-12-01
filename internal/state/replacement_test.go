@@ -37,7 +37,7 @@ func TestReplacementJournalMigrationAndPhaseIntegrity(t *testing.T) {
 	if err := store.Update(ctx, func(s *Snapshot) error { s.Upsert(rec); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	op := ReplacementOperation{Original: rec, Successor: next, SuccessorClaims: claims, ReleasedAddresses: claims, Confirmation: strings.Repeat("a", 64), Phase: ReplacementSwitching}
+	op := ReplacementOperation{Original: rec, Successor: next, SuccessorClaims: claims, ReleasedAddresses: claims, Confirmation: strings.Repeat("a", 64), Phase: ReplacementStaged}
 	if err := store.Update(ctx, func(s *Snapshot) error { s.UpdateReplacement(op); return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestReplacementJournalMigrationAndPhaseIntegrity(t *testing.T) {
 		name string
 		edit func(*Snapshot)
 	}{
-		{"erase unfinished journal", func(s *Snapshot) { s.DeleteReplacement(old.ID) }},
+
 		{"change confirmation", func(s *Snapshot) { s.Replacements[0].Confirmation = strings.Repeat("b", 64) }},
 		{"skip trial", func(s *Snapshot) { s.Replacements[0].Phase = ReplacementCommitting }},
 		{"two active participants", func(s *Snapshot) { s.Upsert(LinkRecord{Desired: next, OwnedResources: claims}) }},
@@ -57,7 +57,7 @@ func TestReplacementJournalMigrationAndPhaseIntegrity(t *testing.T) {
 		})
 	}
 	s, err := store.Load(ctx)
-	if err != nil || len(s.Replacements) != 1 || s.Replacements[0].Phase != ReplacementSwitching {
+	if err != nil || len(s.Replacements) != 1 || s.Replacements[0].Phase != ReplacementStaged {
 		t.Fatalf("journal lost: %v", err)
 	}
 }
