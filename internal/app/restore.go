@@ -305,6 +305,18 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot reload persisted Link intent", err)
 	}
 	record, exists := fresh.Find(id)
+	if op, pending := fresh.FindReplacement(id); pending {
+		// Reboot must never infer a finalization/rollback decision. A stable
+		// trial restores only its committed successor, with fresh vacancy
+		// proof in the canonical Ensure; interrupted phases need continuation.
+		if op.Phase != state.ReplacementTrial {
+			return Result{}, true, replacementBusy(id)
+		}
+		if id == op.Original.Desired.ID {
+			return Result{}, false, nil
+		}
+		ctx = replacementContext(ctx, op, id, backend.OperationEnsure)
+	}
 	if _, unresolved := fresh.FindMASQUEOperation(id); exists && unresolved {
 		return Result{}, true, stlerr.New(stlerr.CodeConflict, "restore", string(id), "masque", "unresolved MASQUE pre-effect journal blocks automatic Link replay")
 	}

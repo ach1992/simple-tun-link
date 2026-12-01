@@ -1,0 +1,202 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"testing"
+
+	"github.com/ach1992/simple-tun-link/internal/backend"
+	masqueb "github.com/ach1992/simple-tun-link/internal/backend/masque"
+	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/state"
+)
+
+type replacementTestTarget struct{ *fakeBackend }
+
+func (b *replacementTestTarget) Plan(ctx context.Context, req backend.Request, o backend.Observation) (backend.Plan, error) {
+	p, err := b.fakeBackend.Plan(ctx, req, o)
+	if err != nil || req.Operation == backend.OperationRemove {
+		return p, err
+	}
+	claims := append(p.Resources(),
+		domain.ResourceClaim{Kind: domain.ResourceLinkAddress, Key: req.Link.Addresses.Local.Addr().String()},
+		domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: req.Link.Addresses.Local.Masked().String()})
+	claims, err = validatedClaims(claims)
+	if err != nil {
+		return nil, err
+	}
+	obs := o.(fakeObservation)
+	return fakePlan{empty: obs.present && sameClaims(obs.resources, claims), resources: claims}, nil
+}
+func (b *replacementTestTarget) ValidateReplacementTarget(_ context.Context, _ backend.Request, o backend.Observation, _ backend.Plan, _ *backend.AddressRelease) error {
+	if o.(fakeObservation).present {
+		return errors.New("target occupied")
+	}
+	return nil
+}
+func (b *replacementTestTarget) VerifyReplacementVacancy(ctx context.Context, link domain.Link) error {
+	o, err := b.Inspect(ctx, link)
+	if err != nil {
+		return err
+	}
+	if o.(fakeObservation).present {
+		return errors.New("target vacancy not proven")
+	}
+	return nil
+}
+
+func replacementFixture(t *testing.T) (*Engine, *state.FileStore, *managedMASQUEFakeHost, *replacementTestTarget, *managedMASQUERetirer, domain.Link, domain.Link) {
+	t.Helper()
+	host := &managedMASQUEFakeHost{}
+	source, err := masqueb.New(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := &replacementTestTarget{newFakeBackend()}
+	registry, err := backend.NewRegistry(source, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store := state.NewFileStore(root)
+	engine, err := New(registry, store, state.NewLockManager(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	retirer := &managedMASQUERetirer{}
+	engine.SetMASQUERetirementStore(retirer)
+	original := testMASQUEDesired()
+	original.Underlay.Local = netip.MustParseAddr("192.0.2.10")
+	original.Underlay.Peer = netip.MustParseAddr("198.51.100.20")
+	next := linkFor(t, "replacement", "10.252.97.2/30", "10.252.97.1/30")
+	if _, err := engine.EnsureWithMASQUEProvision(context.Background(), original, func() error { return nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	return engine, store, host, target, retirer, original, next
+}
+
+func TestReplacementTrialRollbackAndCommit(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		name := "rollback"
+		if commit {
+			name = "commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			e, store, host, target, retirement, old, next := replacementFixture(t)
+			sibling := linkFor(t, "unrelated", "10.80.20.0/31", "10.80.20.1/31")
+			if _, err := e.Ensure(ctx, sibling); err != nil {
+				t.Fatal(err)
+			}
+			preview, err := e.PreviewReplacement(ctx, old.ID, next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := e.PreviewReplacement(ctx, old.ID, next)
+			if err != nil || again.Confirmation != preview.Confirmation || host.stops != 0 || target.applyCount != 1 {
+				t.Fatalf("preview not read-only/stable: %v", err)
+			}
+			if _, err := e.BeginReplacement(ctx, old.ID, next, "stale", false); err == nil {
+				t.Fatal("stale confirmation accepted")
+			}
+			p, err := e.BeginReplacement(ctx, old.ID, next, preview.Confirmation, false)
+			if err != nil || p.Phase != state.ReplacementTrial || !p.LocalVerified {
+				t.Fatalf("begin: %+v %v", p, err)
+			}
+			s, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, ok := s.Find(old.ID)
+			if !ok || !rec.Paused || retirement.calls != 0 || host.stops != 1 {
+				t.Fatal("original not retained")
+			}
+			if _, err := e.Ensure(ctx, next); err == nil {
+				t.Fatal("ordinary Ensure bypass")
+			}
+			if _, err := e.ActivateSaved(ctx, old.ID, ActivationRequest{Action: "resume"}); err == nil {
+				t.Fatal("ordinary Resume bypass")
+			}
+			if _, err := e.Remove(ctx, next.ID); err == nil {
+				t.Fatal("ordinary Remove bypass")
+			}
+			third := linkFor(t, "collision", "10.252.97.2/30", "10.252.97.1/30")
+			if _, err := e.Ensure(ctx, third); err == nil {
+				t.Fatal("overlapping new Link bypass")
+			}
+			// Simulate runtime loss; only committed successor and independent
+			// Links may be restored while the old Link remains paused.
+			delete(target.present, next.ID)
+			delete(target.present, sibling.ID)
+			if _, err := e.RestoreAll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if host.starts != 1 || target.present[next.ID] == nil || target.present[sibling.ID] == nil {
+				t.Fatal("trial restore lost desired isolation")
+			}
+			if _, err := e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, "commit", false); err == nil {
+				t.Fatal("commit without peer confirmation accepted")
+			}
+			action := "rollback"
+			if commit {
+				action = "commit"
+			}
+			p, err = e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, action, commit)
+			if err != nil || !p.Completed {
+				t.Fatalf("finalize: %+v %v", p, err)
+			}
+			s, err = store.Load(ctx)
+			if err != nil || len(s.Replacements) != 0 {
+				t.Fatalf("journal not settled: %v", err)
+			}
+			oldRec, hasOld := s.Find(old.ID)
+			_, hasNext := s.Find(next.ID)
+			if commit {
+				if hasOld || !hasNext || retirement.calls != 1 || host.starts != 1 {
+					t.Fatal("commit did not retire only old")
+				}
+			} else if !hasOld || oldRec.Paused || hasNext || retirement.calls != 0 || host.starts != 2 {
+				t.Fatal("rollback did not restore original")
+			}
+			if target.present[sibling.ID] == nil {
+				t.Fatal("unrelated runtime removed")
+			}
+		})
+	}
+}
+
+func TestReplacementFailedSwitchRetainsRecoveryAndRejectsUnknownTarget(t *testing.T) {
+	ctx := context.Background()
+	e, store, host, target, retirement, old, next := replacementFixture(t)
+	preview, err := e.PreviewReplacement(ctx, old.ID, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.failVerifyOnce = true
+	if _, err := e.BeginReplacement(ctx, old.ID, next, preview.Confirmation, false); err == nil {
+		t.Fatal("expected target verification failure")
+	}
+	s, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, ok := s.FindReplacement(old.ID)
+	original, exists := s.Find(old.ID)
+	if !ok || op.Phase != state.ReplacementSwitching || !exists || !original.Paused || retirement.calls != 0 {
+		t.Fatal("failed switch lost recovery intent")
+	}
+	// Unknown, uncommitted runtime must not be destroyed or adopted.
+	target.present[next.ID] = preview.SuccessorClaims
+	if _, err := e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, "rollback", false); err == nil {
+		t.Fatal("rollback proceeded without vacancy")
+	}
+	if target.present[next.ID] == nil || host.starts != 1 {
+		t.Fatal("uncertain target removed or original resumed")
+	}
+	delete(target.present, next.ID) // isolated observation fixture, not runtime repair
+	p, err := e.AdvanceReplacement(ctx, old.ID, preview.Confirmation, "continue", false)
+	if err != nil || !p.Completed || host.starts != 2 || retirement.calls != 0 {
+		t.Fatalf("resume recorded rollback: %+v %v", p, err)
+	}
+}

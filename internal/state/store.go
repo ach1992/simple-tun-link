@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	SchemaVersion                   = 9
+	SchemaVersion                   = 10
+	preReplacementSchemaVersion     = 9
 	preTXQueueSchemaVersion         = 8
 	preLocalActivationSchemaVersion = 7
 	preMASQUESchemaVersion          = 6
@@ -68,6 +69,7 @@ type LinkRecord struct {
 
 type Snapshot struct {
 	SchemaVersion           int                      `json:"schema_version"`
+	Replacements            []ReplacementOperation   `json:"replacement_operations,omitempty"`
 	Links                   []LinkRecord             `json:"links"`
 	PendingSenders          []PendingSender          `json:"pending_senders,omitempty"`
 	PendingIPsec            []PendingIPsec           `json:"pending_ipsec,omitempty"`
@@ -296,11 +298,18 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) er
 	previousSpoofRetirements := append([]SpoofRemovalReceipt(nil), snapshot.SpoofRemovalReceipts...)
 	previousRetirements := append([]MASQUERemovalReceipt(nil), snapshot.MASQUERemovalReceipts...)
 	previousMASQUERecoveries := append([]MASQUERecoveryReceipt(nil), snapshot.MASQUERecoveryReceipts...)
+	previousReplacements := make([]ReplacementOperation, len(snapshot.Replacements))
+	for i, op := range snapshot.Replacements {
+		previousReplacements[i] = cloneReplacement(op)
+	}
 	if err := mutate(&snapshot); err != nil {
 		return err
 	}
 	snapshot.normalize()
 	if err := validateSnapshot(snapshot); err != nil {
+		return err
+	}
+	if err := validateReplacementTransition(previousOwners, previousReplacements, snapshot); err != nil {
 		return err
 	}
 	if err := validateSpoofReceiptTransition(previousSpoofRetirements, snapshot.SpoofRemovalReceipts); err != nil {
@@ -381,6 +390,15 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("decode state: multiple JSON values")
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
+	}
+	if snapshot.SchemaVersion <= preReplacementSchemaVersion {
+		var document any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			return Snapshot{}, err
+		}
+		if containsStateField(document, "replacement_operations") {
+			return Snapshot{}, fmt.Errorf("pre-replacement State cannot carry replacement authority")
+		}
 	}
 	if snapshot.SchemaVersion <= preTXQueueSchemaVersion {
 		var document any
@@ -524,7 +542,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
+	case preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:
@@ -687,6 +705,9 @@ func validateSnapshot(snapshot Snapshot) error {
 				return fmt.Errorf("invalid resource claim for %q: %w", record.Desired.ID, err)
 			}
 		}
+	}
+	if err := validateReplacements(snapshot); err != nil {
+		return err
 	}
 	if err := validateSpoofReceipts(snapshot); err != nil {
 		return err
