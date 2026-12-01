@@ -437,7 +437,7 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 	wantedID := desiredBackendIdentity(req.Link)
 	for _, existing := range obs.Links {
 		if existing.Name != p.name && existing.backendIdentity() == wantedID {
-			return stlerr.New(stlerr.CodeConflict, "ipip_validate", string(req.Link.ID), string(req.Link.Backend), "Linux IPIP underlay endpoint pair is already occupied by another tunnel")
+			return stlerr.IPIPUnderlayPairOccupied("ipip_validate", string(req.Link.ID))
 		}
 	}
 	return nil

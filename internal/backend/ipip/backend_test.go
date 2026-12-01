@@ -624,8 +624,8 @@ func TestIPIPRejectsSamePeerDifferentEncapsulationBeforeMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := b.Validate(ctx, req, obs, p); stlerr.CodeOf(err) != stlerr.CodeConflict {
-				t.Fatalf("same-peer combination was not rejected as a conflict: %v", err)
+			if err := b.Validate(ctx, req, obs, p); stlerr.CodeOf(err) != stlerr.CodeConflict || stlerr.Public(err).ReasonCode != "ipip_underlay_pair_occupied" {
+				t.Fatalf("same-peer combination was not rejected as an actionable conflict: %v", err)
 			}
 			for _, command := range runner.commands {
 				if strings.Contains(command, " link add ") || strings.Contains(command, " fou add ") {

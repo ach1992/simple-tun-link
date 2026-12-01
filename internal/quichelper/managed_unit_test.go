@@ -87,6 +87,31 @@ func TestManagedUnitRejectsForeignRestartAuthorityHooksAndIncompleteIdentity(t *
 	}
 }
 
+func TestManagedLocalePolicyPreservesOnlyExactSafeLegacyDefinition(t *testing.T) {
+	s := managedTestSpec(t)
+	for _, env := range []string{"LANG=C LANGUAGE=en_US:en PATH=/usr/bin", "LANG=C PATH=/usr/bin"} {
+		if !safeManagerEnvironment(env) {
+			t.Fatal("safe standard locale rejected")
+		}
+		s.allowLegacyLocale = !managerHasLanguage(env)
+		v := managedRunningProperties(s)
+		if !strings.Contains(v["UnsetEnvironment"], " LANGUAGE") || verifyManagedUnitProperties(v, s, true) != nil {
+			t.Fatal("new policy does not remove LANGUAGE")
+		}
+		v["UnsetEnvironment"] = legacyHelperUnsetEnvironment
+		if (verifyManagedUnitProperties(v, s, true) == nil) != s.allowLegacyLocale {
+			t.Fatal("legacy admission did not follow verified LANGUAGE absence")
+		}
+		v["UnsetEnvironment"] = strings.Replace(legacyHelperUnsetEnvironment, " SGX_AESM_ADDR", "", 1)
+		if verifyManagedUnitProperties(v, s, true) == nil {
+			t.Fatal("unrelated weakened policy admitted")
+		}
+		if !strings.Contains(strings.Join(managedStartArguments(s), " "), " LANGUAGE") {
+			t.Fatal("legacy observation changed generated launch policy")
+		}
+	}
+}
+
 func TestManagedJournalEnvironmentBindsRealInheritedSocketAndRejectsSecrets(t *testing.T) {
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -115,6 +140,7 @@ func TestManagedJournalEnvironmentBindsRealInheritedSocketAndRejectsSecrets(t *t
 		{"exact", base + "JOURNAL_STREAM=" + stream + "\x00", true},
 		{"missing", base, false}, {"wrong-stream", base + "JOURNAL_STREAM=1:2\x00", false},
 		{"secret", base + "JOURNAL_STREAM=" + stream + "\x00HYSTERIA_PASSWORD=secret\x00", false},
+		{"locale-leak", base + "JOURNAL_STREAM=" + stream + "\x00LANGUAGE=en_US:en\x00", false},
 		{"duplicate", base + "JOURNAL_STREAM=" + stream + "\x00JOURNAL_STREAM=" + stream + "\x00", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

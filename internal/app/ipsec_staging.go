@@ -55,29 +55,111 @@ func (e *Engine) StageIPsecRecipient(ctx context.Context, rawURL string, confirm
 // PendingIPsec intent. Preexisting protected material is never erased.
 func (e *Engine) StageIPsecRecipientAdmitted(ctx context.Context, rawURL, confirmedSHA256 string,
 	keys IPsecCredentialStore, admission ReceiverAdmission) error {
-	// Bound untrusted input before even hashing it, then bind the exact raw
-	// bytes shown in preview (not a re-encoded Offer).
-	if len(rawURL) == 0 || len(rawURL) > pairing.MaxLinkBytes {
-		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "SENSITIVE Quick Link exceeds supported size")
-	}
-	if !validSenderDigest(confirmedSHA256) {
-		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "invalid reviewed Quick Link confirmation")
-	}
-	sum := sha256.Sum256([]byte(rawURL))
-	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(confirmedSHA256)) != 1 {
-		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "SENSITIVE Quick Link does not match the reviewed preview")
-	}
-	offer, err := pairing.DecodeSetupLink(rawURL)
-	if err != nil {
-		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "invalid or unsupported IPsec Quick Link")
-	}
-	defer offer.ClearRecipientCredential()
-	desired, secret, _, err := checkedIPsecQuickOffer(offer, true)
+	desired, secret, err := decodeIPsecRecipient(rawURL, confirmedSHA256)
 	if err != nil {
 		return err
 	}
 	defer clear(secret)
 	return e.stageIPsec(ctx, desired, secret, "recipient", "", keys, nil, admission)
+}
+
+func decodeIPsecRecipient(rawURL, confirmedSHA256 string) (domain.Link, []byte, error) {
+	// Bound untrusted input before even hashing it, then bind the exact raw
+	// bytes shown in preview (not a re-encoded Offer).
+	if len(rawURL) == 0 || len(rawURL) > pairing.MaxLinkBytes {
+		return domain.Link{}, nil, stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "SENSITIVE Quick Link exceeds supported size")
+	}
+	if !validSenderDigest(confirmedSHA256) {
+		return domain.Link{}, nil, stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "invalid reviewed Quick Link confirmation")
+	}
+	sum := sha256.Sum256([]byte(rawURL))
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(confirmedSHA256)) != 1 {
+		return domain.Link{}, nil, stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "SENSITIVE Quick Link does not match the reviewed preview")
+	}
+	offer, err := pairing.DecodeSetupLink(rawURL)
+	if err != nil {
+		return domain.Link{}, nil, stlerr.New(stlerr.CodeInvalid, "ipsec_stage_recipient", "", "ipsec", "invalid or unsupported IPsec Quick Link")
+	}
+	defer offer.ClearRecipientCredential()
+	desired, secret, _, err := checkedIPsecQuickOffer(offer, true)
+	if err != nil {
+		return domain.Link{}, nil, err
+	}
+	return desired, secret, nil
+}
+
+// ImportIPsecRecipientAdmitted joins protected staging and activation under
+// one canonical Link lock. A committed replay verifies the original PSK
+// without writing it, and reuses ordinary exact-intent Ensure admission.
+func (e *Engine) ImportIPsecRecipientAdmitted(ctx context.Context, rawURL, confirmedSHA256 string,
+	keys IPsecCredentialStore, admission ReceiverAdmission) (Result, error) {
+	if e == nil || ctx == nil || keys == nil {
+		return Result{}, stlerr.New(stlerr.CodeInvalid, "ipsec_import", "", "ipsec", "Engine and protected key store are required")
+	}
+	desired, secret, err := decodeIPsecRecipient(rawURL, confirmedSHA256)
+	if err != nil {
+		return Result{}, err
+	}
+	defer clear(secret)
+	release, err := e.acquireMaintenance(ctx)
+	if err != nil {
+		return Result{}, stlerr.New(stlerr.CodeState, "ipsec_import", string(desired.ID), "ipsec", "maintenance gate unavailable")
+	}
+	defer release()
+	unlock, err := e.locks.Acquire(ctx, []domain.ResourceClaim{linkLock(desired.ID)})
+	if err != nil {
+		return Result{}, stlerr.New(stlerr.CodeState, "ipsec_import", string(desired.ID), "ipsec", "Link ownership lock unavailable")
+	}
+	defer unlock()
+	snapshot, err := e.store.Load(ctx)
+	if err != nil {
+		return Result{}, stlerr.New(stlerr.CodeState, "ipsec_import", string(desired.ID), "ipsec", "cannot verify canonical state")
+	}
+	if _, registered := e.backends.Get(domain.BackendIPsec); !registered {
+		return Result{}, stlerr.New(stlerr.CodeUnsupported, "ipsec_import", string(desired.ID), "ipsec", "IPsec backend not admitted on this runtime")
+	}
+	if record, exists := snapshot.Find(desired.ID); exists {
+		return e.replayCommittedIPsecImport(ctx, desired, secret, keys, admission, snapshot, record)
+	}
+	if err := e.stageIPsecLocked(ctx, desired, secret, "recipient", "", keys, nil, admission); err != nil {
+		return Result{}, err
+	}
+	return e.activateStagedIPsecLocked(ctx, desired.ID)
+}
+
+// Replay has no credential publication phase. Its early failures are
+// definitively pre-effect; the canonical Ensure supplies its own later
+// operation evidence and never reconfigures or rekeys this identity.
+func (e *Engine) replayCommittedIPsecImport(ctx context.Context, desired domain.Link, secret []byte,
+	keys IPsecCredentialStore, admission ReceiverAdmission, snapshot state.Snapshot, record state.LinkRecord) (result Result, operationErr error) {
+	defer func() {
+		if operationErr != nil && stlerr.EvidenceOf(operationErr) == nil {
+			operationErr = stlerr.WithEvidence(operationErr, stlerr.OperationEvidence{Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
+		}
+	}()
+	if desired.MTU == (domain.MTUPolicy{}) {
+		desired.MTU = record.Desired.MTU
+	}
+	desired.TXQueue = record.Desired.TXQueue
+	if desired != record.Desired {
+		err := stlerr.New(stlerr.CodeConflict, "ipsec_import", string(desired.ID), "ipsec", "existing Link ID has different desired state; no reconfiguration or rekey")
+		err.ReasonCode = "ipsec_import_intent_conflict"
+		err.NextStep = "Inspect the saved Link and the original reviewed handoff. Import the exact matching original or create a new Link identity; do not overwrite the existing Link."
+		return Result{}, err
+	}
+	if record.Paused {
+		return Result{}, pausedLinkError("ensure", desired)
+	}
+	if pending := ipsecRecoveryRequired(snapshot, desired.ID); pending != nil {
+		return Result{}, pending
+	}
+	if err := keys.RequireExistingExact(desired.ID, secret); err != nil {
+		public := stlerr.New(stlerr.CodeConflict, "ipsec_import", string(desired.ID), "ipsec", "committed protected PSK missing, unsafe or different")
+		public.ReasonCode = "ipsec_import_psk_conflict"
+		public.NextStep = "Verify the original private handoff and the protected PSK ownership locally. Do not print credentials, overwrite the key or silently generate a replacement."
+		return Result{}, public
+	}
+	return e.executeEnsureLocked(ctx, desired, snapshot, true, nil, admission)
 }
 
 func checkedIPsecQuickOffer(offer pairing.Offer, recipient bool) (domain.Link, []byte, string, error) {
@@ -120,14 +202,6 @@ func (e *Engine) stageIPsec(ctx context.Context, desired domain.Link, secret []b
 	if e == nil || ctx == nil || keys == nil {
 		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage", "", "ipsec", "Engine and protected key store are required")
 	}
-	profile, err := ipsec.NewProfile(desired)
-	if err != nil {
-		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage", "", "ipsec", "noncanonical IPsec identity")
-	}
-	claims, err := validatedClaims(profile.ResourceClaims())
-	if err != nil {
-		return stlerr.Wrap(stlerr.CodeInvalid, "ipsec_stage", string(desired.ID), "ipsec", "invalid protected resource reservation", err)
-	}
 	releaseMaintenance, err := e.acquireMaintenance(ctx)
 	if err != nil {
 		return stlerr.New(stlerr.CodeState, "ipsec_stage", string(desired.ID), "ipsec", "maintenance gate unavailable")
@@ -138,6 +212,20 @@ func (e *Engine) stageIPsec(ctx context.Context, desired domain.Link, secret []b
 		return stlerr.New(stlerr.CodeState, "ipsec_stage", string(desired.ID), "ipsec", "Link ownership lock unavailable")
 	}
 	defer releaseLink()
+	return e.stageIPsecLocked(ctx, desired, secret, origin, digest, keys, publish, admission)
+}
+
+// Caller holds the maintenance and exact Link locks.
+func (e *Engine) stageIPsecLocked(ctx context.Context, desired domain.Link, secret []byte, origin, digest string,
+	keys IPsecCredentialStore, publish func() error, admission ReceiverAdmission) error {
+	profile, err := ipsec.NewProfile(desired)
+	if err != nil {
+		return stlerr.New(stlerr.CodeInvalid, "ipsec_stage", "", "ipsec", "noncanonical IPsec identity")
+	}
+	claims, err := validatedClaims(profile.ResourceClaims())
+	if err != nil {
+		return stlerr.Wrap(stlerr.CodeInvalid, "ipsec_stage", string(desired.ID), "ipsec", "invalid protected resource reservation", err)
+	}
 	resourceLocks, err := resourceLockClaims(claims)
 	if err != nil {
 		return stlerr.New(stlerr.CodeState, "ipsec_stage", string(desired.ID), "ipsec", "invalid resource locks")

@@ -191,7 +191,7 @@ func (systemdHost) preflight(ctx context.Context, s unitSpec) (hostIdentity, err
 		return hostIdentity{}, err
 	}
 	if env, ok := manager["Environment"]; !ok || !safeManagerEnvironment(env) {
-		return hostIdentity{}, fmt.Errorf("QUIC manager has an unapproved inherited environment")
+		return hostIdentity{}, errManagerEnvironmentUnverified
 	}
 	if err := checkUnitSearchPaths(ctx, manager["UnitPath"], s.Name); err != nil {
 		return hostIdentity{}, err
@@ -518,6 +518,17 @@ func trustedMissingDirectory(path string) error {
 		}
 		return trustedDirectoryChain(current)
 	}
+}
+
+var errManagerEnvironmentUnverified = errors.New("QUIC manager has an unapproved inherited environment")
+
+func managerHasLanguage(raw string) bool {
+	for _, item := range strings.Fields(raw) {
+		if strings.HasPrefix(item, "LANGUAGE=") {
+			return true
+		}
+	}
+	return false
 }
 
 func safeManagerEnvironment(raw string) bool {

@@ -18,6 +18,7 @@ type unitSpec struct {
 	Name, Description, Binary, ConfigPath string
 	Args                                  []string
 	PrivilegedPort                        bool
+	allowLegacyLocale                     bool // inspection-only; never changes generated launch policy
 }
 
 func buildUnitSpec(plan quic.Plan, nonce, binary, root string) (unitSpec, error) {
@@ -62,7 +63,8 @@ func canonicalHex(s string, n int) bool {
 // This immutable list removes known manager context at systemd's final
 // environment assembly boundary. Manager keys are admitted only when a fixed
 // Environment value overrides them or this list requires their removal.
-const helperUnsetEnvironment = "HOME LOGNAME USER SHELL MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE SYSTEMD_EXEC_PID SGX_AESM_ADDR"
+const legacyHelperUnsetEnvironment = "HOME LOGNAME USER SHELL MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE SYSTEMD_EXEC_PID SGX_AESM_ADDR"
+const helperUnsetEnvironment = legacyHelperUnsetEnvironment + " LANGUAGE"
 
 var securityProperties = map[string]string{
 	"Type": "exec", "Restart": "no", "NoNewPrivileges": "yes", "PrivateTmp": "yes",

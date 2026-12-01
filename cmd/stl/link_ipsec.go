@@ -328,15 +328,11 @@ func executeIPsecRecipientImport(encoded, confirmation string, id domain.LinkID,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
 	defer cancel()
-	if err = engine.StageIPsecRecipientAdmitted(ctx, encoded, confirmation, keys,
-		lockedImportReceiverAdmission(opts)); err != nil {
-		return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(err), op, id,
-			"protected IPsec import staging failed or its outcome is uncertain", err)
-	}
-	result, err := engine.ActivateStagedIPsec(ctx, id)
+	result, err := engine.ImportIPsecRecipientAdmitted(ctx, encoded, confirmation, keys,
+		lockedImportReceiverAdmission(opts))
 	if err != nil {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(err), op, id,
-			"recipient PSK staged but IPsec activation failed or is uncertain; reconcile exact intent", err)
+			"protected IPsec import failed or its outcome is uncertain; inspect exact saved intent and credential ownership", err)
 	}
 	if result.LinkID != id || result.Removed {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInternal, op, id,
