@@ -25,6 +25,9 @@ type MASQUEOperation struct {
 	PriorPaused      bool                   `json:"prior_paused,omitempty"`
 	QueueEdit        bool                   `json:"queue_edit,omitempty"`
 	PriorTXQueue     domain.TXQueuePolicy   `json:"prior_tx_queue,omitzero"`
+	MTUEdit          bool                   `json:"mtu_edit,omitempty"`
+	PriorMTU         domain.MTUPolicy       `json:"prior_mtu,omitzero"`
+	PriorMTUTuning   domain.MASQUEMTUTuning `json:"prior_mtu_tuning,omitzero"`
 	Resources        []domain.ResourceClaim `json:"resources"`
 }
 
@@ -36,6 +39,12 @@ func (op MASQUEOperation) MatchesPrior(rec LinkRecord, present bool) bool {
 	expected := op.Intent
 	if op.QueueEdit {
 		expected.TXQueue = op.PriorTXQueue
+	}
+	if op.MTUEdit {
+		expected.MTU, expected.MASQUE.MTUTuning = op.PriorMTU, op.PriorMTUTuning
+		if !expected.AllowsLocalMTUEditTo(op.Intent) {
+			return false
+		}
 	}
 	return present == op.HadCommittedLink && (!present ||
 		rec.Desired == expected && rec.Paused == op.PriorPaused && slices.Equal(rec.OwnedResources, op.Resources) &&
@@ -144,6 +153,13 @@ func validateMASQUELifecycle(s Snapshot) error {
 			}
 		} else if op.PriorTXQueue != (domain.TXQueuePolicy{}) {
 			return errors.New("prior TX queue without edit reservation")
+		}
+		if op.MTUEdit {
+			if op.QueueEdit || !present || op.PriorPaused || op.Operation != "ensure" || op.PriorMTU.Validate() != nil {
+				return errors.New("invalid MASQUE MTU edit reservation")
+			}
+		} else if op.PriorMTU != (domain.MTUPolicy{}) || op.PriorMTUTuning != (domain.MASQUEMTUTuning{}) {
+			return errors.New("prior MTU without edit reservation")
 		}
 		if !op.MatchesPrior(rec, present) || op.Operation != "ensure" && !present ||
 			!present && (op.PriorEffectNonce != "" || op.PriorPaused) ||

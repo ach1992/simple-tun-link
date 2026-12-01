@@ -89,6 +89,9 @@ func (h *Host) helperArgs(link domain.Link) ([]string, error) {
 	if link.TXQueue.Managed {
 		args = append(args, "--tx-queue-length", strconv.FormatUint(uint64(link.TXQueue.Packets), 10))
 	}
+	if link.MASQUERuntimeMTU() != link.MASQUEMaterialMTU() {
+		args = append(args, "--mtu", strconv.Itoa(link.MASQUERuntimeMTU()))
+	}
 	return args, nil
 }
 
@@ -362,6 +365,10 @@ func (h *Host) observeRuntime(ctx context.Context, link domain.Link) (out masque
 		return out, pin, errors.New("MASQUE original TUN changed during observation")
 	}
 	if out.InterfaceOwned {
+		iface, mtuErr := net.InterfaceByIndex(index)
+		if mtuErr == nil && iface.Name == name {
+			out.MTUBytes = iface.MTU
+		}
 		packets, queueErr := linux.ReadLinkTXQueueByIndex(ctx, index)
 		out.TXQueueKnown = queueErr == nil
 		if out.TXQueueKnown {

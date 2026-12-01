@@ -623,6 +623,14 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	// legacy Quick Link omits the new field. Only an explicitly versioned
 	// unmanaged policy may disable it. This decision happens UNDER the Link
 	// lock, so it cannot override a concurrent explicit MTU update.
+	if desired.Backend == domain.BackendMASQUE && !activation.EditMTU {
+		if exists && record.Desired.SameMASQUEOriginal(desired) {
+			desired.MTU = record.Desired.MTU
+			desired.MASQUE.MTUTuning = record.Desired.MASQUE.MTUTuning
+		} else if desired.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}) {
+			return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend), "local MTU tuning requires the exact saved Link")
+		}
+	}
 	if exists && desired.MTU == (domain.MTUPolicy{}) {
 		desired.MTU = record.Desired.MTU
 	}
@@ -773,9 +781,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, stlerr.New(stlerr.CodeInvalid, "set_tx_queue", string(link.ID), string(link.Backend), "TX queue edit requires exact saved local intent")
 	}
 	mtuEdit := request.EditMTU && !request.EditTXQueue && link.Backend.SupportsLocalMTUEdit() &&
-		prior.Desired.ID == link.ID && prior.Desired.SameExceptMTU(link) &&
-		!request.RestartLocal && !request.ResumePaused &&
-		((request.Operation == backend.OperationEnsure && !prior.Paused) ||
+		prior.Desired.ID == link.ID && prior.Desired.AllowsLocalMTUEditTo(link) &&
+		!request.ResumePaused &&
+		((request.Operation == backend.OperationEnsure && request.RestartLocal == (link.Backend == domain.BackendMASQUE) && !prior.Paused) ||
 			(request.Operation == backend.OperationPause && prior.Paused))
 	if request.EditMTU && !mtuEdit {
 		return Result{}, stlerr.New(stlerr.CodeInvalid, "set_mtu", string(link.ID), string(link.Backend), "MTU edit requires exact saved local intent")
@@ -848,7 +856,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}
 
 	inspectLink := link
-	if queueEdit && link.Backend == domain.BackendMASQUE {
+	if tuningEdit && link.Backend == domain.BackendMASQUE {
 		inspectLink = prior.Desired
 	}
 	observed, err := impl.Inspect(ctx, inspectLink)
@@ -1608,6 +1616,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	// Managed WireGuard and paused edits tune only a verified generation.
 	managedWG := link.Backend == domain.BackendWireGuardWSS || link.Backend == domain.BackendWireGuardQUIC
 	applyMTU := (request.Operation == backend.OperationEnsure || mtuEdit) &&
+		!(link.Backend == domain.BackendMASQUE && (request.Operation == backend.OperationPause || link.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}))) &&
 		!(queueEdit && link.Backend.UsesKernelTXQueue() && plan.Empty()) &&
 		(mtuEdit || (!preserveIPsecMTU && !(localTransition && retainedManagedIndex > 0))) &&
 		(publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual)

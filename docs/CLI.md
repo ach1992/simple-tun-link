@@ -395,7 +395,7 @@ remains a separate explicit Connect operation.
 
 **Edit MTU** is available for GRE (Native/FOU/GUE), IPIP
 (Native/FOU/GUE), L2TPv3, native WireGuard, IPsec and the retained
-WireGuard interface of WSS/QUIC. Set
+WireGuard interface of WSS/QUIC, and helper-owned MASQUE H2/H3. Set
 an explicit byte count, "auto" (local conservative estimate, not measured
 peer PMTU) or "unmanaged" (stop management without resetting the live
 MTU). Existing backend/route/capability validation remains authoritative.
@@ -407,7 +407,15 @@ A paused edit tunes a verified retained down interface, or saves only if
 the interface is absent; explicit Resume applies saved intent. The menu
 rejects stale previews; CLI targets currently committed intent. If repair
 would interrupt a known dependent, review it before allowing disruption.
-MASQUE and Spoof retain their helper-owned MTU creation contracts.
+MASQUE applies the selected local MTU in its helper at creation (including
+its packet buffers), never with a competing kernel-only writer. A changed
+startup size recreates the exact selected helper/TUN without re-pairing or
+rewriting original protected files. Auto retains the existing 1280-byte
+default. Unmanaged keeps the last configured startup size and makes no
+live MTU write. Paused changes save without starting the helper. Status
+reports the saved policy, startup size and verified effective MTU
+(`masque_mtu`, null effective size when unobserved). Spoof retains its
+independent adaptive MTU creation contract.
 For IPsec, an actual change of saved MTU policy is admitted directly
 when the validated backend plan requires no XFRM/VICI reconstruction.
 If reconstruction is required, the Engine rejects the edit before
@@ -2000,8 +2008,9 @@ MTU discovery or guaranteed peer traffic**. The original sensitive receiver
 offer carries the same MTU to the opposite endpoint, and the pre-confirmation
 screen displays the selected value. CLI automation already exposes
 `"mtu":{"mode":"manual","bytes":1400}` on `create-masque`. Change a
-committed MASQUE helper's MTU only through a fresh paired Link, never by
-editing only the kernel TUN interface. It first ships in `v0.1.28`; older
+committed MASQUE helper's MTU with the selected-Link Edit MTU operation;
+it recreates the helper when required, without changing the original
+paired credentials. Never edit only the kernel TUN interface. It first ships in `v0.1.28`; older
 `v0.1.27` installers do not have this Carrier. Practical published-version two-server
 acceptance is still tracked in [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142).
 The original JSON receiver offer is **sensitive**, and the import `--confirm`

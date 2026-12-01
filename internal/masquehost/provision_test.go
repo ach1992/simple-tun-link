@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
@@ -438,5 +439,61 @@ func TestMASQUEQueuePolicyDoesNotRewriteCredentialGeneration(t *testing.T) {
 		if err != nil || len(args) != 4 {
 			t.Fatal("unmanaged changed legacy unit argv")
 		}
+	}
+}
+
+func TestMASQUEMTUTuningPreservesProtectedMaterialAndOriginalArgv(t *testing.T) {
+	l, d := generateTestLinks(t)
+	issue, err := masque.GeneratePair(l.ID, l.MASQUE.TLSServerName, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer issue.Clear()
+	root := t.TempDir()
+	for _, link := range []domain.Link{l, d} {
+		original, files, err := BuildMaterial(root, link, issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited, err := original.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyMaterialBundle(root, edited, files); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyOfferMaterial(root, edited, files); err == nil {
+			t.Fatal("local tuning accepted as pairing input")
+		}
+		h, err := New(root, "/usr/local/bin/stl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, err := h.helperArgs(edited)
+		if err != nil || len(args) != 6 || args[4] != "--mtu" || args[5] != "1400" {
+			t.Fatalf("wrong exact helper argv: %v %v", args, err)
+		}
+		optout, err := edited.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUUnmanagedExplicit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := h.helperArgs(optout)
+		if err != nil || !slices.Equal(args, after) {
+			t.Fatal("opt-out changes helper generation")
+		}
+		auto, err := edited.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUAuto})
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy, err := h.helperArgs(auto)
+		if err != nil || len(legacy) != 4 {
+			t.Fatal("default size changed legacy helper argv")
+		}
+		tampered := edited
+		tampered.MASQUE.MTUTuning.MaterialBytes++
+		if err := VerifyMaterialBundle(root, tampered, files); err == nil {
+			t.Fatal("forged baseline accepted")
+		}
+		ClearFiles(files)
 	}
 }

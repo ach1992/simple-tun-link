@@ -449,3 +449,48 @@ func TestMASQUELocalActivationJournalBindsPriorAndPublishedIntent(t *testing.T) 
 		rec.Paused, rec.MASQUELastEffectNonce = want, pending.Nonce
 	}
 }
+
+func TestMASQUEMTUTuningSchemaUpgradeAndJournalAuthority(t *testing.T) {
+	ctx := context.Background()
+	l := masqueStateTestLink()
+	original := LinkRecord{Desired: l, OwnedResources: masqueStateClaims(l), MASQUELastEffectNonce: strings.Repeat("a", 64)}
+	snap := EmptySnapshot()
+	snap.Upsert(original)
+	snap.SchemaVersion = 10
+	root := t.TempDir()
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewFileStore(root)
+	loaded, err := store.Load(ctx)
+	if err != nil || loaded.SchemaVersion != SchemaVersion || loaded.Links[0].Desired != l {
+		t.Fatalf("legacy migration failed: %v", err)
+	}
+	edited, err := l.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Links[0].Desired = edited
+	raw, err = json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(ctx); err == nil {
+		t.Fatal("v10 acquired new local tuning authority")
+	}
+	op := MASQUEOperation{Intent: edited, HadCommittedLink: true, Operation: "ensure", Nonce: strings.Repeat("b", 64), PriorEffectNonce: original.MASQUELastEffectNonce, Resources: loaded.Links[0].OwnedResources, MTUEdit: true}
+	if !op.MatchesPrior(loaded.Links[0], true) {
+		t.Fatal("valid local edit journal lost prior")
+	}
+	op.Intent.MASQUE.MTUTuning.MaterialBytes++
+	if op.MatchesPrior(loaded.Links[0], true) {
+		t.Fatal("forged initial MTU acquired journal authority")
+	}
+}

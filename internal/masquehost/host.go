@@ -318,7 +318,7 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 	if err != nil || !before.SameRuntime(expected) {
 		return fail(errors.New("MASQUE original host generation changed before start"))
 	}
-	if before.RuntimeReady && before.MatchesTXQueue(link.TXQueue) {
+	if before.RuntimeReady && before.MatchesTXQueue(link.TXQueue) && before.MatchesMTU(link) {
 		if err := lease.Release(op); err != nil {
 			return fail(err)
 		}
@@ -365,7 +365,8 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 		if e == nil && (!now.UnitExists || !now.UnitOwned || now.UnitGeneration != generation) {
 			return uncertain(errors.New("MASQUE started unit owner changed"))
 		}
-		if e == nil && now.RuntimeReady && now.MatchesTXQueue(link.TXQueue) {
+		if e == nil && now.RuntimeReady && now.MatchesTXQueue(link.TXQueue) && now.MatchesMTU(link) &&
+			(link.MASQUE.MTUTuning == (domain.MASQUEMTUTuning{}) || now.MTUBytes == link.MASQUERuntimeMTU()) {
 			if err := lease.Release(wait); err != nil {
 				return uncertain(err)
 			}

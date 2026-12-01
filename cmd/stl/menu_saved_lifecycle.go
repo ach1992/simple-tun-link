@@ -41,7 +41,11 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 			return 4
 		}
 		menuField(out, "Current MTU policy", humanMTUPolicy(selected.MTU))
-		menuProse(out, "Auto uses a conservative local estimate, not measured peer PMTU. Unmanaged stops MTU management without resetting the current interface MTU.")
+		if selected.Backend == domain.BackendMASQUE {
+			menuProse(out, "Auto uses the existing 1280-byte helper default, not measured peer PMTU. Changed startup size recreates the owned helper and TUN. Unmanaged retains the last configured startup size without resetting the live interface.")
+		} else {
+			menuProse(out, "Auto uses a conservative local estimate, not measured peer PMTU. Unmanaged stops MTU management without resetting the current interface MTU.")
+		}
 		if record.Paused {
 			menuProse(out, "This Link stays paused. An absent interface receives the saved policy on explicit Resume.")
 		}

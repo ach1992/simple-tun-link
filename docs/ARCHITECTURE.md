@@ -397,7 +397,10 @@ Hosts without systemd may use nonpersistent/manual operation.
 State schema v10 adds `replacement_operations` to the canonical snapshot.
 Valid older State remains readable; pre-v10 documents cannot grant
 replacement authority by supplying the new field. An older executable
-must not be used to reinterpret a v10 snapshot. The same State writer
+must not be used to reinterpret a newer snapshot. State v11 separates
+MASQUE original material MTU from endpoint-local helper startup MTU and
+binds MTU edits to the exact prior journaled intent. Older valid State
+retains its original helper configuration and argv. The same State writer
 validates immutable participant identities and phase transitions.
 
 The replacement Engine reuses maintenance, sorted Link and resource

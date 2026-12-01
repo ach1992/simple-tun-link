@@ -74,7 +74,7 @@ func (cfg DialAgentConfig) Validate() (netip.Addr, netip.Addr, error) {
 	if err != nil || !peer.Is4() || peer.IsUnspecified() || own == peer {
 		return netip.Addr{}, netip.Addr{}, errors.New("invalid MASQUE peer private IPv4")
 	}
-	if cfg.MTU < 576 || cfg.MTU > 9000 {
+	if cfg.MTU < domain.MASQUEMinMTU || cfg.MTU > domain.MASQUEMaxMTU {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE TUN MTU is outside kernel IPv4 range")
 	}
 	if cfg.Transport != "" && cfg.Transport != domain.MASQUETransportH2 && cfg.Transport != domain.MASQUETransportH3 {

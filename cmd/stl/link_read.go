@@ -88,12 +88,40 @@ type linkStatusResponse struct {
 	IPIPState         *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
 	L2TPv3State       *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
 	TXQueue           *diagnostics.TXQueueStatus    `json:"tx_queue,omitempty"`
+	MASQUEMTU         *masqueMTUStatus              `json:"masque_mtu,omitempty"`
 	MASQUEState       *masqueLinkStatus             `json:"masque_state,omitempty"`
 	SpoofState        *spoofLinkStatus              `json:"spoof_state,omitempty"`
 	WireGuardState    *wgbackend.DiagnosticState    `json:"wireguard_state,omitempty"`
 	WSSState          *WSSLinkDiagnostics           `json:"wss_state,omitempty"`
 	QUICState         *QUICLinkDiagnostics          `json:"quic_state,omitempty"`
 	IPsecState        *ipsecbackend.DiagnosticState `json:"ipsec_state,omitempty"`
+}
+
+// The startup MTU belongs to the helper/buffer generation, not the peer.
+type masqueMTUStatus struct {
+	Saved          domain.MTUPolicy `json:"saved"`
+	StartupBytes   int              `json:"startup_bytes"`
+	EffectiveBytes *int             `json:"effective_bytes"`
+}
+
+func projectMASQUEMTU(record state.LinkRecord, observed masquebackend.HostObservation, verified bool) *masqueMTUStatus {
+	p := &masqueMTUStatus{Saved: record.Desired.MTU, StartupBytes: record.Desired.MASQUERuntimeMTU()}
+	if verified && masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State == "up" && observed.MTUBytes > 0 {
+		v := observed.MTUBytes
+		p.EffectiveBytes = &v
+	}
+	return p
+}
+
+func writeMASQUEMTUSummary(out io.Writer, p *masqueMTUStatus) {
+	if p == nil {
+		return
+	}
+	actual := "unknown"
+	if p.EffectiveBytes != nil {
+		actual = fmt.Sprint(*p.EffectiveBytes)
+	}
+	fmt.Fprintf(out, "MTU: %s; helper startup=%d bytes; observed=%s bytes (peer PMTU not measured)\n", humanMTUPolicy(p.Saved), p.StartupBytes, actual)
 }
 
 // An owned local interface and unit do NOT prove a live CONNECT-IP peer.
@@ -284,6 +312,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			}
 			queue := projectMASQUEQueue(record, observed, inspectErr == nil && !pending)
 			response.TXQueue = &queue
+			response.MASQUEMTU = projectMASQUEMTU(record, observed, inspectErr == nil && !pending)
 		} else if record.Desired.Backend == domain.BackendWireGuardQUIC {
 			queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, quicQueue)
 			response.TXQueue = &queue
@@ -297,6 +326,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			}
 		} else {
 			writeLocalActivationSummary(stdout, response)
+			writeMASQUEMTUSummary(stdout, response.MASQUEMTU)
 			if response.TXQueue != nil {
 				fmt.Fprintln(stdout, "TX Queue:", response.TXQueue.Summary())
 			}
@@ -376,7 +406,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		queue := projectMASQUEQueue(record, observed, inspectErr == nil && !pending)
 		if inspectErr != nil {
 			unknown := backend.LocalActivation{State: "unknown"}
-			response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &unknown, TXQueue: &queue}
+			response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record), Connectivity: "not_measured", LocalActivation: &unknown, TXQueue: &queue, MASQUEMTU: projectMASQUEMTU(record, observed, false)}
 			public := statusInspectionPublicError(ctx, inspectErr)
 			if stlerr.CodeOf(inspectErr) == stlerr.CodeUnsupported {
 				public = stlerr.Public(inspectErr)
@@ -401,7 +431,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}
 		activation := masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue}
+			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue, MASQUEMTU: projectMASQUEMTU(record, observed, !pending)}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				fmt.Fprintln(stderr, "cannot encode MASQUE status")
@@ -411,6 +441,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			fmt.Fprintf(stdout, "Link %s: MASQUE locally ready=%t, owned unit=%t active=%t, owned TUN=%t, private route=%t (authenticated peer traffic not measured)\n",
 				id, projection.RuntimeReady, projection.UnitOwned, projection.UnitActive, projection.InterfaceOwned, projection.PeerRoute)
 			writeLocalActivationSummary(stdout, response)
+			writeMASQUEMTUSummary(stdout, response.MASQUEMTU)
 			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 			if activation.State == "absent" {
 				fmt.Fprintln(stdout, "WARNING: local state differs from active intent; inspect and explicitly repair or resume.")

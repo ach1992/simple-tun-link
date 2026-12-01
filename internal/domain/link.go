@@ -37,9 +37,9 @@ const (
 	EncapTLS    Encapsulation = "tls"
 )
 
-// SupportsLocalMTUEdit identifies retained interfaces supporting local MTU changes.
+// SupportsLocalMTUEdit reports implemented retained and helper-owned transitions.
 func (b Backend) SupportsLocalMTUEdit() bool {
-	return b.UsesKernelTXQueue()
+	return b == BackendMASQUE || b.UsesKernelTXQueue()
 }
 
 // SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
@@ -133,12 +133,6 @@ func (p TXQueuePolicy) Validate() error {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", "", "", "unmanaged TX queue must not carry a packet count")
 	}
 	return nil
-}
-
-// SameExceptMTU permits only a local policy change.
-func (l Link) SameExceptMTU(other Link) bool {
-	l.MTU, other.MTU = MTUPolicy{}, MTUPolicy{}
-	return l == other
 }
 
 // SameExceptTXQueue permits only a local policy change, never re-pairing.
@@ -239,14 +233,15 @@ const (
 )
 
 type MASQUEOptions struct {
-	Role           string `json:"role"`
-	TCPPort        uint16 `json:"tcp_port,omitempty"`
-	UDPPort        uint16 `json:"udp_port,omitempty"`
-	Transport      string `json:"transport,omitempty"`
-	TLSServerName  string `json:"tls_server_name"`
-	PublicTLS      bool   `json:"public_tls,omitempty"`
-	ServerTrust    string `json:"server_trust,omitempty"`
-	MaterialSHA256 string `json:"material_sha256"`
+	Role           string          `json:"role"`
+	TCPPort        uint16          `json:"tcp_port,omitempty"`
+	UDPPort        uint16          `json:"udp_port,omitempty"`
+	Transport      string          `json:"transport,omitempty"`
+	TLSServerName  string          `json:"tls_server_name"`
+	PublicTLS      bool            `json:"public_tls,omitempty"`
+	ServerTrust    string          `json:"server_trust,omitempty"`
+	MaterialSHA256 string          `json:"material_sha256"`
+	MTUTuning      MASQUEMTUTuning `json:"mtu_tuning,omitzero"`
 }
 
 // An omitted transport is the existing H2 State/material contract. Explicit
@@ -598,6 +593,9 @@ func (l Link) Validate() error {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "MASQUE options are only allowed with masque")
 	}
 	if l.Backend == BackendMASQUE {
+		if err := l.validateMASQUEMTUTuning(); err != nil {
+			return err
+		}
 		if l.Encapsulation != EncapTLS || (l.MASQUE.Role != "dial" && l.MASQUE.Role != "listen") ||
 			!l.MASQUE.ValidTransportPort() || strings.TrimSpace(l.MASQUE.TLSServerName) != l.MASQUE.TLSServerName ||
 			l.MASQUE.TLSServerName == "" || len(l.MASQUE.TLSServerName) > 253 ||

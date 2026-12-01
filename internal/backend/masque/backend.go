@@ -39,6 +39,7 @@ type HostObservation struct {
 	RuntimeReady   bool
 	TXQueueKnown   bool
 	TXQueuePackets uint32
+	MTUBytes       int
 }
 
 // Host is deliberately an injected, nonpublic lifecycle adapter. Production
@@ -90,11 +91,19 @@ func (h HostObservation) MatchesTXQueue(policy domain.TXQueuePolicy) bool {
 	return !policy.Managed || (h.TXQueueKnown && h.TXQueuePackets == policy.Packets)
 }
 
-// SameRuntime compares exact ownership/lifecycle witnesses. Queue length is
-// volatile local tuning, not an additional authority to stop a unit.
+// MatchesMTU verifies the helper-owned creation policy. Legacy material
+// retains its existing verification path. An opt-out makes no live write.
+func (h HostObservation) MatchesMTU(l domain.Link) bool {
+	return l.MASQUE.MTUTuning == (domain.MASQUEMTUTuning{}) ||
+		l.MTU.Mode == domain.MTUUnmanagedExplicit || h.MTUBytes == l.MASQUERuntimeMTU()
+}
+
+// SameRuntime compares exact ownership/lifecycle witnesses. Observed local
+// tuning values are volatile, not an additional authority to stop a unit.
 func (h HostObservation) SameRuntime(other HostObservation) bool {
 	h.TXQueueKnown, other.TXQueueKnown = false, false
 	h.TXQueuePackets, other.TXQueuePackets = 0, 0
+	h.MTUBytes, other.MTUBytes = 0, 0
 	return h == other
 }
 
@@ -217,7 +226,7 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 }
 
 func observedLink(req core.Request) domain.Link {
-	if req.EditTXQueue && req.Prior != nil {
+	if (req.EditTXQueue || req.EditMTU) && req.Prior != nil {
 		return *req.Prior
 	}
 	return req.Link
@@ -226,6 +235,10 @@ func observedLink(req core.Request) domain.Link {
 func needsRestart(req core.Request, h HostObservation) bool {
 	if !req.RestartLocal {
 		return false
+	}
+	if req.EditMTU && req.Prior != nil {
+		return req.Prior.MASQUERuntimeMTU() != req.Link.MASQUERuntimeMTU() ||
+			((req.Link.MTU.Mode == domain.MTUAuto || req.Link.MTU.Mode == domain.MTUManual) && h.MTUBytes != req.Link.MASQUERuntimeMTU())
 	}
 	return !req.EditTXQueue || req.Prior == nil || req.Prior.TXQueue != req.Link.TXQueue || !h.MatchesTXQueue(req.Link.TXQueue)
 }
@@ -260,7 +273,8 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 
 func exactCommittedClaims(req core.Request, expected []domain.ResourceClaim) bool {
 	if req.Prior == nil || (*req.Prior != req.Link &&
-		!(req.EditTXQueue && req.Prior.SameExceptTXQueue(req.Link))) {
+		!(req.EditTXQueue && req.Prior.SameExceptTXQueue(req.Link)) &&
+		!(req.EditMTU && req.Prior.AllowsLocalMTUEditTo(req.Link))) {
 		return false
 	}
 	copyExpected := slices.Clone(expected)
@@ -289,8 +303,12 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		(req.Operation != core.OperationPause && !(req.Operation == core.OperationEnsure && req.RestartLocal))) {
 		return errors.New("MASQUE TX queue edit does not bind exact prior intent")
 	}
-	if req.EditTXQueue && req.Operation == core.OperationPause && !h.absent() {
-		return errors.New("paused MASQUE queue edit requires verified vacancy")
+	if req.EditMTU && (req.EditTXQueue || req.Prior == nil || !req.Prior.AllowsLocalMTUEditTo(req.Link) ||
+		(req.Operation != core.OperationPause && !(req.Operation == core.OperationEnsure && req.RestartLocal))) {
+		return errors.New("MASQUE MTU edit does not bind exact prior intent")
+	}
+	if (req.EditTXQueue || req.EditMTU) && req.Operation == core.OperationPause && !h.absent() {
+		return errors.New("paused MASQUE tuning edit requires verified vacancy")
 	}
 	if local {
 		if !exactCommittedClaims(req, expected) {
@@ -436,6 +454,9 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 	h := o.(observation).host
 	switch req.Operation {
 	case core.OperationEnsure:
+		if !h.MatchesMTU(req.Link) {
+			return nil, errors.New("MASQUE requested MTU not verified; inspect or explicitly restart the selected Link")
+		}
 		if !h.MatchesTXQueue(req.Link.TXQueue) {
 			return nil, errors.New("MASQUE requested TX queue value not verified; inspect or explicitly restart the selected Link")
 		}

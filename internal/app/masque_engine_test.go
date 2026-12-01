@@ -27,11 +27,12 @@ type managedMASQUEFakeHost struct {
 	replacementUnderlayError error
 	replacementMaterialError error
 	configuredQueue          domain.TXQueuePolicy
+	configuredMTU            int
 }
 
 func (h *managedMASQUEFakeHost) Inspect(_ context.Context, link domain.Link) (masqueb.HostObservation, error) {
 	o := h.value
-	if o.UnitExists && h.configuredQueue != link.TXQueue {
+	if o.UnitExists && (h.configuredQueue != link.TXQueue || h.configuredMTU != link.MASQUERuntimeMTU()) {
 		o.UnitOwned, o.RuntimeReady = false, false
 	}
 	return o, nil
@@ -51,28 +52,36 @@ func (h *managedMASQUEFakeHost) Preflight(_ context.Context, _ domain.Link, nonS
 func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
 	h.starts++
 	before := h.value
-	priorQueue := h.configuredQueue
-	h.configuredQueue = link.TXQueue
+	priorQueue, priorMTU := h.configuredQueue, h.configuredMTU
+	h.configuredQueue, h.configuredMTU = link.TXQueue, link.MASQUERuntimeMTU()
 	h.value = masqueb.HostObservation{
 		UnitExists: true, UnitOwned: true, UnitActive: true,
 		InterfaceExists: true, InterfaceOwned: true, InterfaceIndex: 11,
 		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true,
-		TXQueueKnown: link.TXQueue.Managed, TXQueuePackets: link.TXQueue.Packets,
+		TXQueueKnown: link.TXQueue.Managed, TXQueuePackets: link.TXQueue.Packets, MTUBytes: link.MASQUERuntimeMTU(),
 	}
-	undo := func(context.Context) error { h.value = before; h.configuredQueue = priorQueue; return nil }
+	undo := func(context.Context) error {
+		h.value = before
+		h.configuredQueue, h.configuredMTU = priorQueue, priorMTU
+		return nil
+	}
 	if h.failStart {
 		return h.value, undo, errors.New("simulated failure after exact unit was started")
 	}
 	return h.value, undo, nil
 }
 func (h *managedMASQUEFakeHost) Stop(_ context.Context, link domain.Link, _ masqueb.HostObservation) (core.Rollback, error) {
-	if h.value.UnitExists && h.configuredQueue != link.TXQueue {
+	if h.value.UnitExists && (h.configuredQueue != link.TXQueue || h.configuredMTU != link.MASQUERuntimeMTU()) {
 		return nil, errors.New("wrong configured original queue policy")
 	}
 	h.stops++
-	before, priorQueue := h.value, h.configuredQueue
+	before, priorQueue, priorMTU := h.value, h.configuredQueue, h.configuredMTU
 	h.value = masqueb.HostObservation{}
-	undo := func(context.Context) error { h.value = before; h.configuredQueue = priorQueue; return nil }
+	undo := func(context.Context) error {
+		h.value = before
+		h.configuredQueue, h.configuredMTU = priorQueue, priorMTU
+		return nil
+	}
 	if h.failStop {
 		return nil, core.ErrIndeterminateHostEffect
 	}
@@ -1019,6 +1028,143 @@ func TestMASQUEQueueEditInterruptedJournalKeepsPriorIntent(t *testing.T) {
 			}
 			if _, err := engine.RestoreAll(ctx); err != nil || host.configuredQueue != link.TXQueue {
 				t.Fatalf("prior queue policy not restored: %v", err)
+			}
+		})
+	}
+}
+
+func TestMASQUELocalMTUGenerationLifecycle(t *testing.T) {
+	ctx := context.Background()
+	for _, transport := range []string{domain.MASQUETransportH2, domain.MASQUETransportH3} {
+		for _, role := range []string{"dial", "listen"} {
+			t.Run(transport+"/"+role, func(t *testing.T) {
+				host := independentMASQUEFakeHost{}
+				retirer := &managedMASQUERetirer{}
+				engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+				link := testMASQUEDesired()
+				link.MASQUE.Transport = transport
+				link.MASQUE.Role = role
+				if transport == domain.MASQUETransportH3 {
+					link.MASQUE.UDPPort, link.MASQUE.TCPPort = link.MASQUE.TCPPort, 0
+				}
+				sibling := link
+				sibling.ID = domain.LinkID("lnk_" + strings.Repeat("b", 32))
+				sibling.Addresses.Local = netip.MustParsePrefix("10.252.98.2/32")
+				sibling.Addresses.Peer = netip.MustParsePrefix("10.252.98.1/32")
+				if transport == domain.MASQUETransportH3 {
+					sibling.MASQUE.UDPPort++
+				} else {
+					sibling.MASQUE.TCPPort++
+				}
+				link.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 17}
+				for _, l := range []domain.Link{link, sibling} {
+					if _, err := engine.EnsureWithMASQUEProvision(ctx, l, func() error { return nil }, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				read := func(id domain.LinkID) state.LinkRecord {
+					t.Helper()
+					s, err := store.Load(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					r, ok := s.Find(id)
+					if !ok {
+						t.Fatal("missing record")
+					}
+					return r
+				}
+				selected := host.forLink(link)
+				original, siblingBefore, siblingRuntime := read(link.ID), read(sibling.ID), *host.forLink(sibling)
+				edit := func(policy domain.MTUPolicy, wantChanged, wantHost bool, effective int) {
+					t.Helper()
+					before := read(link.ID)
+					r, err := engine.SetMTU(ctx, link.ID, &before.Desired, policy)
+					if err != nil || r.DesiredChanged != wantChanged || r.Changed != wantHost {
+						t.Fatalf("MTU edit: %+v %v", r, err)
+					}
+					got := read(link.ID)
+					if got.Desired.MTU != policy || !got.Desired.SameMASQUEOriginal(link) ||
+						got.Desired.TXQueue != link.TXQueue || !slices.Equal(got.OwnedResources, original.OwnedResources) ||
+						got.Paused != before.Paused {
+						t.Fatal("local MTU changed original intent/claims")
+					}
+					if !got.Paused && (selected.configuredMTU != effective || selected.value.MTUBytes != effective) {
+						t.Fatal("runtime MTU mismatch")
+					}
+				}
+				p := domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1200}
+				edit(p, true, true, 1200)
+				edit(p, false, false, 1200)
+				if _, err := engine.Ensure(ctx, link); err != nil || read(link.ID).Desired.MTU != p {
+					t.Fatalf("original Ensure lost local policy: %v", err)
+				}
+				if _, err := engine.SetMTU(ctx, link.ID, &original.Desired, p); err == nil {
+					t.Fatal("stale preview accepted")
+				}
+				edit(domain.MTUPolicy{Mode: domain.MTUUnmanagedExplicit}, true, false, 1200)
+				if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"}); err != nil {
+					t.Fatal(err)
+				}
+				p.Bytes = 1400
+				edit(p, true, false, 0)
+				starts := selected.starts
+				if _, err := engine.RestoreAll(ctx); err != nil || selected.starts != starts {
+					t.Fatal("paused edit reactivated")
+				}
+				if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "resume"}); err != nil || selected.configuredMTU != 1400 {
+					t.Fatalf("resume lost MTU: %v", err)
+				}
+				selected.value = masqueb.HostObservation{}
+				if _, err := engine.RestoreAll(ctx); err != nil || selected.configuredMTU != 1400 {
+					t.Fatalf("restore lost MTU: %v", err)
+				}
+				edit(domain.MTUPolicy{Mode: domain.MTUAuto}, true, true, domain.MASQUEDefaultMTU)
+				if !reflect.DeepEqual(siblingBefore, read(sibling.ID)) || !reflect.DeepEqual(siblingRuntime, *host.forLink(sibling)) || retirer.calls != 0 {
+					t.Fatal("MTU edit disturbed sibling or credentials")
+				}
+			})
+		}
+	}
+}
+
+func TestMASQUEMTUEditInterruptedJournalPreservesOriginal(t *testing.T) {
+	ctx := context.Background()
+	for _, uncertain := range []bool{false, true} {
+		t.Run(fmt.Sprint(uncertain), func(t *testing.T) {
+			host := &managedMASQUEFakeHost{}
+			e, s := testMASQUEEngine(t, t.TempDir(), host, &managedMASQUERetirer{})
+			l := testMASQUEDesired()
+			if _, err := e.EnsureWithMASQUEProvision(ctx, l, func() error { return nil }, nil); err != nil {
+				t.Fatal(err)
+			}
+			host.failStart, host.failStop = !uncertain, uncertain
+			p := domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400}
+			if _, err := e.SetMTU(ctx, l.ID, &l, p); err == nil {
+				t.Fatal("failed MTU transition succeeded")
+			}
+			snap, err := s.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _ := snap.Find(l.ID)
+			op, ok := snap.FindMASQUEOperation(l.ID)
+			if r.Desired != l || !ok || !op.MTUEdit || op.Intent.MTU != p || !op.MatchesPrior(r, true) {
+				t.Fatal("original intent/journal lost")
+			}
+			if !uncertain && (!host.value.RuntimeReady || host.configuredMTU != l.MASQUERuntimeMTU()) {
+				t.Fatal("exact old helper was not restored")
+			}
+			if _, err := e.RestoreAll(ctx); err == nil {
+				t.Fatal("ambiguous journal replayed")
+			}
+			host.value = masqueb.HostObservation{}
+			host.failStart, host.failStop = false, false
+			if _, err := e.ReconcileMASQUE(ctx, l.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.RestoreAll(ctx); err != nil || host.configuredMTU != l.MASQUERuntimeMTU() {
+				t.Fatalf("prior MTU not restored: %v", err)
 			}
 		})
 	}

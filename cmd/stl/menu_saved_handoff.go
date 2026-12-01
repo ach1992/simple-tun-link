@@ -307,7 +307,7 @@ func validatedSavedProtectedMenuOffer(options *runtimeOptions, selected domain.L
 			return "", fmt.Errorf("original MASQUE handoff is invalid")
 		}
 		defer offer.Clear()
-		if !offer.Sender.SameExceptTXQueue(selected) {
+		if !offer.Sender.SameMASQUEOriginal(selected) {
 			return "", fmt.Errorf("MASQUE handoff does not match the committed original sender Link")
 		}
 		return raw, nil
@@ -495,7 +495,7 @@ func validatedExternalMASQUEMenuOffer(options *runtimeOptions, selected domain.L
 		return "", fmt.Errorf("original MASQUE private handoff is invalid")
 	}
 	defer offer.Clear()
-	if !offer.Sender.SameExceptTXQueue(selected) {
+	if !offer.Sender.SameMASQUEOriginal(selected) {
 		return "", fmt.Errorf("original MASQUE handoff belongs to a different credential generation")
 	}
 	return raw, nil
@@ -630,7 +630,7 @@ func prepareOriginalMASQUEHandoffForRemoval(options *runtimeOptions, id domain.L
 		return nil, fmt.Errorf("original MASQUE receiver offer is invalid")
 	}
 	defer offer.Clear()
-	if !offer.Sender.SameExceptTXQueue(expected) {
+	if !offer.Sender.SameMASQUEOriginal(expected) {
 		return nil, fmt.Errorf("original MASQUE receiver offer belongs to a different sender generation")
 	}
 	originPath, originDigest, originStat, err := verifiedMenuHandoffOrigin(options, id, original, originalStat)

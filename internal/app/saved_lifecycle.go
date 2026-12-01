@@ -43,14 +43,13 @@ func (e *Engine) SetMTUWithActivation(ctx context.Context, id domain.LinkID, pol
 		if choice.ExpectedPaused != nil && *choice.ExpectedPaused != record.Paused {
 			return Result{}, stlerr.New(stlerr.CodeConflict, operation, string(id), string(desired.Backend), "saved activation intent changed since preview")
 		}
-		desired.MTU = policy
-		if err := desired.Validate(); err != nil {
+		desired, err := desired.WithLocalMTU(policy)
+		if err != nil {
 			return Result{}, contextualize(err, stlerr.CodeInvalid, operation, desired, "invalid saved Link configuration")
 		}
 		req := backend.Request{Operation: backend.OperationEnsure, Link: desired, Prior: &record.Desired,
-			EditMTU: true, AllowDependent: choice.AllowDependent, ExpectedDependents: choice.ExpectedDependents}
+			EditMTU: true, RestartLocal: !record.Paused && desired.Backend == domain.BackendMASQUE, AllowDependent: choice.AllowDependent, ExpectedDependents: choice.ExpectedDependents}
 		var result Result
-		var err error
 		if record.Paused {
 			req.Operation = backend.OperationPause
 			result, err = e.executeLocked(ctx, req, record, "")

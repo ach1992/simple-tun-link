@@ -329,6 +329,45 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			t.Fatal("managed queue status not verified")
 		}
 	}
+	editMTU := func(f *fixture, raw, wantState string, changed, desiredChanged bool, mtu int) {
+		t.Helper()
+		id := string(f.link.ID)
+		var out, errOut bytes.Buffer
+		policy, err := parseSavedMTUPolicy(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := f.link.WithLocalMTU(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := linkLifecycleCommand([]string{"set-mtu", id, raw, "--confirm", id, "--json"}, nil, &out, &errOut, opts); code != 0 {
+			t.Fatalf("MTU edit: %s %s; exact Inspect: %v", out.String(), errOut.String(), traceHost.lastInspectError)
+		}
+		var result lifecycleResultResponse
+		if json.Unmarshal(out.Bytes(), &result) != nil || result.Changed != changed || result.DesiredChanged == nil || *result.DesiredChanged != desiredChanged || result.LocalActivation == nil || result.LocalActivation.State != wantState {
+			t.Fatalf("unexpected MTU result: %s", out.String())
+		}
+		f.link = want
+		if got := saved(f); got.Desired != want || got.Paused != (wantState == "absent") {
+			t.Fatal("MTU edit changed unrelated saved intent")
+		}
+		out.Reset()
+		errOut.Reset()
+		if code := linkReadCommand([]string{"status", id, "--json"}, &out, &errOut, opts); code != 0 {
+			t.Fatalf("MTU status: %s %s", out.String(), errOut.String())
+		}
+		var status linkStatusResponse
+		if json.Unmarshal(out.Bytes(), &status) != nil || status.MASQUEMTU == nil || status.MASQUEMTU.Saved != policy || status.MASQUEMTU.StartupBytes != want.MASQUERuntimeMTU() {
+			t.Fatalf("invalid MTU status: %s", out.String())
+		}
+		if wantState == "absent" && status.MASQUEMTU.EffectiveBytes != nil {
+			t.Fatal("absent TUN reported live MTU")
+		}
+		if wantState == "up" && (status.MASQUEMTU.EffectiveBytes == nil || *status.MASQUEMTU.EffectiveBytes != mtu) {
+			t.Fatalf("owned TUN MTU not verified: %s", out.String())
+		}
+	}
 	normalSource := netip.MustParseAddr("198.51.100.21")
 	newFixture := func(i int, transport, role string, localSource netip.Addr) *fixture {
 		t.Helper()
@@ -570,6 +609,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		action(f, "pause", "absent", false)
 		policy := domain.TXQueuePolicy{Managed: true, Packets: uint32(513 + i)}
 		editQueue(f, policy, "absent", false, true)
+		editMTU(f, "1200", "absent", false, true, 0)
 		if _, err := engine.Repair(ctx, f.link.ID, nil); err == nil {
 			t.Fatal("ordinary repair resumed paused Link")
 		}
@@ -582,7 +622,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		traffic(sibling)
 		action(f, "resume", "up", true)
 		resumed := observe(f)
-		if !resumed.MatchesTXQueue(policy) {
+		if !resumed.MatchesTXQueue(policy) || resumed.MTUBytes != 1200 {
 			t.Fatal("Resume did not restore saved local queue")
 		}
 		if resumed.InvocationID == original.InvocationID || resumed.InvocationID == "" {
@@ -597,6 +637,14 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		if observe(f) != resumed {
 			t.Fatal("identical queue edit restarted the selected Link")
 		}
+		editMTU(f, "1200", "up", false, false, 1200)
+		editMTU(f, "unmanaged", "up", false, true, 1200)
+		if observe(f).UnitGeneration != resumed.UnitGeneration {
+			t.Fatal("MTU no-op/opt-out recreated helper")
+		}
+		editMTU(f, "1280", "up", true, true, 1280)
+		traffic(f)
+		traffic(sibling)
 		policy.Packets += 100
 		editQueue(f, policy, "up", true, true)
 		if got := observe(f); !got.MatchesTXQueue(policy) || got.UnitGeneration == resumed.UnitGeneration {
