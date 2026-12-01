@@ -6,34 +6,65 @@ import (
 	"io"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/version"
 )
 
+// Compare runs using explicit workload fields and actual receiver/client
+// windows. Configured endpoint metadata is not a measured WAN path identity.
+type throughputComparisonContext struct {
+	StartUTC         time.Time            `json:"start_utc"`
+	EndUTC           time.Time            `json:"end_utc"`
+	STLVersion       string               `json:"stl_version"`
+	STLCommit        string               `json:"stl_commit"`
+	IperfVersion     string               `json:"iperf3_version"`
+	LocalAddress     string               `json:"local_address"`
+	PeerAddress      string               `json:"peer_address"`
+	UnderlayLocal    string               `json:"configured_underlay_local"`
+	UnderlayPeer     string               `json:"configured_underlay_peer"`
+	Encapsulation    domain.Encapsulation `json:"encapsulation"`
+	CarrierTransport string               `json:"carrier_transport,omitempty"`
+	SavedMTU         domain.MTUPolicy     `json:"saved_mtu"`
+	SavedTXQueue     domain.TXQueuePolicy `json:"saved_tx_queue"`
+}
+
+func benchmarkContext(link domain.Link, iperf string, start, end time.Time) *throughputComparisonContext {
+	c := &throughputComparisonContext{StartUTC: start.UTC(), EndUTC: end.UTC(), STLVersion: version.Version, STLCommit: version.Commit, IperfVersion: iperf,
+		LocalAddress: link.Addresses.Local.String(), PeerAddress: link.Addresses.Peer.String(), UnderlayLocal: link.Underlay.Local.String(), UnderlayPeer: link.Underlay.Peer.String(),
+		Encapsulation: link.Encapsulation, SavedMTU: link.MTU, SavedTXQueue: link.TXQueue}
+	if link.Backend == domain.BackendMASQUE {
+		c.CarrierTransport = link.MASQUE.TransportName()
+	}
+	return c
+}
+
 type linkThroughputResult struct {
-	Load               *throughputLoadObservation `json:"load_observation,omitempty"`
-	SchemaVersion      int                        `json:"schema_version"`
-	Operation          string                     `json:"operation"`
-	LinkID             domain.LinkID              `json:"link_id"`
-	Backend            domain.Backend             `json:"backend"`
-	Protocol           string                     `json:"protocol"`
-	Direction          string                     `json:"direction"`
-	Seconds            int                        `json:"seconds"`
-	Parallel           int                        `json:"parallel"`
-	Port               int                        `json:"port"`
-	BitratePerStream   *uint64                    `json:"requested_bitrate_bps_per_stream,omitempty"`
-	PayloadBytes       *int                       `json:"udp_payload_bytes,omitempty"`
-	SentBytes          uint64                     `json:"sent_bytes"`
-	ReceivedBytes      uint64                     `json:"received_bytes"`
-	SentMbps           float64                    `json:"sent_mbps"`
-	ReceivedMbps       float64                    `json:"received_mbps"`
-	SenderSeconds      float64                    `json:"sender_seconds"`
-	ReceiverSeconds    float64                    `json:"receiver_seconds"`
-	Retransmits        *uint64                    `json:"tcp_retransmits,omitempty"`
-	UDPLostPackets     *int64                     `json:"udp_lost_packets,omitempty"`
-	UDPReportedPackets *uint64                    `json:"udp_receiver_reported_packets,omitempty"`
-	UDPLossPct         *float64                   `json:"udp_loss_pct,omitempty"`
-	UDPJitterMs        *float64                   `json:"udp_jitter_ms,omitempty"`
+	Comparison         *throughputComparisonContext `json:"comparison_context,omitempty"`
+	Load               *throughputLoadObservation   `json:"load_observation,omitempty"`
+	SchemaVersion      int                          `json:"schema_version"`
+	Operation          string                       `json:"operation"`
+	LinkID             domain.LinkID                `json:"link_id"`
+	Backend            domain.Backend               `json:"backend"`
+	Protocol           string                       `json:"protocol"`
+	Direction          string                       `json:"direction"`
+	Seconds            int                          `json:"seconds"`
+	Parallel           int                          `json:"parallel"`
+	Port               int                          `json:"port"`
+	BitratePerStream   *uint64                      `json:"requested_bitrate_bps_per_stream,omitempty"`
+	PayloadBytes       *int                         `json:"udp_payload_bytes,omitempty"`
+	SentBytes          uint64                       `json:"sent_bytes"`
+	ReceivedBytes      uint64                       `json:"received_bytes"`
+	SentMbps           float64                      `json:"sent_mbps"`
+	ReceivedMbps       float64                      `json:"received_mbps"`
+	SenderSeconds      float64                      `json:"sender_seconds"`
+	ReceiverSeconds    float64                      `json:"receiver_seconds"`
+	Retransmits        *uint64                      `json:"tcp_retransmits,omitempty"`
+	UDPLostPackets     *int64                       `json:"udp_lost_packets,omitempty"`
+	UDPReportedPackets *uint64                      `json:"udp_receiver_reported_packets,omitempty"`
+	UDPLossPct         *float64                     `json:"udp_loss_pct,omitempty"`
+	UDPJitterMs        *float64                     `json:"udp_jitter_ms,omitempty"`
 }
 
 type linkThroughputBatch struct {
@@ -142,8 +173,32 @@ func writeThroughputMeasurement(out io.Writer, m linkThroughputResult) {
 		m.LinkID, m.Seconds, strings.ToUpper(m.Protocol), m.Parallel, m.Direction)
 	fmt.Fprintf(out, "Sender %.3f Mbit/s (%d bytes); receiver %.3f Mbit/s (%d bytes).\n",
 		m.SentMbps, m.SentBytes, m.ReceivedMbps, m.ReceivedBytes)
+	if m.Comparison != nil {
+		c := m.Comparison
+		menuSection(out, "Comparison context")
+		menuField(out, "Run time (UTC)", c.StartUTC.Format(time.RFC3339)+" -> "+c.EndUTC.Format(time.RFC3339))
+		menuField(out, "Local versions", "STL "+safeMenuText(c.STLVersion)+"; iperf3 "+c.IperfVersion)
+		if c.STLCommit != "" {
+			menuField(out, "STL commit", safeMenuText(c.STLCommit))
+		}
+		transport := string(m.Backend) + " / " + string(c.Encapsulation)
+		if c.CarrierTransport != "" {
+			transport += " / " + c.CarrierTransport
+		}
+		menuField(out, "Carrier", transport)
+		if m.BitratePerStream != nil {
+			menuField(out, "Requested per stream", fmt.Sprintf("%d bit/s", *m.BitratePerStream))
+		}
+		menuField(out, "Private endpoints", c.LocalAddress+" -> "+c.PeerAddress)
+		menuField(out, "Configured underlay", c.UnderlayLocal+" -> "+c.UnderlayPeer)
+		menuField(out, "Measured windows", fmt.Sprintf("Sender %.3f s / receiver %.3f s", m.SenderSeconds, m.ReceiverSeconds))
+	}
 	if m.Load != nil {
-		fmt.Fprintln(out, m.Load.summary())
+		menuSection(out, "Quality during benchmark")
+		menuProse(out, m.Load.summary())
+		if m.Load.Traffic != nil {
+			writeInterfaceTraffic(out, *m.Load.Traffic)
+		}
 	}
 	if m.Retransmits != nil {
 		fmt.Fprintf(out, "TCP sender retransmits: %d.\n", *m.Retransmits)

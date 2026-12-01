@@ -124,8 +124,13 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		case "", "0", "b", "q":
 			return 0
 		case "1", "s":
-			if code := menuShowLocalStatus(id, out, errOut, options); code != 0 && !menuEscapeCapable(out) {
+			code := menuShowLocalStatus(id, out, errOut, options)
+			if code != 0 && !menuEscapeCapable(out) {
 				fmt.Fprintln(out, "Local status not confirmed. Saved tunnel unchanged.")
+			}
+			if code == 0 && !selectedRecord.Paused {
+				menuTrafficAfterStatus(input, reader, out, errOut, options, id)
+				continue
 			}
 		case "2", "d":
 			if code := menuCheckOneConnection(id, out, errOut, options); code != 0 && !menuEscapeCapable(out) {

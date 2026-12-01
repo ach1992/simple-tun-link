@@ -15,12 +15,14 @@ import (
 // both per-Link diagnose and the all-Link operator health center. It contains
 // no raw command stdout, credentials, display name or foreign interface dump.
 type linkDiagnostic struct {
-	report       interface{ Summary() string }
-	mtu          diagnostics.MTUResult
-	quality      diagnostics.QualityResult
-	rx, tx       uint64
-	counterUnit  string
-	handshakeUTC int64
+	report interface{ Summary() string }
+	// interfaceIndex is the backend-verified private interface, not a name lookup.
+	interfaceIndex int
+	mtu            diagnostics.MTUResult
+	quality        diagnostics.QualityResult
+	rx, tx         uint64
+	counterUnit    string
+	handshakeUTC   int64
 }
 
 // inspectLinkDiagnostic has no mutation-capable backend method in its
@@ -68,7 +70,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, mtu: m.MTU, quality: m.Quality,
+		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
 			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
 	case domain.BackendIPIP:
 		inspector, ok := selected.(diagnostics.IPIPInspector)
@@ -80,7 +82,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, mtu: m.MTU, quality: m.Quality,
+		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
 			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
 	case domain.BackendL2TPv3:
 		inspector, ok := selected.(diagnostics.L2TPv3Inspector)
@@ -92,7 +94,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, mtu: m.MTU, quality: m.Quality,
+		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
 			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
 	case domain.BackendWireGuard:
 		inspector, ok := selected.(diagnostics.WireGuardInspector)
@@ -104,7 +106,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, mtu: m.MTU, quality: m.Quality,
+		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
 			rx: m.State.RXBytes, tx: m.State.TXBytes, counterUnit: "bytes",
 			handshakeUTC: m.State.LatestHandshakeUnix}, nil
 	case domain.BackendSpoof:
@@ -125,7 +127,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 // XFRM interface stats64 observation supplied both fields and a packet unit.
 // A verified SA or ICMP response alone must never fabricate an RX/TX zero.
 func ipsecHealthProjection(measured diagnostics.IPsecReport) linkDiagnostic {
-	result := linkDiagnostic{report: measured, mtu: measured.MTU, quality: measured.Quality}
+	result := linkDiagnostic{report: measured, interfaceIndex: measured.State.IfIndex, mtu: measured.MTU, quality: measured.Quality}
 	state := measured.State
 	if state.RXPackets != nil && state.TXPackets != nil && state.CounterUnit == "packets" {
 		result.rx, result.tx, result.counterUnit = *state.RXPackets, *state.TXPackets, "packets"

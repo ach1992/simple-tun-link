@@ -112,13 +112,13 @@ func TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute(t *testing.T) {
 	// Reproduce the real setup window: the owned TUN is configured, but
 	// OpenPrivateTUN has not yet issued its final peer-route add command.
 	host := &Host{}
-	exists, owned, addressReady, peerRoute, err := host.inspectTUN(ctx, link)
+	exists, owned, addressReady, peerRoute, _, err := host.inspectTUN(ctx, link)
 	if err != nil || !exists || !owned || !addressReady || peerRoute {
 		t.Errorf("TUN awaiting peer route must remain pending: exists=%t owned=%t address=%t route=%t err=%v",
 			exists, owned, addressReady, peerRoute, err)
 	}
 	runIP("route", "add", link.Addresses.Peer.String(), "dev", name, "scope", "link", "src", link.Addresses.Local.Addr().String())
-	exists, owned, addressReady, peerRoute, err = host.inspectTUN(ctx, link)
+	exists, owned, addressReady, peerRoute, _, err = host.inspectTUN(ctx, link)
 	if err != nil || !exists || !owned || !addressReady || !peerRoute {
 		t.Fatalf("TUN must become ready after its peer route appears: exists=%t owned=%t address=%t route=%t err=%v",
 			exists, owned, addressReady, peerRoute, err)
@@ -128,7 +128,7 @@ func TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute(t *testing.T) {
 	// A cancelled inspection is an actual execution failure, not route absence.
 	cancelled, stop := context.WithCancel(context.Background())
 	stop()
-	if _, _, _, _, err := host.inspectTUN(cancelled, link); err == nil {
+	if _, _, _, _, _, err := host.inspectTUN(cancelled, link); err == nil {
 		t.Fatal("cancelled route inspection must remain an error")
 	}
 }

@@ -152,6 +152,13 @@ func TestGRENetnsE2E(t *testing.T) {
 			Runner: runner, SetByIndex: linux.SetLinkMTUByIndex,
 		},
 	}
+	if action == "traffic-sample" {
+		qualifyPassiveTraffic(t, options, id, func(ctx context.Context) error {
+			_, err := runner.Run(ctx, "ping", "-n", "-c", "2", "-i", "0.1", "-W", "1", "-I", link.Addresses.Local.Addr().String(), link.Addresses.Peer.Addr().String())
+			return err
+		})
+		return
+	}
 	version := 1
 	if action == "mtu" || action == "mtu-reapply" {
 		if multiPeer || encap != domain.EncapNative || localUnderlay.String() != "192.0.2.10" {

@@ -53,7 +53,7 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 	if err != nil || unit {
 		return errors.New("Spoof original service not proven absent")
 	}
-	tun, _, _, _, err := h.inspectTUN(ctx, link)
+	tun, _, _, _, _, err := h.inspectTUN(ctx, link)
 	if err != nil || tun {
 		return errors.New("Spoof original TUN not proven absent")
 	}

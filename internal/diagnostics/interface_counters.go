@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
@@ -33,10 +34,17 @@ type interfaceCounterDirection struct {
 // PrivateInterfaceSample is a process-local observation of an already
 // backend-verified interface. Keep identity separate from public counters.
 type PrivateInterfaceSample struct {
-	IfIndex  int
-	MTU      int
-	Alias    string
-	Counters InterfaceCounters
+	IfIndex        int
+	MTU            int
+	Alias          string
+	TXQueuePackets *uint32
+	Queues         QueueSnapshot
+	Counters       InterfaceCounters
+	// Bracket the kernel statistics read, excluding the subsequent route
+	// check. The exact instant inside this window is not exported by ip.
+	// time.Time preserves the process-local monotonic clock.
+	CaptureStart time.Time
+	CaptureEnd   time.Time
 }
 
 func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (PrivateInterfaceSample, error) {
@@ -46,14 +54,16 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	if err := ctx.Err(); err != nil {
 		return PrivateInterfaceSample{}, err
 	}
+	start := time.Now()
 	r, err := runner.Run(ctx, "ip", "-4", "-json", "-statistics", "address", "show", "dev", iface)
+	end := time.Now()
 	if err != nil {
 		return PrivateInterfaceSample{}, fmt.Errorf("private interface statistics unavailable")
 	}
 	var rows []struct {
 		linuxProbeInterfaceJSON
-		Alias string `json:"ifalias"`
-		Stats *struct {
+		TXQueue json.RawMessage `json:"txqlen"`
+		Stats   *struct {
 			RX interfaceCounterDirection `json:"rx"`
 			TX interfaceCounterDirection `json:"tx"`
 		} `json:"stats64"`
@@ -69,7 +79,13 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	if err != nil || route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() || ctx.Err() != nil {
 		return PrivateInterfaceSample{}, fmt.Errorf("private interface route unverified")
 	}
-	s := PrivateInterfaceSample{IfIndex: row.IfIndex, MTU: row.MTU, Alias: row.Alias}
+	s := PrivateInterfaceSample{IfIndex: row.IfIndex, MTU: row.MTU, Alias: row.IfAlias, CaptureStart: start, CaptureEnd: end}
+	// Queue inventory is optional; missing or malformed ancillary evidence
+	// must not erase otherwise verified statistics or turn unknown into zero.
+	var queue *uint32
+	if json.Unmarshal(row.TXQueue, &queue) == nil {
+		s.TXQueuePackets = queue
+	}
 	if row.Stats != nil {
 		a, b := row.Stats.RX, row.Stats.TX
 		s.Counters = InterfaceCounters{
@@ -102,10 +118,96 @@ func matchesPrivateInterface(row linuxProbeInterfaceJSON, link domain.Link, ifac
 	return false
 }
 
-// ComparePrivateInterfaceSamples rejects an observed replacement, changed
-// MTU, or counter reset. Missing counters stay absent individually. Equal
-// counters yield an actual measured zero, not an inferred one.
-func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) (InterfaceCounters, string) {
+// InterfaceRates are average local interface activity over the observation
+// interval, not receiver goodput, capacity or per-session transport metrics.
+// Nil means unmeasured; a present zero is a real zero delta.
+type InterfaceRates struct {
+	RXBitsPerSecond    *float64 `json:"rx_bits_per_second,omitempty"`
+	TXBitsPerSecond    *float64 `json:"tx_bits_per_second,omitempty"`
+	RXPacketsPerSecond *float64 `json:"rx_packets_per_second,omitempty"`
+	TXPacketsPerSecond *float64 `json:"tx_packets_per_second,omitempty"`
+}
+
+// PrivateInterfaceInterval is a shared, process-local projection of two
+// sequential samples. It preserves the timing bounds instead of pretending
+// that a command return timestamp is the exact kernel sampling instant.
+// Elapsed is the midpoint-to-midpoint duration (monotonic when available);
+// EarliestElapsed and LatestElapsed bound the actual interval.
+type PrivateInterfaceInterval struct {
+	CounterDeltas                           InterfaceCounters
+	CounterStatus                           string
+	Rates                                   InterfaceRates
+	RateStatus                              string
+	Start, End                              time.Time
+	Elapsed, EarliestElapsed, LatestElapsed time.Duration
+}
+
+// ComparePrivateInterfaceSamples uses the same identity/reset decision for
+// benchmark and passive observation. Timing uncertainty must not erase a
+// valid counter delta or manufacture an average rate.
+func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) PrivateInterfaceInterval {
+	deltas, status := comparePrivateInterfaceCounters(before, after)
+	out := PrivateInterfaceInterval{CounterDeltas: deltas, CounterStatus: status, RateStatus: status}
+	if status == "interface_identity_changed" {
+		return out
+	}
+	if before.CaptureStart.IsZero() || before.CaptureEnd.IsZero() ||
+		after.CaptureStart.IsZero() || after.CaptureEnd.IsZero() ||
+		before.CaptureEnd.Before(before.CaptureStart) ||
+		after.CaptureEnd.Before(after.CaptureStart) ||
+		!after.CaptureStart.After(before.CaptureEnd) {
+		if status != "interface_counters_reset" {
+			out.RateStatus = "invalid_sample_interval"
+		}
+		return out
+	}
+	out.Start = before.CaptureStart.Add(before.CaptureEnd.Sub(before.CaptureStart) / 2)
+	out.End = after.CaptureStart.Add(after.CaptureEnd.Sub(after.CaptureStart) / 2)
+	out.Elapsed = out.End.Sub(out.Start)
+	out.EarliestElapsed = after.CaptureStart.Sub(before.CaptureEnd)
+	out.LatestElapsed = after.CaptureEnd.Sub(before.CaptureStart)
+	if out.Elapsed <= 0 {
+		if status != "interface_counters_reset" {
+			out.RateStatus = "invalid_sample_interval"
+		}
+		return out
+	}
+	if status == "interface_counters_reset" {
+		return out
+	}
+	available := 0
+	fields := []struct {
+		delta  *uint64
+		target **float64
+		scale  float64
+	}{
+		{deltas.RXBytes, &out.Rates.RXBitsPerSecond, 8},
+		{deltas.TXBytes, &out.Rates.TXBitsPerSecond, 8},
+		{deltas.RXPackets, &out.Rates.RXPacketsPerSecond, 1},
+		{deltas.TXPackets, &out.Rates.TXPacketsPerSecond, 1},
+	}
+	for _, f := range fields {
+		if f.delta != nil {
+			// Convert before multiplying to avoid uint64 overflow.
+			value := float64(*f.delta) * f.scale / out.Elapsed.Seconds()
+			*f.target = &value
+			available++
+		}
+	}
+	switch available {
+	case 0:
+		out.RateStatus = "interface_rate_counters_unavailable"
+	case len(fields):
+		out.RateStatus = "measured"
+	default:
+		out.RateStatus = "partial"
+	}
+	return out
+}
+
+// Reject an observed replacement, changed MTU, or counter reset. Missing
+// counters stay absent individually. Equal counters yield measured zero.
+func comparePrivateInterfaceCounters(before, after PrivateInterfaceSample) (InterfaceCounters, string) {
 	if before.IfIndex <= 0 || before.IfIndex != after.IfIndex || before.Alias != after.Alias || before.MTU != after.MTU {
 		return InterfaceCounters{}, "interface_identity_changed"
 	}

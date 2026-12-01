@@ -405,6 +405,17 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	for i, transport := range []string{"h2", "h3"} {
 		newFixture(i, transport, "listen", normalSource)
 	}
+	for _, f := range links {
+		sample := qualifyPassiveTraffic(t, opts, f.link.ID, func(ctx context.Context) error {
+			_, err := runner.Run(ctx, "ping", "-n", "-c", "2", "-i", "0.1", "-W", "1", "-I", f.link.Addresses.Local.Addr().String(), f.link.Addresses.Peer.Addr().String())
+			return err
+		})
+		current := observe(f)
+		if current.TXQueueKnown && current.TXQueuePackets > 0 && (sample.Observation.TXQueuePackets == nil || *sample.Observation.TXQueuePackets != current.TXQueuePackets) {
+			t.Fatal("sample queue differs from verified host readback")
+		}
+		t.Logf("STL_MASQUE_PASSIVE_TRAFFIC=PASS link=%s", f.link.ID)
+	}
 	// Simulate the installer's atomic executable swap with identical
 	// fixture bytes. Existing invocations retain the now-unlinked inode;
 	// the lifecycle must still identify them and create a new incarnation.

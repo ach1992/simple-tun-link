@@ -412,6 +412,9 @@ type postProbeDriftRunner struct {
 }
 
 func (r *postProbeDriftRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
+	if name == "ip" && strings.Join(args, " ") == "-4 -json -statistics address show dev "+r.iface {
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":33,"ifname":%q,"mtu":1420,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":30}],"stats64":{"rx":{"bytes":100},"tx":{"bytes":100}}}]`, r.iface, r.addr))}, nil
+	}
 	result, err := r.localWSSHealthRunner.Run(ctx, name, args...)
 	return r.triggerDrift(ctx, result, err)
 }
@@ -497,7 +500,7 @@ func TestQUICThroughputAvoidsNestedEngineLockAndDetectsStateDrift(t *testing.T) 
 				}
 			}
 			code, output, stderr := callThroughput([]string{
-				"link", "throughput", string(link.ID), "--confirm", string(link.ID), "--json"}, opts)
+				"link", "throughput", string(link.ID), "--confirm", string(link.ID), "--observe-load", "--json"}, opts)
 			if !unlocked {
 				t.Fatal("canonical QUIC observer never acquired own lease")
 			}
@@ -511,6 +514,10 @@ func TestQUICThroughputAvoidsNestedEngineLockAndDetectsStateDrift(t *testing.T) 
 					!strings.Contains(strings.Join(tool.args, " "), "--bind-dev "+iface) {
 					t.Fatalf("QUIC bound throughput failed: code=%d output=%s calls=%d probes=%d args=%v stderr=%s",
 						code, output, tool.calls, runner.probes, tool.args, stderr)
+				}
+				var result linkThroughputResult
+				if json.Unmarshal([]byte(output), &result) != nil || result.Load == nil || result.Load.Reason != "interface_before_unverified" || result.Load.Quality != nil || result.Load.Traffic != nil || result.ReceivedMbps != 9.9 {
+					t.Fatalf("QUIC foreign statistics attributed: %+v", result.Load)
 				}
 			}
 		})

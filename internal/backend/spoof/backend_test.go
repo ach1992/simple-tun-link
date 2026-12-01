@@ -227,3 +227,31 @@ func TestSpoofClaimUsesLocalPostDNATPortNotAdvertisedPort(t *testing.T) {
 		}
 	}
 }
+
+func TestSpoofObserveLocalActivationReadOnly(t *testing.T) {
+	link := spoofFixture(t, "")
+	host := &fixtureHost{current: HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true, InterfaceExists: true, InterfaceOwned: true, AddressReady: true, PeerRoute: true, RuntimeReady: true, InterfaceIndex: 21}}
+	b, err := New(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := expectedClaims(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := b.ObserveLocalActivation(t.Context(), link, claims)
+	if err != nil || a.State != "up" || a.IfIndex != 21 {
+		t.Fatalf("valid observation: %+v %v", a, err)
+	}
+	if _, err = b.ObserveLocalActivation(t.Context(), link, nil); err == nil {
+		t.Fatal("accepted unowned claim")
+	}
+	host.current.InterfaceIndex = 0
+	a, err = b.ObserveLocalActivation(t.Context(), link, claims)
+	if err != nil || a.State != "unknown" {
+		t.Fatalf("missing index fabricated: %+v %v", a, err)
+	}
+	if host.starts != 0 || host.stops != 0 || host.preflights != 0 {
+		t.Fatal("observer performed effects")
+	}
+}

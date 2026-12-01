@@ -127,29 +127,29 @@ func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned,
 	}
 	return true, true, true, pid, nil
 }
-func (h *Host) inspectTUN(ctx context.Context, link domain.Link) (exists, owned, addressReady, route bool, err error) {
+func (h *Host) inspectTUN(ctx context.Context, link domain.Link) (exists, owned, addressReady, route bool, index int, err error) {
 	name, err := carrier.TunnelName(link.ID)
 	if err != nil {
-		return false, false, false, false, err
+		return false, false, false, false, 0, err
 	}
 	if _, err = os.Lstat(filepath.Join("/sys/class/net", name)); os.IsNotExist(err) {
-		return false, false, false, false, nil
+		return false, false, false, false, 0, nil
 	} else if err != nil {
-		return false, false, false, false, err
+		return false, false, false, false, 0, err
 	}
 	exists = true
 	nic, err := net.InterfaceByName(name)
 	if err != nil {
-		return true, false, false, false, err
+		return true, false, false, false, 0, err
 	}
 	alias, err := os.ReadFile(filepath.Join("/sys/class/net", name, "ifalias"))
 	if err != nil {
-		return true, false, false, false, err
+		return true, false, false, false, 0, err
 	}
 	owned = strings.TrimSpace(string(alias)) == "stl:spoof:"+string(link.ID)
 	addresses, err := nic.Addrs()
 	if err != nil {
-		return true, owned, false, false, err
+		return true, owned, false, false, nic.Index, err
 	}
 	count := 0
 	for _, v := range addresses {
@@ -162,7 +162,7 @@ func (h *Host) inspectTUN(ctx context.Context, link domain.Link) (exists, owned,
 	addressReady = addressReady && count == 1 && nic.Flags&net.FlagUp != 0
 	raw, err := h.run(ctx, "ip", "-4", "-json", "route", "get", link.Addresses.Peer.Addr().String())
 	route, err = privatePeerRouteReady(raw, err, name, link.Addresses.Local.Addr())
-	return exists, owned, addressReady, route, err
+	return exists, owned, addressReady, route, nic.Index, err
 }
 
 // The TUN becomes visible before OpenPrivateTUN adds its peer route. With no
@@ -202,7 +202,7 @@ func (h *Host) Inspect(ctx context.Context, link domain.Link) (spoofbackend.Host
 	if err != nil {
 		return out, err
 	}
-	out.InterfaceExists, out.InterfaceOwned, out.AddressReady, out.PeerRoute, err = h.inspectTUN(ctx, link)
+	out.InterfaceExists, out.InterfaceOwned, out.AddressReady, out.PeerRoute, out.InterfaceIndex, err = h.inspectTUN(ctx, link)
 	if err != nil {
 		return out, err
 	}

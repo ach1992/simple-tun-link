@@ -252,8 +252,22 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		measurement = *preflight
 	} else {
+		var wssIndex int
+		if o.observeLoad && record.Desired.Backend == domain.BackendWireGuardWSS {
+			// This backend's legacy diagnostic does not retain a kernel index.
+			// Take the existing exact-owner activation witness before diagnostics,
+			// under the current Link lease. No recursive QUIC inspection.
+			witnessCtx, endWitness := context.WithTimeout(ctx, throughputObservationSnapshotBudget)
+			if a := observeSavedLocalActivation(witnessCtx, record, selectReadBackend(opts, record.Desired.Backend)); a.State == "up" {
+				wssIndex = a.IfIndex
+			}
+			endWitness()
+		}
 		diagnoseCtx, endDiagnose := context.WithTimeout(ctx, diagnoseOperationTimeout)
 		observed, inspectErr := inspectLinkDiagnostic(diagnoseCtx, record.Desired, *opts, 0, false)
+		if record.Desired.Backend == domain.BackendWireGuardWSS {
+			observed.interfaceIndex = wssIndex
+		}
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
 		if inspectErr != nil || diagnoseErr != nil || ctx.Err() != nil {
@@ -306,6 +320,17 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 	versionTimedOut := versionCtx.Err() != nil
 	versionCancel()
 	compatible := versionErr == nil && !versionTimedOut && knownSafeIperf3TCPDeviceBinding(versionOutput.Stdout)
+	var iperfVersion string
+	if compatible {
+		first := strings.SplitN(string(versionOutput.Stdout), "\n", 2)[0]
+		match := iperf3TCPBindVersion.FindStringSubmatch(first)
+		if len(match) == 3 {
+			iperfVersion = "3." + match[1]
+			if match[2] != "" {
+				iperfVersion += "." + match[2]
+			}
+		}
+	}
 	clear(versionOutput.Stdout)
 	clear(versionOutput.Stderr)
 	if ctx.Err() != nil {
@@ -363,7 +388,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		var observer *throughputObserver
 		if o.observeLoad {
-			observer = prepareThroughputObserver(ctx, record.Desired, iface, runner, measurement.quality)
+			observer = prepareThroughputObserver(ctx, record.Desired, iface, measurement.interfaceIndex, runner, measurement.quality)
 		}
 		// Recheck after local tool inspection and optional statistics sampling.
 		route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
@@ -374,9 +399,11 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		if observer != nil {
 			observer.begin(benchCtx)
 		}
+		started := time.Now()
 		result, err := tool.RunBounded(benchCtx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048},
 			"iperf3", o.clientArgs(record.Desired.Addresses.Local.Addr().String(),
 				record.Desired.Addresses.Peer.Addr().String(), iface, direction)...)
+		ended := time.Now()
 		benchErr := benchCtx.Err()
 		if observer != nil {
 			observer.end()
@@ -406,6 +433,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
 				"Inspect the separately managed peer listener and explicitly retry.")
 		}
+		projected.Comparison = benchmarkContext(record.Desired, iperfVersion, started, ended)
 		if observer != nil {
 			projected.Load = observer.finish(ctx)
 			if ctx.Err() != nil {

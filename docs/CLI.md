@@ -340,7 +340,7 @@ stl menu
 stl version [--json]
 
 stl link list [--json]
-stl link status <link-id> [--json]
+stl link status <link-id> [--sample <duration>] [--json]
 stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]
 stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]
 stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]
@@ -739,6 +739,7 @@ exit codes, not the English text of the terminal menu.
 | `version` | Version, built commit and build date |
 | `link list` | `links` in stable Link ID order, containing public desired state; not proof of live interfaces |
 | `link status` | Link identity and an independently verified selected backend/interface/counters, with `connectivity: "not_measured"` |
+| `link status --sample` | Explicit passive local traffic interval, shared `traffic_observation`, findings, and `connectivity: "not_measured"` |
 | `link diagnose` | Verified Link, public backend observations, bounded ICMP quality/RTT/loss/jitter and measured/conservative MTU information |
 | `link diagnose --all` | `operation: "link_diagnose_all"`, outcome, ordered checks, totals for observed/blocked/unknown |
 | `link preview` | Receiver-oriented nonsecret metadata and credential-presence flag; eligible payloads yield `import_confirmation` |
@@ -1046,6 +1047,52 @@ unknown. An interruption before trustworthy inventory produces an
 error, never a fabricated empty successful batch. The report
 may omit unverified counters rather than reporting false zeros.
 
+### Passive traffic sample
+
+From a selected tunnel, choose **Local status**, then **S — Sample
+traffic**. Enter a duration (default `3s`, for example `30s` or `1m`).
+Enter repeats the default at the duration prompt; `0` returns without
+sampling. Ctrl+C cancels an ongoing sample. After a result, sample again
+or press Enter to return. Ordinary Local status remains immediate.
+
+CLI and automation use the same observation:
+
+```bash
+stl link status YOUR_LINK_ID --sample 3s
+stl link status YOUR_LINK_ID --sample 30s --json
+```
+
+The duration is positive, not a traffic quota. STL reads verified local
+interface counters twice; it sends no test packets. Short endpoint
+ownership checks are coordinated with lifecycle operations, but no
+lifecycle lease is held during the selected wait. If saved identity,
+replacement phase, interface identity or MTU changes between samples,
+the command does not report mixed-generation rates.
+
+The human output groups average RX/TX, changes during the sample,
+cumulative totals, MTU and queue evidence. `OK`, `WARNING` and
+`UNKNOWN` remain readable without ANSI color. Warnings report evidence,
+not a guessed root cause. The JSON `traffic_observation` contains
+actual midpoint interval and bounds, timestamps, per-direction rates
+and optional kernel counters. Missing fields mean unknown; observed zero
+means zero. Counter resets suppress interval rates/deltas, not verified
+current totals. A typed error contains a reason and next step when
+ownership, route, lifecycle, or an interrupted sample prevents a
+verified result. No traffic, state changes, daemon or history store is
+introduced.
+
+TX queue length is an observed interface setting, not backlog. Optional
+`tc` qdisc statistics are separate per-queue records with their own
+observation times. Queue identities are matched by kind, handle, parent
+and root; no parent/child sum is calculated. An observed drop-counter
+reset or unmatched queue has no comparable delta. A same-identifier
+unobserved queue replacement cannot be excluded. Missing queue evidence
+does not imply zero drops or erase independently verified interface counters.
+A positively observed conflicting interface or route invalidates attribution. This is local activity, not receiver goodput,
+capacity, a remote counter or a continuous graph.
+
+### Explicit benchmark
+
 Throughput is an **optional deliberate traffic-generating test**,
 not a cap on tunnel throughput. The remote operator must first
 start a listener bound to the **remote server's own Link Address**.
@@ -1116,6 +1163,23 @@ not guaranteed idle. Interface deltas include all traffic on the Link,
 not just the benchmark; unavailable or reset counters are not zero.
 Only verified completed echoes count; an interrupted echo is not loss.
 The optional observer does not alter MTU, queues, pacing or routes.
+It binds the initial statistics snapshot to the backend-verified interface
+index; an unavailable or changed identity suppresses attributed load
+evidence without discarding independently valid receiver goodput.
+The same passive projection appears as
+`load_observation.local_interface_traffic`, with its own actual counter
+window distinct from the client invocation and sender/receiver windows.
+The existing load counter fields remain compatible. Each completed
+measurement also includes `comparison_context`: local STL/build and
+iperf3 versions, timestamps, configured private/underlay endpoints,
+encapsulation, MASQUE transport when applicable, and saved MTU/TX queue
+policy. Together with the existing protocol, direction, duration,
+parallel streams, requested bitrate, port and payload, these support
+portable before/after comparisons of equivalent workloads. Configured
+endpoints are not proof that the WAN path remained identical. Receiver
+goodput is the benchmark metric; local RX/TX includes all observed
+traffic. No automatic comparison of incompatible workloads, throughput
+target, or change to the benchmark's traffic budget is implied.
 
 
 For detailed MTU/quality semantics see

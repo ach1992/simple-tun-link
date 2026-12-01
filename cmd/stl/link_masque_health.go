@@ -47,5 +47,5 @@ func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOpt
 	}
 	queue := projectMASQUEQueue(record, observed, true)
 	report.TXQueue = &queue
-	return linkDiagnostic{report: report, mtu: report.MTU, quality: report.Quality}, nil
+	return linkDiagnostic{report: report, interfaceIndex: observed.InterfaceIndex, mtu: report.MTU, quality: report.Quality}, nil
 }
