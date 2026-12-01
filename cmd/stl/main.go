@@ -46,6 +46,7 @@ const restoreOperationTimeout = 30 * time.Minute
 
 type runtimeOptions struct {
 	stateRoot   string
+	stateStore  state.Store // test-only publication failure injection
 	backends    []backend.Backend
 	probeRunner linux.Runner
 	// Test-only owner-scoped WSS host observation seam. Nil uses real nft,
@@ -556,7 +557,10 @@ func buildRuntimeEngine(options runtimeOptions) (*app.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := state.NewFileStore(options.stateRoot)
+	var store state.Store = state.NewFileStore(options.stateRoot)
+	if options.stateStore != nil {
+		store = options.stateStore
+	}
 	locks := state.NewLockManager(options.stateRoot)
 	var engine *app.Engine
 	if options.restorePersistence != nil {

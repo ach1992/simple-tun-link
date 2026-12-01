@@ -199,7 +199,7 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	if pausePlan == nil {
 		return ReplacementPlan{}, fmt.Errorf("original adapter returned no Pause plan")
 	}
-	if err := releaser.PreflightReplacementSource(ctx, pause); err != nil {
+	if err := releaser.PreflightReplacementSource(ctx, pause, !original.Paused); err != nil {
 		return ReplacementPlan{}, err
 	}
 	if err := releaser.ValidateReplacementResume(ctx, pause, observedSource); err != nil {

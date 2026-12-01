@@ -11,6 +11,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // A selected-Link workflow shares the CLI's typed action dispatcher. The menu
@@ -33,9 +34,9 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		if op, found := s.FindReplacement(selected); found {
 			id := op.Original.Desired.ID
 			menuScreen(out, "Replace transport / progress")
-			if code := runReplacementAction(context.Background(), options, out, errOut, false, "status", id, domain.Link{}, "", false, false); code != 0 {
-				return code
-			}
+			status := replacementProjection("status", op.Original, op.Successor, op.Confirmation, op.Phase, op.ConfirmedDependents)
+			projectReplacementCurrent(&status, s)
+			printReplacement(out, errOut, false, status)
 			menuSection(out, "Replacement actions")
 			switch op.Phase {
 			case state.ReplacementStaged:
@@ -105,9 +106,18 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 				}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
-			code := runReplacementAction(ctx, options, out, errOut, false, action, id, domain.Link{}, op.Confirmation, false, token == "COMMIT")
+			r, actionErr := executeReplacementActionAtPhase(ctx, options, action, id, domain.Link{}, op.Confirmation, false, token == "COMMIT", op.Phase)
 			cancel()
+			code := 0
+			if actionErr != nil {
+				code = replacementFailure(out, errOut, false, action, id, actionErr)
+			} else {
+				code = printReplacement(out, errOut, false, r)
+			}
 			menuAcknowledge(input, reader, out)
+			if actionErr != nil && stlerr.Public(actionErr).ReasonCode == "replacement_confirmation_stale" {
+				continue
+			}
 			if code != 0 || action == "commit" || action == "rollback" || (action == "continue" && (op.Phase == state.ReplacementCommitting || op.Phase == state.ReplacementRollingBack)) {
 				return code
 			}

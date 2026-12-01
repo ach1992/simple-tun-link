@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"errors"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"net/netip"
+	"reflect"
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
@@ -301,5 +303,134 @@ func TestReplacementVisibleButUnconfirmedPublicationRequiresDurability(t *testin
 	r, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "continue", false)
 	if err != nil || r.Phase != state.ReplacementTrial || !r.LocalVerified {
 		t.Fatalf("durable retry failed: %+v %v", r, err)
+	}
+}
+
+func TestReplacementExpectedPhaseAdmission(t *testing.T) {
+	ctx := context.Background()
+	e, store, host, target, retire, old, next := replacementFixture(t)
+	p, err := e.PreviewReplacement(ctx, old.ID, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StageReplacement(ctx, old.ID, next, p.Confirmation, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AdvanceReplacementAtPhase(ctx, old.ID, p.Confirmation, "cutover", false, state.ReplacementStaged); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"rollback", "continue", "verify", "commit", "cutover"} {
+		if _, err := e.AdvanceReplacementAtPhase(ctx, old.ID, p.Confirmation, action, true, state.ReplacementStaged); err == nil || stlerr.Public(err).ReasonCode != "replacement_confirmation_stale" {
+			t.Fatalf("stale %s accepted: %v", action, err)
+		}
+	}
+	after, err := store.Load(ctx)
+	if err != nil || !reflect.DeepEqual(before, after) || host.starts != 1 || host.stops != 1 || target.present[next.ID] == nil || retire.calls != 0 {
+		t.Fatal("stale action changed trial")
+	}
+	if r, err := e.AdvanceReplacementAtPhase(ctx, old.ID, p.Confirmation, "rollback", false, state.ReplacementTrial); err != nil || !r.Completed || r.FromPhase != state.ReplacementTrial {
+		t.Fatalf("fresh rollback: %+v %v", r, err)
+	}
+}
+
+func TestReplacementPausedOriginalDoesNotNeedUnavailableUnderlay(t *testing.T) {
+	ctx := context.Background()
+	for _, commit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "rollback", true: "commit"}[commit], func(t *testing.T) {
+			e, store, host, _, retire, old, next := replacementFixture(t)
+			next.Underlay.Local = netip.MustParseAddr("192.0.2.11")
+			host.replacementUnderlayError = errors.New("original physical address unavailable")
+			if _, err := e.PreviewReplacement(ctx, old.ID, next); err == nil {
+				t.Fatal("active-original restart preflight skipped")
+			}
+			if _, err := e.ActivateSaved(ctx, old.ID, ActivationRequest{Action: "pause"}); err != nil {
+				t.Fatal(err)
+			}
+			host.replacementMaterialError = errors.New("original material unavailable")
+			if _, err := e.PreviewReplacement(ctx, old.ID, next); err == nil {
+				t.Fatal("paused original material not checked")
+			}
+			host.replacementMaterialError = nil
+			p, err := e.PreviewReplacement(ctx, old.ID, next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.StageReplacement(ctx, old.ID, next, p.Confirmation, false); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "cutover", false); err != nil || !r.LocalVerified {
+				t.Fatalf("cutover: %+v %v", r, err)
+			}
+			action := "rollback"
+			if commit {
+				action = "commit"
+			}
+			if r, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, action, commit); err != nil || !r.Completed {
+				t.Fatalf("terminal: %+v %v", r, err)
+			}
+			s, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, hasOld := s.Find(old.ID)
+			_, hasNext := s.Find(next.ID)
+			if host.starts != 1 || host.stops != 1 || len(s.Replacements) != 0 {
+				t.Fatal("paused original activated or journal left")
+			}
+			if commit {
+				receipt, ok := s.FindMASQUERemovalReceipt(old.ID)
+				if hasOld || !hasNext || retire.calls != 1 || !ok || !receipt.Retired {
+					t.Fatal("original retirement not confirmed")
+				}
+			} else if !hasOld || !original.Paused || original.Desired != old || hasNext || retire.calls != 0 {
+				t.Fatal("paused original intent/material lost")
+			}
+		})
+	}
+}
+
+func TestReplacementTerminalTypedPublicationUncertainty(t *testing.T) {
+	ctx := context.Background()
+	e, store, host, target, retire, old, next := replacementFixture(t)
+	p, err := e.PreviewReplacement(ctx, old.ID, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StageReplacement(ctx, old.ID, next, p.Confirmation, false); err != nil {
+		t.Fatal(err)
+	}
+	w := &wssUncertainPublicationStore{Store: store, failures: 1}
+	e.store = w
+	r, err := e.AdvanceReplacement(ctx, old.ID, p.Confirmation, "rollback", false)
+	var terminal *ReplacementTerminalPublicationError
+	var publication *state.PublicationError
+	if r.Completed || r.LocalVerified || !errors.As(err, &terminal) || !errors.As(err, &publication) || terminal.Terminal.Outcome != "cancelled" || terminal.Terminal.Publication != "unconfirmed" {
+		t.Fatalf("lost typed terminal uncertainty: %+v %v", r, err)
+	}
+	token := terminal.Terminal.RecoveryToken
+	w.failures = 1
+	if tResult, err := e.ReattestReplacementTerminal(ctx, old.ID, token); !errors.As(err, &publication) || tResult.Publication != "unconfirmed" {
+		t.Fatalf("reattest trusted uncertain publication: %+v %v", tResult, err)
+	}
+	if tResult, err := e.ReattestReplacementTerminal(ctx, old.ID, token); err != nil || tResult.Publication != "confirmed" {
+		t.Fatalf("reattest failed: %+v %v", tResult, err)
+	}
+	if host.starts != 1 || host.stops != 0 || target.applyCount != 0 || retire.calls != 0 {
+		t.Fatal("State-only terminal recovery performed host effects")
+	}
+	// A subsequent authorized lifecycle decision invalidates the old exact
+	// terminal witness rather than silently attesting a different intent.
+	if _, err := e.ActivateSaved(ctx, old.ID, ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ReattestReplacementTerminal(ctx, old.ID, token); err == nil {
+		t.Fatal("changed original intent accepted by old recovery token")
+	}
+	if host.starts != 1 || host.stops != 1 || retire.calls != 0 {
+		t.Fatal("stale witness changed host")
 	}
 }

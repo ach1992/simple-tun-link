@@ -35,11 +35,13 @@ func (b *Backend) ReleaseProjection(req core.Request) (core.AddressRelease, erro
 
 // Retaining the old public intent is insufficient if its original material or
 // local underlay cannot be reused. Check existing host preflight before cutover.
-func (b *Backend) PreflightReplacementSource(ctx context.Context, req core.Request) error {
+func (b *Backend) PreflightReplacementSource(ctx context.Context, req core.Request, restoreActive bool) error {
 	if _, err := b.ReleaseProjection(req); err != nil {
 		return err
 	}
-	return b.host.Preflight(ctx, req.Link, false)
+	// The existing non-start preflight still verifies material and host admission.
+	// A paused original is retained, not restarted, on rollback.
+	return b.host.Preflight(ctx, req.Link, !restoreActive)
 }
 
 func (b *Backend) VerifyReplacementRelease(ctx context.Context, req core.Request) error {

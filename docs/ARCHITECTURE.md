@@ -413,15 +413,26 @@ State reservation, after positive host proof.
 
 The phase graph is staged → switching → trial → committing; switching
 or trial may instead move to rolling_back. Staged cancellation has no
-host effect. A continuation confirms durable publication before repeating
-an effect. A stable staged restore uses the original, while trial and
+host effect. Interactive confirmation is bound to the displayed phase
+inside the canonical participant locks. A continuation confirms durable
+publication before repeating an effect. Source preflight follows the
+original rollback obligation: retained paused intent needs material,
+ownership and vacancy checks, not the ability to start on a vanished
+physical address. A stable staged restore uses the original, while trial and
 committing restore only the committed successor. Interrupted switching
 and rolling_back require explicit continuation; unrelated Links still
 use the normal restore ordering. Ambiguous fresh target objects are not
 adopted or removed by name. Original retirement occurs only after a
 durable explicit commit decision and positive local verification.
 Peer verification is an external operator fact, never inferred from
-local convergence.
+local convergence. A failed terminal journal deletion returns a
+caller-retained, digest-bound terminal State witness, preserving the
+typed post-rename publication error. If no journal is visible, the
+existing atomic State writer re-attests exact participating records and
+retirement receipts under the same locks, without replaying host
+effects or consuming a live journal. Receipt-bound protected handoff
+cleanup remains independent. No additional durable replacement history
+is introduced.
 
 This capability boundary is intentionally shared across source/target
 adapters. MASQUE's nonpersistent TUN and protected material enable

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -15,11 +16,13 @@ import (
 // ReplacementProgress describes only local Engine evidence. Peer connectivity
 // remains a separate operator verification, never inferred from local Apply.
 type ReplacementProgress struct {
-	Original      domain.LinkID
-	Successor     domain.LinkID
-	Phase         state.ReplacementPhase
-	LocalVerified bool
-	Completed     bool
+	Original        domain.LinkID
+	Successor       domain.LinkID
+	FromPhase       state.ReplacementPhase
+	Phase           state.ReplacementPhase
+	LocalVerified   bool
+	Completed       bool
+	KnownDependents []domain.LinkID
 }
 
 // StageReplacement publishes the exact confirmed intent before any host
@@ -69,7 +72,7 @@ func (e *Engine) StageReplacement(ctx context.Context, original domain.LinkID, s
 		if err != nil {
 			return err
 		}
-		out = ReplacementProgress{Original: original, Successor: successor.ID, Phase: op.Phase}
+		out = ReplacementProgress{Original: original, Successor: successor.ID, Phase: op.Phase, KnownDependents: slices.Clone(op.ConfirmedDependents)}
 		return nil
 	})
 	return out, err
@@ -78,7 +81,13 @@ func (e *Engine) StageReplacement(ctx context.Context, original domain.LinkID, s
 // AdvanceReplacement resumes only the recorded handover. A commit decision is
 // explicit and durable before retirement; rollback cannot undo that decision.
 // Confirmation is the original preview digest, not a newly supplied intent.
-func (e *Engine) AdvanceReplacement(ctx context.Context, original domain.LinkID, confirmation, action string, peerConfirmed bool) (out ReplacementProgress, err error) {
+func (e *Engine) AdvanceReplacement(ctx context.Context, original domain.LinkID, confirmation, action string, peerConfirmed bool) (ReplacementProgress, error) {
+	return e.AdvanceReplacementAtPhase(ctx, original, confirmation, action, peerConfirmed, "")
+}
+
+// An empty expected phase is the ordinary explicit CLI current-phase action.
+// Interactive callers bind the phase reviewed before human confirmation.
+func (e *Engine) AdvanceReplacementAtPhase(ctx context.Context, original domain.LinkID, confirmation, action string, peerConfirmed bool, expected state.ReplacementPhase) (out ReplacementProgress, err error) {
 	switch action {
 	case "cutover", "continue", "verify", "commit", "rollback":
 	default:
@@ -90,6 +99,9 @@ func (e *Engine) AdvanceReplacement(ctx context.Context, original domain.LinkID,
 	}
 	op, ok := first.FindReplacement(original)
 	if !ok || op.Original.Desired.ID != original || confirmation == "" || op.Confirmation != confirmation {
+		if expected != "" {
+			return out, StaleReplacementConfirmation(original)
+		}
 		return out, replacementError(stlerr.CodeConflict, original, "exact recorded replacement confirmation required")
 	}
 	err = e.withReplacementLinks(ctx, original, op.Successor.ID, func() error {
@@ -98,13 +110,22 @@ func (e *Engine) AdvanceReplacement(ctx context.Context, original domain.LinkID,
 			return err
 		}
 		current, ok := s.FindReplacement(original)
-		if !ok || !reflect.DeepEqual(op, current) {
+		if !ok || !reflect.DeepEqual(op, current) || expected != "" && current.Phase != expected {
+			if expected != "" {
+				return StaleReplacementConfirmation(original)
+			}
 			return replacementBusy(original)
 		}
 		out, err = e.advanceReplacementLocked(ctx, current, action, peerConfirmed)
 		return err
 	})
 	return out, err
+}
+
+func StaleReplacementConfirmation(id domain.LinkID) *stlerr.Error {
+	err := stlerr.New(stlerr.CodeConflict, "replacement", string(id), "", "replacement changed since review; refresh and confirm the current action")
+	err.ReasonCode = "replacement_confirmation_stale"
+	return err
 }
 
 func (e *Engine) replacementPhase(ctx context.Context, op *state.ReplacementOperation, next state.ReplacementPhase) error {
@@ -134,20 +155,15 @@ func (e *Engine) confirmReplacement(ctx context.Context, op state.ReplacementOpe
 	})
 }
 
-func (e *Engine) finishReplacement(ctx context.Context, op state.ReplacementOperation) error {
-	return e.store.Update(ctx, func(s *state.Snapshot) error {
-		current, ok := s.FindReplacement(op.Original.Desired.ID)
-		if !ok || !reflect.DeepEqual(current, op) {
-			return replacementBusy(op.Original.Desired.ID)
-		}
-		s.DeleteReplacement(op.Original.Desired.ID)
-		return nil
-	})
-}
-
 func (e *Engine) advanceReplacementLocked(ctx context.Context, op state.ReplacementOperation, action string, peerConfirmed bool) (out ReplacementProgress, err error) {
-	out = ReplacementProgress{Original: op.Original.Desired.ID, Successor: op.Successor.ID, Phase: op.Phase}
-	defer func() { out.Phase = op.Phase }()
+	out = ReplacementProgress{Original: op.Original.Desired.ID, Successor: op.Successor.ID, FromPhase: op.Phase, Phase: op.Phase, KnownDependents: slices.Clone(op.ConfirmedDependents)}
+	defer func() {
+		out.Phase = op.Phase
+		var terminal *ReplacementTerminalPublicationError
+		if errors.As(err, &terminal) {
+			out.LocalVerified = terminal.LocalVerified
+		}
+	}()
 	if op.Phase == state.ReplacementStaged {
 		switch action {
 		case "rollback":

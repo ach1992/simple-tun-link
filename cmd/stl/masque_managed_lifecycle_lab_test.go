@@ -329,16 +329,17 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			t.Fatal("managed queue status not verified")
 		}
 	}
-	newFixture := func(i int, transport, role string) *fixture {
+	normalSource := netip.MustParseAddr("198.51.100.21")
+	newFixture := func(i int, transport, role string, localSource netip.Addr) *fixture {
 		t.Helper()
 		id, err := domain.NewLinkID()
 		if err != nil {
 			t.Fatal(err)
 		}
 		link := domain.Link{ID: id, Backend: domain.BackendMASQUE, Encapsulation: domain.EncapTLS,
-			Underlay:  domain.Underlay{Local: netip.MustParseAddr("198.51.100.21"), Peer: netip.MustParseAddr("198.51.100.22")},
+			Underlay:  domain.Underlay{Local: localSource, Peer: netip.MustParseAddr("198.51.100.22")},
 			Addresses: domain.LinkAddresses{Local: netip.MustParsePrefix(fmt.Sprintf("10.252.%d.1/32", 97+i)), Peer: netip.MustParsePrefix(fmt.Sprintf("10.252.%d.2/32", 97+i))},
-			MASQUE:    domain.MASQUEOptions{Role: "listen", TCPPort: 59443, TLSServerName: "198.51.100.21", PublicTLS: true},
+			MASQUE:    domain.MASQUEOptions{Role: "listen", TCPPort: 59443, TLSServerName: localSource.String(), PublicTLS: true},
 			MTU:       domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1280},
 		}
 		if transport == "h3" {
@@ -367,7 +368,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		peerRoot := filepath.Join(root, "peer-"+transport+"-"+role)
+		peerRoot := filepath.Join(root, fmt.Sprintf("peer-%d-%s-%s", i, transport, role))
 		if err := os.Mkdir(peerRoot, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -402,7 +403,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		return f
 	}
 	for i, transport := range []string{"h2", "h3"} {
-		newFixture(i, transport, "listen")
+		newFixture(i, transport, "listen", normalSource)
 	}
 	// Simulate the installer's atomic executable swap with identical
 	// fixture bytes. Existing invocations retain the now-unlinked inode;
@@ -649,14 +650,15 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	// Exercise the replacement through the same CLI action dispatcher used
 	// by automation and the PTY menu. The disposable peer namespace stands
 	// in for the independent server, with actual bilateral private packets.
-	exerciseReplacement := func(f, sibling *fixture, commit, foreignCollision bool) {
+	exerciseReplacement := func(f, sibling *fixture, commit, foreignCollision bool, successorUnderlay domain.Underlay) {
+		originalWasPaused := saved(f).Paused
 		t.Helper()
 		id, err := domain.NewLinkID()
 		if err != nil {
 			t.Fatal(err)
 		}
 		next := domain.Link{ID: id, Backend: domain.BackendGRE, Encapsulation: domain.EncapNative,
-			Underlay: f.link.Underlay, MTU: f.link.MTU,
+			Underlay: successorUnderlay, MTU: f.link.MTU,
 			Addresses: domain.LinkAddresses{Local: netip.PrefixFrom(f.link.Addresses.Local.Addr(), 30), Peer: netip.PrefixFrom(f.link.Addresses.Peer.Addr(), 30)},
 			GRE:       domain.GREOptions{KeyEnabled: true, Key: 4201}}
 		siblingBefore, siblingSaved := observe(sibling), saved(sibling)
@@ -684,9 +686,15 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		originalRuntime := observe(f)
 		r := run("stage", p.Confirmation, false)
 		if r.Phase != state.ReplacementStaged || observe(f) != originalRuntime {
-			t.Fatal("staging changed active original")
+			t.Fatal("staging changed original runtime")
 		}
-		traffic(f)
+		if originalWasPaused {
+			if !saved(f).Paused || !vacancy(observe(f)) {
+				t.Fatal("stage revived paused original")
+			}
+		} else {
+			traffic(f)
+		}
 		offer := run("peer-setup", "", false)
 		decoded, err := pairing.DecodeSetupLink(offer.SetupLink)
 		if err != nil || decoded.IsSensitive() || decoded.ReceiverLink().Addresses.Local != next.Addresses.Peer || decoded.ReceiverLink().MTU != (domain.MTUPolicy{}) {
@@ -695,7 +703,9 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		peer := decoded.ReceiverLink()
 		// Local cutover is not peer verification. The remote original is
 		// deliberately stopped before the local successor is applied.
-		stopPeer(f)
+		if !originalWasPaused {
+			stopPeer(f)
+		}
 		r = run("cutover", p.Confirmation, false)
 		if r.Phase != state.ReplacementTrial || !r.LocalVerified || r.PeerConnectivity != "not_measured" || !vacancy(observe(f)) {
 			t.Fatal("incorrect offline cutover evidence")
@@ -754,26 +764,63 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 			} else {
 				r = run("rollback", p.Confirmation, false)
 			}
-			if !r.Completed || saved(f).Paused || saved(f).Desired != f.link {
+			if !r.Completed || saved(f).Paused != originalWasPaused || saved(f).Desired != f.link {
 				t.Fatal("original intent not restored")
 			}
-			startPeer(f)
-			traffic(f)
+			if originalWasPaused {
+				if !vacancy(observe(f)) {
+					t.Fatal("paused original activated during rollback")
+				}
+				if _, err := os.Stat(material); err != nil {
+					t.Fatal("paused original material lost", err)
+				}
+				t.Log("STL_REPLACEMENT_PAUSED_ORIGINAL_MISSING_UNDERLAY_ROLLBACK=PASS")
+			} else {
+				startPeer(f)
+				traffic(f)
+				if f.link.TXQueue.Managed {
+					if !observe(f).MatchesTXQueue(f.link.TXQueue) {
+						t.Fatal("replacement rollback lost managed source TX queue")
+					}
+					t.Log("STL_REPLACEMENT_MANAGED_SOURCE_TX_QUEUE_RESTORED=PASS")
+				}
+			}
 		}
 		if observe(sibling) != siblingBefore || !reflect.DeepEqual(saved(sibling), siblingSaved) {
 			t.Fatal("replacement affected unrelated sibling")
 		}
 		traffic(sibling)
-		t.Logf("STL_REPLACEMENT_%s_%s_COMMIT_%t_BILATERAL=PASS", strings.ToUpper(string(f.link.MASQUE.TransportName())), strings.ToUpper(f.link.MASQUE.Role), commit)
+		if !originalWasPaused {
+			t.Logf("STL_REPLACEMENT_%s_%s_COMMIT_%t_BILATERAL=PASS", strings.ToUpper(string(f.link.MASQUE.TransportName())), strings.ToUpper(f.link.MASQUE.Role), commit)
+		}
 	}
 	// Existing listener fixtures cover reversible transfer/rollback for both
 	// transports. Complement with dial originals and explicit final retirement.
-	exerciseReplacement(links[0], links[1], false, true)
-	exerciseReplacement(links[1], links[0], false, false)
+	editQueue(links[0], domain.TXQueuePolicy{Managed: true, Packets: 963}, "up", true, true)
+	traffic(links[0])
+	exerciseReplacement(links[0], links[1], false, true, links[0].link.Underlay)
+	exerciseReplacement(links[1], links[0], false, false, links[1].link.Underlay)
 	for i, transport := range []string{"h2", "h3"} {
-		dial := newFixture(i+2, transport, "dial")
-		exerciseReplacement(dial, links[0], true, false)
+		dial := newFixture(i+2, transport, "dial", normalSource)
+		exerciseReplacement(dial, links[0], true, false, dial.link.Underlay)
 	}
+	// A separately assigned address on our disposable veth represents an
+	// old physical endpoint no longer assigned after the original is paused.
+	oldSource := netip.MustParseAddr("198.51.100.25")
+	cmd("addr", "add", oldSource.String()+"/32", "dev", localIF)
+	cmd("-n", ns, "route", "add", oldSource.String()+"/32", "dev", peerIF)
+	paused := newFixture(4, "h2", "dial", oldSource)
+	stopPeer(paused)
+	action(paused, "pause", "absent", true)
+	cmd("addr", "del", oldSource.String()+"/32", "dev", localIF)
+	cmd("-n", ns, "route", "del", oldSource.String()+"/32", "dev", peerIF)
+	if err := masquehost.VerifyLocalUnderlay(oldSource); err == nil {
+		t.Fatal("old physical source still assigned")
+	}
+	availableUnderlay := domain.Underlay{Local: normalSource, Peer: paused.link.Underlay.Peer}
+	exerciseReplacement(paused, links[0], false, false, availableUnderlay)
+	exerciseReplacement(paused, links[0], true, false, availableUnderlay)
+	t.Log("STL_REPLACEMENT_PAUSED_ORIGINAL_MISSING_UNDERLAY_COMMIT=PASS")
 	for _, f := range links[:2] {
 		action(f, "pause", "absent", true)
 		if _, err := engine.Remove(ctx, f.link.ID); err != nil {

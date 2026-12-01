@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -17,25 +18,27 @@ import (
 const replacementUsage = "stl link replace (preview|stage) <old-id> (--stdin|--setup-stdin) [--confirm TOKEN] [--allow-dependent] [--json]\n  stl link replace (status|peer-setup) <old-id> [--json]\n  stl link replace (cutover|continue|verify|commit|rollback) <old-id> --confirm TOKEN [--peer-confirmed] [--json]"
 
 type replacementResponse struct {
-	SchemaVersion     int                    `json:"schema_version"`
-	Operation         string                 `json:"operation"`
-	Original          linkSummary            `json:"original"`
-	Successor         linkSummary            `json:"successor"`
-	OriginalUnderlay  domain.Underlay        `json:"original_underlay"`
-	SuccessorUnderlay domain.Underlay        `json:"successor_underlay"`
-	SuccessorGRE      *domain.GREOptions     `json:"successor_gre,omitempty"`
-	OriginalMTU       domain.MTUPolicy       `json:"original_mtu"`
-	SuccessorMTU      domain.MTUPolicy       `json:"successor_mtu"`
-	OriginalTXQueue   domain.TXQueuePolicy   `json:"original_tx_queue"`
-	SuccessorTXQueue  domain.TXQueuePolicy   `json:"successor_tx_queue"`
-	Confirmation      string                 `json:"confirmation,omitempty"`
-	Phase             state.ReplacementPhase `json:"phase,omitempty"`
-	KnownDependents   []domain.LinkID        `json:"known_dependent_links,omitempty"`
-	PeerConnectivity  string                 `json:"peer_connectivity"`
-	SecurityNotice    string                 `json:"security_notice"`
-	LocalVerified     bool                   `json:"local_verified"`
-	Completed         bool                   `json:"completed"`
-	SetupLink         string                 `json:"setup_link,omitempty"`
+	SchemaVersion      int                    `json:"schema_version"`
+	Operation          string                 `json:"operation"`
+	Original           linkSummary            `json:"original"`
+	Successor          linkSummary            `json:"successor"`
+	OriginalUnderlay   domain.Underlay        `json:"original_underlay"`
+	SuccessorUnderlay  domain.Underlay        `json:"successor_underlay"`
+	SuccessorGRE       *domain.GREOptions     `json:"successor_gre,omitempty"`
+	OriginalMTU        domain.MTUPolicy       `json:"original_mtu"`
+	SuccessorMTU       domain.MTUPolicy       `json:"successor_mtu"`
+	OriginalTXQueue    domain.TXQueuePolicy   `json:"original_tx_queue"`
+	SuccessorTXQueue   domain.TXQueuePolicy   `json:"successor_tx_queue"`
+	Confirmation       string                 `json:"confirmation,omitempty"`
+	Phase              state.ReplacementPhase `json:"phase,omitempty"`
+	ActionImpact       string                 `json:"action_impact"`
+	InterruptionNotice string                 `json:"interruption_notice"`
+	KnownDependents    []domain.LinkID        `json:"known_dependent_links,omitempty"`
+	PeerConnectivity   string                 `json:"peer_connectivity"`
+	SecurityNotice     string                 `json:"security_notice"`
+	LocalVerified      bool                   `json:"local_verified"`
+	Completed          bool                   `json:"completed"`
+	SetupLink          string                 `json:"setup_link,omitempty"`
 }
 
 func replacementProjection(operation string, original state.LinkRecord, successor domain.Link, confirmation string, phase state.ReplacementPhase, dependents []domain.LinkID) replacementResponse {
@@ -44,7 +47,9 @@ func replacementProjection(operation string, original state.LinkRecord, successo
 		OriginalUnderlay: original.Desired.Underlay, SuccessorUnderlay: successor.Underlay,
 		OriginalMTU: original.Desired.MTU, SuccessorMTU: successor.MTU, OriginalTXQueue: original.Desired.TXQueue, SuccessorTXQueue: successor.TXQueue,
 		Confirmation: confirmation, Phase: phase, KnownDependents: dependents, PeerConnectivity: "not_measured",
-		SecurityNotice: "Review the successor transport's authentication and confidentiality before cutover.",
+		ActionImpact:       replacementActionImpact(operation, phase),
+		InterruptionNotice: "Cutover can interrupt traffic and dependent Links. Local verification does not measure peer traffic. Coordinate both servers; verify both directions before commit.",
+		SecurityNotice:     "Review the successor transport's authentication and confidentiality before cutover.",
 	}
 	if successor.Backend == domain.BackendGRE || successor.Backend == domain.BackendIPIP || successor.Backend == domain.BackendL2TPv3 {
 		r.SecurityNotice = "Successor is not authenticated or encrypted; a GRE key is an identifier, not a secret."
@@ -56,6 +61,31 @@ func replacementProjection(operation string, original state.LinkRecord, successo
 	// No live status inferred from prospective desired settings.
 	r.Successor.DesiredLifecycle = "proposed"
 	return r
+}
+
+func replacementActionImpact(action string, phase state.ReplacementPhase) string {
+	switch action {
+	case "preview", "status", "peer-setup", "verify":
+		return "read_only"
+	case "stage":
+		return "stage_without_cutover"
+	case "rollback":
+		if phase == state.ReplacementStaged {
+			return "cancel_without_cutover"
+		}
+	}
+	return "may_interrupt_traffic"
+}
+
+func projectReplacementCurrent(r *replacementResponse, current state.Snapshot) {
+	if rec, ok := current.Find(r.Original.ID); ok {
+		r.Original = summarizeRecord(rec)
+	} else {
+		r.Original.DesiredLifecycle = "removed"
+	}
+	if rec, ok := current.Find(r.Successor.ID); ok {
+		r.Successor = summarizeRecord(rec)
+	}
 }
 
 func printReplacement(out, errOut io.Writer, jsonOutput bool, r replacementResponse) int {
@@ -80,7 +110,14 @@ func printReplacement(out, errOut io.Writer, jsonOutput bool, r replacementRespo
 		menuField(out, "TX queue", fmt.Sprintf("%v -> %v (endpoint-local policy)", r.OriginalTXQueue, r.SuccessorTXQueue))
 	}
 	menuNotice(out, "WARNING", r.SecurityNotice)
-	menuProse(out, "Cutover can interrupt traffic. Local verification does not measure peer traffic. Coordinate both servers; verify both directions before commit.")
+	impact := map[string]string{
+		"read_only":              "Read-only; no host changes",
+		"stage_without_cutover":  "Stage only; no cutover",
+		"cancel_without_cutover": "Cancel staged intent; no cutover",
+		"may_interrupt_traffic":  "May interrupt traffic",
+	}[r.ActionImpact]
+	menuField(out, "Action impact", impact)
+	menuProse(out, r.InterruptionNotice)
 	for _, id := range r.KnownDependents {
 		menuCopyLine(out, "Dependent Link", string(id))
 	}
@@ -144,6 +181,11 @@ func replacementFromInput(input io.Reader, setup bool, original domain.Link) (do
 }
 
 func replacementFailure(out, errOut io.Writer, jsonOutput bool, action string, id domain.LinkID, err error) int {
+	var terminal *app.ReplacementTerminalPublicationError
+	if errors.As(err, &terminal) {
+		return terminalPublicationFailure(out, errOut, jsonOutput, action, terminal.Terminal, terminal.LocalVerified, false)
+	}
+
 	code := stlerr.CodeOf(err)
 	if code == "" || code == stlerr.CodeInternal {
 		code = stlerr.CodeState
@@ -166,6 +208,9 @@ func replacementFailure(out, errOut io.Writer, jsonOutput bool, action string, i
 	if observed.Operation == "replacement" && observed.Detail != "" {
 		public.Detail = observed.Detail
 		public.ReasonCode = observed.ReasonCode
+		if observed.ReasonCode == "replacement_confirmation_stale" {
+			public.NextStep = "Refresh the replacement progress screen and review the current phase before confirming again."
+		}
 	}
 	return readCommandPublicError(out, errOut, jsonOutput, public)
 }
@@ -229,6 +274,9 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
 	defer cancel()
+	if action == "continue" && app.IsReplacementTerminalRecovery(confirmation) {
+		return recoverReplacementTerminal(ctx, options, out, errOut, jsonOutput, id, confirmation)
+	}
 	var successor domain.Link
 	if action == "preview" || action == "stage" {
 		s, err := state.NewFileStore(createStateRoot(options)).Load(ctx)
@@ -264,6 +312,10 @@ func runReplacementAction(ctx context.Context, options *runtimeOptions, out, err
 }
 
 func executeReplacementAction(ctx context.Context, options *runtimeOptions, action string, id domain.LinkID, successor domain.Link, confirmation string, allow, peer bool) (replacementResponse, error) {
+	return executeReplacementActionAtPhase(ctx, options, action, id, successor, confirmation, allow, peer, "")
+}
+
+func executeReplacementActionAtPhase(ctx context.Context, options *runtimeOptions, action string, id domain.LinkID, successor domain.Link, confirmation string, allow, peer bool, expected state.ReplacementPhase) (replacementResponse, error) {
 	s, err := state.NewFileStore(createStateRoot(options)).Load(ctx)
 	if err != nil {
 		return replacementResponse{}, err
@@ -281,22 +333,15 @@ func executeReplacementAction(ctx context.Context, options *runtimeOptions, acti
 		}
 	} else {
 		if !ongoing || op.Original.Desired.ID != id {
+			if expected != "" {
+				return replacementResponse{}, app.StaleReplacementConfirmation(id)
+			}
 			return replacementResponse{}, stlerr.New(stlerr.CodeConflict, "replacement", string(id), "", "no recorded replacement for this original Link")
 		}
 		original, successor = op.Original, op.Successor
 	}
 	r := replacementProjection(action, original, successor, op.Confirmation, op.Phase, op.ConfirmedDependents)
-	projectCurrent := func(current state.Snapshot) {
-		if rec, ok := current.Find(original.Desired.ID); ok {
-			r.Original = summarizeRecord(rec)
-		} else {
-			r.Original.DesiredLifecycle = "removed"
-		}
-		if rec, ok := current.Find(successor.ID); ok {
-			r.Successor = summarizeRecord(rec)
-		}
-	}
-	projectCurrent(s)
+	projectReplacementCurrent(&r, s)
 	if action == "status" {
 		return r, nil
 	}
@@ -325,30 +370,32 @@ func executeReplacementAction(ctx context.Context, options *runtimeOptions, acti
 		progress, err = e.StageReplacement(ctx, id, successor, confirmation, allow)
 		r.Confirmation = confirmation
 	} else {
-		progress, err = e.AdvanceReplacement(ctx, id, confirmation, action, peer)
+		progress, err = e.AdvanceReplacementAtPhase(ctx, id, confirmation, action, peer, expected)
 	}
 	if err != nil {
 		return r, err
 	}
 	r.Phase, r.LocalVerified, r.Completed = progress.Phase, progress.LocalVerified, progress.Completed
+	r.KnownDependents = progress.KnownDependents
+	// Explicit CLI actions operate on the current phase; report the phase
+	// actually admitted under participant locks, not an earlier read.
+	r.ActionImpact = replacementActionImpact(action, progress.FromPhase)
+	if action == "stage" {
+		return r, nil
+	} // report the exact staged action, not a later actor's cutover
 	// Existing receipt-bound menu offer cleanup is independent of Engine
 	// retirement. Re-read the exact durable receipt; never delete on absence
 	// alone or on a rollback. It is also recoverable through retire-masque.
 	if progress.Completed && progress.Phase == state.ReplacementCommitting && original.Desired.Backend == domain.BackendMASQUE {
-		prepared, removed, cleanupErr := prepareProtectedHandoffForMASQUERetirement(opts, id)
-		if cleanupErr == nil && removed {
-			cleanupErr = prepared.retireAfterRemove(opts)
-		}
-		if cleanupErr != nil || !removed {
-			return r, stlerr.WithEvidence(stlerr.New(stlerr.CodeState, "replacement", string(id), "masque", "Replacement committed; original receiver-offer cleanup remains unconfirmed. Use retire-masque with the original ID."),
-				stlerr.OperationEvidence{Stage: "protected_handoff_cleanup", HostMutation: "attempted", DesiredState: "committed", Rollback: "not_required"})
+		if err := retireReplacementHandoff(opts, id); err != nil {
+			return r, err
 		}
 	}
 	current, err := state.NewFileStore(createStateRoot(options)).Load(ctx)
 	if err != nil {
 		return r, stlerr.Wrap(stlerr.CodeState, "replacement", string(id), "", "action returned but current State could not be confirmed; inspect before retry", err)
 	}
-	projectCurrent(current)
+	projectReplacementCurrent(&r, current)
 	if progress.Completed && progress.Phase != state.ReplacementCommitting {
 		r.Successor.DesiredLifecycle = "discarded"
 	}

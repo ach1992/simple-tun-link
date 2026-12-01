@@ -482,18 +482,44 @@ the original using the existing ownership/credential cleanup path. It is
 not reversible. Rollback removes only the proven committed successor and
 re-establishes the original's saved intent (including originally paused
 intent), after checking actual resource vacancy. Canceling a staged plan
-does not cut traffic. Coordinate rollback on both endpoints as needed.
+does not cut traffic. A paused original need not have its old physical
+address still assigned: its exact material, ownership and vacancy are
+checked, but rollback retains it paused. An originally active Link still
+requires the restart preflight needed to restore it. Coordinate rollback
+on both endpoints as needed.
 
 Use `stl link list --json` to discover pending replacements and
 `stl link replace status OLD_ID --json` for their recorded phase and token,
 even when the original has been removed during finalization. The menu
-routes either committed participant to the same progress screen. Continue
+routes either committed participant to the same progress screen. Its
+confirmation is bound to the displayed phase; if another STL action
+changed that phase, refresh and confirm again. Continue
 only the recorded operation with `stl link replace continue OLD_ID --confirm
 TOKEN --json`. A staged plan requires explicit cutover or cancellation.
 See [operator recovery](OPERATOR-RECOVERY.md#interrupted-staged-transport-replacement)
 for partial outcomes and uncertain host effects.
 
-JSON uses the normal versioned error envelope. Error evidence prefixed
+JSON uses the normal versioned error envelope. `action_impact`
+distinguishes `read_only`, `stage_without_cutover`,
+`cancel_without_cutover` and `may_interrupt_traffic`. Both human
+and machine results include the interruption/security notices, and stage
+returns the exact confirmed `known_dependent_links` from the durable
+plan.
+
+If final journal publication fails, the error envelope also carries a
+`terminal` result with the canonical outcome, original/successor IDs and
+lifecycle, publication state (`not_published` or `unconfirmed`), and
+a recovery token. `completed` remains false. Retain that token. If the
+journal is still present, use its normal recorded action; if absent, use
+the supplied token with `continue` to re-attest the unchanged terminal
+State without replaying any host lifecycle effect. The state-only
+response has `action_impact: "state_only"` and
+`local_verified: false` because no current runtime probe is performed.
+The recovery token is a witness of the exact current terminal State, not
+a credential or historical audit receipt. See the recovery runbook for
+protected handoff cleanup.
+
+Error evidence prefixed
 `replacement_suboperation:` describes the last canonical Engine
 sub-operation, **not** the whole multi-step handover. Always read the current
 replacement phase before retry. Successful responses distinguish local

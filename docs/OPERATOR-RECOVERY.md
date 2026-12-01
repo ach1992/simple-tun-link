@@ -827,6 +827,30 @@ durable publication; continuation reconfirms it.
   The original credentials are retained; absence of the target name
   alone does not prove safe restoration of the original's addresses.
 
+If the terminal write fails, keep the returned `terminal` object and
+`recovery_token`. The canonical effects may already be complete even
+though `completed` is false. A definite pre-publication failure leaves
+the journal present; a post-rename failure may leave it visibly absent.
+
+- If present, use the recorded confirmation and action: staged
+  cancellation uses rollback, committing/rolling_back use continue.
+  Do not change the recorded decision.
+- If absent, run the exact command from `error.next_step`, using
+  `stl link replace continue OLD_ID --confirm RECOVERY_TOKEN --json`.
+  Under the existing participant locks this matches the exact surviving
+  records and original retirement receipt, then republishes the
+  unchanged State. A changed participant or present journal is rejected;
+  this cannot authorize a new host effect or delete a live journal.
+  A confirmed result attests State durability, not current connectivity.
+- For a committed original MASQUE removal, the existing exact receipt
+  governs any remaining private menu handoff cleanup. Re-attestation
+  retries that cleanup; if it fails use `stl link retire-masque OLD_ID
+  --confirm OLD_ID --json`. Operator-owned exports are untouched.
+- If the recovery token was lost or the participant State changed, inspect
+  the actual current records and receipts. Journal absence alone is not
+  proof of the earlier transition or its publication; do not invent a
+  historical result or replay the old transition.
+
 Do not infer remote completion from local success; coordinate the
 independently recorded decisions on both endpoints. Keep a management
 path independent of the tunnel being switched. This workflow does not
