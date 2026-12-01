@@ -529,7 +529,7 @@ if [[ -v STL_E2E_CROSS_WG && "$STL_E2E_CROSS_WG" == approved ]]; then
   # Saved MTU edit may reconstruct a genuinely vacant original. The
   # writer must be bound to the newly verified interface, not its old index.
   run_cross_wg_side a set-mtu
-  ip -n "$ns_a" -j link show dev "$wg_dev" | jq -e '.[0].mtu==1300 and .[0].ifindex>0' >/dev/null
+  ip -n "$ns_a" -j link show dev "$wg_dev" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["mtu"]==1300 and x[0]["ifindex"]>0'
   echo NATIVE_ABSENT_MTU_RECONSTRUCTION_REAL_CLI=PASS
   ip netns exec "$ns_a" ping -n -c 3 -W 3 -I 10.83.10.0 10.83.10.1 >/dev/null
   ip netns exec "$ns_b" ping -n -c 3 -W 3 -I 10.83.10.1 10.83.10.0 >/dev/null

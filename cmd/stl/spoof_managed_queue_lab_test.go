@@ -25,6 +25,7 @@ import (
 	spoofbackend "github.com/ach1992/simple-tun-link/internal/backend/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/maintenance"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 )
@@ -147,7 +148,19 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: state.DefaultRoot, backends: []backend.Backend{impl}, spoofRetirementHost: host}
+	// The hosted image is not an installed STL host. Use the same real
+	// maintenance guard under the fixture-owned, root-protected prefix,
+	// rather than depend on the permissions of the runner's /usr/local.
+	gate := maintenance.Gate{Directory: filepath.Join(root, "maintenance"), Canonical: executable}
+	unlock, err := gate.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("fixture maintenance gate: %v", err)
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: state.DefaultRoot, backends: []backend.Backend{impl}, spoofRetirementHost: host,
+		configureEngine: func(e *app.Engine) { e.SetMaintenanceGuard(gate) }}
 	engine, err := buildRuntimeEngine(*opts)
 	if err != nil {
 		t.Fatal(err)
