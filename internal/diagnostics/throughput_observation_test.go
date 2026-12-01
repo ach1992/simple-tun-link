@@ -83,7 +83,8 @@ func TestInterfaceDeltasDoNotFabricateMissingCountersOrReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, status := ComparePrivateInterfaceSamples(before, after)
+	interval := ComparePrivateInterfaceSamples(before, after)
+	d, status := interval.CounterDeltas, interval.CounterStatus
 	if status != "partial" || *d.RXBytes != 300 || *d.TXPackets != 25 || *d.RXDropped != 0 || *d.TXDropped != 5 || d.RXErrors != nil {
 		t.Fatalf("bad counter delta %s %+v", status, d)
 	}
@@ -101,7 +102,8 @@ func TestInterfaceDeltasDoNotFabricateMissingCountersOrReset(t *testing.T) {
 		{PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "original", Counters: InterfaceCounters{RXBytes: new(uint64)}}, "interface_counters_reset"},
 		{PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "original"}, "interface_counters_unavailable"},
 	} {
-		got, reason := ComparePrivateInterfaceSamples(before, v.sample)
+		interval := ComparePrivateInterfaceSamples(before, v.sample)
+		got, reason := interval.CounterDeltas, interval.CounterStatus
 		if reason != v.reason || got != (InterfaceCounters{}) {
 			t.Fatalf("invalid delta reported: %s %+v", reason, got)
 		}
@@ -109,5 +111,63 @@ func TestInterfaceDeltasDoNotFabricateMissingCountersOrReset(t *testing.T) {
 	r.route = `[{"dev":"stltest0","prefsrc":"10.80.20.0","gateway":"10.80.20.3"}]`
 	if _, err = ReadPrivateInterfaceSample(context.Background(), link, "stltest0", r); err == nil {
 		t.Fatal("gateway route accepted")
+	}
+}
+
+func TestInterfaceIntervalUsesObservationTimeAndPreservesUnknown(t *testing.T) {
+	now := time.Now()
+	counter := func(n uint64) *uint64 { return &n }
+	before := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner", CaptureStart: now, CaptureEnd: now.Add(100 * time.Millisecond),
+		Counters: InterfaceCounters{RXBytes: counter(100), TXBytes: counter(200), RXPackets: counter(10), TXPackets: counter(5), RXDropped: counter(0)}}
+	after := before
+	after.CaptureStart = now.Add(2 * time.Second)
+	after.CaptureEnd = now.Add(2100 * time.Millisecond)
+	after.Counters = InterfaceCounters{RXBytes: counter(1100), TXBytes: counter(200), RXPackets: counter(30), RXDropped: counter(0)}
+	r := ComparePrivateInterfaceSamples(before, after)
+	if r.Elapsed != 2*time.Second || r.EarliestElapsed != 1900*time.Millisecond || r.LatestElapsed != 2100*time.Millisecond ||
+		r.CounterStatus != "partial" || r.RateStatus != "partial" || r.Rates.RXBitsPerSecond == nil || *r.Rates.RXBitsPerSecond != 4000 ||
+		r.Rates.TXBitsPerSecond == nil || *r.Rates.TXBitsPerSecond != 0 || r.Rates.RXPacketsPerSecond == nil || *r.Rates.RXPacketsPerSecond != 10 ||
+		r.Rates.TXPacketsPerSecond != nil || r.CounterDeltas.RXDropped == nil || *r.CounterDeltas.RXDropped != 0 {
+		t.Fatalf("invalid sample interval: %+v", r)
+	}
+	after.Counters.TXPackets = counter(25)
+	r = ComparePrivateInterfaceSamples(before, after)
+	if r.RateStatus != "measured" || r.CounterStatus != "partial" || r.Rates.TXPacketsPerSecond == nil || *r.Rates.TXPacketsPerSecond != 10 {
+		t.Fatal("available byte/packet rates depend incorrectly on unavailable error counters")
+	}
+	after.CaptureStart = before.CaptureEnd.Add(-time.Millisecond)
+	r = ComparePrivateInterfaceSamples(before, after)
+	if r.RateStatus != "invalid_sample_interval" || r.Rates != (InterfaceRates{}) || r.CounterDeltas.RXBytes == nil {
+		t.Fatal("overlapping captures fabricated rates or discarded valid deltas")
+	}
+	after.CaptureStart = now.Add(2 * time.Second)
+	after.Counters.RXBytes = counter(99)
+	r = ComparePrivateInterfaceSamples(before, after)
+	if r.CounterStatus != "interface_counters_reset" || r.Rates != (InterfaceRates{}) || r.CounterDeltas != (InterfaceCounters{}) {
+		t.Fatal("counter reset fabricated measurement")
+	}
+	after.IfIndex++
+	r = ComparePrivateInterfaceSamples(before, after)
+	if r.CounterStatus != "interface_identity_changed" || r.Rates != (InterfaceRates{}) {
+		t.Fatal("changed interface fabricated measurement")
+	}
+}
+
+func TestPrivateInterfaceCaptureWindowAndTXQueue(t *testing.T) {
+	link := diagnosticLink()
+	r := statsRunner{stats: `[{"ifindex":7,"ifname":"stltest0","ifalias":"owner","mtu":1400,"txqlen":0,"flags":["UP"],"addr_info":[{"family":"inet","local":"10.80.20.0","prefixlen":31}],"stats64":{"rx":{"bytes":0},"tx":{"bytes":1}}}]`,
+		route: `[{"dev":"stltest0","prefsrc":"10.80.20.0"}]`}
+	start := time.Now()
+	s, err := ReadPrivateInterfaceSample(context.Background(), link, "stltest0", r)
+	if err != nil || s.CaptureStart.Before(start) || s.CaptureEnd.Before(s.CaptureStart) || s.CaptureEnd.After(time.Now()) || s.TXQueuePackets == nil || *s.TXQueuePackets != 0 {
+		t.Fatalf("capture window or measured zero queue invalid: %+v %v", s, err)
+	}
+	for _, optional := range []string{"", `"txqlen":null,`, `"txqlen":-1,`, `"txqlen":"unknown",`} {
+		without := r
+		without.stats = strings.Replace(r.stats, `"txqlen":0,`, optional, 1)
+		s, err = ReadPrivateInterfaceSample(context.Background(), link, "stltest0", without)
+		if err != nil || s.TXQueuePackets != nil || s.Counters.RXBytes == nil || *s.Counters.RXBytes != 0 {
+			t.Fatal("invalid optional queue corrupted valid counters or became zero")
+		}
 	}
 }

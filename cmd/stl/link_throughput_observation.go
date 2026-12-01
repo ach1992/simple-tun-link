@@ -93,7 +93,8 @@ func (o *throughputObserver) finish(ctx context.Context) *throughputLoadObservat
 		o.report.Reason = "interface_after_unverified"
 		return &o.report
 	}
-	counters, status := diagnostics.ComparePrivateInterfaceSamples(o.before, after)
+	interval := diagnostics.ComparePrivateInterfaceSamples(o.before, after)
+	status := interval.CounterStatus
 	switch status {
 	case "interface_identity_changed":
 		o.report.Quality = nil
@@ -101,7 +102,7 @@ func (o *throughputObserver) finish(ctx context.Context) *throughputLoadObservat
 		return &o.report
 	case "measured", "partial":
 		o.report.CounterStatus = status
-		o.report.CounterDeltas = &counters
+		o.report.CounterDeltas = &interval.CounterDeltas
 	default:
 		o.report.Reason = status
 	}
