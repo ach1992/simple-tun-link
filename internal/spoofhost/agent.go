@@ -1130,8 +1130,14 @@ func RunAgent(ctx context.Context, root string, id domain.LinkID, bindPeer func(
 	}
 	defer unlock()
 	link, err := loadStartupQueue(ctx, state.NewFileStore(root), conf)
+	agent := newAgent(root, link, material, bindPeer)
 	if err != nil {
-		return err
+		// Queue policy is optional local tuning, not a new prerequisite
+		// for the original carrier's availability. The protected config
+		// and credentials were already verified above. Never guess a
+		// queue setting from unreadable or mismatched State; report the
+		// unavailable policy and make no queue write.
+		agent.record(errors.New("committed local TX queue policy unavailable; starting original TUN without a queue write; inspect State and Repair"))
 	}
-	return newAgent(root, link, material, bindPeer).run(ctx, unlock)
+	return agent.run(ctx, unlock)
 }

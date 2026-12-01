@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +114,15 @@ func TestSpoofQueueStartupUsesCommittedLocalPolicyOnly(t *testing.T) {
 	if err := store.Update(ctx, func(s *state.Snapshot) error { s.Upsert(state.LinkRecord{Desired: changed}); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadStartupQueue(ctx, store, conf); err == nil {
+	if got, err := loadStartupQueue(ctx, store, conf); err == nil || got != conf.Link {
 		t.Fatal("queue startup accepted different original topology")
+	}
+	// Loss of readable State must not create a second prerequisite for
+	// original carrier availability or an inferred managed queue value.
+	if err := os.WriteFile(filepath.Join(root, "state.json"), []byte("{invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadStartupQueue(ctx, store, conf); err == nil || got != conf.Link || got.TXQueue.Managed {
+		t.Fatal("unreadable State did not retain the verified original config without a queue write")
 	}
 }

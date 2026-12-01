@@ -1651,6 +1651,9 @@ namespace, cgroup and exclusive TUN descriptor. The immutable protected
 helper topology is unchanged: startup reads only the committed endpoint-
 local queue policy after exact topology matching. A per-Link startup lock
 serializes TUN creation with live queue mutation and State publication.
+If committed State is unreadable or does not match the verified original,
+the helper reports the unavailable local policy and makes no queue write;
+the original protected carrier configuration remains usable.
 The same exclusive-TUN creation queue/readback helper is used by MASQUE
 and Spoof; no new carrier, packet-path logic or background supervisor.
 
