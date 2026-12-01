@@ -572,6 +572,7 @@ func buildRuntimeEngine(options runtimeOptions) (*app.Engine, error) {
 		return nil, err
 	}
 	engine.SetMTUManager(options.mtuManager)
+	engine.SetQueueIO(kernelQueueIO())
 	if options.masqueRetirementHost != nil {
 		engine.SetMASQUERetirementStore(options.masqueRetirementHost)
 	}

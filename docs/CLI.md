@@ -636,7 +636,7 @@ whereas interrupted Resume or Restart retains the previously saved intent.
 Remove of a paused Link retires its exact protected generation without
 starting the helper. Local activation is not a peer traffic measurement.
 
-#### Edit TX Queue (MASQUE H2/H3)
+#### Edit TX Queue
 
 Choose **My tunnels -> Edit TX Queue**. Enter an explicit packet count
 (including zero where the kernel accepts it), or **unmanaged**. Review saved,
@@ -649,16 +649,21 @@ sudo stl link set-tx-queue YOUR_LINK_ID 2000 --preview --json
 sudo stl link set-tx-queue YOUR_LINK_ID 2000 --confirm YOUR_LINK_ID --json
 ~~~
 
-The numbers above are examples, not recommended defaults. A changed active
-policy recreates the selected managed helper and TUN; its private interface
-index and active connections can change. A healthy identical policy is a
-no-op; explicit reapplication may recreate a drifted or absent active Link.
-A paused edit saves intent without activating it, after verified local
-absence. Unmanaged means no queue write on recreation, not restoration of a
-guessed value. The same saved policy applies during helper-only recreation
-and normal restore. Status and diagnose report saved policy and effective
-packet count (unknown if unverified), not queue backlog or measured goodput.
-No throughput improvement is implied.
+The numbers above are examples, not recommended defaults. GRE, IPIP,
+L2TPv3, native WireGuard and IPsec use the retained kernel interface: a
+healthy active Link does not need a forced restart for a queue-only edit.
+If local repair is necessary, the normal lifecycle and dependent-Link
+checks still apply. MASQUE H2/H3 applies the setting through its helper;
+a changed active policy can recreate the helper and TUN, changing its
+interface index and interrupting connections. A matching healthy policy
+is a no-op. A paused edit retains the administrative state: apply to a
+verified down retained interface, or save only after verified absence.
+Unmanaged means no further queue writes, not restoration of a guessed
+value. Managed policy is reapplied by Resume, Repair and Restore as
+applicable, or by the MASQUE helper on its own recreation. Status reports
+saved policy and effective packet count (unknown if unverified); MASQUE
+also reports these in diagnose. Queue length is not backlog or measured
+goodput. No throughput improvement is implied.
 
 Restore skips healthy paused Links, including after reboot, but reports unresolved recovery obligations; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
@@ -672,7 +677,7 @@ leave the previous saved intent and a different local state; inspect status
 and reconcile explicitly. External host
 changes are not continuously supervised. State v8 introduced endpoint-local
 pause intent; older saved State migrates as active, not paused. State v9
-adds endpoint-local TX queue policy for MASQUE; older State migrates as
+adds endpoint-local TX queue policy; older State migrates as
 unmanaged (no queue writes). Neither policy is supplied by the peer handoff.
 The desired-link request format remains unchanged. An older binary cannot
 safely consume new State.
@@ -753,10 +758,10 @@ exit codes, not the English text of the terminal menu.
 | IPsec doctor | Backend, `runtime_mode: "native_exclusive"`, classified checks and `activation_allowed`; successful admission is not peer traffic |
 
 The existing `changed` flag describes Link-resource effects (including
-managed MTU writes), not independent host restore-unit persistence
+managed MTU and TX queue writes), not independent host restore-unit persistence
 publication. A successful operation can restore that persistence
 while returning `changed: false`. Policy edits report `desired_changed`
-separately. MASQUE status/diagnose add `tx_queue` with `saved`, `effective_packets` (null when unknown), and `state` (unmanaged, matched, drift or unknown).
+separately. Supported-backend status (and MASQUE diagnose) adds `tx_queue` with `saved`, `effective_packets` (null when unknown), and `state` (unmanaged, matched, drift or unknown).
 
 List/status/health entries add `desired_lifecycle` (active, paused or
 superseded) and `local_activation_supported` (implemented adapter

@@ -1628,8 +1628,17 @@ preserve vacancy and paused intent. A matching healthy policy is a no-op.
 The existing MASQUE pre-effect journal binds the prior and requested queue
 policies; reconciliation retains prior intent after verified vacancy.
 Compensation restores the prior policy, not uninterrupted sessions or an
-unmanaged kernel's previous effective value. The initial implementation
-qualifies MASQUE only; it is not host-global tuning or automatic optimization.
+unmanaged kernel's previous effective value.
+
+For retained native interfaces (GRE/IPIP, L2TPv3, native WireGuard, IPsec), the Engine applies the same saved policy after verifying ownership
+and the actual interface generation under the existing resource locks.
+A policy-only request retains the prior backend intent for planning and
+journal reconciliation; the new policy is published atomically after
+readback. MTU and TX queue reuse the indexed setting transaction, including
+uncertain-write readback and guarded compensation. For native adapters
+with verified Remove reconstruction, rollback captures the actual live
+managed settings rather than recalculating them. Neither path is host-global
+tuning or automatic optimization.
 
 See [MASQUE Carrier](MASQUE-CARRIER.md) and
 [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142) for

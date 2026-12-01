@@ -52,7 +52,20 @@ func (b Backend) SupportsLocalMTUEdit() bool {
 }
 
 // SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
-func (b Backend) SupportsLocalTXQueueEdit() bool { return b == BackendMASQUE }
+func (b Backend) SupportsLocalTXQueueEdit() bool {
+	return b == BackendMASQUE || b.UsesKernelTXQueue()
+}
+
+// UsesKernelTXQueue identifies interfaces whose local queue can be applied
+// by the shared Engine transaction, rather than by a helper's creation path.
+func (b Backend) UsesKernelTXQueue() bool {
+	switch b {
+	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec:
+		return true
+	default:
+		return false
+	}
+}
 
 // SupportsLocalActivation reports implemented local lifecycle transitions.
 // Managed helpers and other native adapters need their own qualified transition,

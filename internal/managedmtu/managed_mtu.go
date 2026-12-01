@@ -342,37 +342,16 @@ func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observed
 	if err != nil {
 		return nil, false, err
 	}
-	name, alias := old.IfName, old.IfAlias
-	if old.MTU == wanted {
-		return nil, false, nil
-	}
-	// Recheck both the captured ifindex and owner immediately before writing.
-	before, err := m.inspect(ctx, name)
-	if err != nil || before != old {
-		return nil, false, fmt.Errorf("MTU target changed before mutation")
-	}
-	undo := func(undoCtx context.Context) error {
-		now, readErr := m.inspect(undoCtx, name)
-		if readErr != nil || now.IfIndex != old.IfIndex || now.IfAlias != alias || now.MTU != wanted {
-			return fmt.Errorf("cannot roll back MTU: original owner/index or exact applied value is not proven")
+	observe := func(c context.Context) (int, error) {
+		current, err := m.inspect(c, old.IfName)
+		if err != nil {
+			return 0, err
 		}
-		if err := m.SetByIndex(undoCtx, old.IfIndex, old.MTU); err != nil {
-			return fmt.Errorf("MTU rollback netlink operation failed: %w", err)
+		if current.IfIndex != old.IfIndex || current.IfAlias != old.IfAlias {
+			return 0, fmt.Errorf("MTU target generation changed: %w", backend.ErrIndeterminateHostEffect)
 		}
-		reverted, err := m.inspect(undoCtx, name)
-		if err != nil || reverted.IfIndex != old.IfIndex || reverted.IfAlias != alias || reverted.MTU != old.MTU {
-			return fmt.Errorf("MTU rollback outcome is unverified")
-		}
-		return nil
+		return current.MTU, nil
 	}
-	if err := m.SetByIndex(ctx, old.IfIndex, wanted); err != nil {
-		// A failed netlink call may still have reached the kernel. Return a
-		// guarded undo and explicitly uncertain mutation to the Engine.
-		return undo, true, fmt.Errorf("MTU mutation failed or may have taken effect: %w", err)
-	}
-	after, err := m.inspect(ctx, name)
-	if err != nil || after.IfIndex != old.IfIndex || after.IfAlias != alias || after.MTU != wanted {
-		return undo, true, errors.New("MTU post-apply verification failed; guarded rollback required")
-	}
-	return undo, true, nil
+	return backend.ChangeIndexedSetting(ctx, "MTU", old.MTU, wanted, observe,
+		func(c context.Context, value int) error { return m.SetByIndex(c, old.IfIndex, value) })
 }

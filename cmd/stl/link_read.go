@@ -282,6 +282,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			}
 			queue := projectMASQUEQueue(record, observed, inspectErr == nil && !pending)
 			response.TXQueue = &queue
+		} else if record.Desired.Backend.UsesKernelTXQueue() {
+			queue := projectKernelQueue(ctx, record, selectReadBackend(options, record.Desired.Backend), observation)
+			response.TXQueue = &queue
 		}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
@@ -593,12 +596,19 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "live status is unavailable for this backend")
 	}
 	response.InterfaceVerified = true
+	if record.Desired.Backend.UsesKernelTXQueue() && response.LocalActivation != nil {
+		queue := projectKernelQueue(ctx, record, selected, *response.LocalActivation)
+		response.TXQueue = &queue
+	}
 	if jsonOutput {
 		if err := json.NewEncoder(stdout).Encode(response); err != nil {
 			fmt.Fprintln(stderr, "cannot encode link status")
 			return 1
 		}
 		return 0
+	}
+	if response.TXQueue != nil {
+		defer fmt.Fprintln(stdout, "TX Queue:", response.TXQueue.Summary())
 	}
 	if response.IPsecState != nil {
 		fmt.Fprintf(stdout, "Link %s: IPsec/%s XFRM interface %s verified; SA observed=%t, packet reachability not measured\n",
@@ -696,5 +706,11 @@ func writeNativeStatusFailure(ctx context.Context, stdout, stderr io.Writer, jso
 	}
 	status := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
 		Connectivity: "not_measured", LocalActivation: &observed}
+	if record.Desired.Backend.UsesKernelTXQueue() {
+		// Primary diagnostic verification failed: report saved policy,
+		// but do not promote a partial observation to effective readback.
+		queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, nil)
+		status.TXQueue = &queue
+	}
 	return writeReadFailure(stdout, stderr, jsonOutput, public, &status)
 }

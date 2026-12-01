@@ -14,6 +14,20 @@ type TXQueueStatus struct {
 	State            string               `json:"state"`
 }
 
+func ProjectTXQueue(policy domain.TXQueuePolicy, effective *uint32) TXQueueStatus {
+	result := TXQueueStatus{Saved: policy, EffectivePackets: effective, State: "unknown"}
+	switch {
+	case !policy.Managed:
+		result.State = "unmanaged"
+	case effective == nil:
+	case *effective == policy.Packets:
+		result.State = "matched"
+	default:
+		result.State = "drift"
+	}
+	return result
+}
+
 func (s TXQueueStatus) Summary() string {
 	saved := "unmanaged"
 	if s.Saved.Managed {
