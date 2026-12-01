@@ -1630,11 +1630,12 @@ policies; reconciliation retains prior intent after verified vacancy.
 Compensation restores the prior policy, not uninterrupted sessions or an
 unmanaged kernel's previous effective value.
 
-For retained native interfaces (GRE/IPIP, L2TPv3, native WireGuard, IPsec), the Engine applies the same saved policy after verifying ownership
+For retained interfaces (GRE/IPIP, L2TPv3, native WireGuard, IPsec, WSS and QUIC), the Engine applies the same saved policy after verifying ownership
 and the actual interface generation under the existing resource locks.
 A policy-only request retains the prior backend intent for planning and
 journal reconciliation; the new policy is published atomically after
-readback. MTU and TX queue reuse the indexed setting transaction, including
+readback. Managed WSS/QUIC use the actual attested WireGuard generation;
+QUIC readback remains within its protected helper scope. MTU and TX queue reuse the indexed setting transaction, including
 uncertain-write readback and guarded compensation. For native adapters
 with verified Remove reconstruction, rollback captures the actual live
 managed settings rather than recalculating them. Neither path is host-global

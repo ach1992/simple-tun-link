@@ -16,7 +16,8 @@ import (
 // Only a real interactive confirmation may mutate a selected saved Link.
 // Automation has the equivalent explicit, versioned machine CLI.
 func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
-	options *runtimeOptions, selected domain.Link, editMTU bool) int {
+	options *runtimeOptions, record state.LinkRecord, editMTU bool) int {
+	selected := record.Desired
 	stdin, stdinOK := input.(*os.File)
 	stdout, stdoutOK := out.(*os.File)
 	if !stdinOK || !stdoutOK || !terminalIsInteractive(stdin) || !terminalIsInteractive(stdout) {
@@ -33,13 +34,17 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 	menuCopyLine(out, "Link ID", string(selected.ID))
 	menuField(out, "Tunnel IPs", selected.Addresses.Local.String()+" -> "+selected.Addresses.Peer.String())
 	var desired domain.Link
+	choice := app.ActivationRequest{Expected: &selected, ExpectedPaused: &record.Paused}
 	if editMTU {
 		if !selected.Backend.SupportsLocalMTUEdit() {
 			menuNotice(out, "WARNING", "In-place MTU editing is not implemented for this backend.")
 			return 4
 		}
 		menuField(out, "Current MTU policy", humanMTUPolicy(selected.MTU))
-		menuProse(out, "Auto uses a local route estimate. Unmanaged stops MTU management without resetting the current interface MTU.")
+		menuProse(out, "Auto uses a conservative local estimate, not measured peer PMTU. Unmanaged stops MTU management without resetting the current interface MTU.")
+		if record.Paused {
+			menuProse(out, "This Link stays paused. An absent interface receives the saved policy on explicit Resume.")
+		}
 		for {
 			fmt.Fprint(out, "New MTU (auto, unmanaged or bytes; Enter cancels): ")
 			raw, err := readMenuAnswer(reader)
@@ -58,6 +63,21 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 			menuNotice(out, "WARNING", "Choose auto, unmanaged or a valid MTU byte count.")
 		}
 		menuField(out, "New MTU policy", humanMTUPolicy(desired.MTU))
+		links, err := savedMenuLinks(options)
+		if err != nil {
+			menuNotice(out, "WARNING", "Cannot inspect configured dependencies. No changes made.")
+			return 1
+		}
+		deps := app.KnownLocalDependents(state.Snapshot{Links: links}, selected.ID)
+		choice.ExpectedDependents = &deps
+		if len(deps) > 0 {
+			menuProse(out, "Known configured dependent Links (not a complete topology):")
+			for _, dep := range deps {
+				menuCopyLine(out, "Dependent", string(dep))
+			}
+			menuNotice(out, "WARNING", "Confirmation allows dependent interruption if repair is necessary.")
+			choice.AllowDependent = true
+		}
 	}
 	menuProse(out, "STL will reapply the selected saved local configuration using its existing ownership and recovery checks. It will not re-pair or create a new Link.")
 	menuNotice(out, "WARNING", "Repairing or changing MTU may briefly interrupt traffic. Local verification is not proof of peer connectivity.")
@@ -75,8 +95,10 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 		menuNotice(out, "WARNING", "Invalid confirmation. No changes made.")
 		return 2
 	}
-	return executeLinkMutationConditional(operation, desired, selected.ID, false,
-		out, errOut, options, &selected)
+	if editMTU {
+		return executeLinkMutationWithActivation(operation, desired, selected.ID, false, out, errOut, options, &selected, nil, &choice)
+	}
+	return executeLinkMutationConditional(operation, desired, selected.ID, false, out, errOut, options, &selected)
 }
 
 // Preview and machine CLI invoke exactly the same canonical Engine.

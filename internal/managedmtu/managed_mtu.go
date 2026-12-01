@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/backend/gre"
@@ -43,7 +44,7 @@ func (m HostMTUManager) inspect(ctx context.Context, name string) (mtuInterface,
 	var rows []mtuInterface
 	if err := json.Unmarshal(result.Stdout, &rows); err != nil || len(rows) != 1 ||
 		rows[0].IfIndex <= 0 || rows[0].IfName != name ||
-		rows[0].MTU < 68 || rows[0].MTU > 65535 {
+		rows[0].MTU < 68 {
 		return mtuInterface{}, fmt.Errorf("MTU interface identity or value is invalid")
 	}
 	return rows[0], nil
@@ -79,10 +80,10 @@ func mtuIdentity(link domain.Link) (string, int, error) {
 		}
 		n, err := wireguard.Overhead(link)
 		return name, n, err
-	case domain.BackendWireGuardQUIC:
+	case domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC:
 		name, err := wireguard.InterfaceName(link.ID)
-		// QUIC fragments the forwarded datagram; it has no fixed native-WG
-		// overhead to subtract from the physical device MTU.
+		// Both managed carriers forward loopback WG datagrams independently
+		// of the physical packet boundaries.
 		return name, 0, err
 	case domain.BackendIPsec:
 		profile, err := ipsec.NewProfile(link)
@@ -97,11 +98,17 @@ func mtuIdentity(link domain.Link) (string, int, error) {
 }
 
 func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead int) (int, error) {
-	if overhead <= 0 && link.Backend != domain.BackendWireGuardQUIC {
+	if overhead <= 0 && link.Backend != domain.BackendWireGuardQUIC && link.Backend != domain.BackendWireGuardWSS {
 		return 0, fmt.Errorf("MTU backend overhead unavailable")
 	}
-	route, err := (linux.RouteResolver{Runner: m.Runner}).Resolve(ctx, link.Underlay.Peer)
-	if err != nil || route.Source != link.Underlay.Local {
+	peer, source := link.Underlay.Peer, link.Underlay.Local
+	if link.Backend == domain.BackendWireGuardWSS {
+		// WSS uses IPv4 loopback UDP on both sides of wstunnel.
+		// TLS/TCP segmentation is independent of the forwarded datagram.
+		peer, source = netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1")
+	}
+	route, err := (linux.RouteResolver{Runner: m.Runner}).Resolve(ctx, peer)
+	if err != nil || route.Source != source {
 		return 0, fmt.Errorf("MTU underlay route/source is unverified")
 	}
 	dev, err := m.inspect(ctx, route.Device)
@@ -113,6 +120,13 @@ func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead 
 		underlay = route.MTU
 	}
 	ceiling := underlay - overhead
+	if link.Backend == domain.BackendWireGuardWSS {
+		// wstunnel v11.0.0: tunnel/transport/io.rs MAX_PACKET_LENGTH
+		// is 64 KiB, passed to the UDP read buffer and binary WS frame.
+		// IPv4 UDP is the tighter bound: 20 IP + 8 UDP + 32 WG
+		// transport/tag bytes, plus alignment to the 16-byte WG padding.
+		ceiling = (min(underlay, 65535) - 20 - 8 - 32) / 16 * 16
+	}
 	if link.Backend == domain.BackendWireGuardQUIC {
 		minimum, err := quic.MinimumIPv4UnderlayMTU(link.QUIC.Obfuscation)
 		if err != nil {
@@ -143,6 +157,9 @@ func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead 
 		if link.MTU.Bytes < 68 || link.MTU.Bytes > ceiling {
 			if link.Backend == domain.BackendWireGuardQUIC {
 				return 0, fmt.Errorf("manual MTU exceeds the pinned QUIC helper's datagram capacity")
+			}
+			if link.Backend == domain.BackendWireGuardWSS {
+				return 0, fmt.Errorf("manual MTU exceeds the verified local WSS loopback datagram capacity")
 			}
 			return 0, fmt.Errorf("manual MTU exceeds the verified local route/device ceiling")
 		}
@@ -287,8 +304,11 @@ func (m HostMTUManager) inspectNativeTarget(ctx context.Context, req backend.Req
 		return mtuInterface{}, 0, err
 	}
 	alias, err := linux.OwnerTag(req.Link.ID)
-	if req.Link.Backend == domain.BackendWireGuardQUIC {
+	switch req.Link.Backend {
+	case domain.BackendWireGuardQUIC:
 		alias, err = linux.QUICWGOwnerTag(req.Link.ID, backend.QUICOrigin(ctx))
+	case domain.BackendWireGuardWSS:
+		alias, err = linux.WSSOwnerTag(req.Link.ID, backend.WSSOrigin(ctx))
 	}
 	if err != nil || old.IfAlias != alias {
 		return mtuInterface{}, 0, fmt.Errorf("MTU target is not an exactly owner-marked STL Link")
@@ -322,7 +342,7 @@ func (m HostMTUManager) Verify(ctx context.Context, req backend.Request, claims 
 }
 
 func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observedBefore bool, claims []domain.ResourceClaim, expectedIfIndex int) (backend.Rollback, bool, error) {
-	if req.Operation != backend.OperationEnsure ||
+	if (req.Operation != backend.OperationEnsure && !(req.Operation == backend.OperationPause && req.EditMTU && expectedIfIndex > 0)) ||
 		(req.Link.MTU.Mode != domain.MTUAuto && req.Link.MTU.Mode != domain.MTUManual) {
 		return nil, false, nil
 	}
@@ -335,8 +355,8 @@ func (m HostMTUManager) Apply(ctx context.Context, req backend.Request, observed
 	if m.SetByIndex == nil {
 		return nil, false, fmt.Errorf("MTU mutation facility is unavailable")
 	}
-	if req.Link.Backend == domain.BackendIPsec && expectedIfIndex <= 0 {
-		return nil, false, fmt.Errorf("managed IPsec MTU requires the validated original XFRM ifindex")
+	if (req.Link.Backend == domain.BackendIPsec || req.Link.Backend == domain.BackendWireGuardWSS || req.Link.Backend == domain.BackendWireGuardQUIC) && expectedIfIndex <= 0 {
+		return nil, false, fmt.Errorf("managed MTU requires the verified original interface index")
 	}
 	old, wanted, err := m.inspectNativeTarget(ctx, req, observedBefore, claims, expectedIfIndex)
 	if err != nil {

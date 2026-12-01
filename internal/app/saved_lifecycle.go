@@ -13,43 +13,50 @@ import (
 // a missing desired Link, regenerates credentials, or claims peer traffic.
 // A nil expected selects the latest saved intent; the TUI passes its preview.
 func (e *Engine) Repair(ctx context.Context, id domain.LinkID, expected *domain.Link) (Result, error) {
-	return e.reapplySaved(ctx, id, expected, nil)
-}
-
-// SetMTU changes only endpoint-local MTU policy on adapters whose existing
-// lifecycle admits that edit. All other desired fields remain authoritative.
-func (e *Engine) SetMTU(ctx context.Context, id domain.LinkID, expected *domain.Link, policy domain.MTUPolicy) (Result, error) {
-	return e.reapplySaved(ctx, id, expected, &policy)
-}
-
-func (e *Engine) reapplySaved(ctx context.Context, id domain.LinkID, expected *domain.Link, mtu *domain.MTUPolicy) (Result, error) {
-	operation := "repair"
-	if mtu != nil {
-		operation = "set_mtu"
-	}
-	return e.withSavedLink(ctx, id, operation, expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
-		desired := record.Desired
+	return e.withSavedLink(ctx, id, "repair", expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
 		if record.Paused {
-			return Result{}, pausedLinkError(operation, desired)
+			return Result{}, pausedLinkError("repair", record.Desired)
 		}
-		if mtu != nil {
-			if mtu.Mode == domain.MTUUnmanaged {
-				return Result{}, stlerr.New(stlerr.CodeInvalid, operation, string(id), "", "select explicit MTU policy")
-			}
-			if err := mtu.Validate(); err != nil {
-				return Result{}, err
-			}
-			if !desired.Backend.SupportsLocalMTUEdit() {
-				denied := stlerr.New(stlerr.CodeUnsupported, operation, string(id), string(desired.Backend), "this backend requires a generation-aware MTU transition; in-place edit is not implemented")
-				denied.ReasonCode = "local_mtu_edit_unsupported"
-				return Result{}, denied
-			}
-			desired.MTU = *mtu
+		return e.executeEnsureLocked(ctx, record.Desired, snapshot, false, nil, nil)
+	})
+}
+
+func (e *Engine) SetMTU(ctx context.Context, id domain.LinkID, expected *domain.Link, policy domain.MTUPolicy) (Result, error) {
+	return e.SetMTUWithActivation(ctx, id, policy, ActivationRequest{Expected: expected})
+}
+
+func (e *Engine) SetMTUWithActivation(ctx context.Context, id domain.LinkID, policy domain.MTUPolicy, choice ActivationRequest) (Result, error) {
+	const operation = "set_mtu"
+	return e.withSavedLink(ctx, id, operation, choice.Expected, func(record state.LinkRecord, snapshot state.Snapshot) (Result, error) {
+		desired := record.Desired
+		if policy.Mode == domain.MTUUnmanaged {
+			return Result{}, stlerr.New(stlerr.CodeInvalid, operation, string(id), "", "select explicit MTU policy")
 		}
+		if err := policy.Validate(); err != nil {
+			return Result{}, err
+		}
+		if !desired.Backend.SupportsLocalMTUEdit() {
+			denied := stlerr.New(stlerr.CodeUnsupported, operation, string(id), string(desired.Backend), "this backend requires a generation-aware MTU transition; in-place edit is not implemented")
+			denied.ReasonCode = "local_mtu_edit_unsupported"
+			return Result{}, denied
+		}
+		if choice.ExpectedPaused != nil && *choice.ExpectedPaused != record.Paused {
+			return Result{}, stlerr.New(stlerr.CodeConflict, operation, string(id), string(desired.Backend), "saved activation intent changed since preview")
+		}
+		desired.MTU = policy
 		if err := desired.Validate(); err != nil {
 			return Result{}, contextualize(err, stlerr.CodeInvalid, operation, desired, "invalid saved Link configuration")
 		}
-		result, err := e.executeEnsureLocked(ctx, desired, snapshot, false, nil, nil)
+		req := backend.Request{Operation: backend.OperationEnsure, Link: desired, Prior: &record.Desired,
+			EditMTU: true, AllowDependent: choice.AllowDependent, ExpectedDependents: choice.ExpectedDependents}
+		var result Result
+		var err error
+		if record.Paused {
+			req.Operation = backend.OperationPause
+			result, err = e.executeLocked(ctx, req, record, "")
+		} else {
+			result, err = e.executeEnsureLockedWithActivation(ctx, desired, snapshot, false, nil, nil, req)
+		}
 		if err == nil {
 			result.DesiredChanged = record.Desired != desired
 		}

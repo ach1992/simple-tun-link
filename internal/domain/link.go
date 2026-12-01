@@ -37,18 +37,9 @@ const (
 	EncapTLS    Encapsulation = "tls"
 )
 
-// SupportsLocalMTUEdit describes the currently implemented in-place lifecycle,
-// not a protocol or host limitation. Native adapters admit endpoint-local MTU
-// changes through the shared manager. WSS/QUIC/MASQUE/Spoof bind their helper
-// or protected generation to original topology; they need an explicit
-// generation-aware transition before their MTU may be edited.
+// SupportsLocalMTUEdit identifies retained interfaces supporting local MTU changes.
 func (b Backend) SupportsLocalMTUEdit() bool {
-	switch b {
-	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec:
-		return true
-	default:
-		return false
-	}
+	return b.UsesKernelTXQueue()
 }
 
 // SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
@@ -60,7 +51,8 @@ func (b Backend) SupportsLocalTXQueueEdit() bool {
 // by the shared Engine transaction, rather than by a helper's creation path.
 func (b Backend) UsesKernelTXQueue() bool {
 	switch b {
-	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec:
+	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec,
+		BackendWireGuardWSS, BackendWireGuardQUIC:
 		return true
 	default:
 		return false
@@ -141,6 +133,12 @@ func (p TXQueuePolicy) Validate() error {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", "", "", "unmanaged TX queue must not carry a packet count")
 	}
 	return nil
+}
+
+// SameExceptMTU permits only a local policy change.
+func (l Link) SameExceptMTU(other Link) bool {
+	l.MTU, other.MTU = MTUPolicy{}, MTUPolicy{}
+	return l == other
 }
 
 // SameExceptTXQueue permits only a local policy change, never re-pairing.

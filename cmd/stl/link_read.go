@@ -263,11 +263,13 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
 		}
 		observation := backend.LocalActivation{State: "unknown"}
+		var quicQueue *uint32
 		if record.Desired.Backend == domain.BackendWireGuardQUIC {
 			if err == nil && options != nil {
 				inspected, inspectErr := inspectQUICFromOptions(ctx, id, *options)
 				if inspectErr == nil && inspected.LocalActivation != nil {
 					observation = *inspected.LocalActivation
+					quicQueue = inspected.ObservedTXQueue
 				}
 			}
 		} else if err == nil && record.Desired.Backend != domain.BackendMASQUE {
@@ -281,6 +283,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				observation = masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
 			}
 			queue := projectMASQUEQueue(record, observed, inspectErr == nil && !pending)
+			response.TXQueue = &queue
+		} else if record.Desired.Backend == domain.BackendWireGuardQUIC {
+			queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, quicQueue)
 			response.TXQueue = &queue
 		} else if record.Desired.Backend.UsesKernelTXQueue() {
 			queue := projectKernelQueue(ctx, record, selectReadBackend(options, record.Desired.Backend), observation)
@@ -423,8 +428,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				return readQUICInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 			}
 		}
+		queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, observed.observedTXQueue)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", QUICState: &observed, LocalActivation: observed.localActivation}
+			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", QUICState: &observed, LocalActivation: observed.localActivation, TXQueue: &queue}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				return 1
@@ -434,6 +440,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				id, observed.QUICHelperActive, observed.WGIngressGuardActive, observed.KernelWireGuardPresent,
 				observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
 			writeLocalActivationSummary(stdout, response)
+			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 		}
 		return 0
 	}
@@ -452,9 +459,11 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if _, err := diagnostics.VerifyPrivateLinkIdentity(ctx, record.Desired, iface, runner); err != nil {
 			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selectReadBackend(options, record.Desired.Backend), statusInspectionPublicError(ctx, err))
 		}
-		activation := observeSavedLocalActivation(ctx, record, selectReadBackend(options, record.Desired.Backend))
+		selected := selectReadBackend(options, record.Desired.Backend)
+		activation := observeSavedLocalActivation(ctx, record, selected)
+		queue := projectKernelQueue(ctx, record, selected, activation)
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", WSSState: &observed, LocalActivation: &activation}
+			InterfaceVerified: observed.KernelWireGuardPresent, Connectivity: "not_measured", WSSState: &observed, LocalActivation: &activation, TXQueue: &queue}
 		if jsonOutput {
 			if err := json.NewEncoder(stdout).Encode(response); err != nil {
 				fmt.Fprintln(stderr, "cannot encode WSS link status")
@@ -463,6 +472,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		} else {
 			fmt.Fprintf(stdout, "Link %s: managed WSS WireGuard interface %s verified; helper=%t guard=%t handshake=%t, RX=%d TX=%d bytes (connectivity not measured)\n",
 				id, iface, observed.WSSHelperActive, observed.WGIngressGuardActive, observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
+			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 		}
 		return 0
 	}

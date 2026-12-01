@@ -24,6 +24,25 @@ func (e *Engine) applyKernelQueue(ctx context.Context, req backend.Request, poli
 	}
 	expected := witness.LocalActivation()
 	observe := func(c context.Context) (backend.LocalActivation, error) {
+		// A managed Ensure may have just recreated the original in a
+		// positively verified new kernel boot. The committed-activation
+		// observer deliberately refuses that transition's old extinction
+		// witness. Reuse the full post-Ensure verifier instead, retaining
+		// the exact scoped helper/material checks and expected ifindex.
+		if req.Operation == backend.OperationEnsure &&
+			(req.Link.Backend == domain.BackendWireGuardWSS || req.Link.Backend == domain.BackendWireGuardQUIC) {
+			raw, err := impl.Verify(c, req)
+			if err != nil {
+				return backend.LocalActivation{}, err
+			}
+			current, ok := raw.(interface {
+				LocalActivation() backend.LocalActivation
+			})
+			if !ok {
+				return backend.LocalActivation{}, fmt.Errorf("managed provider verification lacks local activation")
+			}
+			return current.LocalActivation(), nil
+		}
 		return observer.ObserveLocalActivation(c, req.Link, claims)
 	}
 	// An intentionally paused, absent Link can save policy for its next

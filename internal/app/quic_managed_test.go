@@ -14,6 +14,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/linktuning"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -156,6 +157,17 @@ func (b *managedQUICBackend) Verify(_ context.Context, req backend.Request) (bac
 	}
 	return o, nil
 }
+func (b *managedQUICBackend) ObserveLocalActivation(_ context.Context, link domain.Link, _ []domain.ResourceClaim) (backend.LocalActivation, error) {
+	if !b.active {
+		return backend.LocalActivation{}, fmt.Errorf("scope missing at local activation observation")
+	}
+	return b.owners[link.ID].LocalActivation(), nil
+}
+func (b *managedQUICBackend) QUICDiagnostic(ctx context.Context, link domain.Link) (backend.QUICDiagnostic, error) {
+	a, err := b.ObserveLocalActivation(ctx, link, nil)
+	return backend.QUICDiagnostic{IfIndex: a.IfIndex, KernelPresent: a.IfIndex > 0}, err
+}
+
 func (b *managedQUICBackend) BeginQUIC(ctx context.Context, link domain.Link, _ *state.QUICGeneration) (context.Context, func() error, error) {
 	if b.active {
 		return nil, nil, fmt.Errorf("nested managed scope")
@@ -799,4 +811,91 @@ func TestRestoreRefreshesPausedQUICRecoveryJournal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManagedQUICTuningPreservesExactGenerationAndScope(t *testing.T) {
+	ctx := t.Context()
+	e, b, l := managedQUICEngineFixture(t)
+	createManagedQUIC(t, e, b, l)
+	original, _ := b.store.Load(ctx)
+	prior, _ := original.Find(l.ID)
+	index := prior.QUICGeneration.WGIfIndex
+	value := uint32(1000)
+	writes := 0
+	failWrite := false
+	e.SetQueueIO(linktuning.QueueIO{
+		Read: func(_ context.Context, i int) (uint32, error) {
+			if !b.active || i != b.owners[l.ID].index {
+				return 0, fmt.Errorf("queue read outside exact original scope")
+			}
+			return value, nil
+		},
+		Write: func(_ context.Context, i int, n uint32) error {
+			if !b.active || i != b.owners[l.ID].index {
+				return fmt.Errorf("queue write outside exact original scope")
+			}
+			writes++
+			value = n
+			if failWrite {
+				failWrite = false
+				return fmt.Errorf("failed ACK after effect")
+			}
+			return nil
+		},
+	})
+	count := b.applyCount
+	check := func(policy domain.TXQueuePolicy, paused bool, originalIndex int) {
+		t.Helper()
+		s, err := b.store.Load(ctx)
+		r, ok := s.Find(l.ID)
+		if err != nil || !ok || len(s.QUICCrashOperations) != 0 || r.Desired.TXQueue != policy ||
+			r.Paused != paused || !r.Desired.SameExceptTXQueue(l) || r.QUICGeneration.WGIfIndex != originalIndex ||
+			r.QUICGeneration.Files != prior.QUICGeneration.Files ||
+			r.QUICGeneration.OriginNonce != prior.QUICGeneration.OriginNonce ||
+			r.QUICGeneration.MaterialNonce != prior.QUICGeneration.MaterialNonce || b.active {
+			t.Fatalf("lost original protected generation, desired intent or scope: err=%v paused=%t index=%d", err, r.Paused, r.QUICGeneration.WGIfIndex)
+		}
+	}
+	policy := domain.TXQueuePolicy{Managed: true, Packets: 0}
+	edit := func(p domain.TXQueuePolicy) (Result, error) { return e.SetTXQueue(ctx, l.ID, p, ActivationRequest{}) }
+	if r, err := edit(policy); err != nil || !r.Changed || !r.DesiredChanged || writes != 1 || value != 0 || b.applyCount != count {
+		t.Fatalf("in-place edit: %+v %v", r, err)
+	}
+	check(policy, false, index)
+	d, err := e.InspectQUIC(ctx, l.ID)
+	if err != nil || d.ObservedTXQueue == nil || *d.ObservedTXQueue != 0 || b.active {
+		t.Fatalf("explicit zero readback not scoped: %+v %v", d, err)
+	}
+	if r, err := edit(policy); err != nil || r.Changed || r.DesiredChanged || writes != 1 {
+		t.Fatalf("no-op: %+v %v", r, err)
+	}
+	failWrite = true
+	if _, err := edit(domain.TXQueuePolicy{Managed: true, Packets: 77}); err == nil || value != 0 {
+		t.Fatalf("ACK failure not compensated: %v", err)
+	}
+	check(policy, false, index)
+	if _, err := e.ActivateSaved(ctx, l.ID, ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	policy.Packets = 200
+	count = b.applyCount
+	if _, err := edit(policy); err != nil || value != 200 || b.applyCount != count {
+		t.Fatalf("paused retained edit: %v", err)
+	}
+	check(policy, true, index)
+	if _, err := e.ActivateSaved(ctx, l.ID, ActivationRequest{Action: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	check(policy, false, index)
+	delete(b.owners, l.ID)
+	b.boot = testWSSBootAfter
+	value = 1000
+	if _, err := e.RestoreAll(ctx); err != nil || value != 200 {
+		t.Fatalf("restore did not apply committed queue: %v", err)
+	}
+	newIndex := b.owners[l.ID].index
+	if newIndex == index {
+		t.Fatal("fixture did not recreate")
+	}
+	check(policy, false, newIndex)
 }

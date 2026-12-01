@@ -31,6 +31,10 @@ func (r *managedRunner) Run(_ context.Context, binary string, args ...string) (l
 		return linux.CommandResult{}, fmt.Errorf("unexpected command")
 	}
 	if len(args) == 5 && args[0] == "-4" && args[1] == "-json" &&
+		args[2] == "route" && args[3] == "get" && args[4] == "127.0.0.1" {
+		return linux.CommandResult{Stdout: []byte(`[{"dst":"127.0.0.1","dev":"lo","prefsrc":"127.0.0.1"}]`)}, nil
+	}
+	if len(args) == 5 && args[0] == "-4" && args[1] == "-json" &&
 		args[2] == "route" && args[3] == "get" && args[4] == "198.51.100.20" {
 		jsonBytes, _ := json.Marshal([]any{map[string]any{
 			"dst": args[4], "dev": "eth0", "prefsrc": "192.0.2.10", "mtu": r.routeMTU,

@@ -105,6 +105,15 @@ func previewTXQueue(id domain.LinkID, policy domain.TXQueuePolicy, options *runt
 	if !record.Desired.Backend.SupportsLocalTXQueueEdit() {
 		return txQueuePreview{}, record, stlerr.New(stlerr.CodeUnsupported, "link_set_tx_queue", string(id), string(record.Desired.Backend), "TX Queue editing is not qualified for this backend")
 	}
+	if blocked := app.QUICActivationRecoveryRequired(s, id, "link_set_tx_queue"); blocked != nil {
+		return txQueuePreview{}, record, blocked
+	}
+	if blocked := app.WSSRecoveryRequired(s, id, "link_set_tx_queue"); blocked != nil {
+		return txQueuePreview{}, record, blocked
+	}
+	if _, pending := s.FindQUICCrashOperation(id); pending {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), string(record.Desired.Backend), "Unresolved QUIC operation; reconcile before editing")
+	}
 	if _, pending := s.FindMASQUEOperation(id); pending {
 		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Unresolved MASQUE operation; reconcile before editing")
 	}
@@ -131,6 +140,14 @@ func previewTXQueue(id domain.LinkID, policy domain.TXQueuePolicy, options *runt
 		}
 		queue = projectMASQUEQueue(record, observed, err == nil)
 		impact = "may_recreate"
+	} else if err == nil && record.Desired.Backend == domain.BackendWireGuardQUIC && options != nil {
+		if observed, inspectErr := inspectQUICFromOptions(ctx, id, *options); inspectErr == nil && observed.LocalActivation != nil {
+			activation = *observed.LocalActivation
+			queue = diagnostics.ProjectTXQueue(record.Desired.TXQueue, observed.ObservedTXQueue)
+			if activation.State == "up" {
+				impact = "in_place"
+			}
+		}
 	} else if err == nil {
 		activation = observeSavedLocalActivation(ctx, record, selected)
 		queue = projectKernelQueue(ctx, record, selected, activation)
@@ -155,7 +172,10 @@ func previewTXQueue(id domain.LinkID, policy domain.TXQueuePolicy, options *runt
 	fresh, err := store.Load(ctx)
 	now, present := fresh.Find(id)
 	_, pending := fresh.FindMASQUEOperation(id)
-	if err != nil || !present || pending || !reflect.DeepEqual(now, record) {
+	_, pendingQUIC := fresh.FindQUICCrashOperation(id)
+	if err != nil || !present || pending || pendingQUIC || !reflect.DeepEqual(now, record) ||
+		app.QUICActivationRecoveryRequired(fresh, id, "link_set_tx_queue") != nil ||
+		app.WSSRecoveryRequired(fresh, id, "link_set_tx_queue") != nil {
 		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), string(record.Desired.Backend), "Saved Link or pending operation changed during preview")
 	}
 	return txQueuePreview{SchemaVersion: jsonSchemaVersion, LinkID: id, Current: queue, Requested: policy, DesiredLifecycle: lifecycle, Impact: impact, DependentLinks: app.KnownLocalDependents(fresh, id)}, record, nil

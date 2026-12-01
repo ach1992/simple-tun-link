@@ -366,7 +366,7 @@ stl link repair <link-id> --confirm <link-id> [--json]
 stl link pause <link-id> --confirm <link-id> [--allow-dependent] [--json]
 stl link resume <link-id> --confirm <link-id> [--json]
 stl link restart <link-id> --confirm <link-id> [--allow-dependent] [--json]
-stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]
+stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--allow-dependent] [--json]
 stl link set-tx-queue <link-id> <unmanaged|packets> --preview [--json]
 stl link set-tx-queue <link-id> <unmanaged|packets> --confirm <link-id> [--allow-dependent] [--json]
 stl link remove <link-id> --confirm <link-id> [--json]
@@ -394,15 +394,20 @@ a missing saved Link cannot be created or resurrected. IPsec peer initiation
 remains a separate explicit Connect operation.
 
 **Edit MTU** is available for GRE (Native/FOU/GUE), IPIP
-(Native/FOU/GUE), L2TPv3, native WireGuard and IPsec, whose current
-adapters and managed MTU writer admit this in-place transition. Set
+(Native/FOU/GUE), L2TPv3, native WireGuard, IPsec and the retained
+WireGuard interface of WSS/QUIC. Set
 an explicit byte count, "auto" (local conservative estimate, not measured
 peer PMTU) or "unmanaged" (stop management without resetting the live
 MTU). Existing backend/route/capability validation remains authoritative.
-Other carriers currently bind topology/MTU to their original protected
-generation and need a separately implemented generation-aware transition;
-STL must not change those contracts by rewriting State. The menu rejects
-stale previews, and CLI operations target the currently committed intent.
+WSS validates the actual IPv4 loopback UDP capacity (the pinned wstunnel
+binary forwards datagrams in WebSocket frames over TCP); QUIC uses its
+pinned helper's datagram capacity and verified underlay minimum. Neither
+subtracts native WireGuard overhead from the physical device MTU.
+A paused edit tunes a verified retained down interface, or saves only if
+the interface is absent; explicit Resume applies saved intent. The menu
+rejects stale previews; CLI targets currently committed intent. If repair
+would interrupt a known dependent, review it before allowing disruption.
+MASQUE and Spoof retain their helper-owned MTU creation contracts.
 For IPsec, an actual change of saved MTU policy is admitted directly
 when the validated backend plan requires no XFRM/VICI reconstruction.
 If reconstruction is required, the Engine rejects the edit before
@@ -650,7 +655,7 @@ sudo stl link set-tx-queue YOUR_LINK_ID 2000 --confirm YOUR_LINK_ID --json
 ~~~
 
 The numbers above are examples, not recommended defaults. GRE, IPIP,
-L2TPv3, native WireGuard and IPsec use the retained kernel interface: a
+L2TPv3, native WireGuard, IPsec and WSS/QUIC use the retained kernel interface: a
 healthy active Link does not need a forced restart for a queue-only edit.
 If local repair is necessary, the normal lifecycle and dependent-Link
 checks still apply. MASQUE H2/H3 applies the setting through its helper;

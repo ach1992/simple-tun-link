@@ -272,8 +272,23 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 		if _, err = engine.Repair(ctx, link.ID, nil); err == nil {
 			t.Fatal("ordinary Repair activated paused link")
 		}
-		if _, err = engine.SetMTU(ctx, link.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1300}); err == nil {
-			t.Fatal("ordinary MTU activated paused link")
+		if _, err = engine.SetMTU(ctx, link.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1300}); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.Load(ctx)
+		edited, found := saved.Find(link.ID)
+		if err != nil || !found || !edited.Paused || edited.Desired.MTU.Bytes != 1300 {
+			t.Fatalf("paused MTU edit lost saved intent: %v", err)
+		}
+		// Preserve the fixture's original policy for the remaining lifecycle.
+		if rec.Desired.MTU != edited.Desired.MTU {
+			policy := rec.Desired.MTU
+			if policy.Mode == domain.MTUUnmanaged {
+				policy.Mode = domain.MTUUnmanagedExplicit
+			}
+			if _, err := engine.SetMTU(ctx, link.ID, nil, policy); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err = engine.ActivateSaved(ctx, link.ID, app.ActivationRequest{Action: "restart"}); err == nil {
 			t.Fatal("restart activated paused link")

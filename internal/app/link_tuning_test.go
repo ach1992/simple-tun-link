@@ -257,3 +257,56 @@ func TestKernelQueueLifecycleAndCompensation(t *testing.T) {
 		t.Fatal("unmanaged rewrote queue")
 	}
 }
+
+func TestSavedMTUPausedLifecycleAndIndependentQueue(t *testing.T) {
+	ctx := context.Background()
+	e, store, b := newQueueTestEngine(t)
+	mtu := &engineMTUStub{current: 1500}
+	e.SetMTUManager(mtu)
+	l := linkFor(t, "mtu-paused", "10.90.82.0/31", "10.90.82.1/31")
+	if _, err := e.Ensure(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	q := domain.TXQueuePolicy{Managed: true, Packets: 123}
+	if _, err := e.SetTXQueue(ctx, l.ID, q, ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	index := b.interfaces[l.ID].IfIndex
+	if _, err := e.ActivateSaved(ctx, l.ID, ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	before := b.topologyWrites
+	p := domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1350}
+	if r, err := e.SetMTU(ctx, l.ID, nil, p); err != nil || !r.Changed || !r.DesiredChanged || mtu.current != 1350 {
+		t.Fatalf("retained pause edit: %+v %v", r, err)
+	}
+	if b.interfaces[l.ID] != (backend.LocalActivation{State: "down", IfIndex: index}) || b.topologyWrites != before || b.queues[index] != 123 {
+		t.Fatal("MTU edit changed topology or queue")
+	}
+	s, _ := store.Load(ctx)
+	rec, _ := s.Find(l.ID)
+	if !rec.Paused || rec.Desired.MTU != p || rec.Desired.TXQueue != q {
+		t.Fatal("wrong saved local intent")
+	}
+	e.store = &rejectCommitStore{Store: store}
+	if _, err := e.SetMTU(ctx, l.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1300}); err == nil || mtu.current != 1350 {
+		t.Fatalf("failed edit not compensated: %v", err)
+	}
+	e.store = store
+	delete(b.interfaces, l.ID)
+	delete(b.queues, index)
+	calls := mtu.calls
+	p.Bytes = 1300
+	if r, err := e.SetMTU(ctx, l.ID, nil, p); err != nil || r.Changed || !r.DesiredChanged || mtu.calls != calls || b.topologyWrites != before {
+		t.Fatalf("absent pause save-only: %+v %v", r, err)
+	}
+	if _, err := e.RestoreAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := b.interfaces[l.ID]; exists {
+		t.Fatal("restore activated paused Link")
+	}
+	if _, err := e.ActivateSaved(ctx, l.ID, ActivationRequest{Action: "resume"}); err != nil || mtu.current != 1300 || b.queues[b.interfaces[l.ID].IfIndex] != 123 {
+		t.Fatalf("resume lost policy: %v", err)
+	}
+}
