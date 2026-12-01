@@ -88,7 +88,8 @@ func (o *masqueOfferV1) Clear() {
 	o.ReceiverMaterial = nil
 }
 func (o masqueOfferV1) Validate(root string) error {
-	if o.SchemaVersion != 1 || o.Sender.Backend != domain.BackendMASQUE ||
+	if o.SchemaVersion != 1 || o.Sender.TXQueue != (domain.TXQueuePolicy{}) || o.Receiver.TXQueue != (domain.TXQueuePolicy{}) ||
+		o.Sender.Backend != domain.BackendMASQUE ||
 		o.Receiver.Backend != domain.BackendMASQUE || masquebackend.ValidateTopology(o.Sender) != nil ||
 		masquebackend.ValidateTopology(o.Receiver) != nil || o.Sender.ID != o.Receiver.ID ||
 		o.Sender.MASQUE.Role == o.Receiver.MASQUE.Role ||

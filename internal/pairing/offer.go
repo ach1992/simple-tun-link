@@ -73,6 +73,7 @@ func NewQuickOffer(link domain.Link, credential []byte) (Offer, error) {
 	// A sender's managed MTU is an endpoint-local policy. Existing v1/v2/v3
 	// pairing schemas have no MTU contract: do not leak it to the receiver.
 	link.MTU = domain.MTUPolicy{}
+	link.TXQueue = domain.TXQueuePolicy{}
 	version := SchemaVersion
 	if link.Backend == domain.BackendWireGuard {
 		version = WireGuardSchemaVersion
@@ -114,6 +115,9 @@ func (o Offer) validate() error {
 	}
 	if o.link.MTU != (domain.MTUPolicy{}) {
 		return fmt.Errorf("pairing schema v1/v2/v3 cannot carry endpoint-local MTU policy")
+	}
+	if o.link.TXQueue != (domain.TXQueuePolicy{}) {
+		return fmt.Errorf("pairing cannot carry endpoint-local TX queue policy")
 	}
 	if o.mode != ModeQuick {
 		return fmt.Errorf("unsupported pairing exchange mode")
@@ -257,6 +261,7 @@ func Invert(link domain.Link) domain.Link {
 	// Inversion changes endpoint ownership; a local managed MTU is never
 	// assumed to be the receiver's local MTU or symmetric path capacity.
 	inverted.MTU = domain.MTUPolicy{}
+	inverted.TXQueue = domain.TXQueuePolicy{}
 	inverted.Underlay.Local, inverted.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
 	inverted.Addresses.Local, inverted.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
 	inverted.WireGuard.LocalPublicKey, inverted.WireGuard.PeerPublicKey =

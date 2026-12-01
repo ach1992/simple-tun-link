@@ -1565,6 +1565,22 @@ operation is introduced. Concurrent privileged manager/configuration edits
 are not an atomic ownership lock; detected reload, disconnect or generation
 change invalidates the effect rather than authorizing compensation.
 
+Endpoint-local TX queue intent is separate from peer pairing and protected
+credential identity. The unmanaged zero-value policy performs no queue write;
+an explicit packet count (including zero) uses the Linux uint32 IFLA_TXQLEN
+attribute. The MASQUE helper applies and verifies it on its exclusive TUN
+generation before reporting readiness. The managed service command binds the
+policy to that definition, so automatic helper recreation reuses the saved
+setting without a second supervisor. Unknown kernel readback is not zero.
+The Engine's saved-policy edit reuses the selected-Link activation
+transaction: active changes recreate the selected helper, while paused edits
+preserve vacancy and paused intent. A matching healthy policy is a no-op.
+The existing MASQUE pre-effect journal binds the prior and requested queue
+policies; reconciliation retains prior intent after verified vacancy.
+Compensation restores the prior policy, not uninterrupted sessions or an
+unmanaged kernel's previous effective value. The initial implementation
+qualifies MASQUE only; it is not host-global tuning or automatic optimization.
+
 See [MASQUE Carrier](MASQUE-CARRIER.md) and
 [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142) for
 post-publication two-server acceptance status (not inferred from release).

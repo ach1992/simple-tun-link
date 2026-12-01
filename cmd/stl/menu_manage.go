@@ -89,6 +89,9 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				menuActionOption(out, "12", "Restart tunnel", "Interrupt and reapply local Link", "RESTART")
 			}
 		}
+		if selected.Backend.SupportsLocalTXQueueEdit() {
+			menuActionOption(out, "13", "Edit TX Queue", "Local transmit queue (packets); confirm", "APPLY")
+		}
 		menuOption(out, "0", "Back", "Main menu")
 		fmt.Fprint(out, "Choose an action: ")
 		action, err := readMenuAnswer(reader)
@@ -171,10 +174,16 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				break
 			}
 			menuConnectIPsec(input, reader, out, errOut, options, selected)
-		case "8", "9", "10", "11", "12":
+		case "8", "9", "10", "11", "12", "13":
 			editMTU := action == "9"
 			code := 0
-			if action == "10" || action == "11" || action == "12" {
+			if action == "13" {
+				if !selected.Backend.SupportsLocalTXQueueEdit() {
+					menuNotice(out, "WARNING", "TX Queue editing is not available for this backend.")
+					break
+				}
+				code = menuSavedTXQueue(input, reader, out, errOut, options, selectedRecord)
+			} else if action == "10" || action == "11" || action == "12" {
 				if !selected.Backend.SupportsLocalActivation() || (action == "11" && !selectedRecord.Paused) || (action == "12" && selectedRecord.Paused) {
 					menuNotice(out, "WARNING", "Action unavailable for this saved lifecycle. Review current status.")
 					break

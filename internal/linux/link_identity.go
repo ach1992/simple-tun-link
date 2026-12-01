@@ -71,6 +71,16 @@ func SetLinkMTUByIndex(ctx context.Context, index int, mtu int) error {
 	return routeLinkRequest(ctx, unix.RTM_NEWLINK, index, 0, 0, unix.IFLA_MTU, value[:])
 }
 
+// SetLinkTXQueueByIndex writes the kernel's uint32 IFLA_TXQLEN attribute.
+func SetLinkTXQueueByIndex(ctx context.Context, index int, packets uint32) error {
+	if index <= 0 {
+		return fmt.Errorf("valid link index is required")
+	}
+	var value [4]byte
+	binary.NativeEndian.PutUint32(value[:], packets)
+	return routeLinkRequest(ctx, unix.RTM_NEWLINK, index, 0, 0, unix.IFLA_TXQLEN, value[:])
+}
+
 // AddIPv4AddressByIndex assigns one IPv4 prefix to the exact observed kernel
 // link identity. The request is exclusive so a pre-existing address is not
 // silently adopted as state created by the current operation.
@@ -143,6 +153,10 @@ func DeleteLinkByIndex(ctx context.Context, index int) error {
 
 func routeLinkRequest(ctx context.Context, messageType uint16, index int, flags, change uint32, attrType uint16, attrValue []byte) error {
 	const seq uint32 = 1
+	return sendRouteNetlinkRequest(ctx, routeLinkMessage(messageType, index, flags, change, attrType, attrValue, seq, unix.NLM_F_REQUEST|unix.NLM_F_ACK), seq)
+}
+
+func routeLinkMessage(messageType uint16, index int, flags, change uint32, attrType uint16, attrValue []byte, seq uint32, requestFlags uint16) []byte {
 	attrLen := 0
 	if attrType != 0 {
 		attrLen = alignNetlink(unix.SizeofRtAttr + len(attrValue))
@@ -151,7 +165,7 @@ func routeLinkRequest(ctx context.Context, messageType uint16, index int, flags,
 	order := binary.NativeEndian
 	order.PutUint32(message[0:4], uint32(len(message)))
 	order.PutUint16(message[4:6], messageType)
-	order.PutUint16(message[6:8], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
+	order.PutUint16(message[6:8], requestFlags)
 	order.PutUint32(message[8:12], seq)
 	base := unix.SizeofNlMsghdr
 	message[base] = unix.AF_UNSPEC
@@ -164,7 +178,7 @@ func routeLinkRequest(ctx context.Context, messageType uint16, index int, flags,
 		order.PutUint16(message[off+2:off+4], attrType)
 		copy(message[off+unix.SizeofRtAttr:], attrValue)
 	}
-	return sendRouteNetlinkRequest(ctx, message, seq)
+	return message
 }
 
 func appendNetlinkAttr(dst []byte, attrType uint16, value []byte) []byte {
@@ -180,6 +194,13 @@ func appendNetlinkAttr(dst []byte, attrType uint16, value []byte) []byte {
 }
 
 func sendRouteNetlinkRequest(ctx context.Context, message []byte, seq uint32) error {
+	return exchangeRouteNetlink(ctx, message, seq, nil)
+}
+
+// The GETLINK reader and mutating ACK path share the scoped socket, sequence
+// matching and context-bound I/O. A read must produce its specific reply, not
+// a successful ACK with no observed value.
+func exchangeRouteNetlink(ctx context.Context, message []byte, seq uint32, accept func(syscall.NetlinkMessage) (bool, error)) error {
 	if ctx == nil {
 		return fmt.Errorf("context is required")
 	}
@@ -211,7 +232,7 @@ func sendRouteNetlinkRequest(ctx context.Context, message []byte, seq uint32) er
 	buffer := make([]byte, 8192)
 	order := binary.NativeEndian
 	for {
-		n, _, recvErr := unix.Recvfrom(fd, buffer, 0)
+		n, sender, recvErr := unix.Recvfrom(fd, buffer, unix.MSG_TRUNC)
 		if recvErr == unix.EAGAIN || recvErr == unix.EWOULDBLOCK {
 			if err := waitNetlink(ctx, fd, unix.POLLIN); err != nil {
 				return err
@@ -221,6 +242,13 @@ func sendRouteNetlinkRequest(ctx context.Context, message []byte, seq uint32) er
 		if recvErr != nil {
 			return fmt.Errorf("receive route netlink response: %w", recvErr)
 		}
+		if n > len(buffer) {
+			return fmt.Errorf("route netlink response truncated")
+		}
+		source, ok := sender.(*unix.SockaddrNetlink)
+		if !ok || source.Pid != 0 {
+			continue
+		}
 		messages, parseErr := syscall.ParseNetlinkMessage(buffer[:n])
 		if parseErr != nil {
 			return fmt.Errorf("parse route netlink response: %w", parseErr)
@@ -229,11 +257,23 @@ func sendRouteNetlinkRequest(ctx context.Context, message []byte, seq uint32) er
 			if reply.Header.Seq != seq {
 				continue
 			}
-			if reply.Header.Type != unix.NLMSG_ERROR || len(reply.Data) < 4 {
+			if reply.Header.Type != unix.NLMSG_ERROR {
+				if accept != nil {
+					done, err := accept(reply)
+					if done || err != nil {
+						return err
+					}
+				}
 				continue
+			}
+			if len(reply.Data) < 4 {
+				return fmt.Errorf("invalid route netlink error reply")
 			}
 			code := int32(order.Uint32(reply.Data[:4]))
 			if code == 0 {
+				if accept != nil {
+					return fmt.Errorf("route netlink observation missing from acknowledgement")
+				}
 				return nil
 			}
 			return fmt.Errorf("route netlink request failed: %w", unix.Errno(-code))

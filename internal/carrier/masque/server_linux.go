@@ -251,7 +251,7 @@ func (t *kernelTun) WritePacket(ctx context.Context, packet []byte) error {
 // RunListenAgent has no shared daemon, second Engine, or foreign-resource
 // adoption. The exact one-Link authenticated TUN is automatically removed
 // when the helper exits and its kernel descriptor closes.
-func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
+func RunListenAgent(ctx context.Context, cfg ListenAgentConfig, queue domain.TXQueuePolicy) error {
 	own, peer, err := cfg.Validate()
 	if err != nil {
 		return err
@@ -309,7 +309,7 @@ func RunListenAgent(ctx context.Context, cfg ListenAgentConfig) error {
 		}
 		defer socket.Close()
 	}
-	tun, err := createPrivateTun(cfg.Interface, cfg.MTU, own, peer, cfg.LinkID)
+	tun, err := createPrivateTun(cfg.Interface, cfg.MTU, own, peer, cfg.LinkID, queue)
 	if err != nil {
 		return err
 	}

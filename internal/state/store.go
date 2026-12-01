@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	SchemaVersion                   = 8
+	SchemaVersion                   = 9
+	preTXQueueSchemaVersion         = 8
 	preLocalActivationSchemaVersion = 7
 	preMASQUESchemaVersion          = 6
 	preQUICObfuscationSchemaVersion = 5
@@ -381,6 +382,15 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
 	}
+	if snapshot.SchemaVersion <= preTXQueueSchemaVersion {
+		var document any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			return Snapshot{}, err
+		}
+		if containsStateField(document, "tx_queue", "queue_edit", "prior_tx_queue") {
+			return Snapshot{}, fmt.Errorf("pre-TX-queue State cannot contain queue policy or edit authority")
+		}
+	}
 	if snapshot.SchemaVersion <= preMASQUESchemaVersion {
 		if err := rejectLegacyMASQUEFields(raw); err != nil {
 			return Snapshot{}, err
@@ -481,23 +491,28 @@ func rejectLegacyMTUFields(raw []byte, version int) error {
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return fmt.Errorf("inspect legacy state: %w", err)
 	}
-	if containsMTUField(document) {
+	if containsStateField(document, "mtu") {
 		return fmt.Errorf("state schema_version %d cannot contain MTU policy; use a valid pre-MTU state document", version)
 	}
 	return nil
 }
 
-func containsMTUField(value any) bool {
+func containsStateField(value any, fields ...string) bool {
 	switch item := value.(type) {
 	case map[string]any:
 		for key, child := range item {
-			if strings.EqualFold(key, "mtu") || containsMTUField(child) {
+			for _, field := range fields {
+				if strings.EqualFold(key, field) {
+					return true
+				}
+			}
+			if containsStateField(child, fields...) {
 				return true
 			}
 		}
 	case []any:
 		for _, child := range item {
-			if containsMTUField(child) {
+			if containsStateField(child, fields...) {
 				return true
 			}
 		}
@@ -509,7 +524,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case preLocalActivationSchemaVersion:
+	case preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:

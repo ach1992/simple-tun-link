@@ -315,10 +315,10 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 	// For an existing unit, observe under the reference; for vacancy,
 	// StartTransientUnit itself exclusively creates and pins the owner.
 	before, err := h.Inspect(op, link)
-	if err != nil || before != expected {
+	if err != nil || !before.SameRuntime(expected) {
 		return fail(errors.New("MASQUE original host generation changed before start"))
 	}
-	if before.RuntimeReady {
+	if before.RuntimeReady && before.MatchesTXQueue(link.TXQueue) {
 		if err := lease.Release(op); err != nil {
 			return fail(err)
 		}
@@ -365,7 +365,7 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 		if e == nil && (!now.UnitExists || !now.UnitOwned || now.UnitGeneration != generation) {
 			return uncertain(errors.New("MASQUE started unit owner changed"))
 		}
-		if e == nil && now.RuntimeReady {
+		if e == nil && now.RuntimeReady && now.MatchesTXQueue(link.TXQueue) {
 			if err := lease.Release(wait); err != nil {
 				return uncertain(err)
 			}
@@ -392,7 +392,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 	// The no-effect case does not acquire or mutate a unit by name.
 	if vacant(expected) {
 		observed, err := h.Inspect(ctx, link)
-		if err != nil || observed != expected {
+		if err != nil || !observed.SameRuntime(expected) {
 			return nil, errors.New("MASQUE host vacancy changed before stop")
 		}
 		return func(context.Context) error { return nil }, nil
@@ -409,7 +409,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 	}
 	prior, pin, err := h.observeRuntime(op, link)
 	defer pin.Close()
-	if err != nil || prior != expected {
+	if err != nil || !prior.SameRuntime(expected) {
 		return nil, errors.New("MASQUE original host generation changed before stop")
 	}
 	if !prior.UnitOwned || prior.InterfaceExists && !prior.InterfaceOwned ||

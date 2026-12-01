@@ -51,6 +51,9 @@ func (b Backend) SupportsLocalMTUEdit() bool {
 	}
 }
 
+// SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
+func (b Backend) SupportsLocalTXQueueEdit() bool { return b == BackendMASQUE }
+
 // SupportsLocalActivation reports implemented local lifecycle transitions.
 // Managed helpers and other native adapters need their own qualified transition,
 // not a blanket interface-down assumption.
@@ -111,6 +114,26 @@ func (m MTUPolicy) Validate() error {
 		return stlerr.New(stlerr.CodeUnsupported, "validate_link", "", "", "unsupported MTU policy mode")
 	}
 	return nil
+}
+
+// TXQueuePolicy is endpoint-local. Its zero value performs no queue write.
+// Managed distinguishes explicit zero packets from unmanaged operation.
+type TXQueuePolicy struct {
+	Managed bool   `json:"managed"`
+	Packets uint32 `json:"packets"`
+}
+
+func (p TXQueuePolicy) Validate() error {
+	if !p.Managed && p.Packets != 0 {
+		return stlerr.New(stlerr.CodeInvalid, "validate_link", "", "", "unmanaged TX queue must not carry a packet count")
+	}
+	return nil
+}
+
+// SameExceptTXQueue permits only a local policy change, never re-pairing.
+func (l Link) SameExceptTXQueue(other Link) bool {
+	l.TXQueue, other.TXQueue = TXQueuePolicy{}, TXQueuePolicy{}
+	return l == other
 }
 
 // GREOptions is the GRE-specific desired configuration carried by a Link.
@@ -470,6 +493,7 @@ type Link struct {
 	IPIP      IPIPOptions      `json:"ipip,omitzero"`
 	WireGuard WireGuardOptions `json:"wireguard,omitzero"`
 	MTU       MTUPolicy        `json:"mtu,omitzero"`
+	TXQueue   TXQueuePolicy    `json:"tx_queue,omitzero"`
 	WSS       WSSOptions       `json:"wss,omitzero"`
 	QUIC      QUICOptions      `json:"quic,omitzero"`
 	MASQUE    MASQUEOptions    `json:"masque,omitzero"`
@@ -508,6 +532,12 @@ func (l Link) Validate() error {
 	}
 	if err := l.MTU.Validate(); err != nil {
 		return err
+	}
+	if err := l.TXQueue.Validate(); err != nil {
+		return err
+	}
+	if l.TXQueue.Managed && !l.Backend.SupportsLocalTXQueueEdit() {
+		return stlerr.New(stlerr.CodeUnsupported, "validate_link", string(l.ID), string(l.Backend), "TX queue policy is not qualified for this backend")
 	}
 	if !l.Underlay.Local.IsValid() || !l.Underlay.Peer.IsValid() {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "underlay local and peer addresses are required")

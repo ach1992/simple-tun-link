@@ -35,6 +35,10 @@ func (e *Engine) prepareMASQUEOperation(ctx context.Context, request backend.Req
 		Nonce:            hex.EncodeToString(random[:]), Resources: slices.Clone(resources),
 		PriorEffectNonce: prior.MASQUELastEffectNonce, PriorPaused: prior.Paused,
 	}
+	if request.EditTXQueue {
+		op.QueueEdit = true
+		op.PriorTXQueue = prior.Desired.TXQueue
+	}
 	// Resource claims are already sorted/validated by the one Engine.
 	if err := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
 		if _, blocked := snapshot.FindMASQUEOperation(request.Link.ID); blocked {

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 
-	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -27,21 +26,10 @@ func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOpt
 	if _, pending := snapshot.FindMASQUEOperation(link.ID); pending {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeConflict, "masque_health", string(link.ID), "masque", "MASQUE host effect has an unresolved journal")
 	}
-	var inspector interface {
-		DiagnosticState(context.Context, domain.Link) (masquebackend.HostObservation, error)
+	observed, err := inspectMASQUEHost(ctx, link, &opts)
+	if stlerr.CodeOf(err) == stlerr.CodeUnsupported {
+		return linkDiagnostic{}, err
 	}
-	for _, impl := range opts.backends {
-		if impl != nil && impl.Kind() == domain.BackendMASQUE {
-			inspector, _ = impl.(interface {
-				DiagnosticState(context.Context, domain.Link) (masquebackend.HostObservation, error)
-			})
-			break
-		}
-	}
-	if inspector == nil {
-		return linkDiagnostic{}, stlerr.New(stlerr.CodeUnsupported, "masque_health", string(link.ID), "masque", "managed host inspector unavailable")
-	}
-	observed, err := inspector.DiagnosticState(ctx, link)
 	if err != nil || !observed.RuntimeReady {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "owned local MASQUE service, TUN, route and credentials are not all verified")
 	}
@@ -57,5 +45,7 @@ func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOpt
 	if err != nil {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "private MASQUE ICMP observation unavailable")
 	}
+	queue := projectMASQUEQueue(record, observed, true)
+	report.TXQueue = &queue
 	return linkDiagnostic{report: report, mtu: report.MTU, quality: report.Quality}, nil
 }

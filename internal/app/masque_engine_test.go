@@ -18,36 +18,47 @@ import (
 )
 
 type managedMASQUEFakeHost struct {
-	value     masqueb.HostObservation
-	starts    int
-	stops     int
-	failStart bool
-	failStop  bool
+	value           masqueb.HostObservation
+	starts          int
+	stops           int
+	failStart       bool
+	failStop        bool
+	configuredQueue domain.TXQueuePolicy
 }
 
-func (h *managedMASQUEFakeHost) Inspect(context.Context, domain.Link) (masqueb.HostObservation, error) {
-	return h.value, nil
+func (h *managedMASQUEFakeHost) Inspect(_ context.Context, link domain.Link) (masqueb.HostObservation, error) {
+	o := h.value
+	if o.UnitExists && h.configuredQueue != link.TXQueue {
+		o.UnitOwned, o.RuntimeReady = false, false
+	}
+	return o, nil
 }
 func (h *managedMASQUEFakeHost) Preflight(context.Context, domain.Link, bool) error { return nil }
 func (h *managedMASQUEFakeHost) Start(_ context.Context, link domain.Link, _ masqueb.HostObservation) (masqueb.HostObservation, core.Rollback, error) {
 	h.starts++
 	before := h.value
+	priorQueue := h.configuredQueue
+	h.configuredQueue = link.TXQueue
 	h.value = masqueb.HostObservation{
 		UnitExists: true, UnitOwned: true, UnitActive: true,
 		InterfaceExists: true, InterfaceOwned: true, InterfaceIndex: 11,
 		LocalAddress: link.Addresses.Local, PeerRoute: true, RuntimeReady: true,
+		TXQueueKnown: link.TXQueue.Managed, TXQueuePackets: link.TXQueue.Packets,
 	}
-	undo := func(context.Context) error { h.value = before; return nil }
+	undo := func(context.Context) error { h.value = before; h.configuredQueue = priorQueue; return nil }
 	if h.failStart {
 		return h.value, undo, errors.New("simulated failure after exact unit was started")
 	}
 	return h.value, undo, nil
 }
-func (h *managedMASQUEFakeHost) Stop(context.Context, domain.Link, masqueb.HostObservation) (core.Rollback, error) {
+func (h *managedMASQUEFakeHost) Stop(_ context.Context, link domain.Link, _ masqueb.HostObservation) (core.Rollback, error) {
+	if h.value.UnitExists && h.configuredQueue != link.TXQueue {
+		return nil, errors.New("wrong configured original queue policy")
+	}
 	h.stops++
-	before := h.value
+	before, priorQueue := h.value, h.configuredQueue
 	h.value = masqueb.HostObservation{}
-	undo := func(context.Context) error { h.value = before; return nil }
+	undo := func(context.Context) error { h.value = before; h.configuredQueue = priorQueue; return nil }
 	if h.failStop {
 		return nil, core.ErrIndeterminateHostEffect
 	}
@@ -843,6 +854,157 @@ func TestMASQUEAppliedDefinitionMustSurviveVerification(t *testing.T) {
 					!host.value.RuntimeReady || retirer.calls != 0 {
 					t.Fatalf("replacement definition admitted or compensated: %+v %+v %v", doc, ev, err)
 				}
+			}
+		})
+	}
+}
+
+func TestMASQUEEndpointLocalTXQueuePolicy(t *testing.T) {
+	ctx := context.Background()
+	host := independentMASQUEFakeHost{}
+	retirer := &managedMASQUERetirer{}
+	engine, store := testMASQUEEngine(t, t.TempDir(), host, retirer)
+	link := testMASQUEDesired()
+	sibling := link
+	sibling.ID = domain.LinkID("lnk_" + strings.Repeat("b", 32))
+	sibling.Addresses.Local = netip.MustParsePrefix("10.252.98.2/32")
+	sibling.Addresses.Peer = netip.MustParsePrefix("10.252.98.1/32")
+	sibling.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
+	for _, l := range []domain.Link{link, sibling} {
+		if _, err := engine.EnsureWithMASQUEProvision(ctx, l, func() error { return nil }, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(id domain.LinkID) state.LinkRecord {
+		t.Helper()
+		s, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, ok := s.Find(id)
+		if !ok {
+			t.Fatal("missing original record")
+		}
+		return r
+	}
+	selected := host.forLink(link)
+	siblingBefore, siblingRuntime := read(sibling.ID), *host.forLink(sibling)
+	old := read(link.ID)
+	edit := func(policy domain.TXQueuePolicy, desiredChanged, hostChanged bool) {
+		t.Helper()
+		before := read(link.ID)
+		result, err := engine.SetTXQueue(ctx, link.ID, policy, ActivationRequest{Expected: &before.Desired})
+		if err != nil || result.DesiredChanged != desiredChanged || result.Changed != hostChanged {
+			t.Fatalf("queue edit: %+v %v", result, err)
+		}
+		current := read(link.ID)
+		if current.Desired.TXQueue != policy || !current.Desired.SameExceptTXQueue(old.Desired) ||
+			!slices.Equal(current.OwnedResources, old.OwnedResources) || current.Paused != before.Paused {
+			t.Fatal("queue edit changed unrelated committed intent")
+		}
+		if !current.Paused && !selected.value.MatchesTXQueue(policy) {
+			t.Fatal("effective queue not verified")
+		}
+	}
+	explicitZero := domain.TXQueuePolicy{Managed: true}
+	edit(explicitZero, true, true)
+	if !selected.value.TXQueueKnown || selected.value.TXQueuePackets != 0 {
+		t.Fatal("explicit zero was treated as unknown")
+	}
+	if _, err := engine.SetTXQueue(ctx, link.ID, domain.TXQueuePolicy{}, ActivationRequest{Expected: &old.Desired}); err == nil {
+		t.Fatal("stale policy preview accepted")
+	}
+	starts, stops := selected.starts, selected.stops
+	edit(explicitZero, false, false)
+	if selected.starts != starts || selected.stops != stops {
+		t.Fatal("same policy restarted a healthy Link")
+	}
+	// A pairing/legacy Ensure without the local field cannot override it.
+	if _, err := engine.Ensure(ctx, link); err != nil || read(link.ID).Desired.TXQueue != explicitZero {
+		t.Fatalf("ordinary Ensure overrode queue: %v", err)
+	}
+	selected.value.TXQueuePackets = 123 // modeled external drift, not a new owner
+	if _, err := engine.Repair(ctx, link.ID, nil); err == nil || selected.starts != starts {
+		t.Fatal("ordinary Repair silently restarted for queue drift")
+	}
+	edit(explicitZero, false, true) // explicit selected edit authorizes recreation
+	if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops = selected.starts, selected.stops
+	policy := domain.TXQueuePolicy{Managed: true, Packets: 4000000000}
+	edit(policy, true, false) // full uint32 policy; driver acceptance remains runtime evidence
+	if _, err := engine.RestoreAll(ctx); err != nil || selected.starts != starts || selected.stops != stops {
+		t.Fatal("paused edit or restore activated Link")
+	}
+	// Use a modest fixture value for resumed kernel model.
+	policy.Packets = 79
+	edit(policy, true, false)
+	if _, err := engine.ActivateSaved(ctx, link.ID, ActivationRequest{Action: "resume"}); err != nil || selected.configuredQueue != policy {
+		t.Fatalf("resume lost queue policy: %v", err)
+	}
+	selected.value = masqueb.HostObservation{} // modeled post-reboot vacancy
+	if _, err := engine.RestoreAll(ctx); err != nil || !selected.value.MatchesTXQueue(policy) {
+		t.Fatalf("restore lost queue policy: %v", err)
+	}
+	edit(domain.TXQueuePolicy{}, true, true)
+	if selected.configuredQueue.Managed {
+		t.Fatal("unmanaged retained a managed helper write")
+	}
+	if !reflect.DeepEqual(read(sibling.ID), siblingBefore) || !reflect.DeepEqual(*host.forLink(sibling), siblingRuntime) || retirer.calls != 0 {
+		t.Fatal("queue edit disturbed sibling or material")
+	}
+}
+
+func TestMASQUEQueueEditInterruptedJournalKeepsPriorIntent(t *testing.T) {
+	ctx := context.Background()
+	for _, failure := range []string{"start", "indeterminate_stop"} {
+		t.Run(failure, func(t *testing.T) {
+			host := &managedMASQUEFakeHost{}
+			engine, store := testMASQUEEngine(t, t.TempDir(), host, &managedMASQUERetirer{})
+			link := testMASQUEDesired()
+			link.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 23}
+			if _, err := engine.EnsureWithMASQUEProvision(ctx, link, func() error { return nil }, nil); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, _ := before.Find(link.ID)
+			host.failStart = failure == "start"
+			host.failStop = failure == "indeterminate_stop"
+			policy := domain.TXQueuePolicy{Managed: true, Packets: 47}
+			if _, err := engine.SetTXQueue(ctx, link.ID, policy, ActivationRequest{Expected: &link}); err == nil {
+				t.Fatal("unverified queue transition succeeded")
+			}
+			after, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, _ := after.Find(link.ID)
+			op, exists := after.FindMASQUEOperation(link.ID)
+			if !reflect.DeepEqual(original, saved) || !exists || !op.QueueEdit || op.Intent.TXQueue != policy || op.PriorTXQueue != link.TXQueue || !op.MatchesPrior(saved, true) {
+				t.Fatalf("prior owner or queue journal not preserved: %+v", op)
+			}
+			if failure == "start" && (!host.value.RuntimeReady || host.configuredQueue != link.TXQueue) {
+				t.Fatal("definite start failure did not compensate to prior policy")
+			}
+			if _, err := engine.RestoreAll(ctx); err == nil {
+				t.Fatal("unresolved queue edit replayed")
+			}
+			if host.value.UnitExists {
+				if _, err := engine.ReconcileMASQUE(ctx, link.ID); err == nil {
+					t.Fatal("reconciled over live prior definition")
+				}
+			}
+			host.value = masqueb.HostObservation{} // independent verified vacancy model
+			host.failStart, host.failStop = false, false
+			if _, err := engine.ReconcileMASQUE(ctx, link.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := engine.RestoreAll(ctx); err != nil || host.configuredQueue != link.TXQueue {
+				t.Fatalf("prior queue policy not restored: %v", err)
 			}
 		})
 	}

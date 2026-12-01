@@ -603,6 +603,10 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	if exists && desired.MTU == (domain.MTUPolicy{}) {
 		desired.MTU = record.Desired.MTU
 	}
+	// Queue policy is local, never part of ordinary Ensure or peer import edits.
+	if exists {
+		desired.TXQueue = record.Desired.TXQueue
+	}
 	if exists && rejectReconfiguration && record.Desired != desired {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure_imported", string(desired.ID),
 			string(desired.Backend), "existing Link ID has different desired state; explicit reconfiguration is required")
@@ -738,7 +742,14 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	request.OwnedResources = append([]domain.ResourceClaim(nil), prior.OwnedResources...)
 	link := request.Link
 	localTransition := request.Operation == backend.OperationPause || request.ResumePaused || request.RestartLocal
-	if localTransition && (!link.Backend.SupportsLocalActivation() || prior.Desired != link) {
+	queueEdit := request.EditTXQueue && link.Backend == domain.BackendMASQUE &&
+		prior.Desired.ID == link.ID && prior.Desired.SameExceptTXQueue(link) &&
+		((request.Operation == backend.OperationEnsure && request.RestartLocal && !prior.Paused) ||
+			(request.Operation == backend.OperationPause && prior.Paused))
+	if request.EditTXQueue && !queueEdit {
+		return Result{}, stlerr.New(stlerr.CodeInvalid, "set_tx_queue", string(link.ID), string(link.Backend), "TX queue edit requires exact saved local intent")
+	}
+	if localTransition && (!link.Backend.SupportsLocalActivation() || (prior.Desired != link && !queueEdit)) {
 		return Result{}, stlerr.New(stlerr.CodeUnsupported, string(request.Operation), string(link.ID), string(link.Backend), "local lifecycle transition requires an exact committed supported Link")
 	}
 	if request.Operation == backend.OperationEnsure && prior.Paused && !request.ResumePaused {
@@ -796,7 +807,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, stlerr.New(stlerr.CodeUnsupported, string(request.Operation), string(link.ID), string(link.Backend), "backend is not registered")
 	}
 
-	observed, err := impl.Inspect(ctx, link)
+	inspectLink := link
+	if queueEdit {
+		inspectLink = prior.Desired
+	}
+	observed, err := impl.Inspect(ctx, inspectLink)
 	if err != nil {
 		return Result{}, contextualize(err, stlerr.CodeInspect, string(request.Operation), link, "backend inspection failed")
 	}
@@ -826,7 +841,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	// Resource locks can wait behind another Link operation. Refresh observed and
 	// persisted state after acquiring them so stale plans cannot silently claim a
 	// resource that was committed while this operation waited.
-	observed, err = impl.Inspect(ctx, link)
+	observed, err = impl.Inspect(ctx, inspectLink)
 	if err != nil {
 		return Result{}, contextualize(err, stlerr.CodeInspect, string(request.Operation), link, "backend re-inspection failed")
 	}
@@ -1799,6 +1814,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				return fmt.Errorf("committed Link changed before pause publication")
 			}
 			paused := prior
+			if queueEdit {
+				paused.Desired = link
+			}
 			paused.Paused = true
 			if link.Backend == domain.BackendWireGuardQUIC {
 				paused.QUICGeneration = quicGeneration
