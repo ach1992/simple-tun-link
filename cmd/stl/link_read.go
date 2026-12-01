@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
@@ -174,12 +175,15 @@ func writeReadFailure(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.
 
 func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) int {
 	isStatus := args[0] == "status"
+	if isStatus && slices.Contains(args, "--sample") {
+		return linkTrafficCommand(args, stdout, stderr, options)
+	}
 	jsonOutput := len(args) > 0 && args[len(args)-1] == "--json"
 	valid := (!isStatus && (len(args) == 1 || (len(args) == 2 && jsonOutput))) ||
 		(isStatus && (len(args) == 2 || (len(args) == 3 && jsonOutput)))
 	if !valid {
 		if isStatus {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_status", "usage: stl link status <link-id> [--json]")
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_status", "usage: stl link status <link-id> [--sample <duration>] [--json]")
 		}
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_list", "usage: stl link list [--json]")
 	}

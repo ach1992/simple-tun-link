@@ -121,5 +121,12 @@ func TestThroughputLiveObservation(t *testing.T) {
 		*observed.CounterDeltas.TXBytes < m.ReceivedBytes || observed.EffectiveMTU == nil || *observed.EffectiveMTU != 1500 {
 		t.Fatalf("real observer incomplete: %+v", observed)
 	}
+	traffic := observed.Traffic
+	if traffic == nil || traffic.Rates == nil || traffic.Rates.TXBitsPerSecond == nil || *traffic.Rates.TXBitsPerSecond <= 0 ||
+		traffic.ElapsedSeconds == nil || *traffic.ElapsedSeconds < observed.ClientWindowSeconds ||
+		traffic.Qdisc.Status != "observed" || len(traffic.Qdisc.Queues) == 0 {
+		t.Fatalf("shared real traffic projection incomplete: %+v", traffic)
+	}
+	t.Log("STL_THROUGHPUT_SHARED_TRAFFIC=PASS")
 	t.Logf("THROUGHPUT_LIVE_OBSERVATION=PASS receiver_bytes=%d sampled_replies=%d p95_ms=%.3f local_tx_bytes=%d local_tx_drops=%d", m.ReceivedBytes, observed.Quality.PacketsReceived, *observed.Quality.P95RTTMs, *observed.CounterDeltas.TXBytes, *observed.CounterDeltas.TXDropped)
 }

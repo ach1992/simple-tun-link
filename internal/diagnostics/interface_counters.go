@@ -38,6 +38,7 @@ type PrivateInterfaceSample struct {
 	MTU            int
 	Alias          string
 	TXQueuePackets *uint32
+	Queues         QueueSnapshot
 	Counters       InterfaceCounters
 	// Bracket the kernel statistics read, excluding the subsequent route
 	// check. The exact instant inside this window is not exported by ip.
@@ -61,7 +62,6 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	}
 	var rows []struct {
 		linuxProbeInterfaceJSON
-		Alias   string          `json:"ifalias"`
 		TXQueue json.RawMessage `json:"txqlen"`
 		Stats   *struct {
 			RX interfaceCounterDirection `json:"rx"`
@@ -79,7 +79,7 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	if err != nil || route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() || ctx.Err() != nil {
 		return PrivateInterfaceSample{}, fmt.Errorf("private interface route unverified")
 	}
-	s := PrivateInterfaceSample{IfIndex: row.IfIndex, MTU: row.MTU, Alias: row.Alias, CaptureStart: start, CaptureEnd: end}
+	s := PrivateInterfaceSample{IfIndex: row.IfIndex, MTU: row.MTU, Alias: row.IfAlias, CaptureStart: start, CaptureEnd: end}
 	// Queue inventory is optional; missing or malformed ancillary evidence
 	// must not erase otherwise verified statistics or turn unknown into zero.
 	var queue *uint32
@@ -122,10 +122,10 @@ func matchesPrivateInterface(row linuxProbeInterfaceJSON, link domain.Link, ifac
 // interval, not receiver goodput, capacity or per-session transport metrics.
 // Nil means unmeasured; a present zero is a real zero delta.
 type InterfaceRates struct {
-	RXBitsPerSecond    *float64
-	TXBitsPerSecond    *float64
-	RXPacketsPerSecond *float64
-	TXPacketsPerSecond *float64
+	RXBitsPerSecond    *float64 `json:"rx_bits_per_second,omitempty"`
+	TXBitsPerSecond    *float64 `json:"tx_bits_per_second,omitempty"`
+	RXPacketsPerSecond *float64 `json:"rx_packets_per_second,omitempty"`
+	TXPacketsPerSecond *float64 `json:"tx_packets_per_second,omitempty"`
 }
 
 // PrivateInterfaceInterval is a shared, process-local projection of two
@@ -148,7 +148,7 @@ type PrivateInterfaceInterval struct {
 func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) PrivateInterfaceInterval {
 	deltas, status := comparePrivateInterfaceCounters(before, after)
 	out := PrivateInterfaceInterval{CounterDeltas: deltas, CounterStatus: status, RateStatus: status}
-	if status == "interface_identity_changed" || status == "interface_counters_reset" {
+	if status == "interface_identity_changed" {
 		return out
 	}
 	if before.CaptureStart.IsZero() || before.CaptureEnd.IsZero() ||
@@ -156,7 +156,9 @@ func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) Privat
 		before.CaptureEnd.Before(before.CaptureStart) ||
 		after.CaptureEnd.Before(after.CaptureStart) ||
 		!after.CaptureStart.After(before.CaptureEnd) {
-		out.RateStatus = "invalid_sample_interval"
+		if status != "interface_counters_reset" {
+			out.RateStatus = "invalid_sample_interval"
+		}
 		return out
 	}
 	out.Start = before.CaptureStart.Add(before.CaptureEnd.Sub(before.CaptureStart) / 2)
@@ -165,7 +167,9 @@ func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) Privat
 	out.EarliestElapsed = after.CaptureStart.Sub(before.CaptureEnd)
 	out.LatestElapsed = after.CaptureEnd.Sub(before.CaptureStart)
 	if out.Elapsed <= 0 {
-		out.RateStatus = "invalid_sample_interval"
+		if status != "interface_counters_reset" {
+			out.RateStatus = "invalid_sample_interval"
+		}
 		return out
 	}
 	available := 0

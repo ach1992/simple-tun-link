@@ -340,6 +340,30 @@ route and saved identity between the two sequential tests. SIGINT and
 SIGTERM cancel the command and its subprocess; a long test deliberately
 holds the Link lifecycle lease longer.
 
+### Shared local traffic evidence
+
+Explicit `link status ID --sample DURATION` and the Local status menu's
+Sample traffic action reuse verified local interface reads without
+generating traffic. Capture windows bracket kernel reads with monotonic
+timing; the interval is the midpoint difference, with earliest/latest
+elapsed bounds retained. Short ownership checks and matching saved
+identity, ifindex, alias, address, route and MTU prevent attributing
+observed replacement to the original interface. An unobserved external
+privileged mutation that restores identical evidence is not ruled out.
+Lifecycle leases are not held during the passive waiting interval.
+
+Separate local counter totals, deltas and rates; missing fields are
+unknown and resets invalidate deltas. Optional `tc` queue snapshots
+are individually attributed (kind, handle, parent, root) and timed;
+backlog and queued packets are gauges, drops/overlimits/requeues are
+counters. Compare only matching nondecreasing drop counters; queue
+identifiers are not creation generations. Never sum parent and child
+statistics or interpret TX queue length as instantaneous backlog. A
+missing tool/driver does not invent zeros. Findings identify observed
+drops/errors/resets and give next checks, without claiming that a queue
+or CPU is the root cause. Per-session transport/socket or service
+CPU/memory attribution is not provided by these interface counters.
+
 The optional `--observe-load` flag reuses the private ICMP probe
 accounting during each client invocation (one start per second, no
 overlapping echoes; no background service). Nearest-rank p50/p95 are
@@ -352,9 +376,13 @@ after the invocation; require matching ifindex, alias and MTU, and
 nondecreasing available counters. Deltas include unrelated traffic on
 the same Link and the probes. A missing field remains absent, a measured
 zero stays zero, and replacement/reset or unavailable readback is
-explicit. No remote counters or qdisc attribution are inferred.
+explicit. Optional qdisc evidence follows the shared local projection
+above; no remote counters or unobserved queue statistics are inferred.
 The extra observation budget is two seconds for each before/after
 snapshot per direction. The benchmark duration and pacing are unchanged.
+The shared interface interval and benchmark windows remain distinct;
+comparison metadata records the requested workload and configured
+endpoints/local versions, not verified identical WAN conditions.
 
 Diagnostic MTU JSON distinguishes `effective_link_mtu` (observed
 local interface), `observed_underlay_ceiling_mtu` where available

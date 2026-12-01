@@ -67,6 +67,12 @@ func TestThroughputObservationOptionalAndIdentityAware(t *testing.T) {
 			if err := json.Unmarshal([]byte(out), &result); err != nil || code != 0 || result.Load == nil || strings.Contains(out+errText, "private error") {
 				t.Fatalf("optional observation broke transfer: %d %s %s %v", code, out, errText, err)
 			}
+			c := result.Comparison
+			if c == nil || c.IperfVersion != "3.16" || c.StartUTC.IsZero() || c.EndUTC.Before(c.StartUTC) ||
+				c.LocalAddress != link.Addresses.Local.String() || c.PeerAddress != link.Addresses.Peer.String() ||
+				c.Encapsulation != link.Encapsulation || strings.Contains(out, "cJSON") {
+				t.Fatalf("comparison metadata invalid: %+v", c)
+			}
 			o := result.Load
 			if o.Window != "iperf_client_invocation" || o.PreflightQuality.PacketsReceived != 5 || result.ReceivedMbps != 9.9 {
 				t.Fatal("measurement contract lost")
@@ -77,12 +83,17 @@ func TestThroughputObservationOptionalAndIdentityAware(t *testing.T) {
 					o.Quality == nil || o.Quality.PacketsReceived < 1 || o.EffectiveMTU == nil || *o.EffectiveMTU != 1400 {
 					t.Fatalf("bad observation: %+v", o)
 				}
+				tr := o.Traffic
+				if tr == nil || tr.Deltas == nil || tr.Rates == nil || tr.Rates.TXPacketsPerSecond == nil || *tr.Rates.TXPacketsPerSecond <= 0 ||
+					tr.Rates.TXBitsPerSecond != nil || tr.ElapsedSeconds == nil || len(tr.Findings) == 0 {
+					t.Fatalf("shared load traffic invalid: %+v", tr)
+				}
 			case "replacement":
-				if o.Reason != "interface_identity_changed" || o.Quality != nil || o.CounterDeltas != nil || o.EffectiveMTU != nil {
+				if o.Reason != "interface_identity_changed" || o.Quality != nil || o.CounterDeltas != nil || o.EffectiveMTU != nil || o.Traffic != nil {
 					t.Fatalf("replacement falsely attributed: %+v", o)
 				}
 			case "unavailable":
-				if o.Reason != "interface_before_unverified" || o.Quality != nil || o.CounterDeltas != nil {
+				if o.Reason != "interface_before_unverified" || o.Quality != nil || o.CounterDeltas != nil || o.Traffic != nil {
 					t.Fatalf("unavailable falsely attributed: %+v", o)
 				}
 			}

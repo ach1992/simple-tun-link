@@ -216,6 +216,7 @@ for selected_mode in native fou gue; do
   run_side a diagnose
   run_side b diagnose
   if [[ "$mode" == native ]]; then
+    run_side a traffic-sample
     # Apply a v2 endpoint-local manual MTU to A only, verify kernel state,
     # persist/reapply idempotently and prove B/traffic are unaffected.
     run_side a mtu

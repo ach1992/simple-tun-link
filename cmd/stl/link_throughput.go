@@ -306,6 +306,17 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 	versionTimedOut := versionCtx.Err() != nil
 	versionCancel()
 	compatible := versionErr == nil && !versionTimedOut && knownSafeIperf3TCPDeviceBinding(versionOutput.Stdout)
+	var iperfVersion string
+	if compatible {
+		first := strings.SplitN(string(versionOutput.Stdout), "\n", 2)[0]
+		match := iperf3TCPBindVersion.FindStringSubmatch(first)
+		if len(match) == 3 {
+			iperfVersion = "3." + match[1]
+			if match[2] != "" {
+				iperfVersion += "." + match[2]
+			}
+		}
+	}
 	clear(versionOutput.Stdout)
 	clear(versionOutput.Stderr)
 	if ctx.Err() != nil {
@@ -374,9 +385,11 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		if observer != nil {
 			observer.begin(benchCtx)
 		}
+		started := time.Now()
 		result, err := tool.RunBounded(benchCtx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048},
 			"iperf3", o.clientArgs(record.Desired.Addresses.Local.Addr().String(),
 				record.Desired.Addresses.Peer.Addr().String(), iface, direction)...)
+		ended := time.Now()
 		benchErr := benchCtx.Err()
 		if observer != nil {
 			observer.end()
@@ -406,6 +419,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
 				"Inspect the separately managed peer listener and explicitly retry.")
 		}
+		projected.Comparison = benchmarkContext(record.Desired, iperfVersion, started, ended)
 		if observer != nil {
 			projected.Load = observer.finish(ctx)
 			if ctx.Err() != nil {

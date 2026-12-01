@@ -23,6 +23,7 @@ type throughputLoadObservation struct {
 	EffectiveMTU        *int                           `json:"effective_link_mtu,omitempty"`
 	CounterStatus       string                         `json:"counter_status"`
 	CounterDeltas       *diagnostics.InterfaceCounters `json:"local_interface_counter_deltas,omitempty"`
+	Traffic             *diagnostics.InterfaceTraffic  `json:"local_interface_traffic,omitempty"`
 	Reason              string                         `json:"reason,omitempty"`
 }
 
@@ -41,7 +42,7 @@ type throughputObserver struct {
 func loadInterfaceSnapshot(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (diagnostics.PrivateInterfaceSample, error) {
 	child, cancel := context.WithTimeout(ctx, throughputObservationSnapshotBudget)
 	defer cancel()
-	return diagnostics.ReadPrivateInterfaceSample(child, link, iface, runner)
+	return capturePrivateTraffic(child, link, iface, runner)
 }
 
 func prepareThroughputObserver(ctx context.Context, link domain.Link, iface string, runner linux.Runner, quality diagnostics.QualityResult) *throughputObserver {
@@ -93,8 +94,8 @@ func (o *throughputObserver) finish(ctx context.Context) *throughputLoadObservat
 		o.report.Reason = "interface_after_unverified"
 		return &o.report
 	}
-	interval := diagnostics.ComparePrivateInterfaceSamples(o.before, after)
-	status := interval.CounterStatus
+	traffic := diagnostics.ProjectPrivateInterfaceTraffic(o.before, after)
+	status := traffic.CounterStatus
 	switch status {
 	case "interface_identity_changed":
 		o.report.Quality = nil
@@ -102,22 +103,26 @@ func (o *throughputObserver) finish(ctx context.Context) *throughputLoadObservat
 		return &o.report
 	case "measured", "partial":
 		o.report.CounterStatus = status
-		o.report.CounterDeltas = &interval.CounterDeltas
+		o.report.CounterDeltas = traffic.Deltas
 	default:
 		o.report.Reason = status
 	}
 	o.report.EffectiveMTU = &after.MTU
+	o.report.Traffic = &traffic
 	return &o.report
 }
 
 func (o throughputLoadObservation) summary() string {
 	s := fmt.Sprintf("Client-window observation %.2fs; local interface counters %s", o.ClientWindowSeconds, o.CounterStatus)
-	if o.EffectiveMTU != nil {
+	if o.Traffic == nil && o.EffectiveMTU != nil {
 		s += fmt.Sprintf("; effective MTU %d", *o.EffectiveMTU)
 	}
 	if o.Quality != nil {
 		q := o.Quality
 		s += fmt.Sprintf("; completed echoes %d/%d", q.PacketsReceived, q.PacketsSent)
+		if q.P50RTTMs != nil {
+			s += fmt.Sprintf("; sampled RTT p50 %.3f ms", *q.P50RTTMs)
+		}
 		if q.P95RTTMs != nil {
 			s += fmt.Sprintf("; sampled RTT p95 %.3f ms", *q.P95RTTMs)
 		}
@@ -128,7 +133,7 @@ func (o throughputLoadObservation) summary() string {
 			s += "; quality reason=" + string(q.Reason)
 		}
 	}
-	if d := o.CounterDeltas; d != nil {
+	if d := o.CounterDeltas; o.Traffic == nil && d != nil {
 		if d.RXDropped != nil {
 			s += fmt.Sprintf("; RX drops +%d", *d.RXDropped)
 		}

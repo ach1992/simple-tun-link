@@ -21,6 +21,7 @@ type HostObservation struct {
 	RuntimeReady                                             bool // local managed helper + TUN only; never remote connectivity
 	FirewallExists                                           bool // exact original Link-owned INPUT rule(s) are installed
 	FirewallReady                                            bool // all requested Link-owned rules present and exact, not actual external reachability
+	InterfaceIndex                                           int  // exact inspected local private TUN index
 	HelperPID                                                int  // exact verified systemd MainPID
 }
 type Host interface {
@@ -151,6 +152,25 @@ func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (HostOb
 	return b.host.Inspect(ctx, link)
 }
 
+// ObserveLocalActivation supplies read-only generation evidence for the
+// shared passive sampler. Spoof still does not advertise Pause/Resume.
+func (b *Backend) ObserveLocalActivation(ctx context.Context, link domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
+	h, err := b.DiagnosticState(ctx, link)
+	if err != nil {
+		return core.LocalActivation{}, err
+	}
+	expected, err := expectedClaims(link)
+	if err != nil || !exactOwned(core.Request{Link: link, Prior: &link, OwnedResources: claims}, expected) {
+		return core.LocalActivation{}, errors.New("Spoof committed identity unverified")
+	}
+	if h.RuntimeReady && h.UnitOwned && h.UnitActive && h.InterfaceOwned && h.PeerRoute && h.InterfaceIndex > 0 {
+		return core.LocalActivation{State: "up", IfIndex: h.InterfaceIndex}, nil
+	}
+	if !h.UnitExists && !h.InterfaceExists {
+		return core.LocalActivation{State: "absent"}, nil
+	}
+	return core.LocalActivation{State: "unknown"}, nil
+}
 func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observation, error) {
 	if err := ValidateTopology(link); err != nil {
 		return nil, err
