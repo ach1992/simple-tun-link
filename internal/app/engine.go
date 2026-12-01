@@ -1655,9 +1655,25 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return nil
 	}
 	var mtuIPsecDevice state.IPsecXFRMOperation
+	retainedNativeMTUEditIndex := 0
 	if applyMTU && !deferMTU {
 		evidence.Stage = "mtu_apply"
 		mtuIndex := retainedIPsecIndex
+		// A policy-only native edit has no topology Apply to establish a
+		// new generation. Bind the writer to the validated original.
+		if mtuEdit && link.Backend.UsesKernelTXQueue() && plan.Empty() {
+			witness, ok := observed.(interface {
+				LocalActivation() backend.LocalActivation
+			})
+			if !ok || witness.LocalActivation().State != "up" || witness.LocalActivation().IfIndex <= 0 {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("retained MTU edit target is unverified"))
+			}
+			retainedNativeMTUEditIndex = witness.LocalActivation().IfIndex
+			if mtuIndex > 0 && mtuIndex != retainedNativeMTUEditIndex {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
+			}
+			mtuIndex = retainedNativeMTUEditIndex
+		}
 		if requiresIPsecDevice {
 			current, loadErr := e.store.Load(ctx)
 			if loadErr != nil {
@@ -1729,6 +1745,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if request.Operation == backend.OperationPause && value.State != "down" && value.State != "absent" ||
 			request.Operation == backend.OperationEnsure && value.State != "up" {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, fmt.Errorf("verified local activation does not match requested intent"))
+		}
+		if retainedNativeMTUEditIndex > 0 && value.IfIndex != retainedNativeMTUEditIndex {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
 		}
 		localActivation = &value
 	}

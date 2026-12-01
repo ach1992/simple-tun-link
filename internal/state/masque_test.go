@@ -494,3 +494,71 @@ func TestMASQUEMTUTuningSchemaUpgradeAndJournalAuthority(t *testing.T) {
 		t.Fatal("forged initial MTU acquired journal authority")
 	}
 }
+
+// Upgrade the released State shapes without activating paused Links,
+// inventing local tuning authority, or clearing an unfinished transaction.
+func TestSharedTuningUpgradePreservesExistingObligations(t *testing.T) {
+	ctx := context.Background()
+	for _, version := range []int{7, 8, 9, 10} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			fixture := EmptySnapshot()
+			fixture.SchemaVersion = version
+			l := masqueStateTestLink()
+			l.MTU = domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1350}
+			if version >= 9 {
+				l.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 0}
+			}
+			owner := LinkRecord{Desired: l, OwnedResources: normalizeClaims(masqueStateClaims(l)), MASQUELastEffectNonce: strings.Repeat("a", 64)}
+			if version >= 8 {
+				owner.Paused = true
+			}
+			fixture.Upsert(owner)
+			// A committed paused original or an ordinary active original
+			// can already have an interrupted Ensure. Do not drop it on load.
+			pending := MASQUEOperation{Intent: l, Operation: "ensure", Nonce: strings.Repeat("b", 64), HadCommittedLink: true, PriorEffectNonce: owner.MASQUELastEffectNonce, PriorPaused: owner.Paused, Resources: owner.OwnedResources}
+			fixture.MASQUEOperations = []MASQUEOperation{pending}
+			other := testLink(t, "lnk_00000000000000000000000000000001", "10.80.20.0/31", "10.80.20.1/31")
+			other.MTU = domain.MTUPolicy{Mode: domain.MTUAuto}
+			claims := []domain.ResourceClaim{{Kind: domain.ResourceLinkAddress, Key: "10.80.20.0"}}
+			rec := LinkRecord{Desired: other, OwnedResources: claims}
+			fixture.Upsert(rec)
+			if version >= 10 {
+				next := other
+				next.ID = "lnk_00000000000000000000000000000002"
+				fixture.Replacements = []ReplacementOperation{{Original: rec, Successor: next, SuccessorClaims: claims, ReleasedAddresses: claims, Confirmation: strings.Repeat("c", 64), Phase: ReplacementStaged}}
+			}
+			fixture.normalize()
+			store := NewFileStore(t.TempDir())
+			raw, err := json.Marshal(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(store.statePath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := fixture
+			want.SchemaVersion = SchemaVersion
+			got, err := store.Load(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("v%d upgrade changed intent or obligations: %v", version, err)
+			}
+			if still, err := os.ReadFile(store.statePath); err != nil || string(still) != string(raw) {
+				t.Fatal("read-only upgrade published State")
+			}
+			if err := store.Update(ctx, func(*Snapshot) error { return nil }); err != nil {
+				t.Fatalf("cannot retain pending obligations across publication: %v", err)
+			}
+			got, err = store.Load(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("v%d publication changed pre-existing obligations: %v", version, err)
+			}
+			if err := store.Update(ctx, func(doc *Snapshot) error { doc.DeleteMASQUEOperation(l.ID); return nil }); err == nil {
+				t.Fatal("upgrade permitted dropping an unfinished journal")
+			}
+			got, err = store.Load(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatal("failed mutation lost upgraded prior State")
+			}
+		})
+	}
+}

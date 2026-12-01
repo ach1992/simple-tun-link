@@ -4,10 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linktuning"
 	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
@@ -343,5 +347,142 @@ func TestMASQUEMenuTXQueuePreviewPTY(t *testing.T) {
 	r, ok := s.Find(f.id)
 	if err != nil || !ok || !r.Paused || r.Desired.TXQueue != (domain.TXQueuePolicy{Managed: true, Packets: 450}) || f.host.observed.UnitExists || f.retirement.calls != 0 {
 		t.Fatal("paused queue edit changed original activation or retirement")
+	}
+}
+
+func TestMenuRetainedTXQueueNarrowPTY(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "1")
+	opts, fake, links := manageFixture(t, 1)
+	value := uint32(1000)
+	writes := 0
+	opts.configureEngine = func(e *app.Engine) {
+		e.SetQueueIO(linktuning.QueueIO{
+			Read: func(_ context.Context, i int) (uint32, error) {
+				if i != 77 {
+					return 0, errors.New("unexpected synthetic index")
+				}
+				return value, nil
+			},
+			Write: func(_ context.Context, i int, n uint32) error {
+				if i != 77 {
+					return errors.New("unexpected synthetic index")
+				}
+				writes++
+				value = n
+				return nil
+			},
+		})
+	}
+	tty, done := startManageTTY(t, opts, 56)
+	tty.expect("Choose a task: ")
+	tty.send("3")
+	tty.expect("Choose tunnel number: ")
+	tty.send("1")
+	choose := func(n string) { t.Helper(); tty.expect("Choose an action: "); tty.send(n) }
+	ack := func() { t.Helper(); tty.expect("Press Enter to continue... "); tty.send("") }
+	choose("13")
+	tty.expect("New TX Queue")
+	tty.send("-1")
+	tty.expect("valid non-negative packet")
+	tty.expect("New TX Queue")
+	tty.send("257")
+	tty.expect("To confirm, type")
+	tty.send("")
+	tty.expect("Operation cancelled.")
+	ack()
+	choose("10")
+	tty.expect("To confirm, type")
+	tty.send("PAUSE")
+	tty.expect("Verified local interface state: down")
+	ack()
+	choose("13")
+	tty.expect("New TX Queue")
+	tty.send("0")
+	tty.expect("Link stays paused")
+	tty.expect("To confirm, type")
+	tty.send("APPLY")
+	tty.expect("TX Queue 0 packets")
+	tty.expect("Verified local interface state: down")
+	ack()
+	choose("13")
+	tty.expect("New TX Queue")
+	tty.send("unmanaged")
+	tty.expect("To confirm, type")
+	tty.send("APPLY")
+	tty.expect("TX Queue unmanaged")
+	ack()
+	choose("0")
+	tty.expect("Choose a task: ")
+	tty.send("8")
+	manageTTYDone(t, done, 0)
+	s, err := state.NewFileStore(opts.stateRoot).Load(context.Background())
+	rec, ok := s.Find(links[0].ID)
+	if err != nil || !ok || !rec.Paused || rec.Desired != links[0] || value != 0 || writes != 1 || !fake.down[links[0].ID] || strings.Contains(tty.all, "\x1b[1;") {
+		t.Fatal("cancel/zero/unmanaged edit changed the original lifecycle or emitted color")
+	}
+}
+
+func TestMenuMASQUEMTUUsesExistingPausedPreviewPTY(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "1")
+	f := newMenuMASQUEFixture(t, false)
+	initial, err := f.store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, _ := initial.Find(f.id)
+	links, err := savedMenuLinks(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := 0
+	for i, r := range links {
+		if r.Desired.ID == f.id {
+			index = i + 1
+		}
+	}
+	if index == 0 {
+		t.Fatal("missing MASQUE")
+	}
+	tty, done := startManageTTY(t, f.options, 58)
+	tty.expect("Choose a task: ")
+	tty.send("3")
+	tty.expect("Choose tunnel number: ")
+	tty.send(strconv.Itoa(index))
+	choose := func(n string) { t.Helper(); tty.expect("Choose an action: "); tty.send(n) }
+	ack := func() { t.Helper(); tty.expect("Press Enter to continue... "); tty.send("") }
+	choose("10")
+	tty.expect("To confirm, type")
+	tty.send("PAUSE")
+	tty.expect("Verified local interface state: absent")
+	ack()
+	choose("9")
+	tty.expect("Link stays paused")
+	tty.expect("New MTU")
+	tty.send("not-a-size")
+	tty.expect("valid MTU byte count")
+	tty.expect("New MTU")
+	tty.send("1400")
+	tty.expect("To confirm, type")
+	tty.send("")
+	tty.expect("Operation cancelled.")
+	ack()
+	choose("9")
+	tty.expect("New MTU")
+	tty.send("1200")
+	tty.expect("To confirm, type")
+	tty.send("APPLY")
+	tty.expect("Desired state changed: true; local resources changed: false")
+	ack()
+	choose("0")
+	tty.expect("Choose a task: ")
+	tty.send("8")
+	manageTTYDone(t, done, 0)
+	s, err := f.store.Load(context.Background())
+	rec, ok := s.Find(f.id)
+	want, editErr := original.Desired.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1200})
+	if err != nil || editErr != nil || !ok || !rec.Paused || rec.Desired != want || f.host.observed.UnitExists || f.retirement.calls != 0 {
+		t.Fatal("paused MASQUE MTU did not preserve original material and activation")
 	}
 }

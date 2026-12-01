@@ -259,6 +259,24 @@ func TestKernelQueueLifecycleAndCompensation(t *testing.T) {
 	}
 }
 
+func TestSavedActiveMTUEditUsesVerifiedNativeIndex(t *testing.T) {
+	ctx := context.Background()
+	e, _, b := newQueueTestEngine(t)
+	mtu := &engineMTUStub{current: 1500}
+	e.SetMTUManager(mtu)
+	l := linkFor(t, "mtu-active", "10.90.86.0/31", "10.90.86.1/31")
+	if _, err := e.Ensure(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	index, before := b.interfaces[l.ID].IfIndex, b.topologyWrites
+	if _, err := e.SetMTU(ctx, l.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1350}); err != nil {
+		t.Fatal(err)
+	}
+	if mtu.lastIndex != index || mtu.current != 1350 || b.topologyWrites != before {
+		t.Fatalf("MTU edit did not bind to retained original: index %d, expected %d", mtu.lastIndex, index)
+	}
+}
+
 func TestSavedMTUPausedLifecycleAndIndependentQueue(t *testing.T) {
 	ctx := context.Background()
 	e, store, b := newQueueTestEngine(t)

@@ -164,6 +164,51 @@ func TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute(t *testing.T) {
 	}
 	t.Log("SPOOF_EXCLUSIVE_TUN_REAL_QUEUE_ZERO_MANAGED_UNMANAGED=PASS")
 
+	// The helper's real TUN creation API must reapply a selected local
+	// policy on a recreated device, without altering its MTU or the
+	// independent TUN above. No raw sender or packet traffic is involved.
+	siblingID, err := domain.NewLinkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	siblingName, err := carrier.TunnelName(siblingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := netip.MustParseAddr("10.245.220.1")
+	peer := netip.MustParseAddr("10.245.220.2")
+	previousIndex := 0
+	for _, policy := range []domain.TXQueuePolicy{{Managed: true, Packets: 0}, {Managed: true, Packets: 257}, {}} {
+		writes := 0
+		tun, err := carrier.OpenPrivateTUNWithQueue(ctx, siblingID, 1280, local, peer, policy, func(c context.Context, fd int, name string, p domain.TXQueuePolicy) (func() error, error) {
+			writes++
+			return linux.ConfigureExclusiveTUNQueue(c, fd, name, p)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer tun.Close()
+			current, err := net.InterfaceByName(siblingName)
+			if err != nil || current.Index <= 0 || current.Index == previousIndex || current.MTU != 1280 || tun.MTU() != 1280 {
+				t.Fatalf("TUN recreation did not preserve independent MTU: %v", err)
+			}
+			previousIndex = current.Index
+			actual, err := linux.ReadLinkTXQueueByIndex(ctx, current.Index)
+			if err != nil || policy.Managed && (actual != policy.Packets || writes != 1) || !policy.Managed && writes != 0 {
+				t.Fatalf("creation policy mismatch: actual=%d writes=%d error=%v", actual, writes, err)
+			}
+			original, err := linux.ReadLinkTXQueueByIndex(ctx, iface.Index)
+			if err != nil || original != initialQueue {
+				t.Fatal("recreation touched independent original TUN")
+			}
+		}()
+		if _, err := net.InterfaceByName(siblingName); err == nil {
+			t.Fatal("closed nonpersistent TUN remained present")
+		}
+	}
+	t.Log("SPOOF_LOCAL_TUN_RECREATION_QUEUE_AND_MTU_ISOLATION=PASS")
+
 	// A cancelled inspection is an actual execution failure, not route absence.
 	cancelled, stop := context.WithCancel(context.Background())
 	stop()
