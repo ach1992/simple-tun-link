@@ -366,7 +366,7 @@ stl link repair <link-id> --confirm <link-id> [--json]
 stl link pause <link-id> --confirm <link-id> [--allow-dependent] [--json]
 stl link resume <link-id> --confirm <link-id> [--json]
 stl link restart <link-id> --confirm <link-id> [--allow-dependent] [--json]
-stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--json]
+stl link set-mtu <link-id> <auto|unmanaged|bytes> --confirm <link-id> [--allow-dependent] [--json]
 stl link set-tx-queue <link-id> <unmanaged|packets> --preview [--json]
 stl link set-tx-queue <link-id> <unmanaged|packets> --confirm <link-id> [--allow-dependent] [--json]
 stl link remove <link-id> --confirm <link-id> [--json]
@@ -394,15 +394,28 @@ a missing saved Link cannot be created or resurrected. IPsec peer initiation
 remains a separate explicit Connect operation.
 
 **Edit MTU** is available for GRE (Native/FOU/GUE), IPIP
-(Native/FOU/GUE), L2TPv3, native WireGuard and IPsec, whose current
-adapters and managed MTU writer admit this in-place transition. Set
+(Native/FOU/GUE), L2TPv3, native WireGuard, IPsec and the retained
+WireGuard interface of WSS/QUIC, and helper-owned MASQUE H2/H3. Set
 an explicit byte count, "auto" (local conservative estimate, not measured
 peer PMTU) or "unmanaged" (stop management without resetting the live
 MTU). Existing backend/route/capability validation remains authoritative.
-Other carriers currently bind topology/MTU to their original protected
-generation and need a separately implemented generation-aware transition;
-STL must not change those contracts by rewriting State. The menu rejects
-stale previews, and CLI operations target the currently committed intent.
+WSS validates the actual IPv4 loopback UDP capacity (the pinned wstunnel
+binary forwards datagrams in WebSocket frames over TCP); QUIC uses its
+pinned helper's datagram capacity and verified underlay minimum. Neither
+subtracts native WireGuard overhead from the physical device MTU.
+A paused edit tunes a verified retained down interface, or saves only if
+the interface is absent; explicit Resume applies saved intent. The menu
+rejects stale previews; CLI targets currently committed intent. If repair
+would interrupt a known dependent, review it before allowing disruption.
+MASQUE applies the selected local MTU in its helper at creation (including
+its packet buffers), never with a competing kernel-only writer. A changed
+startup size recreates the exact selected helper/TUN without re-pairing or
+rewriting original protected files. Auto retains the existing 1280-byte
+default. Unmanaged keeps the last configured startup size and makes no
+live MTU write. Paused changes save without starting the helper. Status
+reports the saved policy, startup size and verified effective MTU
+(`masque_mtu`, null effective size when unobserved). Spoof retains its
+independent adaptive MTU creation contract.
 For IPsec, an actual change of saved MTU policy is admitted directly
 when the validated backend plan requires no XFRM/VICI reconstruction.
 If reconstruction is required, the Engine rejects the edit before
@@ -636,7 +649,7 @@ whereas interrupted Resume or Restart retains the previously saved intent.
 Remove of a paused Link retires its exact protected generation without
 starting the helper. Local activation is not a peer traffic measurement.
 
-#### Edit TX Queue (MASQUE H2/H3)
+#### Edit TX Queue
 
 Choose **My tunnels -> Edit TX Queue**. Enter an explicit packet count
 (including zero where the kernel accepts it), or **unmanaged**. Review saved,
@@ -649,16 +662,26 @@ sudo stl link set-tx-queue YOUR_LINK_ID 2000 --preview --json
 sudo stl link set-tx-queue YOUR_LINK_ID 2000 --confirm YOUR_LINK_ID --json
 ~~~
 
-The numbers above are examples, not recommended defaults. A changed active
-policy recreates the selected managed helper and TUN; its private interface
-index and active connections can change. A healthy identical policy is a
-no-op; explicit reapplication may recreate a drifted or absent active Link.
-A paused edit saves intent without activating it, after verified local
-absence. Unmanaged means no queue write on recreation, not restoration of a
-guessed value. The same saved policy applies during helper-only recreation
-and normal restore. Status and diagnose report saved policy and effective
-packet count (unknown if unverified), not queue backlog or measured goodput.
-No throughput improvement is implied.
+The numbers above are examples, not recommended defaults. GRE, IPIP,
+L2TPv3, native WireGuard, IPsec and WSS/QUIC use the retained kernel interface: a
+healthy active Link does not need a forced restart for a queue-only edit.
+Spoof Direct TUN also uses a live, verified original helper-owned interface
+for queue changes without changing its adaptive MTU or carrier settings.
+Its helper reads committed local queue policy on TUN creation; the
+publication/startup lock prevents automatic recreation from racing a
+selected policy edit. This does not add Spoof Pause/Resume capability.
+If local repair is necessary, the normal lifecycle and dependent-Link
+checks still apply. MASQUE H2/H3 applies the setting through its helper;
+a changed active policy can recreate the helper and TUN, changing its
+interface index and interrupting connections. A matching healthy policy
+is a no-op. A paused edit retains the administrative state: apply to a
+verified down retained interface, or save only after verified absence.
+Unmanaged means no further queue writes, not restoration of a guessed
+value. Managed policy is reapplied by Resume, Repair and Restore as
+applicable, or by the MASQUE and Spoof helpers on their own recreation. Status reports
+saved policy and effective packet count (unknown if unverified); MASQUE
+also reports these in diagnose. Queue length is not backlog or measured
+goodput. No throughput improvement is implied.
 
 Restore skips healthy paused Links, including after reboot, but reports unresolved recovery obligations; ordinary Ensure,
 Import, Repair, and MTU edit do not silently resume them. Remove still
@@ -672,7 +695,7 @@ leave the previous saved intent and a different local state; inspect status
 and reconcile explicitly. External host
 changes are not continuously supervised. State v8 introduced endpoint-local
 pause intent; older saved State migrates as active, not paused. State v9
-adds endpoint-local TX queue policy for MASQUE; older State migrates as
+adds endpoint-local TX queue policy; older State migrates as
 unmanaged (no queue writes). Neither policy is supplied by the peer handoff.
 The desired-link request format remains unchanged. An older binary cannot
 safely consume new State.
@@ -753,10 +776,10 @@ exit codes, not the English text of the terminal menu.
 | IPsec doctor | Backend, `runtime_mode: "native_exclusive"`, classified checks and `activation_allowed`; successful admission is not peer traffic |
 
 The existing `changed` flag describes Link-resource effects (including
-managed MTU writes), not independent host restore-unit persistence
+managed MTU and TX queue writes), not independent host restore-unit persistence
 publication. A successful operation can restore that persistence
 while returning `changed: false`. Policy edits report `desired_changed`
-separately. MASQUE status/diagnose add `tx_queue` with `saved`, `effective_packets` (null when unknown), and `state` (unmanaged, matched, drift or unknown).
+separately. Supported-backend status (and MASQUE diagnose) adds `tx_queue` with `saved`, `effective_packets` (null when unknown), and `state` (unmanaged, matched, drift or unknown).
 
 List/status/health entries add `desired_lifecycle` (active, paused or
 superseded) and `local_activation_supported` (implemented adapter
@@ -1990,8 +2013,9 @@ MTU discovery or guaranteed peer traffic**. The original sensitive receiver
 offer carries the same MTU to the opposite endpoint, and the pre-confirmation
 screen displays the selected value. CLI automation already exposes
 `"mtu":{"mode":"manual","bytes":1400}` on `create-masque`. Change a
-committed MASQUE helper's MTU only through a fresh paired Link, never by
-editing only the kernel TUN interface. It first ships in `v0.1.28`; older
+committed MASQUE helper's MTU with the selected-Link Edit MTU operation;
+it recreates the helper when required, without changing the original
+paired credentials. Never edit only the kernel TUN interface. It first ships in `v0.1.28`; older
 `v0.1.27` installers do not have this Carrier. Practical published-version two-server
 acceptance is still tracked in [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142).
 The original JSON receiver offer is **sensitive**, and the import `--confirm`

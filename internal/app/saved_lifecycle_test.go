@@ -3,7 +3,9 @@ package app
 import (
 	"testing"
 
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -88,20 +90,32 @@ func TestSavedMTUUsesCurrentIntentAndRollsBack(t *testing.T) {
 	}
 }
 
-func TestSavedMTUEditRejectsImmutableCarrierBeforeApply(t *testing.T) {
-	host := &managedMASQUEFakeHost{}
-	e, store := testMASQUEEngine(t, t.TempDir(), host, &managedMASQUERetirer{})
-	l := testMASQUEDesired()
-	if _, err := e.EnsureWithMASQUEProvision(t.Context(), l, func() error { return nil }, nil); err != nil {
+func TestSavedMTUEditDoesNotReplaceSpoofAdaptiveOwner(t *testing.T) {
+	ctx := t.Context()
+	b := &provisioningSpoofFake{fakeBackend: newFakeBackend()}
+	registry, err := backend.NewRegistry(b)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := e.SetMTU(t.Context(), l.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
-	if stlerr.Public(err).ReasonCode != "local_mtu_edit_unsupported" || host.starts != 1 || host.stops != 0 {
-		t.Fatalf("unsupported carrier mutation admitted: %v", err)
+	root := t.TempDir()
+	store := state.NewFileStore(root)
+	e, err := New(registry, store, state.NewLockManager(root))
+	if err != nil {
+		t.Fatal(err)
 	}
-	s, err := store.Load(t.Context())
+	l := provisioningSpoofLink(t, "spoof-mtu", "10.88.4.1/32", "10.88.4.2/32")
+	l.Spoof.PrivateMTU = domain.MTUPolicy{Mode: domain.MTUAuto}
+	if _, err := e.EnsureWithSpoofProvision(ctx, l, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	before := b.applyCount
+	_, err = e.SetMTU(ctx, l.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
+	if stlerr.Public(err).ReasonCode != "local_mtu_edit_unsupported" || b.applyCount != before {
+		t.Fatalf("generic MTU writer replaced Spoof adaptive owner: %v", err)
+	}
+	s, err := store.Load(ctx)
 	rec, ok := s.Find(l.ID)
 	if err != nil || !ok || rec.Desired != l {
-		t.Fatalf("carrier generation changed: %v", err)
+		t.Fatalf("Spoof original intent changed: %v", err)
 	}
 }

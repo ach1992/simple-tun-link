@@ -88,6 +88,9 @@ func (o *masqueOfferV1) Clear() {
 	o.ReceiverMaterial = nil
 }
 func (o masqueOfferV1) Validate(root string) error {
+	if o.Sender.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}) || o.Receiver.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}) {
+		return fmt.Errorf("MASQUE local MTU tuning is not transferable")
+	}
 	if o.SchemaVersion != 1 || o.Sender.TXQueue != (domain.TXQueuePolicy{}) || o.Receiver.TXQueue != (domain.TXQueuePolicy{}) ||
 		o.Sender.Backend != domain.BackendMASQUE ||
 		o.Receiver.Backend != domain.BackendMASQUE || masquebackend.ValidateTopology(o.Sender) != nil ||

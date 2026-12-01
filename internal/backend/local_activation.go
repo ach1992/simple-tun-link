@@ -18,6 +18,12 @@ type LocalActivationObserver interface {
 	ObserveLocalActivation(context.Context, domain.Link, []domain.ResourceClaim) (LocalActivation, error)
 }
 
+// LocalQueueObserver permits a helper-owned interface to supply stronger
+// process/descriptor generation evidence for tuning than passive readiness.
+type LocalQueueObserver interface {
+	ObserveLocalQueue(context.Context, domain.Link, []domain.ResourceClaim) (LocalActivation, error)
+}
+
 // ChangeLocalActivation is shared by qualified native adapters. The observer
 // must revalidate committed ownership/configuration on every read. No name-based
 // write or foreign replacement adoption. A returned undo tolerates an unchanged

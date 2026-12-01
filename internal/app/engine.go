@@ -17,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/linktuning"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -54,6 +55,7 @@ type Engine struct {
 	quicInspectGeneration         func(string, quic.Plan, uint16, string, string, quic.HelperConfigIdentity) (quic.HelperConfigIdentity, error)
 	quicInspectRecordedGeneration func(context.Context, string, quic.Plan, uint16, string, quic.HelperConfigIdentity) (state.QUICFileIdentity, error)
 	mtuManager                    MTUManager
+	queueIO                       linktuning.QueueIO
 	maintenance                   MaintenanceGuard
 	backends                      *backend.Registry
 	store                         state.Store
@@ -121,6 +123,12 @@ func New(backends *backend.Registry, store state.Store, locks Locker) (*Engine, 
 // concurrent Link operation. Without it, a managed request fails closed.
 func (e *Engine) SetMTUManager(manager MTUManager) {
 	e.mtuManager = manager
+}
+
+// SetQueueIO wires the indexed queue transport before concurrent use.
+// A missing writer never authorizes a managed queue mutation.
+func (e *Engine) SetQueueIO(io linktuning.QueueIO) {
+	e.queueIO = io
 }
 
 // SetRestoreModuleBootstrap wires a typed module restorer for committed Links.
@@ -615,6 +623,14 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	// legacy Quick Link omits the new field. Only an explicitly versioned
 	// unmanaged policy may disable it. This decision happens UNDER the Link
 	// lock, so it cannot override a concurrent explicit MTU update.
+	if desired.Backend == domain.BackendMASQUE && !activation.EditMTU {
+		if exists && record.Desired.SameMASQUEOriginal(desired) {
+			desired.MTU = record.Desired.MTU
+			desired.MASQUE.MTUTuning = record.Desired.MASQUE.MTUTuning
+		} else if desired.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}) {
+			return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend), "local MTU tuning requires the exact saved Link")
+		}
+	}
 	if exists && desired.MTU == (domain.MTUPolicy{}) {
 		desired.MTU = record.Desired.MTU
 	}
@@ -714,7 +730,7 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 		}
 	}
 	result, err := e.executeLockedWithSpoofProvision(ctx,
-		backend.Request{Operation: backend.OperationEnsure, Prior: prior, Link: desired, ResumePaused: activation.ResumePaused, RestartLocal: activation.RestartLocal, AllowDependent: activation.AllowDependent, ExpectedDependents: activation.ExpectedDependents}, record, spoofProvision)
+		backend.Request{Operation: backend.OperationEnsure, Prior: prior, Link: desired, EditMTU: activation.EditMTU, ResumePaused: activation.ResumePaused, RestartLocal: activation.RestartLocal, AllowDependent: activation.AllowDependent, ExpectedDependents: activation.ExpectedDependents}, record, spoofProvision)
 	if err != nil && credentialProvisionAttempted {
 		if observed := stlerr.EvidenceOf(err); observed != nil {
 			observed.CredentialProvision = "attempted"
@@ -757,18 +773,35 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	request.OwnedResources = append([]domain.ResourceClaim(nil), prior.OwnedResources...)
 	link := request.Link
 	localTransition := request.Operation == backend.OperationPause || request.ResumePaused || request.RestartLocal
-	queueEdit := request.EditTXQueue && link.Backend == domain.BackendMASQUE &&
+	queueEdit := request.EditTXQueue && link.Backend.SupportsLocalTXQueueEdit() &&
 		prior.Desired.ID == link.ID && prior.Desired.SameExceptTXQueue(link) &&
-		((request.Operation == backend.OperationEnsure && request.RestartLocal && !prior.Paused) ||
+		((request.Operation == backend.OperationEnsure && request.RestartLocal == (link.Backend == domain.BackendMASQUE) && !prior.Paused) ||
 			(request.Operation == backend.OperationPause && prior.Paused))
 	if request.EditTXQueue && !queueEdit {
 		return Result{}, stlerr.New(stlerr.CodeInvalid, "set_tx_queue", string(link.ID), string(link.Backend), "TX queue edit requires exact saved local intent")
 	}
-	if localTransition && (!link.Backend.SupportsLocalActivation() || (prior.Desired != link && !queueEdit)) {
+	mtuEdit := request.EditMTU && !request.EditTXQueue && link.Backend.SupportsLocalMTUEdit() &&
+		prior.Desired.ID == link.ID && prior.Desired.AllowsLocalMTUEditTo(link) &&
+		!request.ResumePaused &&
+		((request.Operation == backend.OperationEnsure && request.RestartLocal == (link.Backend == domain.BackendMASQUE) && !prior.Paused) ||
+			(request.Operation == backend.OperationPause && prior.Paused))
+	if request.EditMTU && !mtuEdit {
+		return Result{}, stlerr.New(stlerr.CodeInvalid, "set_mtu", string(link.ID), string(link.Backend), "MTU edit requires exact saved local intent")
+	}
+	tuningEdit := queueEdit || mtuEdit
+	if localTransition && (!link.Backend.SupportsLocalActivation() || (prior.Desired != link && !tuningEdit)) {
 		return Result{}, stlerr.New(stlerr.CodeUnsupported, string(request.Operation), string(link.ID), string(link.Backend), "local lifecycle transition requires an exact committed supported Link")
 	}
 	if request.Operation == backend.OperationEnsure && prior.Paused && !request.ResumePaused {
 		return Result{}, pausedLinkError("ensure", link)
+	}
+	// Retained-interface tuning changes only endpoint-local policy. Backend
+	// plans, ownership checks and crash journals remain bound to the exact
+	// previously committed configuration until the atomic State publication.
+	publicationRequest := request
+	if tuningEdit && link.Backend.UsesKernelTXQueue() {
+		request.Link = prior.Desired
+		link = request.Link
 	}
 	if link.Backend == domain.BackendWireGuardQUIC {
 		ctx, err = e.quicInitialContext(ctx, link, prior)
@@ -823,7 +856,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}
 
 	inspectLink := link
-	if queueEdit {
+	if tuningEdit && link.Backend == domain.BackendMASQUE {
 		inspectLink = prior.Desired
 	}
 	observed, err := impl.Inspect(ctx, inspectLink)
@@ -867,13 +900,13 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	if _, _, err := replacementAdmission(ctx, fresh, link, request.Operation); err != nil {
 		return Result{}, err
 	}
-	if localTransition && !stateMatchesPrior(fresh, link.ID, prior) {
+	if (localTransition || tuningEdit) && !stateMatchesPrior(fresh, link.ID, prior) {
 		return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "committed lifecycle intent changed under resource locks")
 	}
 	if stored, exists := fresh.Find(link.ID); exists && stored.Paused && request.Operation == backend.OperationEnsure && !request.ResumePaused {
 		return Result{}, pausedLinkError("ensure", link)
 	}
-	if request.Operation == backend.OperationPause || request.RestartLocal {
+	if request.Operation == backend.OperationPause || request.RestartLocal || tuningEdit {
 		dependents := KnownLocalDependents(fresh, link.ID)
 		defer func() { result.DependentLinks = dependents }()
 		if request.ExpectedDependents != nil && !slices.Equal(dependents, *request.ExpectedDependents) {
@@ -1144,13 +1177,40 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, contextualize(err, stlerr.CodeValidate, string(request.Operation), link, "backend validation failed")
 	}
 
-	// A committed managed native Link may be destroyed even when the
-	// kernel operation returns a delete error. Capture its exact live MTU before any backend
-	// Apply and compensate only after proving the recreated kernel identity.
-	// An absent interface needs no MTU snapshot or post-Remove restoration.
-	var nativeRemoveMTURestore func(context.Context, int) error
+	// A retained native device and a verified vacant native device are
+	// different admissions. Capture the locked, validated observation before
+	// Apply, including nonempty plans that only repair ancillary resources.
+	var nativeMTUEditBefore backend.LocalActivation
+	if mtuEdit && request.Operation == backend.OperationEnsure &&
+		(link.Backend.SupportsNativeRemoveMTURestore() || link.Backend == domain.BackendIPsec) &&
+		(publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual) {
+		witness, ok := observed.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok {
+			return Result{}, fmt.Errorf("native MTU edit requires a validated interface observation")
+		}
+		nativeMTUEditBefore = witness.LocalActivation()
+		switch nativeMTUEditBefore.State {
+		case "up", "down":
+			if nativeMTUEditBefore.IfIndex <= 0 {
+				return Result{}, fmt.Errorf("native MTU edit original interface index unverified")
+			}
+		case "absent":
+			if nativeMTUEditBefore.IfIndex != 0 || plan.Empty() {
+				return Result{}, fmt.Errorf("native MTU edit reconstruction not established")
+			}
+		default:
+			return Result{}, fmt.Errorf("native MTU edit original interface state unverified")
+		}
+	}
+
+	// Capture actual endpoint-local values before a native destructive
+	// transition. Only the adapter's verified restoration may authorize
+	// compensation on the recreated interface.
+	var nativeRemoveTuningRestore func(context.Context, int) error
 	if request.Operation == backend.OperationRemove && link.Backend.SupportsNativeRemoveMTURestore() &&
-		(link.MTU.Mode == domain.MTUManual || link.MTU.Mode == domain.MTUAuto) {
+		(link.MTU.Mode == domain.MTUManual || link.MTU.Mode == domain.MTUAuto || link.TXQueue.Managed) {
 		identity, ok := observed.(interface{ NativeRemoveOwnedIndex(domain.Link) int })
 		if !ok {
 			return Result{}, fmt.Errorf("managed native Remove lacks a verified interface witness")
@@ -1160,21 +1220,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			return Result{}, fmt.Errorf("managed native Remove interface ownership is unverified")
 		}
 		if originalIndex > 0 {
-			manager, ok := e.mtuManager.(interface {
-				CaptureNativeRemove(context.Context, domain.Link, int, []domain.ResourceClaim) (func(context.Context, int) error, error)
-			})
-			if !ok {
-				return Result{}, stlerr.New(stlerr.CodeUnsupported, "managed_mtu_remove", string(link.ID),
-					string(link.Backend), "managed native Remove compensation is unavailable")
-			}
-			nativeRemoveMTURestore, err = manager.CaptureNativeRemove(ctx, link, originalIndex, prior.OwnedResources)
+			nativeRemoveTuningRestore, err = e.captureNativeRemoveTuning(ctx, request, impl, observed, originalIndex, prior.OwnedResources)
 			if err != nil {
-				return Result{}, contextualize(err, stlerr.CodeValidate, "managed_mtu_remove",
-					link, "cannot pin committed native MTU before Remove")
-			}
-			if nativeRemoveMTURestore == nil {
-				return Result{}, stlerr.New(stlerr.CodeUnsupported, "managed_mtu_remove", string(link.ID),
-					string(link.Backend), "managed MTU Remove capture returned no compensation")
+				return Result{}, err
 			}
 		}
 	}
@@ -1320,7 +1368,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		// whereas MTU editing submits a new desired policy. Do not stage
 		// an incompatible journal or combine two different transitions.
 		// An unchanged policy can still repair the committed Link.
-		if request.Prior != nil && request.Prior.MTU != link.MTU {
+		if request.Prior != nil && request.Prior.MTU != publicationRequest.Link.MTU {
 			blocked := stlerr.New(stlerr.CodeConflict, "ipsec_reapply", string(link.ID), "ipsec",
 				"IPsec requires local resource reconstruction before changing its saved MTU policy; no changes made")
 			blocked.ReasonCode = "ipsec_mtu_repair_required"
@@ -1499,15 +1547,15 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		evidence.HostMutation = "attempted"
 		evidence.Rollback = "unavailable"
 		undo, err = impl.Apply(ctx, request, observed, plan)
-		if undo != nil && nativeRemoveMTURestore != nil {
+		if undo != nil && nativeRemoveTuningRestore != nil {
 			backendUndo := undo
 			undo = func(undoCtx context.Context) error {
 				if err := backendUndo(undoCtx); err != nil {
-					return err // Never write MTU if kernel/backend restoration failed.
+					return err // Never tune if kernel/backend restoration failed.
 				}
 				restored, readErr := impl.Inspect(undoCtx, link)
 				if readErr != nil {
-					return fmt.Errorf("cannot verify native compensation before MTU: %w",
+					return fmt.Errorf("cannot verify native compensation before tuning: %w",
 						errors.Join(readErr, backend.ErrIndeterminateHostEffect))
 				}
 				witness, ok := restored.(interface{ NativeRemoveOwnedIndex(domain.Link) int })
@@ -1518,18 +1566,18 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				if verifiedIndex <= 0 {
 					return fmt.Errorf("restored native kernel identity is not exclusively owned: %w", backend.ErrIndeterminateHostEffect)
 				}
-				if restoreErr := nativeRemoveMTURestore(undoCtx, verifiedIndex); restoreErr != nil {
-					return fmt.Errorf("managed native MTU compensation failed: %w",
+				if restoreErr := nativeRemoveTuningRestore(undoCtx, verifiedIndex); restoreErr != nil {
+					return fmt.Errorf("managed native tuning compensation failed: %w",
 						errors.Join(restoreErr, backend.ErrIndeterminateHostEffect))
 				}
 				final, finalErr := impl.Inspect(undoCtx, link)
 				if finalErr != nil {
-					return fmt.Errorf("native post-MTU restoration identity is unverified: %w",
+					return fmt.Errorf("native post-tuning restoration identity is unverified: %w",
 						errors.Join(finalErr, backend.ErrIndeterminateHostEffect))
 				}
 				finalWitness, ok := final.(interface{ NativeRemoveOwnedIndex(domain.Link) int })
 				if !ok || finalWitness.NativeRemoveOwnedIndex(link) != verifiedIndex {
-					return fmt.Errorf("native post-MTU restoration interface changed: %w", backend.ErrIndeterminateHostEffect)
+					return fmt.Errorf("native post-tuning restoration interface changed: %w", backend.ErrIndeterminateHostEffect)
 				}
 				return nil
 			}
@@ -1592,19 +1640,64 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "quic_remove_proof", evidence.HostMutation, fmt.Errorf("original QUIC termination proof missing"))
 		}
 	}
-	// Apply managed MTU after the backend has created/marked its exact
-	// interface, but before backend Verify, restore publication and desired
-	// state commit. Pure IPsec administrative activation retains the live
-	// MTU; neither a route lookup nor a policy recalculation is needed.
-	var mtuIPsecDevice state.IPsecXFRMOperation
-	if request.Operation == backend.OperationEnsure && !preserveIPsecMTU && !(localTransition && retainedManagedIndex > 0) &&
-		(link.MTU.Mode == domain.MTUAuto || link.MTU.Mode == domain.MTUManual) {
+	// Native adapters preserve their existing pre-Verify MTU ordering.
+	// Managed WireGuard and paused edits tune only a verified generation.
+	managedWG := link.Backend == domain.BackendWireGuardWSS || link.Backend == domain.BackendWireGuardQUIC
+	applyMTU := (request.Operation == backend.OperationEnsure || mtuEdit) &&
+		!(link.Backend == domain.BackendMASQUE && (request.Operation == backend.OperationPause || link.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}))) &&
+		!(queueEdit && link.Backend.UsesKernelTXQueue() && plan.Empty()) &&
+		(mtuEdit || (!preserveIPsecMTU && !(localTransition && retainedManagedIndex > 0))) &&
+		(publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual)
+	// An absent native target has no original index. Verify its reconstructed
+	// topology first, then use that exact new generation. IPsec instead has
+	// an explicit XFRM creation journal and keeps its existing ordering.
+	reconstructedNativeMTUEdit := link.Backend.SupportsNativeRemoveMTURestore() && nativeMTUEditBefore.State == "absent"
+	deferMTU := managedWG || request.Operation == backend.OperationPause || reconstructedNativeMTUEdit
+	applyMTUAtIndex := func(c context.Context, index int) error {
 		evidence.Stage = "mtu_apply"
 		if e.mtuManager == nil {
-			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
-				stlerr.New(stlerr.CodeUnsupported, "managed_mtu", string(link.ID), string(link.Backend), "Engine managed MTU writer is unavailable"))
+			return stlerr.New(stlerr.CodeUnsupported, "managed_mtu", string(link.ID), string(link.Backend), "Engine managed MTU writer is unavailable")
 		}
+		mtuUndo, mtuChanged, mtuErr := e.mtuManager.Apply(c, publicationRequest, mtuObservedBefore, resources, index)
+		if mtuUndo != nil {
+			backendUndo := undo
+			undo = func(undoCtx context.Context) error {
+				if err := mtuUndo(undoCtx); err != nil {
+					return err
+				}
+				if backendUndo != nil {
+					return backendUndo(undoCtx)
+				}
+				return nil
+			}
+		}
+		if mtuChanged {
+			changed = true
+			evidence.HostMutation = "attempted"
+		}
+		if mtuErr != nil {
+			// A mismatched IPsec MTU observation is not permission to
+			// compensate an unverified replacement through another layer.
+			if errors.Is(mtuErr, backend.ErrIndeterminateHostEffect) {
+				undo = nil
+			}
+			return stlerr.Wrap(stlerr.CodeApply, "managed_mtu", string(link.ID), string(link.Backend),
+				"managed MTU could not be safely applied and verified", mtuErr)
+		}
+		return nil
+	}
+	var mtuIPsecDevice state.IPsecXFRMOperation
+	if applyMTU && !deferMTU {
+		evidence.Stage = "mtu_apply"
 		mtuIndex := retainedIPsecIndex
+		// Bind every retained native edit to the admitted original index,
+		// even when the plan also repaired activation, firewall or mappings.
+		if nativeMTUEditBefore.IfIndex > 0 {
+			if mtuIndex > 0 && mtuIndex != nativeMTUEditBefore.IfIndex {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
+			}
+			mtuIndex = nativeMTUEditBefore.IfIndex
+		}
 		if requiresIPsecDevice {
 			current, loadErr := e.store.Load(ctx)
 			if loadErr != nil {
@@ -1619,31 +1712,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 			mtuIndex = mtuIPsecDevice.IfIndex
 		}
-		mtuUndo, mtuChanged, mtuErr := e.mtuManager.Apply(ctx, request, mtuObservedBefore, resources, mtuIndex)
-		if mtuUndo != nil {
-			backendUndo := undo
-			undo = func(undoCtx context.Context) error {
-				var errs []error
-				errs = append(errs, mtuUndo(undoCtx))
-				if backendUndo != nil {
-					errs = append(errs, backendUndo(undoCtx))
-				}
-				return errors.Join(errs...)
-			}
-		}
-		if mtuChanged {
-			changed = true
-			evidence.HostMutation = "attempted"
-		}
-		if mtuErr != nil {
-			// A mismatched IPsec MTU observation is not permission to
-			// compensate an unverified replacement through another layer.
-			if link.Backend == domain.BackendIPsec && errors.Is(mtuErr, backend.ErrIndeterminateHostEffect) {
-				undo = nil
-			}
-			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
-				stlerr.Wrap(stlerr.CodeApply, "managed_mtu", string(link.ID), string(link.Backend),
-					"managed MTU could not be safely applied and verified", mtuErr))
+		if err := applyMTUAtIndex(ctx, mtuIndex); err != nil {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, err)
 		}
 	}
 	evidence.Stage = "verify"
@@ -1688,7 +1758,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 	}
 	var localActivation *backend.LocalActivation
-	if localTransition {
+	if localTransition || tuningEdit {
 		witness, ok := verifiedObservation.(interface {
 			LocalActivation() backend.LocalActivation
 		})
@@ -1699,6 +1769,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if request.Operation == backend.OperationPause && value.State != "down" && value.State != "absent" ||
 			request.Operation == backend.OperationEnsure && value.State != "up" {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, fmt.Errorf("verified local activation does not match requested intent"))
+		}
+		if nativeMTUEditBefore.IfIndex > 0 && value.IfIndex != nativeMTUEditBefore.IfIndex {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
 		}
 		localActivation = &value
 	}
@@ -1789,6 +1862,106 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			}
 		}
 	}
+	if applyMTU && deferMTU {
+		witness, ok := verifiedObservation.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "mtu_apply", evidence.HostMutation, fmt.Errorf("verified MTU target unavailable"))
+		}
+		target := witness.LocalActivation()
+		if !(request.Operation == backend.OperationPause && target.State == "absent" && target.IfIndex == 0) {
+			if target.IfIndex <= 0 ||
+				(request.Operation == backend.OperationPause && target.State != "down") ||
+				(request.Operation == backend.OperationEnsure && target.State != "up") ||
+				(link.Backend == domain.BackendWireGuardQUIC && target.IfIndex != quicGeneration.WGIfIndex) {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, "mtu_apply", evidence.HostMutation, fmt.Errorf("MTU target is not the verified local generation: %w", backend.ErrIndeterminateHostEffect))
+			}
+			if previous, ok := observed.(interface {
+				LocalActivation() backend.LocalActivation
+			}); mtuEdit && ok {
+				if old := previous.LocalActivation(); old.IfIndex > 0 && old.IfIndex != target.IfIndex {
+					return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, "mtu_apply", evidence.HostMutation, fmt.Errorf("MTU edit original interface changed: %w", backend.ErrIndeterminateHostEffect))
+				}
+			}
+			if err := applyMTUAtIndex(verificationCtx, target.IfIndex); err != nil {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, err)
+			}
+			if reconstructedNativeMTUEdit {
+				// The first Verify established the new target; a later
+				// replacement must not publish the selected MTU as applied.
+				final, finalErr := impl.Verify(verificationCtx, request)
+				current, ok := final.(interface {
+					LocalActivation() backend.LocalActivation
+				})
+				if finalErr != nil || !ok || current.LocalActivation() != target {
+					return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, "mtu_verify", evidence.HostMutation,
+						errors.Join(fmt.Errorf("reconstructed MTU target changed or is unverified: %w", backend.ErrIndeterminateHostEffect), finalErr))
+				}
+			}
+		}
+	}
+	// The Spoof helper is the nonpersistent TUN creator. Hold its narrow
+	// startup lock through the queue edit and durable publication. If the
+	// service exits concurrently, its next creation reads committed State
+	// only after this transaction completes; no automatic policy reset.
+	if link.Backend == domain.BackendSpoof && request.Operation == backend.OperationEnsure &&
+		(queueEdit || publicationRequest.Link.TXQueue.Managed) {
+		releaseQueue, lockErr := e.locks.Acquire(ctx, []domain.ResourceClaim{state.SpoofQueueStartupClaim(link.ID)})
+		if lockErr != nil {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "spoof_queue_startup_lock", evidence.HostMutation, lockErr)
+		}
+		defer releaseQueue()
+		observer, ok := impl.(backend.LocalQueueObserver)
+		witness, witnessOK := verifiedObservation.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		if !ok || !witnessOK {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "spoof_queue_owner", evidence.HostMutation, fmt.Errorf("Spoof queue owner proof unavailable"))
+		}
+		current, observeErr := observer.ObserveLocalQueue(verificationCtx, link, resources)
+		if observeErr != nil || current != witness.LocalActivation() || current.State != "up" || current.IfIndex <= 0 {
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, "spoof_queue_owner", evidence.HostMutation, errors.Join(fmt.Errorf("Spoof original queue target changed: %w", backend.ErrIndeterminateHostEffect), observeErr))
+		}
+	}
+	if link.Backend.UsesKernelTXQueue() && publicationRequest.Link.TXQueue.Managed && (queueEdit || (request.Operation == backend.OperationEnsure && (!mtuEdit || !plan.Empty()))) {
+		evidence.Stage = "tx_queue_apply"
+		// QUIC's protected helper and retained provider must have been
+		// attested before an additional indexed setting can be written.
+		if link.Backend == domain.BackendWireGuardQUIC && request.Operation == backend.OperationEnsure {
+			witness, ok := verifiedObservation.(interface {
+				LocalActivation() backend.LocalActivation
+			})
+			if !ok || witness.LocalActivation().IfIndex != quicGeneration.WGIfIndex {
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, nil, evidence.Stage, evidence.HostMutation,
+					fmt.Errorf("TX queue target differs from the attested QUIC provider: %w", backend.ErrIndeterminateHostEffect))
+			}
+		}
+		queueUndo, queueChanged, queueErr := e.applyKernelQueue(verificationCtx, request, publicationRequest.Link.TXQueue, impl, observed, verifiedObservation, resources)
+		if queueChanged {
+			changed = true
+			evidence.HostMutation = "attempted"
+		}
+		if queueUndo != nil {
+			previousUndo := undo
+			undo = func(c context.Context) error {
+				if err := queueUndo(c); err != nil {
+					return err // Do not compensate topology on an unverified generation.
+				}
+				if previousUndo != nil {
+					return previousUndo(c)
+				}
+				return nil
+			}
+		}
+		if queueErr != nil {
+			if errors.Is(queueErr, backend.ErrIndeterminateHostEffect) {
+				undo = nil
+			}
+			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
+				contextualize(queueErr, stlerr.CodeApply, "set_tx_queue", link, "managed TX queue could not be safely applied and verified"))
+		}
+	}
 	// Serialize only the host-wide persistence transition and state commit.
 	// Backend inspection/apply stays per-Link to preserve Multi-Link concurrency.
 	var persistenceUndo func(context.Context) error
@@ -1818,6 +1991,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	evidence.DesiredState = "commit_attempted"
 	remaining := -1
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
+		if tuningEdit && link.Backend.UsesKernelTXQueue() && !stateMatchesPrior(*snapshot, link.ID, postPreparePrior) {
+			return fmt.Errorf("saved tuning intent changed before publication")
+		}
 		if link.Backend == domain.BackendWireGuardWSS && localTransition &&
 			!stateMatchesPrior(*snapshot, link.ID, postPreparePrior) {
 			return fmt.Errorf("WSS lifecycle prior owner changed before publication")
@@ -1832,8 +2008,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				return fmt.Errorf("committed Link changed before pause publication")
 			}
 			paused := prior
-			if queueEdit {
-				paused.Desired = link
+			if tuningEdit {
+				paused.Desired = publicationRequest.Link
 			}
 			paused.Paused = true
 			if link.Backend == domain.BackendWireGuardQUIC {
@@ -1940,7 +2116,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if preparedMASQUE.Nonce != "" && request.Operation == backend.OperationEnsure {
 				masqueNonce = preparedMASQUE.Nonce
 			}
-			snapshot.Upsert(state.LinkRecord{Desired: link, OwnedResources: resources, MASQUELastEffectNonce: masqueNonce, QUICGeneration: quicGeneration,
+			snapshot.Upsert(state.LinkRecord{Desired: publicationRequest.Link, OwnedResources: resources, MASQUELastEffectNonce: masqueNonce, QUICGeneration: quicGeneration,
 				WSSFiles: wssFiles, WSSOrigin: originalNonce,
 				WSSKernelBootID: birthBoot, WSSKernelBootSource: birthSource,
 				WSSColdBootRestore: restoreProof})
@@ -2056,10 +2232,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			prior.Desired.ID != link.ID {
 			publishedOrigin = preparedWSS.Nonce
 		}
-		published := loadErr == nil && stateMatchesOperation(visible, request, resources, publicationFiles,
+		published := loadErr == nil && stateMatchesOperation(visible, publicationRequest, resources, publicationFiles,
 			publishedOrigin, trustedWSSBoot, newWSSOriginal, manualWSSRestore, prior, wssOriginalTermination)
 		if link.Backend == domain.BackendWireGuardQUIC {
-			published = loadErr == nil && quicPublished(visible, request, resources, quicGeneration, prior, quicOriginalTermination)
+			published = loadErr == nil && quicPublished(visible, publicationRequest, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
 		if link.Backend == domain.BackendWireGuardQUIC && loadErr == nil {
@@ -2084,7 +2260,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				creating == requiresIPsecDevice && (!creating || device == verifiedIPsecDevice)
 		}
 		if link.Backend == domain.BackendMASQUE {
-			published = loadErr == nil && masquePublished(visible, request, prior, resources, preparedMASQUE)
+			published = loadErr == nil && masquePublished(visible, publicationRequest, prior, resources, preparedMASQUE)
 			oldState = oldState && masqueJournalMatches(visible, link.ID, preparedMASQUE)
 		}
 		var publicationErr *state.PublicationError
@@ -2317,6 +2493,9 @@ func stateMatchesOperation(snapshot state.Snapshot, request backend.Request,
 	if request.Operation == backend.OperationPause {
 		paused := prior
 		paused.Paused = true
+		if request.EditTXQueue || request.EditMTU {
+			paused.Desired = request.Link
+		}
 		return stateMatchesPrior(snapshot, request.Link.ID, paused)
 	}
 	if request.Operation == backend.OperationRemove {

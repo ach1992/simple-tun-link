@@ -21,6 +21,8 @@ import (
 
 	carrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
 // RuntimeStatus is diagnostic evidence written by the original helper.
@@ -883,17 +885,20 @@ type receivedFrame struct {
 	profile         string
 }
 
-func (a *Agent) run(ctx context.Context) error {
+func (a *Agent) run(ctx context.Context, releaseStartup func() error) error {
 	initialMTU := 1280
 	if a.link.Spoof.PrivateMTU.Mode == domain.MTUManual {
 		initialMTU = a.link.Spoof.PrivateMTU.Bytes
 	}
-	tun, err := carrier.OpenPrivateTUN(ctx, a.link.ID, initialMTU, a.link.Addresses.Local.Addr(), a.link.Addresses.Peer.Addr())
+	tun, err := carrier.OpenPrivateTUNWithQueue(ctx, a.link.ID, initialMTU, a.link.Addresses.Local.Addr(), a.link.Addresses.Peer.Addr(), a.link.TXQueue, linux.ConfigureExclusiveTUNQueue)
 	if err != nil {
 		return err
 	}
 	a.tun = tun
 	defer tun.Close()
+	if err := releaseStartup(); err != nil {
+		return fmt.Errorf("release Spoof queue startup lock: %w", err)
+	}
 	var receiver carrier.FrameReceiver
 	if len(a.localEndpoints()) == 1 {
 		receiver, err = carrier.OpenFrameReceiver(a.localEndpoint(), a.link.Spoof.OuterProtocol, a.link.Spoof.IngressInterface)
@@ -1108,5 +1113,31 @@ func RunAgent(ctx context.Context, root string, id domain.LinkID, bindPeer func(
 	if material.Role() == "creator" && bindPeer == nil {
 		return errors.New("Spoof creator helper lacks canonical Engine binding")
 	}
-	return newAgent(root, conf.Link, material, bindPeer).run(ctx)
+	// Initial creation still uses the original protected config. A committed
+	// helper recreation reads only endpoint-local queue policy, with exact
+	// immutable original topology checked before accepting it.
+	release, err := state.NewLockManager(root).Acquire(ctx, []domain.ResourceClaim{state.SpoofQueueStartupClaim(id)})
+	if err != nil {
+		return fmt.Errorf("lock Spoof queue startup: %w", err)
+	}
+	released := false
+	unlock := func() error {
+		if released {
+			return nil
+		}
+		released = true
+		return release()
+	}
+	defer unlock()
+	link, err := loadStartupQueue(ctx, state.NewFileStore(root), conf)
+	agent := newAgent(root, link, material, bindPeer)
+	if err != nil {
+		// Queue policy is optional local tuning, not a new prerequisite
+		// for the original carrier's availability. The protected config
+		// and credentials were already verified above. Never guess a
+		// queue setting from unreadable or mismatched State; report the
+		// unavailable policy and make no queue write.
+		agent.record(errors.New("committed local TX queue policy unavailable; starting original TUN without a queue write; inspect State and Repair"))
+	}
+	return agent.run(ctx, unlock)
 }

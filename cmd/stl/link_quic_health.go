@@ -22,6 +22,7 @@ import (
 // QUIC authentication or private application traffic.
 type QUICLinkDiagnostics struct {
 	localActivation            *backend.LocalActivation
+	observedTXQueue            *uint32
 	SchemaVersion              int                           `json:"schema_version"`
 	LinkID                     domain.LinkID                 `json:"link_id"`
 	Carrier                    string                        `json:"carrier"`
@@ -86,6 +87,7 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 	}
 	d.Interface, d.IfIndex = observed.Interface, observed.IfIndex
 	d.localActivation = observed.LocalActivation
+	d.observedTXQueue = observed.ObservedTXQueue
 	if d.localActivation == nil {
 		d.localActivation = &backend.LocalActivation{State: "unknown"}
 	}

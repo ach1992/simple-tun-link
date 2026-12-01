@@ -397,7 +397,10 @@ Hosts without systemd may use nonpersistent/manual operation.
 State schema v10 adds `replacement_operations` to the canonical snapshot.
 Valid older State remains readable; pre-v10 documents cannot grant
 replacement authority by supplying the new field. An older executable
-must not be used to reinterpret a v10 snapshot. The same State writer
+must not be used to reinterpret a newer snapshot. State v11 separates
+MASQUE original material MTU from endpoint-local helper startup MTU and
+binds MTU edits to the exact prior journaled intent. Older valid State
+retains its original helper configuration and argv. The same State writer
 validates immutable participant identities and phase transitions.
 
 The replacement Engine reuses maintenance, sorted Link and resource
@@ -1628,8 +1631,31 @@ preserve vacancy and paused intent. A matching healthy policy is a no-op.
 The existing MASQUE pre-effect journal binds the prior and requested queue
 policies; reconciliation retains prior intent after verified vacancy.
 Compensation restores the prior policy, not uninterrupted sessions or an
-unmanaged kernel's previous effective value. The initial implementation
-qualifies MASQUE only; it is not host-global tuning or automatic optimization.
+unmanaged kernel's previous effective value.
+
+For retained interfaces (GRE/IPIP, L2TPv3, native WireGuard, IPsec, WSS and QUIC), the Engine applies the same saved policy after verifying ownership
+and the actual interface generation under the existing resource locks.
+A policy-only request retains the prior backend intent for planning and
+journal reconciliation; the new policy is published atomically after
+readback. Managed WSS/QUIC use the actual attested WireGuard generation;
+QUIC readback remains within its protected helper scope. MTU and TX queue reuse the indexed setting transaction, including
+uncertain-write readback and guarded compensation. For native adapters
+with verified Remove reconstruction, rollback captures the actual live
+managed settings rather than recalculating them. Neither path is host-global
+tuning or automatic optimization.
+
+Spoof Direct TUN reuses the indexed queue transaction without restarting
+its healthy helper or changing its separate adaptive MTU owner. A managed
+queue mutation/readback proves the selected original process, executable,
+namespace, cgroup and exclusive TUN descriptor. The immutable protected
+helper topology is unchanged: startup reads only the committed endpoint-
+local queue policy after exact topology matching. A per-Link startup lock
+serializes TUN creation with live queue mutation and State publication.
+If committed State is unreadable or does not match the verified original,
+the helper reports the unavailable local policy and makes no queue write;
+the original protected carrier configuration remains usable.
+The same exclusive-TUN creation queue/readback helper is used by MASQUE
+and Spoof; no new carrier, packet-path logic or background supervisor.
 
 See [MASQUE Carrier](MASQUE-CARRIER.md) and
 [Issue #142](https://github.com/ach1992/simple-tun-link/issues/142) for

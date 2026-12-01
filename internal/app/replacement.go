@@ -352,6 +352,25 @@ func (e *Engine) verifyReplacementTrial(ctx context.Context, op state.Replacemen
 			return err
 		}
 	}
+	if l.Backend.UsesKernelTXQueue() && l.TXQueue.Managed {
+		witness, available := observed.(interface {
+			LocalActivation() backend.LocalActivation
+		})
+		observer, supported := target.(backend.LocalActivationObserver)
+		if !available || !supported {
+			return replacementError(stlerr.CodeUnsupported, l.ID, "successor managed TX queue readback unavailable")
+		}
+		value, err := e.queueIO.ObserveQueue(ctx, witness.LocalActivation(), func(c context.Context) (backend.LocalActivation, error) {
+			return observer.ObserveLocalActivation(c, l, next.OwnedResources)
+		})
+		if err != nil {
+			return err
+		}
+		if value != l.TXQueue.Packets {
+			return replacementError(stlerr.CodeVerify, l.ID, "successor managed TX queue differs from saved policy")
+		}
+	}
+
 	return nil
 }
 

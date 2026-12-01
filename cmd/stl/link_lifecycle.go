@@ -141,9 +141,9 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 		return linkTXQueueCommand(args, stdout, stderr, options)
 	case "set-mtu":
 		operation = "link_set_mtu"
-		if !((len(args) == 5 && args[3] == "--confirm") ||
-			(len(args) == 6 && args[3] == "--confirm" && args[5] == "--json")) {
-			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "usage: stl link set-mtu <id> <auto|unmanaged|bytes> --confirm <id> [--json]")
+		const usage = "usage: stl link set-mtu <id> <auto|unmanaged|bytes> --confirm <id> [--allow-dependent] [--json]"
+		if len(args) < 5 || args[3] != "--confirm" {
+			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
 		}
 		id = domain.LinkID(args[1])
 		if err := id.Validate(); err != nil || args[1] != args[4] {
@@ -154,6 +154,19 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 		if err != nil {
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "choose auto, unmanaged or a valid MTU byte count")
 		}
+		choice := app.ActivationRequest{Action: "set-mtu"}
+		seenJSON := false
+		for _, flag := range args[5:] {
+			switch {
+			case flag == "--json" && !seenJSON:
+				seenJSON = true
+			case flag == "--allow-dependent" && !choice.AllowDependent:
+				choice.AllowDependent = true
+			default:
+				return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
+			}
+		}
+		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
 	case "remove":
 		operation = "link_remove"
 		if !((len(args) == 4 && args[2] == "--confirm") ||
@@ -288,7 +301,11 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	case "link_repair":
 		result, err = engine.Repair(ctx, id, expected)
 	case "link_set_mtu":
-		result, err = engine.SetMTU(ctx, id, expected, desired.MTU)
+		if activation != nil {
+			result, err = engine.SetMTUWithActivation(ctx, id, desired.MTU, *activation)
+		} else {
+			result, err = engine.SetMTU(ctx, id, expected, desired.MTU)
+		}
 	case "link_set_tx_queue":
 		if activation == nil {
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid local queue operation")
@@ -353,7 +370,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		}
 		if activation != nil {
 			resp.DesiredLifecycle = "active"
-			if activation.Action == "pause" || operation == "link_set_tx_queue" && result.LocalActivation != nil && result.LocalActivation.State == "absent" {
+			if activation.Action == "pause" || (operation == "link_set_tx_queue" || operation == "link_set_mtu") && result.LocalActivation != nil && (result.LocalActivation.State == "absent" || result.LocalActivation.State == "down") {
 				resp.DesiredLifecycle = "paused"
 			}
 			resp.LocalActivation = result.LocalActivation
@@ -373,7 +390,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		}
 		return 0
 	}
-	if activation != nil {
+	if activation != nil && operation != "link_set_mtu" {
 		fmt.Fprintf(stdout, "Link %s: %s; desired intent changed: %t; local resources changed: %t. Peer traffic not tested.\n", id, activation.Action, result.DesiredChanged, result.Changed)
 		if result.LocalActivation != nil {
 			fmt.Fprintf(stdout, "Verified local interface state: %s\n", result.LocalActivation.State)

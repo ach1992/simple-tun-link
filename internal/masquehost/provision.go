@@ -26,6 +26,9 @@ import (
 // firewall changes. It returns exact fixed-name, protected per-Link files.
 // Each endpoint gets only its own TLS private key; never a peer private key.
 func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (domain.Link, map[string][]byte, error) {
+	if link.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}) {
+		return domain.Link{}, nil, fmt.Errorf("MASQUE local MTU tuning cannot issue original material")
+	}
 	if link.ID.Validate() != nil || link.Backend != domain.BackendMASQUE ||
 		(link.MASQUE.Role != "dial" && link.MASQUE.Role != "listen") ||
 		pair.ClientSPKIBase64 == "" || len(pair.ServerCA) == 0 ||
@@ -45,10 +48,7 @@ func BuildMaterial(root string, link domain.Link, pair masque.PairMaterial) (dom
 	if err != nil {
 		return link, nil, err
 	}
-	mtu := 1280
-	if link.MTU.Mode == domain.MTUManual {
-		mtu = link.MTU.Bytes
-	}
+	mtu := link.MASQUEMaterialMTU()
 	files := make(map[string][]byte)
 	switch link.MASQUE.Role {
 	case "listen":
@@ -211,6 +211,9 @@ func VerifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 // VerifyOfferMaterial never permits a peer to choose a local certificate
 // path, even if the caller supplies the corresponding handoff hash.
 func VerifyOfferMaterial(root string, link domain.Link, files map[string][]byte) error {
+	if link.MASQUE.MTUTuning != (domain.MASQUEMTUTuning{}) {
+		return fmt.Errorf("MASQUE local MTU tuning is not transferable")
+	}
 	return verifyMaterialBundle(root, link, files, true)
 }
 
@@ -236,10 +239,7 @@ func verifyMaterialBundle(root string, link domain.Link, files map[string][]byte
 	}
 	dir := filepath.Join(root, materialDir, string(link.ID))
 	name, _ := masque.AgentInterfaceName(link.ID)
-	mtu := 1280
-	if link.MTU.Mode == domain.MTUManual {
-		mtu = link.MTU.Bytes
-	}
+	mtu := link.MASQUEMaterialMTU()
 	switch link.MASQUE.Role {
 	case "listen":
 		var cfg masque.ListenAgentConfig

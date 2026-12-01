@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linktuning"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -48,22 +52,32 @@ func inspectMASQUEHost(ctx context.Context, link domain.Link, options *runtimeOp
 }
 
 func projectMASQUEQueue(record state.LinkRecord, observed masquebackend.HostObservation, verified bool) diagnostics.TXQueueStatus {
-	p := record.Desired.TXQueue
-	result := diagnostics.TXQueueStatus{Saved: p, State: "unknown"}
+	var effective *uint32
 	if verified && masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State == "up" && observed.TXQueueKnown {
 		value := observed.TXQueuePackets
-		result.EffectivePackets = &value
-		if p.Managed {
-			result.State = "matched"
-			if p.Packets != value {
-				result.State = "drift"
-			}
+		effective = &value
+	}
+	return diagnostics.ProjectTXQueue(record.Desired.TXQueue, effective)
+}
+
+// Kernel queue readback uses the same ownership witness as the mutation
+// path, rather than trusting an interface name or stale passive counters.
+func kernelQueueIO() linktuning.QueueIO {
+	return linktuning.QueueIO{Read: linux.ReadLinkTXQueueByIndex, Write: linux.SetLinkTXQueueByIndex}
+}
+
+func projectKernelQueue(ctx context.Context, record state.LinkRecord, selected backend.Backend, expected backend.LocalActivation) diagnostics.TXQueueStatus {
+	value, err := kernelQueueIO().ObserveQueue(ctx, expected, func(c context.Context) (backend.LocalActivation, error) {
+		if observer, ok := selected.(backend.LocalQueueObserver); ok {
+			return observer.ObserveLocalQueue(c, record.Desired, record.OwnedResources)
 		}
+		return observeSavedLocalActivation(c, record, selected), nil
+	})
+	var effective *uint32
+	if err == nil {
+		effective = &value
 	}
-	if !p.Managed {
-		result.State = "unmanaged"
-	}
-	return result
+	return diagnostics.ProjectTXQueue(record.Desired.TXQueue, effective)
 }
 
 // The CLI and menu share this read-only preview. State and observed generation
@@ -94,36 +108,85 @@ func previewTXQueue(id domain.LinkID, policy domain.TXQueuePolicy, options *runt
 	if !record.Desired.Backend.SupportsLocalTXQueueEdit() {
 		return txQueuePreview{}, record, stlerr.New(stlerr.CodeUnsupported, "link_set_tx_queue", string(id), string(record.Desired.Backend), "TX Queue editing is not qualified for this backend")
 	}
+	if blocked := app.QUICActivationRecoveryRequired(s, id, "link_set_tx_queue"); blocked != nil {
+		return txQueuePreview{}, record, blocked
+	}
+	if blocked := app.WSSRecoveryRequired(s, id, "link_set_tx_queue"); blocked != nil {
+		return txQueuePreview{}, record, blocked
+	}
+	if _, pending := s.FindQUICCrashOperation(id); pending {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), string(record.Desired.Backend), "Unresolved QUIC operation; reconcile before editing")
+	}
 	if _, pending := s.FindMASQUEOperation(id); pending {
 		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Unresolved MASQUE operation; reconcile before editing")
 	}
-	if expected != nil && (record.Desired != expected.Desired || record.Paused != expected.Paused) {
-		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Saved Link changed; select it again")
+	if expected != nil && !reflect.DeepEqual(record, *expected) {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), string(record.Desired.Backend), "Saved Link changed; select it again")
 	}
 	if options == nil {
-		options, err = assembleRuntimeOptionsForBackend(root, domain.BackendMASQUE)
+		options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
 	}
-	var observed masquebackend.HostObservation
-	if err == nil {
-		observed, err = inspectMASQUEHost(ctx, record.Desired, options)
+	selected := selectReadBackend(options, record.Desired.Backend)
+	if selected == nil && err == nil {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeUnsupported, "link_set_tx_queue", string(id), string(record.Desired.Backend), "Selected backend runtime unavailable")
 	}
-	valid := err == nil
-	queue := projectMASQUEQueue(record, observed, valid)
-	impact, lifecycle := "may_recreate", "active"
+	activation := backend.LocalActivation{State: "unknown"}
+	queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, nil)
+	impact, lifecycle := "may_repair", "active"
+	if record.Desired.Backend == domain.BackendMASQUE {
+		var observed masquebackend.HostObservation
+		if err == nil {
+			observed, err = inspectMASQUEHost(ctx, record.Desired, options)
+		}
+		if err == nil {
+			activation = masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
+		}
+		queue = projectMASQUEQueue(record, observed, err == nil)
+		impact = "may_recreate"
+	} else if err == nil && record.Desired.Backend == domain.BackendWireGuardQUIC && options != nil {
+		if observed, inspectErr := inspectQUICFromOptions(ctx, id, *options); inspectErr == nil && observed.LocalActivation != nil {
+			activation = *observed.LocalActivation
+			queue = diagnostics.ProjectTXQueue(record.Desired.TXQueue, observed.ObservedTXQueue)
+			if activation.State == "up" {
+				impact = "in_place"
+			}
+		}
+	} else if err == nil {
+		activation = observeSavedLocalActivation(ctx, record, selected)
+		if observer, ok := selected.(backend.LocalQueueObserver); ok {
+			if strong, strongErr := observer.ObserveLocalQueue(ctx, record.Desired, record.OwnedResources); strongErr == nil {
+				activation = strong
+			} else {
+				activation = backend.LocalActivation{State: "unknown"}
+			}
+		}
+		queue = projectKernelQueue(ctx, record, selected, activation)
+		if activation.State == "up" {
+			impact = "in_place"
+		}
+	}
 	if record.Paused {
-		impact, lifecycle = "save_only", "paused"
-		if !valid || masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State != "absent" {
+		lifecycle = "paused"
+		switch activation.State {
+		case "absent":
+			impact = "save_only"
+		case "down":
+			impact = "in_place_paused"
+		default:
 			impact = "verify_paused"
 		}
-	} else if valid && record.Desired.TXQueue == policy && masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed).State == "up" && observed.MatchesTXQueue(policy) {
+	} else if record.Desired.TXQueue == policy && activation.State == "up" && (!policy.Managed || queue.State == "matched") {
 		impact = "no_change"
 	}
 	// Do not reuse a preview if the saved generation changed while reading.
 	fresh, err := store.Load(ctx)
 	now, present := fresh.Find(id)
 	_, pending := fresh.FindMASQUEOperation(id)
-	if err != nil || !present || pending || now.Desired != record.Desired || now.Paused != record.Paused || now.MASQUELastEffectNonce != record.MASQUELastEffectNonce || !slices.Equal(now.OwnedResources, record.OwnedResources) {
-		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), "masque", "Saved Link or pending operation changed during preview")
+	_, pendingQUIC := fresh.FindQUICCrashOperation(id)
+	if err != nil || !present || pending || pendingQUIC || !reflect.DeepEqual(now, record) ||
+		app.QUICActivationRecoveryRequired(fresh, id, "link_set_tx_queue") != nil ||
+		app.WSSRecoveryRequired(fresh, id, "link_set_tx_queue") != nil {
+		return txQueuePreview{}, record, stlerr.New(stlerr.CodeConflict, "link_set_tx_queue", string(id), string(record.Desired.Backend), "Saved Link or pending operation changed during preview")
 	}
 	return txQueuePreview{SchemaVersion: jsonSchemaVersion, LinkID: id, Current: queue, Requested: policy, DesiredLifecycle: lifecycle, Impact: impact, DependentLinks: app.KnownLocalDependents(fresh, id)}, record, nil
 }
@@ -134,8 +197,14 @@ func txQueueImpactText(p txQueuePreview) string {
 		return "Save local policy; the Link stays paused. Resume applies it."
 	case "no_change":
 		return "Already matches the observed local policy; no restart expected unless local state changes."
+	case "in_place_paused":
+		return "Apply to the verified retained local interface; the Link stays paused."
+	case "in_place":
+		return "Apply to the owned local interface without a forced restart; if local repair is needed, traffic may be interrupted."
+	case "may_repair":
+		return "Local interface state is unverified or drifted; the existing repair lifecycle may be needed. Traffic and dependent tunnels may be interrupted."
 	case "verify_paused":
-		return "Local absence is not verified. The edit can save only while the original Link is absent; it never resumes a paused Link."
+		return "Paused local state is not verified. The edit never resumes a paused Link; existing drift may require explicit reconciliation."
 	default:
 		return "The selected local helper/TUN may be recreated. Traffic and dependent tunnels may be interrupted."
 	}
@@ -240,7 +309,7 @@ func menuSavedTXQueue(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 		for _, dep := range p.DependentLinks {
 			menuCopyLine(out, "Dependent", string(dep))
 		}
-		menuNotice(out, "WARNING", "If recreation is needed, these Links may lose connectivity.")
+		menuNotice(out, "WARNING", "If local repair or recreation is needed, these Links may lose connectivity.")
 		choice.AllowDependent = true
 		token += " DEPENDENTS"
 	}

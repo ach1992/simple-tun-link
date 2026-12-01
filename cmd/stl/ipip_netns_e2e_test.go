@@ -115,6 +115,10 @@ func TestIPIPNetnsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal("initialize production IPIP backend", err)
 	}
+	if action == "queue-tuning" {
+		qualifyNativeTXQueue(t, root, id, adapter)
+		return
+	}
 	if action == "paused-remove-commit-fail" {
 		verifyNativePausedRemoveCompensation(t, root, id, adapter, locks, &effects)
 		return

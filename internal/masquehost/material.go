@@ -130,10 +130,7 @@ func (h *Host) inspectMaterial(link domain.Link) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	mtu := 1280
-	if link.MTU.Mode == domain.MTUManual {
-		mtu = link.MTU.Bytes
-	}
+	mtu := link.MASQUEMaterialMTU()
 	switch link.MASQUE.Role {
 	case "dial":
 		c, readErr := masque.ReadProtectedAgentConfig(agent)

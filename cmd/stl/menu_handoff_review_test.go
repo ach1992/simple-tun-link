@@ -832,7 +832,7 @@ func TestMASQUEInterruptedRemoveCleanupFailureReportsCommittedTruth(t *testing.T
 	}
 }
 
-func TestMASQUELocalQueueEditPreservesOriginalHandoff(t *testing.T) {
+func TestMASQUELocalTuningPreservesOriginalHandoff(t *testing.T) {
 	fixture := newMenuMASQUEFixture(t, false)
 	ctx := context.Background()
 	var selected domain.Link
@@ -844,6 +844,11 @@ func TestMASQUELocalQueueEditPreservesOriginalHandoff(t *testing.T) {
 			return errors.New("missing original Link")
 		}
 		record.Desired.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
+		edited, err := record.Desired.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
+		if err != nil {
+			return err
+		}
+		record.Desired = edited
 		selected = record.Desired
 		s.Upsert(record)
 		return nil

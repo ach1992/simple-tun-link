@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	SchemaVersion                   = 10
+	SchemaVersion                   = 11
+	preMASQUEMTUTuningSchemaVersion = 10
 	preReplacementSchemaVersion     = 9
 	preTXQueueSchemaVersion         = 8
 	preLocalActivationSchemaVersion = 7
@@ -391,12 +392,15 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
 	}
-	if snapshot.SchemaVersion <= preReplacementSchemaVersion {
+	if snapshot.SchemaVersion <= preMASQUEMTUTuningSchemaVersion {
 		var document any
 		if err := json.Unmarshal(raw, &document); err != nil {
 			return Snapshot{}, err
 		}
-		if containsStateField(document, "replacement_operations") {
+		if containsStateField(document, "mtu_tuning", "mtu_edit", "prior_mtu", "prior_mtu_tuning") {
+			return Snapshot{}, fmt.Errorf("pre-MASQUE-MTU-tuning State cannot carry local tuning authority")
+		}
+		if snapshot.SchemaVersion <= preReplacementSchemaVersion && containsStateField(document, "replacement_operations") {
 			return Snapshot{}, fmt.Errorf("pre-replacement State cannot carry replacement authority")
 		}
 		if snapshot.SchemaVersion <= preTXQueueSchemaVersion && containsStateField(document, "tx_queue", "queue_edit", "prior_tx_queue") {
@@ -536,7 +540,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
+	case preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:

@@ -103,6 +103,7 @@ type ManagedQUICBackend interface {
 
 type QUICDiagnostic struct {
 	LocalActivation     *LocalActivation `json:"local_activation,omitempty"`
+	ObservedTXQueue     *uint32          `json:"observed_tx_queue,omitempty"`
 	Interface           string           `json:"interface"`
 	IfIndex             int              `json:"ifindex"`
 	KernelPresent       bool             `json:"kernel_present"`

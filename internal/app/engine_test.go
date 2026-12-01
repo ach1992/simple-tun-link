@@ -21,6 +21,12 @@ type fakeObservation struct {
 }
 
 func (o fakeObservation) ObservedResources() []domain.ResourceClaim { return o.resources }
+func (o fakeObservation) LocalActivation() backend.LocalActivation {
+	if o.present {
+		return backend.LocalActivation{State: "up", IfIndex: 100}
+	}
+	return backend.LocalActivation{State: "absent"}
+}
 func (o fakeObservation) WSSOriginalIfIndex() int {
 	if o.present {
 		return 100

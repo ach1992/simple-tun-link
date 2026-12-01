@@ -398,6 +398,26 @@ actual kernel and helper processes with the test-only supervisor, not PID1
 or a physical two-host WAN. The existing pinned helper and both nft/legacy
 iptables readback dependencies must be available within the fixture.
 
+### Retained native MTU repair and managed Spoof local queue qualification
+
+The existing native namespace matrix exercises MTU editing with a nonempty
+retained-interface activation repair plan and rejected State publication. It
+checks the actual ifindex, MTU rollback, prior down state, committed records and
+successful subsequent Repair; a native WG vacancy case verifies reconstruction
+through the saved MTU CLI. No change to the original topology or peer is
+authorized solely by a tuning request.
+
+The same-repository hosted PR fixture
+`scripts/e2e/spoof-managed-local-queue.sh` runs the actual source-built helper
+under real PID1 systemd and the canonical selected-Link CLI/Engine with two
+independent local TUNs. It requires an otherwise vacant installed State root
+on a disposable runner, uses an empty outgoing Source inventory and an isolated
+synthetic veth, and performs no carrier packet experiment. It verifies exact
+helper/TUN ownership, local zero/nonzero/no-op/unmanaged queue values, durable
+policy, helper recreation before any Engine reapply, rejection of invalid
+ownership and unchanged independent MTU/sibling. It does not qualify remote
+delivery, adaptive MTU performance, WAN or physical reboot behavior.
+
 ### Optional QUIC over real kernel WireGuard private-L3 lab
 
 The strictly opt-in runner proves the actual pinned Hysteria v2.13.0

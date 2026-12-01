@@ -373,10 +373,13 @@ shared terminal transcripts, Issues or logs.
   in the original protected helper configuration. The helper creates its
   own TUN at that value and applies the same bound to packet buffers; the
   canonical Engine verifies the owner-marked interface and effective MTU
-  without a second, inconsistent netlink rewrite. Set matching endpoint
-  MTUs through the original Create/Import offer; changing an existing
-  committed MASQUE helper's MTU requires a fresh pairing rather than
-  changing only its kernel interface.
+  without a second, inconsistent netlink rewrite. The initial Create/Import offer carries the original configuration. An
+  endpoint-local Edit MTU retains that immutable material and sets the
+  startup size in the exact owned helper invocation; a changed size
+  requires helper/TUN recreation, not new credentials or kernel-only
+  editing. Auto uses the existing 1280-byte default, and Unmanaged
+  retains the last configured startup size without a live write.
+  Each endpoint remains independently configurable.
   Small private TCP/UDP receipts prove application connectivity, **not**
   physical-path PMTU, sustained performance or reboot recovery. Do not
   infer those outcomes from local setup or replace the required functional

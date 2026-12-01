@@ -70,7 +70,7 @@ func (c ListenAgentConfig) validate(offer bool) (netip.Addr, netip.Addr, error) 
 	if err != nil || !peer.Is4() || peer.IsUnspecified() || own == peer {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener peer private IPv4 invalid")
 	}
-	if c.MTU < 576 || c.MTU > 9000 {
+	if c.MTU < domain.MASQUEMinMTU || c.MTU > domain.MASQUEMaxMTU {
 		return netip.Addr{}, netip.Addr{}, errors.New("MASQUE listener TUN MTU is invalid")
 	}
 	if c.Transport != "" && c.Transport != domain.MASQUETransportH2 && c.Transport != domain.MASQUETransportH3 {

@@ -81,9 +81,6 @@ func CheckNativeActivation(t *testing.T, f ActivationFixture) {
 		"ensure": func() (app.Result, error) { return engine.Ensure(ctx, link) },
 		"import": func() (app.Result, error) { return engine.EnsureImported(ctx, link) },
 		"repair": func() (app.Result, error) { return engine.Repair(ctx, link.ID, nil) },
-		"set_mtu": func() (app.Result, error) {
-			return engine.SetMTU(ctx, link.ID, nil, domain.MTUPolicy{Mode: domain.MTUUnmanagedExplicit})
-		},
 		"restart": func() (app.Result, error) {
 			return engine.ActivateSaved(ctx, link.ID, app.ActivationRequest{Action: "restart"})
 		},
@@ -92,6 +89,15 @@ func CheckNativeActivation(t *testing.T, f ActivationFixture) {
 			t.Fatalf("%s bypass or wrong reason: %v", name, err)
 		}
 	}
+	// The explicit unmanaged opt-out is a local saved policy edit; it
+	// must never activate the original paused interface.
+	p := domain.MTUPolicy{Mode: domain.MTUUnmanagedExplicit}
+	edited, err := engine.SetMTU(ctx, link.ID, nil, p)
+	if err != nil || edited.Changed || !edited.DesiredChanged || !read().Paused || read().Desired.MTU != p ||
+		f.IsUp() || !slices.Equal(*f.Writes, []bool{false}) {
+		t.Fatalf("paused policy opt-out: %+v %v", edited, err)
+	}
+	link.MTU = p
 	if restored, err := engine.RestoreAll(ctx); err != nil || len(restored) != 0 || f.IsUp() {
 		t.Fatalf("restore reactivated pause: %v %v", restored, err)
 	}

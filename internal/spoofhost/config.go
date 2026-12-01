@@ -29,6 +29,11 @@ func normalizedConfig(link domain.Link) (Config, error) {
 	if link.Backend != domain.BackendSpoof {
 		return Config{}, errors.New("not a Spoof link")
 	}
+	// Queue is endpoint-local State, not immutable original peer topology.
+	if err := link.TXQueue.Validate(); err != nil {
+		return Config{}, err
+	}
+	link.TXQueue = domain.TXQueuePolicy{}
 	if link.Spoof.Role == "creator" {
 		link.Spoof.PeerPublicKey = ""
 	} // first binding lives in Engine State

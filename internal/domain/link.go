@@ -37,22 +37,27 @@ const (
 	EncapTLS    Encapsulation = "tls"
 )
 
-// SupportsLocalMTUEdit describes the currently implemented in-place lifecycle,
-// not a protocol or host limitation. Native adapters admit endpoint-local MTU
-// changes through the shared manager. WSS/QUIC/MASQUE/Spoof bind their helper
-// or protected generation to original topology; they need an explicit
-// generation-aware transition before their MTU may be edited.
+// SupportsLocalMTUEdit reports implemented retained and helper-owned transitions.
 func (b Backend) SupportsLocalMTUEdit() bool {
+	return b == BackendMASQUE || (b != BackendSpoof && b.UsesKernelTXQueue())
+}
+
+// SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
+func (b Backend) SupportsLocalTXQueueEdit() bool {
+	return b == BackendMASQUE || b.UsesKernelTXQueue()
+}
+
+// UsesKernelTXQueue identifies interfaces whose local queue can be applied
+// by the shared Engine transaction, rather than by a helper's creation path.
+func (b Backend) UsesKernelTXQueue() bool {
 	switch b {
-	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec:
+	case BackendGRE, BackendIPIP, BackendL2TPv3, BackendWireGuard, BackendIPsec,
+		BackendWireGuardWSS, BackendWireGuardQUIC, BackendSpoof:
 		return true
 	default:
 		return false
 	}
 }
-
-// SupportsLocalTXQueueEdit reports implemented endpoint-local queue editing.
-func (b Backend) SupportsLocalTXQueueEdit() bool { return b == BackendMASQUE }
 
 // SupportsLocalActivation reports implemented local lifecycle transitions.
 // Managed helpers and other native adapters need their own qualified transition,
@@ -228,14 +233,15 @@ const (
 )
 
 type MASQUEOptions struct {
-	Role           string `json:"role"`
-	TCPPort        uint16 `json:"tcp_port,omitempty"`
-	UDPPort        uint16 `json:"udp_port,omitempty"`
-	Transport      string `json:"transport,omitempty"`
-	TLSServerName  string `json:"tls_server_name"`
-	PublicTLS      bool   `json:"public_tls,omitempty"`
-	ServerTrust    string `json:"server_trust,omitempty"`
-	MaterialSHA256 string `json:"material_sha256"`
+	Role           string          `json:"role"`
+	TCPPort        uint16          `json:"tcp_port,omitempty"`
+	UDPPort        uint16          `json:"udp_port,omitempty"`
+	Transport      string          `json:"transport,omitempty"`
+	TLSServerName  string          `json:"tls_server_name"`
+	PublicTLS      bool            `json:"public_tls,omitempty"`
+	ServerTrust    string          `json:"server_trust,omitempty"`
+	MaterialSHA256 string          `json:"material_sha256"`
+	MTUTuning      MASQUEMTUTuning `json:"mtu_tuning,omitzero"`
 }
 
 // An omitted transport is the existing H2 State/material contract. Explicit
@@ -587,6 +593,9 @@ func (l Link) Validate() error {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "MASQUE options are only allowed with masque")
 	}
 	if l.Backend == BackendMASQUE {
+		if err := l.validateMASQUEMTUTuning(); err != nil {
+			return err
+		}
 		if l.Encapsulation != EncapTLS || (l.MASQUE.Role != "dial" && l.MASQUE.Role != "listen") ||
 			!l.MASQUE.ValidTransportPort() || strings.TrimSpace(l.MASQUE.TLSServerName) != l.MASQUE.TLSServerName ||
 			l.MASQUE.TLSServerName == "" || len(l.MASQUE.TLSServerName) > 253 ||

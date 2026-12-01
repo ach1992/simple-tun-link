@@ -96,6 +96,13 @@ func (e *Engine) InspectQUIC(ctx context.Context, id domain.LinkID) (QUICInspect
 			value = backend.LocalActivation{State: "unknown"}
 		}
 		d.LocalActivation = &value
+		if err == nil && value.IfIndex == d.IfIndex {
+			if queue, queueErr := e.queueIO.ObserveQueue(ctx, value, func(c context.Context) (backend.LocalActivation, error) {
+				return local.ObserveLocalActivation(c, r.Desired, r.OwnedResources)
+			}); queueErr == nil {
+				d.ObservedTXQueue = &queue
+			}
+		}
 	}
 	return d, nil
 }

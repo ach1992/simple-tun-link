@@ -86,7 +86,7 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		if !selectedRecord.Paused {
 			menuActionOption(out, "8", "Repair tunnel", "Reapply saved local settings; confirm", "REPAIR")
 		}
-		if !selectedRecord.Paused && selected.Backend.SupportsLocalMTUEdit() {
+		if selected.Backend.SupportsLocalMTUEdit() {
 			menuActionOption(out, "9", "Edit MTU", "Change this server's MTU policy; confirm", "APPLY")
 		}
 		if selected.Backend.SupportsLocalActivation() {
@@ -214,15 +214,15 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				actions := map[string]string{"10": "pause", "11": "resume", "12": "restart"}
 				code = menuSavedActivation(input, reader, out, errOut, options, selectedRecord, actions[action])
 			} else {
-				if selectedRecord.Paused {
-					menuNotice(out, "WARNING", "Resume the Link explicitly before Repair or Edit.")
+				if selectedRecord.Paused && !editMTU {
+					menuNotice(out, "WARNING", "Resume the Link explicitly before Repair.")
 					break
 				}
 				if editMTU && !selected.Backend.SupportsLocalMTUEdit() {
 					menuNotice(out, "WARNING", "In-place MTU editing is not implemented for this backend's original generation.")
 					break
 				}
-				code = menuSavedLifecycle(input, reader, out, errOut, options, selected, editMTU)
+				code = menuSavedLifecycle(input, reader, out, errOut, options, selectedRecord, editMTU)
 			}
 			if code != 0 {
 				menuAcknowledge(input, reader, out)

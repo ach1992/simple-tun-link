@@ -7,6 +7,12 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 )
 
+// SpoofQueueStartupClaim serializes committed queue publication with the
+// helper's own TUN startup. It is lock-only, never an ownership claim.
+func SpoofQueueStartupClaim(id domain.LinkID) domain.ResourceClaim {
+	return domain.ResourceClaim{Kind: "stl-spoof-queue-startup", Key: string(id)}
+}
+
 // SpoofRemovalReceipt reserves an exact old Link ID after canonical Remove.
 // Protected material is retired only after the same transaction proves the
 // host's original helper and TUN are gone. It contains no secret bytes.

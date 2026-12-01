@@ -35,7 +35,7 @@ assert_siblings() {
 sibling_alpha=$(record alpha "$sibling")
 sibling_beta=$(record beta "$sibling")
 assert_siblings
-state_for() { ip -n "$1" -j link show dev "$iface" | jq -c '.[0]|{ifindex,mtu}'; }
+state_for() { ip -n "$1" -j link show dev "$iface" | jq -c '.[0]|{ifindex,mtu,txqlen}'; }
 unit_for() { printf '%s/%s/runtime/stl-wss-%s.service.json' "$lab" "$1" "${id#lnk_}"; }
 assert_no_packets() {
   # A failed round trip cannot prove both one-way directions are quiescent.
@@ -77,8 +77,17 @@ assert_link_traffic() {
 }
 
 for side in alpha beta; do
-  ip -n "$side" link set dev "$iface" mtu 1337
+  original_index=$(ip -n "$side" -j link show dev "$iface" | jq -r '.[0].ifindex')
+  before_tuning=$(record "$side" "$id" | jq -cS 'del(.desired.mtu,.desired.tx_queue,.paused)')
+  invoke_json "$side" link set-mtu "$id" 1337 --confirm "$id" --json | jq -e --argjson ix "$original_index" '.local_activation.state=="up" and .local_activation.ifindex==$ix' >/dev/null
+  invoke_json "$side" link set-tx-queue "$id" 257 --confirm "$id" --json | jq -e --argjson ix "$original_index" '.local_activation.state=="up" and .local_activation.ifindex==$ix' >/dev/null
+  invoke_json "$side" link set-tx-queue "$id" 257 --confirm "$id" --json | jq -e '.changed==false and .desired_changed==false' >/dev/null
+  invoke_json "$side" link status "$id" --json | jq -e '.tx_queue.state=="matched" and .tx_queue.effective_packets==257' >/dev/null
+  test "$(record "$side" "$id" | jq -cS 'del(.desired.mtu,.desired.tx_queue,.paused)')" = "$before_tuning"
   original=$(state_for "$side")
+  jq -e --argjson ix "$original_index" '.ifindex==$ix and .mtu==1337 and .txqlen==257' <<<"$original" >/dev/null
+  assert_link_traffic
+  assert_siblings
   saved=$(record "$side" "$id" | jq -cS 'del(.paused)')
   unit=$(unit_for "$side")
   guard=$(python3 -c 'import hashlib,sys; print("stlwss_"+hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$id")
@@ -102,6 +111,14 @@ for side in alpha beta; do
   ip netns exec "$side" nft delete table inet "$guard"
   invoke "$side" link pause "$id" --confirm "$id" --json
   assert_paused
+  invoke_json "$side" link set-tx-queue "$id" 0 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  invoke_json "$side" link status "$id" --json | jq -e '.tx_queue.effective_packets==0 and .tx_queue.state=="matched"' >/dev/null
+  invoke_json "$side" link set-tx-queue "$id" 257 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  invoke_json "$side" link set-mtu "$id" 1320 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  ip -n "$side" -j link show dev "$iface" | jq -e '.[0].mtu==1320 and (.[0].flags|index("UP")==null)' >/dev/null
+  invoke_json "$side" link set-mtu "$id" 1337 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  assert_paused
+  echo "WSS_REAL_MTU_QUEUE_RETAINED_ACTIVE_PAUSED=PASS side=$side"
   ip netns exec "$side" nft delete table inet "$guard"
   invoke_json "$side" link status "$id" --json | jq -e '.local_activation.state=="unknown"' >/dev/null
   invoke_json "$side" link pause "$id" --confirm "$id" --json | jq -e '.changed==true and .desired_changed==false' >/dev/null

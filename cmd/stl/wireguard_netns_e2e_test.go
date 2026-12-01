@@ -229,6 +229,8 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		}
 	case "set-mtu":
 		call([]string{"link", "set-mtu", string(testID), "1300", "--confirm", string(testID), "--json"}, nil)
+	case "queue-tuning":
+		qualifyNativeTXQueue(t, root, testID, backendWG)
 	case "paused-remove-commit-fail":
 		verifyNativePausedRemoveCompensation(t, root, testID, backendWG, locks, &effects)
 	case "paused-absent-resume-ack-after", "paused-absent-resume-ack-before":

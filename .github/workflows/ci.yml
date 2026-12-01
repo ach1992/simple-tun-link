@@ -84,6 +84,7 @@ jobs:
           bash -n scripts/e2e/quic-helper-systemd.sh
           bash -n scripts/e2e/quic-managed-wireguard.sh
           bash -n scripts/e2e/masque-managed-lifecycle.sh
+          bash -n scripts/e2e/spoof-managed-local-queue.sh
           python3 -c 'import ast; ast.parse(open("scripts/e2e/quic-managed-supervisor.py").read())'
           python3 -c 'import ast; ast.parse(open("scripts/e2e/l2tpv3-tcp.py").read())'
           python3 -c 'import ast,sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' scripts/e2e/wss-negative-probe.py scripts/e2e/wss-r1-supervisor.py scripts/e2e/wss-r2-nft-crash.py scripts/e2e/wss-r2-legacy-drift.py scripts/e2e/wss-r2-wg-crash.py scripts/e2e/wss-r4-partial-wg.py scripts/e2e/wss-r4-guard-interloper.py
@@ -101,6 +102,23 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Spoof local TUN queue and readiness (no carrier traffic)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          go test -c -o "$fixture/spoofhost.test" ./internal/spoofhost
+          sudo modprobe tun
+          sudo unshare --mount --net --fork bash -euo pipefail -c '
+            mount --make-rprivate /
+            mount -t sysfs sysfs /sys
+            STL_SPOOF_STARTUP_ACCEPTANCE=1 "$1" -test.run "^TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute$" -test.v
+          ' bash "$fixture/spoofhost.test"
+      - name: Managed Spoof local TX Queue (real helper, no carrier traffic)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: bash scripts/e2e/spoof-managed-local-queue.sh
       - name: Mixed WSS and QUIC guard provenance fixtures
         run: go test -tags stl_e2e_lab ./internal/linux -run TestManagedWGIngressSiblings -count=1
       - name: Offline installer regression

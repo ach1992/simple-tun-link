@@ -139,6 +139,10 @@ func TestGRENetnsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal("initialize production GRE backend", err)
 	}
+	if action == "queue-tuning" {
+		qualifyNativeTXQueue(t, root, id, gre)
+		return
+	}
 	if action == "paused-remove-commit-fail" {
 		verifyNativePausedRemoveCompensation(t, root, id, gre, locks, &effects)
 		return

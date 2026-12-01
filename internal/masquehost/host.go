@@ -318,7 +318,7 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 	if err != nil || !before.SameRuntime(expected) {
 		return fail(errors.New("MASQUE original host generation changed before start"))
 	}
-	if before.RuntimeReady && before.MatchesTXQueue(link.TXQueue) {
+	if before.RuntimeReady && before.MatchesTXQueue(link.TXQueue) && before.MatchesMTU(link) {
 		if err := lease.Release(op); err != nil {
 			return fail(err)
 		}
@@ -365,7 +365,8 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 		if e == nil && (!now.UnitExists || !now.UnitOwned || now.UnitGeneration != generation) {
 			return uncertain(errors.New("MASQUE started unit owner changed"))
 		}
-		if e == nil && now.RuntimeReady && now.MatchesTXQueue(link.TXQueue) {
+		if e == nil && now.RuntimeReady && now.MatchesTXQueue(link.TXQueue) && now.MatchesMTU(link) &&
+			(link.MASQUE.MTUTuning == (domain.MASQUEMTUTuning{}) || now.MTUBytes == link.MASQUERuntimeMTU()) {
 			if err := lease.Release(wait); err != nil {
 				return uncertain(err)
 			}
@@ -413,7 +414,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 		return nil, errors.New("MASQUE original host generation changed before stop")
 	}
 	if !prior.UnitOwned || prior.InterfaceExists && !prior.InterfaceOwned ||
-		(prior.UnitActive && (pin == nil || !pin.alive())) ||
+		(prior.UnitActive && (pin == nil || !pin.Alive())) ||
 		(!prior.UnitActive && prior.UnitState != "inactive/dead" && prior.UnitState != "failed/failed") {
 		return nil, errors.New("MASQUE stop cannot prove original service/interface identity")
 	}
@@ -430,7 +431,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 		return nil, fmt.Errorf("MASQUE referenced stop did not prove original unit quiescence: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
 	if pin != nil {
-		gone, err := pin.exited()
+		gone, err := pin.Exited()
 		if err != nil || !gone {
 			return nil, errors.Join(errors.New("MASQUE original process exit unverified"), err, core.ErrIndeterminateHostEffect)
 		}
