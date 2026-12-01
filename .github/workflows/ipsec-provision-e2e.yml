@@ -4,21 +4,14 @@
 name: Disposable native IPsec provisioning E2E
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/ipsec-provision-e2e.yml'
-      - 'internal/backend/ipsec/**'
-      - 'cmd/stl/**'
-      - 'internal/maintenance/**'
-      - 'scripts/e2e/ipsec-**'
-      - 'scripts/install.sh'
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   real-native-service:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-22.04
     timeout-minutes: 38
     steps:
@@ -172,7 +165,7 @@ jobs:
             # production manager identity before the first-start probe;
             # never relax attestation or retry after a partial mutation.
             manager_ready=0
-            for attempt in {1..40}; do
+            for _ in {1..40}; do
               if docker exec "$cid" /bin/bash -c '
                 info=$(/usr/bin/busctl --system status org.freedesktop.systemd1 2>/dev/null) || exit 1
                 grep -Fxq "PID=1" <<< "$info" &&
@@ -220,7 +213,7 @@ jobs:
   # D-Bus property. This job proves both safety and genuine clean STOP on
   # that actual manager instead of using a mocked version string.
   official-v249-vendor-stop:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-22.04
     timeout-minutes: 28
     steps:

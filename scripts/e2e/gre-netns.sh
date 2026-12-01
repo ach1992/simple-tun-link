@@ -165,9 +165,11 @@ run_side() {
     "$workdir/gre-e2e.test" -test.run '^TestGRENetnsE2E$' -test.v
 }
 
+# Reachability checkpoints, not timing tests: retain both probes and
+# reply timeouts without a one-second gap between successful probes.
 traffic() {
-  ip netns exec "$ns_a" ping -n -c 2 -W 2 -I "10.81.$octet.0" "10.81.$octet.1" >/dev/null
-  ip netns exec "$ns_b" ping -n -c 2 -W 2 -I "10.81.$octet.1" "10.81.$octet.0" >/dev/null
+  ip netns exec "$ns_a" ping -n -i 0.2 -c 2 -W 2 -I "10.81.$octet.0" "10.81.$octet.1" >/dev/null
+  ip netns exec "$ns_b" ping -n -i 0.2 -c 2 -W 2 -I "10.81.$octet.1" "10.81.$octet.0" >/dev/null
   printf 'GRE_%s_BIDIRECTIONAL=PASS\n' "$mode"
 }
 
@@ -352,8 +354,8 @@ select_ipip_mode() {
 }
 
 ipip_traffic() {
-  ip netns exec "$ns_a" ping -n -c 2 -W 2 -I "10.82.$ipip_octet.0" "10.82.$ipip_octet.1" >/dev/null
-  ip netns exec "$ns_b" ping -n -c 2 -W 2 -I "10.82.$ipip_octet.1" "10.82.$ipip_octet.0" >/dev/null
+  ip netns exec "$ns_a" ping -n -i 0.2 -c 2 -W 2 -I "10.82.$ipip_octet.0" "10.82.$ipip_octet.1" >/dev/null
+  ip netns exec "$ns_b" ping -n -i 0.2 -c 2 -W 2 -I "10.82.$ipip_octet.1" "10.82.$ipip_octet.0" >/dev/null
   printf 'IPIP_%s_BIDIRECTIONAL=PASS\n' "$ipip_mode"
 }
 

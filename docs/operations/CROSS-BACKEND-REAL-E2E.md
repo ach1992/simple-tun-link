@@ -117,13 +117,17 @@ public provider carries protocol 115.
 
 ## Exact-source CI and evidence
 
-The opt-in
+CI calls the reusable
 [`cross-backend-e2e.yml`](../../.github/workflows/cross-backend-e2e.yml)
-workflow can run the privileged matrix on dedicated GitHub-hosted
-native AMD64 and ARM64 VMs for eligible runtime/E2E PRs.
-Each guest Ubuntu/Debian userspace shares its runner's
-kernel; native execution is **not** independent boot
-of those distribution kernels. Source-only Go tests,
+workflow when the [qualification plan](../DEVELOPMENT.md#ci-selection-and-evidence)
+selects the cross-backend suite. The full matrix has four independently
+scheduled native AMD64/ARM64 × Ubuntu/Debian guest cells; all four
+must pass to claim full matrix acceptance. The driver defaults to both
+distributions for manual reproduction. With
+`STL_E2E_CROSS_DISTRO=ubuntu` or `debian`, it runs only that guest
+and reports selected-guest evidence, not a full two-distribution pass.
+Each guest userspace shares its runner's kernel; native execution is
+**not** independent boot of those distribution kernels. Source-only Go tests,
 script syntax, offline installer smoke or cross-compilation
 cannot replace live packet evidence.
 

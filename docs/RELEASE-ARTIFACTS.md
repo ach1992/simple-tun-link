@@ -111,8 +111,12 @@ strict size bounds, safe extraction and internal checksum coverage.
 
 CI exercises exact candidate checksums, native-architecture single-file
 install/no-op, changed-arch and tampered transfer refusal, plus the existing
-canonical transactional rollback/foreign ownership tests. Disposable native
-Debian/Ubuntu guest tests separately prove real selected signed-APT behavior.
+canonical transactional rollback/foreign ownership tests. The AMD64
+snapshot smoke belongs to the required `go` gate; the ARM64 smoke runs
+once in the selected package qualification, not again in network E2E.
+Disposable native Debian/Ubuntu guest tests separately prove real
+selected signed-APT behavior. See [CI selection](DEVELOPMENT.md#ci-selection-and-evidence)
+for scope and the full-qualification override.
 Tests cannot substitute for actual publication, physical host acceptance,
 reboot restoration or multi-host WAN traffic.
 

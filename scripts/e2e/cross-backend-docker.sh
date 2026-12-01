@@ -38,7 +38,16 @@ echo "CROSS_BACKEND_REAL_KERNEL_ARCH=$host_arch"
 # these task-only images using cross-backend.Dockerfile first.
 ubuntu_image="${STL_E2E_IMAGE_UBUNTU:-stl-cross-backend:ubuntu24}"
 debian_image="${STL_E2E_IMAGE_DEBIAN:-stl-cross-backend:debian13}"
-for image in "$ubuntu_image" "$debian_image"; do
+# Manual reproduction still defaults to both guests. The hosted matrix
+# selects one per native runner, without claiming the other guest passed.
+case "${STL_E2E_CROSS_DISTRO:-both}" in
+  both) guests=("ubuntu:$ubuntu_image" "debian:$debian_image") ;;
+  ubuntu) guests=("ubuntu:$ubuntu_image") ;;
+  debian) guests=("debian:$debian_image") ;;
+  *) echo 'REFUSED: unknown cross-backend fixture distribution' >&2; exit 2 ;;
+esac
+for entry in "${guests[@]}"; do
+  image="${entry#*:}"
   docker image inspect -- "$image" >/dev/null || {
     echo "MISSING_DISPOSABLE_IMAGE=$image" >&2; exit 2;
   }
@@ -87,7 +96,7 @@ echo "CROSS_BACKEND_SOURCE_SHA=$source_sha"
 echo "CROSS_BACKEND_TEST_BINARY_SHA256=$binary_sha"
 echo "CROSS_BACKEND_BUILDER=$(go version)"
 echo 'CROSS_BACKEND_SCOPE=DISCONNECTED_CONTAINER_TWO_FRESH_NETNS_NO_HOST_NETWORK_MUTATION'
-for entry in "ubuntu:$ubuntu_image" "debian:$debian_image"; do
+for entry in "${guests[@]}"; do
   distro="${entry%%:*}"
   image="${entry#*:}"
   image_id="$(docker image inspect --format '{{.Id}}' "$image")"
@@ -141,4 +150,8 @@ for entry in "ubuntu:$ubuntu_image" "debian:$debian_image"; do
     '
   echo "CROSS_BACKEND_$distro=PASS"
 done
-echo 'CROSS_BACKEND_UBUNTU_DEBIAN_REAL_E2E=PASS'
+if (( ${#guests[@]} == 2 )); then
+  echo 'CROSS_BACKEND_UBUNTU_DEBIAN_REAL_E2E=PASS'
+else
+  echo "CROSS_BACKEND_SELECTED_$distro=PASS"
+fi
