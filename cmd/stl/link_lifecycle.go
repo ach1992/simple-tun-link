@@ -546,6 +546,13 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ReasonCode = "ipip_kernel_inventory_unverified"
 			safe.NextStep = "On THIS server inspect ip -details -json link show type ipip and the ipip module. Invalid/incomplete inventory is not a free interface or an empty Link list. Correct module/iproute2 readiness before retrying; do not erase State or other interfaces. Engine did not invoke host Apply."
 		case observedPublic != nil && observedPublic.Code == stlerr.CodeConflict &&
+			observedPublic.Backend == string(domain.BackendIPIP) &&
+			observedPublic.ReasonCode == "ipip_underlay_pair_occupied" &&
+			(evidence.Stage == "validate" || evidence.Stage == "plan") &&
+			evidence.HostMutation == "not_attempted" && evidence.DesiredState == "no_commit_attempted" &&
+			evidence.Rollback == "not_required":
+			safe.ReasonCode, safe.Detail, safe.NextStep = observedPublic.ReasonCode, observedPublic.Detail, observedPublic.NextStep
+		case observedPublic != nil && observedPublic.Code == stlerr.CodeConflict &&
 			observedPublic.Backend == string(domain.BackendIPsec) &&
 			observedPublic.ReasonCode == "ipsec_mtu_repair_required" &&
 			(observedPublic.ObjectID != "" && domain.LinkID(observedPublic.ObjectID).Validate() == nil) &&
@@ -706,6 +713,11 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			if evidence != nil && evidence.DesiredState == "visible_unconfirmed" {
 				safe.ReasonCode = "state_publication_uncertain"
 			}
+		case "quic_manager_environment_unverified":
+			if evidence != nil && evidence.HostMutation == "not_attempted" && evidence.DesiredState == "no_commit_attempted" && evidence.Rollback == "not_required" &&
+				!errors.Is(observed, context.DeadlineExceeded) && !errors.Is(observed, context.Canceled) {
+				safe.ReasonCode, safe.Detail, safe.NextStep = observedPublic.ReasonCode, observedPublic.Detail, observedPublic.NextStep
+			}
 		case "quic_activation_journal_not_published", "quic_activation_journal_publication_unverified", "quic_helper_udp_occupied":
 			if evidence != nil && evidence.HostMutation == "not_attempted" {
 				safe.ReasonCode, safe.NextStep = observedPublic.ReasonCode, observedPublic.NextStep
@@ -716,6 +728,11 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 	// guidance. Do not expose private desired State or infer a safe retry.
 	if observedPublic != nil && evidence != nil && evidence.HostMutation == "not_attempted" {
 		switch observedPublic.ReasonCode {
+		case "ipsec_import_intent_conflict", "ipsec_import_psk_conflict":
+			if observedPublic.Backend == string(domain.BackendIPsec) && operation == "link_import" &&
+				evidence.Stage == "preflight" && evidence.DesiredState == "no_commit_attempted" && evidence.Rollback == "not_required" {
+				safe.ReasonCode, safe.Detail, safe.NextStep = observedPublic.ReasonCode, observedPublic.Detail, observedPublic.NextStep
+			}
 		case "wss_forward_udp_occupied":
 			if observedPublic.Backend == string(domain.BackendWireGuardWSS) &&
 				domain.LinkID(observedPublic.ObjectID).Validate() == nil && evidence.Stage == "validate" {

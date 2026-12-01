@@ -344,3 +344,22 @@ func TestLifecycleIPIPMalformedInventoryPreservesActionableSafeReason(t *testing
 		t.Fatalf("IPIP reason/stage/action lost at CLI Engine boundary: %+v", response)
 	}
 }
+
+func TestTypedPairAndManagerFailuresRemainActionableAtCLI(t *testing.T) {
+	id := "lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		err         *stlerr.Error
+		stage, want string
+	}{
+		{stlerr.IPIPUnderlayPairOccupied("ipip_validate", id), "validate", "ipip_underlay_pair_occupied"},
+		{&stlerr.Error{Code: stlerr.CodeInspect, Operation: "quic_helper_inspect", ObjectID: id, Backend: string(domain.BackendWireGuardQUIC), ReasonCode: "quic_manager_environment_unverified", Detail: "unsupported inherited setting", NextStep: "Inspect environment variable names privately"}, "helper_inspect", "quic_manager_environment_unverified"},
+	} {
+		var stdout, stderr bytes.Buffer
+		observed := stlerr.WithEvidence(tc.err, stlerr.OperationEvidence{Stage: tc.stage, HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
+		exit := lifecycleFailureWithEvidence(&stdout, &stderr, true, tc.err.Code, "link_ensure", nil, "generic failure", stlerr.EvidenceOf(observed), observed)
+		var response lifecycleFailureResponse
+		if exit == 0 || json.Unmarshal(stdout.Bytes(), &response) != nil || response.Error == nil || response.Error.ReasonCode != tc.want || response.Error.Detail != tc.err.Detail || response.Error.NextStep != tc.err.NextStep {
+			t.Fatalf("typed cause lost: %d %+v", exit, response.Error)
+		}
+	}
+}

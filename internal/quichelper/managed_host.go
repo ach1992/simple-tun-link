@@ -732,6 +732,10 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 			detail += "; the trusted local system-manager tool is unavailable"
 		}
 	}
+	if errors.Is(cause, errManagerEnvironmentUnverified) {
+		reason = "manager_environment_unverified"
+		detail = "QUIC system manager environment contains an unsupported or unverified inherited setting"
+	}
 	code := stlerr.CodeInspect
 	mutation := "not_attempted"
 	if changed {
@@ -741,6 +745,8 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 	err.ReasonCode = "quic_" + reason
 	err.NextStep = "inspect this Link's QUIC diagnostics and the retained operation journal before retrying"
 	switch reason {
+	case "manager_environment_unverified":
+		err.NextStep = "Inspect the local system manager environment variable names privately; do not expose values or change host-wide settings blindly."
 	case "executable_drift":
 		err.NextStep = "verify the installed pinned Hysteria release and original executable identity; preserve the Link generation"
 	case "material_drift", "material_invalid":

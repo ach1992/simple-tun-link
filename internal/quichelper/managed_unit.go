@@ -70,6 +70,9 @@ func verifyManagedUnitProperties(v map[string]string, s unitSpec, requireActive 
 		if key == "EnvironmentFiles" && !ok {
 			continue
 		}
+		if key == "UnsetEnvironment" && s.allowLegacyLocale && got == legacyHelperUnsetEnvironment {
+			continue
+		}
 		if !ok || got != want {
 			return fmt.Errorf("managed QUIC unit security differs: %s", key)
 		}
@@ -154,9 +157,13 @@ func inspectManagedUnit(ctx context.Context, s unitSpec) (managedUnitObservation
 	if err != nil {
 		return result, err
 	}
-	if env, ok := manager["Environment"]; !ok || !safeManagerEnvironment(env) {
-		return result, fmt.Errorf("QUIC manager has an unapproved inherited environment")
+	env, ok := manager["Environment"]
+	if !ok || !safeManagerEnvironment(env) {
+		return result, errManagerEnvironmentUnverified
 	}
+	// The preceding released policy did not unset LANGUAGE. It is safe
+	// to inspect that exact definition only with a verified absent key.
+	s.allowLegacyLocale = !managerHasLanguage(env)
 	values, err := queryManagedUnit(ctx, s.Name)
 	if err != nil {
 		return result, err
@@ -243,7 +250,8 @@ func observeManagedProcess(ctx context.Context, s unitSpec, v map[string]string)
 	if err := verifyManagedUnitProperties(again, s, true); err != nil {
 		return nil, err
 	}
-	if again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] {
+	if again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] ||
+		again["UnsetEnvironment"] != v["UnsetEnvironment"] {
 		return nil, fmt.Errorf("managed QUIC invocation changed during inspection")
 	}
 	second, err := observeProcessEnvironment(pid, s, again, true)
@@ -312,6 +320,7 @@ func resetFailedManagedUnit(ctx context.Context, s unitSpec) error {
 	if !before.Loaded {
 		return nil
 	}
+	s.allowLegacyLocale = before.Values["UnsetEnvironment"] == legacyHelperUnsetEnvironment
 	if !managedTerminalFailure(before) {
 		return fmt.Errorf("managed QUIC reset requires its verified terminal failed state")
 	}
@@ -343,6 +352,9 @@ func resetFailedManagedUnit(ctx context.Context, s unitSpec) error {
 				return errors.Join(core.ErrIndeterminateHostEffect, err, fmt.Errorf("managed QUIC terminal reset vacancy or host identity changed"))
 			}
 			return nil
+		}
+		if values["UnsetEnvironment"] != before.Values["UnsetEnvironment"] {
+			return errors.Join(core.ErrIndeterminateHostEffect, fmt.Errorf("managed QUIC unit environment policy changed during reset"))
 		}
 		if err := verifyManagedUnitProperties(values, s, false); err != nil {
 			return errors.Join(core.ErrIndeterminateHostEffect, err)

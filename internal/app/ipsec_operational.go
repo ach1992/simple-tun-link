@@ -31,6 +31,11 @@ func (e *Engine) ActivateStagedIPsec(ctx context.Context, id domain.LinkID) (Res
 		return Result{}, stlerr.New(stlerr.CodeState, "ipsec_activate", string(id), "ipsec", "Link lock unavailable")
 	}
 	defer unlock()
+	return e.activateStagedIPsecLocked(ctx, id)
+}
+
+// Caller holds the maintenance and exact Link locks.
+func (e *Engine) activateStagedIPsecLocked(ctx context.Context, id domain.LinkID) (Result, error) {
 	snapshot, err := e.store.Load(ctx)
 	if err != nil {
 		return Result{}, stlerr.New(stlerr.CodeState, "ipsec_activate", string(id), "ipsec", "cannot read protected public intent")

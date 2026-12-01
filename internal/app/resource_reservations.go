@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/composition"
@@ -47,6 +48,9 @@ type resourceConflict struct {
 }
 
 func (c resourceConflict) rejection(id domain.LinkID) error {
+	if c.Wanted.Kind == domain.ResourceBackendID && strings.HasPrefix(c.Wanted.Key, "ipip/underlay/") {
+		return stlerr.IPIPUnderlayPairOccupied("validate_resources", string(id))
+	}
 	return stlerr.New(stlerr.CodeConflict, "validate_resources", string(id), "", c.detail)
 }
 
