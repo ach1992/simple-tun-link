@@ -3,9 +3,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
@@ -41,6 +44,92 @@ func (f *nativeCompensationEffects) deleteLink(ctx context.Context, index int) e
 	}
 	f.deletes++
 	return nil
+}
+
+// qualifyNativeTXQueue drives the public selected-Link CLI against an
+// existing, isolated interface in both active and paused fixtures. A zero
+// setting is readback evidence, not a claim of packet delivery at zero.
+func qualifyNativeTXQueue(t *testing.T, root string, id domain.LinkID, impl backend.Backend) {
+	t.Helper()
+	ctx := t.Context()
+	store := state.NewFileStore(root)
+	before, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, ok := before.Find(id)
+	if !ok {
+		t.Fatal("missing committed native fixture")
+	}
+	observer := impl.(backend.LocalActivationObserver)
+	target, err := observer.ObserveLocalActivation(ctx, prior.Desired, prior.OwnedResources)
+	if err != nil || target.IfIndex <= 0 || (target.State != "up" && target.State != "down") {
+		t.Fatalf("unverified fixture target: %+v %v", target, err)
+	}
+	initial, err := linux.ReadLinkTXQueueByIndex(ctx, target.IfIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{impl}, probeRunner: linux.ExecRunner{},
+		mtuManager: managedmtu.HostMTUManager{Runner: linux.ExecRunner{}, SetByIndex: linux.SetLinkMTUByIndex}}
+	call := func(args ...string) []byte {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		args = append([]string{"link"}, args...)
+		if exit := runWithRuntimeInput(args, bytes.NewReader(nil), &out, &errOut, opts); exit != 0 {
+			t.Fatalf("native queue CLI %v: exit=%d %s %s", args, exit, out.String(), errOut.String())
+		}
+		return out.Bytes()
+	}
+	edit := func(raw string, want uint32, managed bool) lifecycleResultResponse {
+		t.Helper()
+		var r lifecycleResultResponse
+		if err := json.Unmarshal(call("set-tx-queue", string(id), raw, "--confirm", string(id), "--json"), &r); err != nil ||
+			r.TXQueuePolicy == nil || *r.TXQueuePolicy != (domain.TXQueuePolicy{Managed: managed, Packets: want}) ||
+			r.LocalActivation == nil || *r.LocalActivation != target {
+			t.Fatalf("wrong queue edit result: %+v %v", r, err)
+		}
+		return r
+	}
+	check := func(want uint32, policy domain.TXQueuePolicy) {
+		t.Helper()
+		var status linkStatusResponse
+		if err := json.Unmarshal(call("status", string(id), "--json"), &status); err != nil || status.TXQueue == nil ||
+			status.TXQueue.Saved != policy || status.TXQueue.EffectivePackets == nil || *status.TXQueue.EffectivePackets != want ||
+			status.LocalActivation == nil || *status.LocalActivation != target {
+			t.Fatalf("unverified queue status: %+v %v", status, err)
+		}
+		actual, err := linux.ReadLinkTXQueueByIndex(ctx, target.IfIndex)
+		if err != nil || actual != want {
+			t.Fatalf("kernel queue want=%d got=%d %v", want, actual, err)
+		}
+	}
+	for _, n := range []uint32{0, 257} {
+		p := domain.TXQueuePolicy{Managed: true, Packets: n}
+		raw := strconv.FormatUint(uint64(n), 10)
+		edit(raw, n, true)
+		check(n, p)
+		if repeat := edit(raw, n, true); repeat.Changed || repeat.DesiredChanged == nil || *repeat.DesiredChanged {
+			t.Fatal("no-op queue edit changed host or intent")
+		}
+	}
+	edit(strconv.FormatUint(uint64(initial), 10), initial, true)
+	if !prior.Desired.TXQueue.Managed {
+		r := edit("unmanaged", 0, false)
+		if r.Changed {
+			t.Fatal("unmanaged opt-out wrote or reset queue")
+		}
+		check(initial, domain.TXQueuePolicy{})
+	} else {
+		p := prior.Desired.TXQueue
+		edit(strconv.FormatUint(uint64(p.Packets), 10), p.Packets, true)
+		check(p.Packets, p)
+	}
+	after, err := store.Load(ctx)
+	if err != nil || !reflect.DeepEqual(before.Links, after.Links) {
+		t.Fatalf("queue qualification changed original/sibling saved intent: %v", err)
+	}
+	t.Logf("NATIVE_LOCAL_TX_QUEUE_REAL_CLI=PASS backend=%s encap=%s lifecycle=%s", impl.Kind(), prior.Desired.Encapsulation, target.State)
 }
 
 func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.LinkID, impl backend.Backend, locks *state.LockManager, effects *nativeCompensationEffects) {
@@ -81,15 +170,40 @@ func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.L
 		return 0
 	}
 	priorMTU := mtu(seen.IfIndex)
+	initialQueue, err := linux.ReadLinkTXQueueByIndex(ctx, seen.IfIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
 	registry, err := backend.NewRegistry(impl)
 	if err != nil {
 		t.Fatal(err)
 	}
+	setup, err := app.New(registry, committed, locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup.SetQueueIO(kernelQueueIO())
+	originalQueue := original.Desired.TXQueue
+	if _, err := setup.SetTXQueue(ctx, id, domain.TXQueuePolicy{Managed: true, Packets: 301}, app.ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate actual host drift on the verified paused original, not another
+	// Link. Remove compensation must restore this observed value, not 301.
+	const actualQueue uint32 = 389
+	if err := linux.SetLinkTXQueueByIndex(ctx, seen.IfIndex, actualQueue); err != nil {
+		t.Fatal(err)
+	}
+	before, err = committed.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, _ = before.Find(id)
 	engine, err := app.New(registry, &backendtest.PrePublicationFailureStore{Store: committed, Reject: true}, locks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	engine.SetMTUManager(managedmtu.HostMTUManager{Runner: linux.ExecRunner{}, SetByIndex: linux.SetLinkMTUByIndex})
+	engine.SetQueueIO(kernelQueueIO())
 	result, err := engine.Remove(ctx, id)
 	ev := stlerr.EvidenceOf(err)
 	if result.Removed || stlerr.CodeOf(err) != stlerr.CodeState || ev == nil || ev.Stage != "state_commit" ||
@@ -122,6 +236,21 @@ func verifyNativePausedRemoveCompensation(t *testing.T, root string, id domain.L
 		}
 		t.Logf("NATIVE_PAUSED_REMOVE_MTU_COMPENSATION=PASS backend=%s mtu=%d", impl.Kind(), priorMTU)
 	}
+	gotQueue, err := linux.ReadLinkTXQueueByIndex(ctx, now.IfIndex)
+	if err != nil || gotQueue != actualQueue {
+		t.Fatalf("compensating queue want=%d got=%d %v", actualQueue, gotQueue, err)
+	}
+	// Restore fixture policy. Unmanaged makes no write; use a selected managed
+	// edit to restore the exact initial kernel value before opting out.
+	if !originalQueue.Managed {
+		if _, err := setup.SetTXQueue(ctx, id, domain.TXQueuePolicy{Managed: true, Packets: initialQueue}, app.ActivationRequest{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := setup.SetTXQueue(ctx, id, originalQueue, app.ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("NATIVE_PAUSED_REMOVE_TX_QUEUE_COMPENSATION=PASS backend=%s packets=%d", impl.Kind(), actualQueue)
 	t.Logf("NATIVE_PAUSED_REMOVE_COMMIT_COMPENSATION=PASS backend=%s encap=%s deletes=%d admin_up_writes=%d", impl.Kind(), saved.Desired.Encapsulation, effects.deletes, effects.upWrites)
 }
 

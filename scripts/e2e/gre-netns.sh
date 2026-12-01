@@ -268,8 +268,11 @@ for selected_mode in native fou gue; do
   selected_octet="$octet"
   selected_dev="stl${link_id:4:12}"
   before_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")"
+  run_side a queue-tuning
+  traffic
   run_side a pause
   run_side a pause-again
+  run_side a queue-tuning
   run_side a paused-status
   if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.81.$selected_octet.1" "10.81.$selected_octet.0" >/dev/null 2>&1; then
     echo "FAIL: paused GRE still delivers peer traffic" >&2; exit 1
@@ -496,7 +499,9 @@ if [[ -v STL_E2E_CROSS_WG && "$STL_E2E_CROSS_WG" == approved ]]; then
   run_cross_wg_side a active-down-status
   run_cross_wg_side a activate-resume
   run_cross_wg_side a set-mtu
+  run_cross_wg_side a queue-tuning
   run_cross_wg_side a pause
+  run_cross_wg_side a queue-tuning
   run_cross_wg_side a paused-remove-commit-fail
   run_cross_wg_side a paused-status
   if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I 10.83.10.1 10.83.10.0 >/dev/null 2>&1; then
@@ -1000,8 +1005,11 @@ for selected_ipip_mode in native fou gue; do
   run_ipip_side b diagnose
   selected_dev="sti${ipip_id:4:12}"
   before_index="$(ip netns exec "$ns_a" cat "/sys/class/net/$selected_dev/ifindex")"
+  run_ipip_side a queue-tuning
+  ipip_traffic
   run_ipip_side a pause
   run_ipip_side a pause-again
+  run_ipip_side a queue-tuning
   run_ipip_side a paused-status
   if ip netns exec "$ns_b" ping -n -c 1 -W 1 -I "10.82.$ipip_octet.1" "10.82.$ipip_octet.0" >/dev/null 2>&1; then
     echo "FAIL: paused IPIP still delivers peer traffic" >&2; exit 1

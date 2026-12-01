@@ -1718,7 +1718,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 	}
 	var localActivation *backend.LocalActivation
-	if localTransition || queueEdit {
+	if localTransition || tuningEdit {
 		witness, ok := verifiedObservation.(interface {
 			LocalActivation() backend.LocalActivation
 		})

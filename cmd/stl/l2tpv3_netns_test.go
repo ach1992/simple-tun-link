@@ -297,6 +297,8 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 		if err != nil || after != prior {
 			t.Fatalf("paused restore changed generation/state: %+v -> %+v %v", prior, after, err)
 		}
+	case "queue-tuning":
+		qualifyNativeTXQueue(t, root, link.ID, b)
 	case "paused-remove-commit-fail":
 		name, err := l2tp.InterfaceName(link.ID)
 		if err != nil {

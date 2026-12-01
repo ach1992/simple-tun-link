@@ -166,10 +166,13 @@ primary_ping() {
   ip netns exec "$ns_a" ping -n -q -I 10.253.115.1 -c 2 -W 2 10.253.115.2
   ip netns exec "$ns_b" ping -n -q -I 10.253.115.2 -c 2 -W 2 10.253.115.1
 }
+run_engine a queue-tuning
+primary_ping
 run_engine a pause-commit-fail
 primary_ping
 run_engine a pause
 run_engine a pause-again
+run_engine a queue-tuning
 run_engine a paused-status
 run_engine a restore-skip
 if ip netns exec "$ns_a" ping -n -q -I 10.253.115.1 -c 1 -W 1 10.253.115.2; then
