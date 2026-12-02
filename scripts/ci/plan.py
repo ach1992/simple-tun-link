@@ -92,8 +92,10 @@ EXACT = {
         "scripts/e2e/installed-mirror-fixture.py",
         "scripts/e2e/terminal-offline-update.py",
         "scripts/e2e/snapshot-install-smoke.sh",
-        "scripts/e2e/terminal-operator-smoke.py",
     ), ("package",)),
+    # The installed PTY driver is shared by the AMD64 snapshot step and
+    # the ARM64 snapshot inside the package qualification matrix.
+    "scripts/e2e/terminal-operator-smoke.py": ("package", "snapshot"),
 }
 
 

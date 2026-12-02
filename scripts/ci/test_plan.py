@@ -41,6 +41,37 @@ class PlanTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual(select(paths), expected)
 
+    def test_shared_installed_fixture_routes(self):
+        # Both architecture-specific snapshot consumers execute this PTY
+        # driver. The native package matrix alone cannot cover AMD64.
+        path = "scripts/e2e/terminal-operator-smoke.py"
+        expected = {"package", "snapshot", "syntax"}
+        self.assertEqual(select([path]), expected)
+        self.assertEqual(select([path, "docs/CLI.md"], {}), expected)
+        for eligible in (True, False):
+            self.assertTrue(local_required(expected, eligible))
+        self.assertEqual(select([path, "internal/backend/l2tpv3/link.go"]),
+                         expected | {"core", "l2tpv3"})
+        # Other known shared executable inputs must keep every existing
+        # hosted consumer; no generic dependency framework is needed.
+        for path, consumers in (
+            ("scripts/e2e/snapshot-install-smoke.sh", {"package", "snapshot"}),
+            ("scripts/local-install-entrypoint.sh", {"package", "snapshot", "mirror"}),
+            ("scripts/quick-install.sh", {"package", "bootstrap", "mirror"}),
+            ("scripts/render-stable-bootstrap.sh", {"package", "bootstrap", "mirror"}),
+            ("scripts/prepare-mirror.sh", {"package", "mirror"}),
+            ("scripts/e2e/terminal-offline-update.py", {"package"}),
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((consumers | {"syntax"}) <= select([path]))
+        root = Path(__file__).resolve().parents[2]
+        smoke = (root / "scripts/e2e/snapshot-install-smoke.sh").read_text()
+        package = (root / "scripts/e2e/package-prepare-docker.sh").read_text()
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertIn('python3 scripts/e2e/terminal-operator-smoke.py "$installed"', smoke)
+        self.assertIn('scripts/e2e/snapshot-install-smoke.sh --bundle "$root/bundle"', package)
+        self.assertRegex(ci, r'(?m)^        if: fromJSON\([^\n]*\)\.snapshot\n        run: .*scripts/e2e/snapshot-install-smoke\.sh$')
+
     def test_documentation_executable_inputs(self):
         path = "docs/INSTALL.md"
         official = b"/usr/bin/env -i HOME=/ test stl-bootstrap.sh\n"
@@ -250,7 +281,10 @@ class PlanTests(unittest.TestCase):
             result.update({name: {"result": "success" if eligible and flag in selected else "skipped"} for name, flag in NATIVE.items()})
             result["validate"] = {"result": "success" if set(CORE).intersection(selected) or (eligible and "spoof" in selected) else "skipped"}
             return result
-        for selected, eligible in (({"docs"}, True), ({"core", "masque"}, True), (ALL, True), (ALL, False)):
+        for selected, eligible in (({"docs"}, True), ({"core", "masque"}, True),
+                                   ({"package", "snapshot", "syntax"}, True),
+                                   ({"package", "snapshot", "syntax"}, False),
+                                   (ALL, True), (ALL, False)):
             self.assertEqual(failures(receipt(selected, eligible), eligible), [])
         for status in ("failure", "cancelled", "skipped"):
             result = receipt({"core", "masque"}, True)
