@@ -60,7 +60,7 @@ func (r statsRunner) Run(_ context.Context, name string, args ...string) (linux.
 	switch strings.Join(append([]string{name}, args...), " ") {
 	case "ip -4 -json -statistics address show dev stltest0":
 		return linux.CommandResult{Stdout: []byte(r.stats)}, nil
-	case "ip -4 -json route get 10.80.20.1":
+	case "ip -4 -json route get 10.80.20.1 from 10.80.20.0":
 		return linux.CommandResult{Stdout: []byte(r.route)}, nil
 	default:
 		return linux.CommandResult{}, errors.New("unexpected command")
@@ -73,7 +73,7 @@ func TestInterfaceDeltasDoNotFabricateMissingCountersOrReset(t *testing.T) {
 		return fmt.Sprintf(`[{"ifindex":%d,"ifname":"stltest0","ifalias":%q,"mtu":%d,"flags":["UP"],"addr_info":[{"family":"inet","local":"10.80.20.0","prefixlen":31}],"stats64":%s}]`, index, alias, mtu, stats)
 	}
 	r := statsRunner{stats: row(7, 1400, "original", `{"rx":{"bytes":100,"packets":10,"dropped":0},"tx":{"bytes":200,"packets":20,"dropped":3}}`),
-		route: `[{"dev":"stltest0","prefsrc":"10.80.20.0"}]`}
+		route: `[{"dev":"stltest0","from":"10.80.20.0"}]`}
 	before, err := ReadPrivateInterfaceSample(context.Background(), link, "stltest0", r)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestInterfaceDeltasDoNotFabricateMissingCountersOrReset(t *testing.T) {
 			t.Fatalf("invalid delta reported: %s %+v", reason, got)
 		}
 	}
-	r.route = `[{"dev":"stltest0","prefsrc":"10.80.20.0","gateway":"10.80.20.3"}]`
+	r.route = `[{"dev":"stltest0","from":"10.80.20.0","gateway":"10.80.20.3"}]`
 	if _, err = ReadPrivateInterfaceSample(context.Background(), link, "stltest0", r); err == nil {
 		t.Fatal("gateway route accepted")
 	}
@@ -156,7 +156,7 @@ func TestInterfaceIntervalUsesObservationTimeAndPreservesUnknown(t *testing.T) {
 func TestPrivateInterfaceCaptureWindowAndTXQueue(t *testing.T) {
 	link := diagnosticLink()
 	r := statsRunner{stats: `[{"ifindex":7,"ifname":"stltest0","ifalias":"owner","mtu":1400,"txqlen":0,"flags":["UP"],"addr_info":[{"family":"inet","local":"10.80.20.0","prefixlen":31}],"stats64":{"rx":{"bytes":0},"tx":{"bytes":1}}}]`,
-		route: `[{"dev":"stltest0","prefsrc":"10.80.20.0"}]`}
+		route: `[{"dev":"stltest0","from":"10.80.20.0"}]`}
 	start := time.Now()
 	s, err := ReadPrivateInterfaceSample(context.Background(), link, "stltest0", r)
 	if err != nil || s.CaptureStart.Before(start) || s.CaptureEnd.Before(s.CaptureStart) || s.CaptureEnd.After(time.Now()) || s.TXQueuePackets == nil || *s.TXQueuePackets != 0 {

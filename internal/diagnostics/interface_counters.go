@@ -75,7 +75,7 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	if !matchesPrivateInterface(row.linuxProbeInterfaceJSON, link, iface) {
 		return PrivateInterfaceSample{}, fmt.Errorf("private interface identity unverified")
 	}
-	route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, link.Addresses.Peer.Addr())
+	route, err := (linux.RouteResolver{Runner: runner}).ResolveFrom(ctx, link.Addresses.Peer.Addr(), link.Addresses.Local.Addr())
 	if err != nil || route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() || ctx.Err() != nil {
 		return PrivateInterfaceSample{}, fmt.Errorf("private interface route unverified")
 	}

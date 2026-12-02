@@ -317,6 +317,9 @@ func healthBlocked(link domain.Link, reason, summary, next string) healthLinkChe
 }
 
 func healthDiagnosticFailure(link domain.Link, err error) healthLinkCheck {
+	if public := diagnostics.RoutePreflightError(err); public != nil {
+		return healthUnavailable(link, public.ReasonCode, public.Detail, public.NextStep)
+	}
 	if link.Backend == domain.BackendSpoof {
 		observation := stlerr.Public(err)
 		switch observation.ReasonCode {
@@ -395,6 +398,10 @@ func healthFromMeasurement(link domain.Link, measurement linkDiagnostic) healthL
 		check := healthUnavailable(link, "link_probe_no_reply",
 			"The Link's verified interface produced no peer echo replies during this brief probe.",
 			"Check peer reachability, route and ICMP policy; lack of replies alone is not proof that all traffic is down.")
+		check.Observed = observed
+		return check
+	case measurement.quality.Reason == diagnostics.QualityReasonNetworkError:
+		check := healthUnavailable(link, "link_probe_network_error", diagnostics.NetworkProbeSummary, diagnostics.NetworkProbeNextStep)
 		check.Observed = observed
 		return check
 	default:

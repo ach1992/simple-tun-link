@@ -43,8 +43,8 @@ func (r *scriptedLinuxRunner) Run(_ context.Context, name string, args ...string
 	r.calls = append(r.calls, strings.Join(append([]string{name}, args...), " "))
 	cmd := strings.Join(args, " ")
 	switch {
-	case name == "ip" && cmd == "-4 -json route get 192.0.2.20":
-		raw := fmt.Sprintf(`[{"dst":"192.0.2.20","dev":"eth0","prefsrc":%q,"mtu":%d}]`, r.routeSource, r.routeMTU)
+	case name == "ip" && cmd == "-4 -json route get 192.0.2.20 from 192.0.2.10":
+		raw := fmt.Sprintf(`[{"dst":"192.0.2.20","dev":"eth0","from":%q,"mtu":%d}]`, r.routeSource, r.routeMTU)
 		return linux.CommandResult{Stdout: []byte(raw)}, nil
 	case name == "ip" && cmd == "-json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
@@ -87,7 +87,7 @@ func TestLinuxPreflightUsesRealUnderlayPathAndExactLocalLinkAddress(t *testing.T
 		t.Fatalf("route-aware constraints wrong: %+v err=%v", constraints, err)
 	}
 	want := []string{
-		"ip -4 -json route get 192.0.2.20",
+		"ip -4 -json route get 192.0.2.20 from 192.0.2.10",
 		"ip -json link show dev eth0",
 		"ip -4 -json address show dev stltest0",
 	}
@@ -175,7 +175,9 @@ func TestLinuxPingOutcomeClassificationRejectsUnprovenReplies(t *testing.T) {
 	}{
 		{"confirmed reply", linux.CommandResult{Stdout: []byte(reply)}, nil, ProbeReply, false},
 		{"actual unanswered", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, 100% packet loss")}, empty, ProbeTimeout, false},
-		{"network error is not silent packet loss", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss")}, empty, ProbeUnsupported, false},
+		{"network error is not silent packet loss", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss")}, empty, ProbeNetworkError, false},
+		{"field host unreachable", linux.CommandResult{Stdout: []byte("From 10.80.20.0 icmp_seq=1 Destination Host Unreachable\n1 packets transmitted, 0 received, +1 errors, 100% packet loss")}, empty, ProbeNetworkError, false},
+		{"local route unreachable", linux.CommandResult{Stderr: []byte("ping: connect: Network is unreachable")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeNetworkError, false},
 		{"local fragmentation", linux.CommandResult{Stderr: []byte("ping: local error: message too long")}, empty, ProbeTooLarge, false},
 		{"remote fragmentation", linux.CommandResult{Stdout: []byte("From 192.0.2.1 icmp_seq=1 Frag needed and DF set")}, empty, ProbeTooLarge, false},
 		{"missing tool", linux.CommandResult{}, fmt.Errorf("spawn: %w", exec.ErrNotFound), ProbeUnsupported, false},

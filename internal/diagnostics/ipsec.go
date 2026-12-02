@@ -66,8 +66,8 @@ func ObserveIPsec(ctx context.Context, link domain.Link, inspector IPsecInspecto
 		if ctx.Err() != nil {
 			return IPsecReport{}, ctx.Err()
 		}
-		return IPsecReport{}, stlerr.New(stlerr.CodeInspect, "diagnose_ipsec", string(link.ID), "ipsec",
-			"bounded IPsec Link Address probe could not establish measurements")
+		return IPsecReport{}, stlerr.Wrap(stlerr.CodeInspect, "diagnose_ipsec", string(link.ID), "ipsec",
+			"bounded IPsec Link Address probe could not establish measurements", err)
 	}
 	return IPsecReport{Report: report, Backend: domain.BackendIPsec, State: state}, nil
 }

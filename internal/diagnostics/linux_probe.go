@@ -144,12 +144,12 @@ func PreflightLinux(ctx context.Context, link domain.Link, o LinuxProbeOptions) 
 		return MTUConstraints{}, fmt.Errorf("Linux diagnostics requires backend-provided encapsulation overhead")
 	}
 	ip, _ := o.binaries()
-	route, err := (linux.RouteResolver{Runner: o.Runner, IPBinary: ip}).Resolve(ctx, link.Underlay.Peer)
+	route, err := (linux.RouteResolver{Runner: o.Runner, IPBinary: ip}).ResolveFrom(ctx, link.Underlay.Peer, link.Underlay.Local)
 	if err != nil {
-		return MTUConstraints{}, fmt.Errorf("inspect Link underlay route: %w", err)
+		return MTUConstraints{}, routePreflightFailure(link, false, err)
 	}
 	if route.Source != link.Underlay.Local || !validDevice(route.Device) {
-		return MTUConstraints{}, fmt.Errorf("Link underlay route does not match the selected source/device")
+		return MTUConstraints{}, routePreflightFailure(link, false, nil)
 	}
 	underlay, err := inspectLinuxInterface(ctx, o.Runner, ip, false, route.Device)
 	if err != nil {
@@ -206,6 +206,8 @@ func NewLinuxDFProber(link domain.Link, o LinuxProbeOptions) (*LinuxDFProber, er
 }
 
 var pingReply = regexp.MustCompile(`(?m)^(\d+) bytes from ([0-9.]+): icmp_seq=1\b[^\n]*\btime=([0-9]+(?:\.[0-9]+)?) ms`)
+var pingErrors = regexp.MustCompile(`(?m)^1 packets transmitted, 0 received, \+[1-9][0-9]* errors?,`)
+
 var pingStats = regexp.MustCompile(`(?m)^1 packets transmitted, ([01]) received,`)
 
 func pingTooLarge(output string) bool {
@@ -213,6 +215,18 @@ func pingTooLarge(output string) bool {
 	return strings.Contains(lower, "message too long") ||
 		strings.Contains(lower, "frag needed and df set") ||
 		strings.Contains(lower, "packet too big") || strings.Contains(lower, "packet too large")
+}
+
+// pingNetworkError recognizes local route/connect errors and explicit ICMP
+// unreachable reports. It never publishes raw ping output or infers where
+// a network error originated. The command runs with LC_ALL=C.
+func pingNetworkError(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "destination host unreachable") ||
+		strings.Contains(lower, "destination net unreachable") ||
+		strings.Contains(lower, "destination network unreachable") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "no route to host")
 }
 
 func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr, packetBytes int) (ProbeSample, error) {
@@ -232,18 +246,24 @@ func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr, 
 			return ProbeSample{}, fmt.Errorf("Linux ICMP probe execution was interrupted")
 		}
 		if cmdErr.ExitCode != 1 {
+			if cmdErr.ExitCode == 2 && pingNetworkError(output+"\n"+string(result.Stderr)) {
+				return ProbeSample{Outcome: ProbeNetworkError}, nil
+			}
 			return ProbeSample{Outcome: ProbeUnsupported}, nil
 		}
 	}
 	stats := pingStats.FindStringSubmatch(output)
 	if len(stats) != 2 {
+		if runErr != nil && pingNetworkError(output+"\n"+string(result.Stderr)) {
+			return ProbeSample{Outcome: ProbeNetworkError}, nil
+		}
 		return ProbeSample{}, fmt.Errorf("Linux ICMP probe returned no verifiable transmission summary")
 	}
 	if stats[1] == "0" {
 		// iputils includes an explicit errors counter for local/tool or
 		// ICMP error replies. They are not silent transmitted-packet loss.
-		if strings.Contains(output, " errors,") {
-			return ProbeSample{Outcome: ProbeUnsupported}, nil
+		if runErr != nil && (pingErrors.MatchString(output) || pingNetworkError(output+"\n"+string(result.Stderr))) {
+			return ProbeSample{Outcome: ProbeNetworkError}, nil
 		}
 		if runErr != nil {
 			return ProbeSample{Outcome: ProbeTimeout}, nil

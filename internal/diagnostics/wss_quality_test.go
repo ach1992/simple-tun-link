@@ -27,9 +27,9 @@ func newPrivateWSSQualityRunner() *privateWSSQualityRunner {
 }
 
 func (r *privateWSSQualityRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
-	if name == "ip" && strings.Join(args, " ") == "-4 -json route get 10.80.20.1" {
-		r.calls = append(r.calls, "ip -4 -json route get 10.80.20.1")
-		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":"10.80.20.1","dev":%q,"prefsrc":%q}]`, r.routeDevice, r.routeSource))}, nil
+	if name == "ip" && strings.Join(args, " ") == "-4 -json route get 10.80.20.1 from 10.80.20.0" {
+		r.calls = append(r.calls, "ip -4 -json route get 10.80.20.1 from 10.80.20.0")
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":"10.80.20.1","dev":%q,"from":%q}]`, r.routeDevice, r.routeSource))}, nil
 	}
 	if name == "env" && r.pingTotalRequests == r.mutateAfterProbe && r.mutateAfterProbe > 0 {
 		r.addressIndex++
@@ -95,8 +95,15 @@ func TestWSSPrivateQualityRejectsChangedRouteAndLocalIdentityBeforeProbing(t *te
 		t.Run(tc.name, func(t *testing.T) {
 			r := newPrivateWSSQualityRunner()
 			tc.mutate(r)
-			if _, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r, false); err == nil {
+			_, err := ObservePrivateLinkQuality(context.Background(), link, "stltest0", r, false)
+			if err == nil {
 				t.Fatal("invalid owned Link admitted to ping")
+			}
+			if tc.name == "wrong private route" || tc.name == "wrong local source" {
+				public := RoutePreflightError(err)
+				if public == nil || public.ReasonCode != "diagnostic_private_route_unverified" || public.NextStep == "" {
+					t.Fatalf("private route failure lost its guidance: %v", err)
+				}
 			}
 			if r.pingTotalRequests != 0 {
 				t.Fatal("probe escaped failed preflight")

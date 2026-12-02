@@ -44,19 +44,24 @@ func (b *readGREDiagnosticBackend) DiagnosticState(context.Context, domain.Link)
 }
 
 type readGREProbeRunner struct {
-	link          domain.Link
-	name          string
-	probes        int
-	commands      []string
-	observedIndex int
+	link             domain.Link
+	name             string
+	probes           int
+	commands         []string
+	observedIndex    int
+	routeErr         error
+	pingNetworkError bool
 }
 
 func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
 	str := name + " " + strings.Join(args, " ")
 	r.commands = append(r.commands, str)
 	switch str {
-	case "ip -4 -json route get 192.0.2.2":
-		return linux.CommandResult{Stdout: []byte(`[{"dst":"192.0.2.2","dev":"eth0","prefsrc":"192.0.2.1","mtu":1420}]`)}, nil
+	case "ip -4 -json route get 192.0.2.2 from 192.0.2.1":
+		if r.routeErr != nil {
+			return linux.CommandResult{}, r.routeErr
+		}
+		return linux.CommandResult{Stdout: []byte(`[{"dst":"192.0.2.2","dev":"eth0","from":"192.0.2.1","mtu":1420}]`)}, nil
 	case "ip -json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
 	case "ip -4 -json address show dev " + r.name:
@@ -68,6 +73,9 @@ func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string)
 			return linux.CommandResult{}, errors.New("unexpected OS command")
 		}
 		r.probes++
+		if r.pingNetworkError {
+			return linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss\n")}, &linux.CommandError{Command: "env", ExitCode: 1}
+		}
 		if !strings.HasSuffix(str, " "+r.link.Addresses.Peer.Addr().String()) ||
 			!strings.Contains(str, " -I "+r.name+" -I "+r.link.Addresses.Local.Addr().String()+" ") {
 			return linux.CommandResult{}, fmt.Errorf("probe was not Link-scoped")
@@ -247,5 +255,48 @@ func TestInnerMTUSampleCLIAdmission(t *testing.T) {
 	root, link, inspector, probe := fixtureDiagnose(t)
 	if code, _, _ := execDiagnose(t, root, inspector, probe, "link", "diagnose", string(link.ID), "--sample-inner-mtu", "--json"); code == 0 || probe.probes != 0 {
 		t.Fatal("native backend accepted unsupported sample mode")
+	}
+}
+
+func TestCLIDiagnoseRouteAndNetworkFailuresAcrossSurfaces(t *testing.T) {
+	for _, routeFailure := range []bool{true, false} {
+		t.Run(fmt.Sprintf("route_failure_%t", routeFailure), func(t *testing.T) {
+			root, link, impl, probe := fixtureDiagnose(t)
+			if routeFailure {
+				probe.routeErr = errors.New("private_key=NEVER_LOG")
+			} else {
+				probe.pingNetworkError = true
+			}
+			code, out, stderr := execDiagnose(t, root, impl, probe, "link", "diagnose", string(link.ID), "--json")
+			if stderr != "" || strings.Contains(out, "NEVER_LOG") {
+				t.Fatalf("unsafe response: %q %q", out, stderr)
+			}
+			wantReason := "link_probe_network_error"
+			wantGuidance := diagnostics.NetworkProbeNextStep
+			if routeFailure {
+				wantReason = "diagnostic_underlay_route_unverified"
+				var result linkReadErrorResponse
+				if code != 1 || json.Unmarshal([]byte(out), &result) != nil || result.Error == nil || result.Error.ReasonCode != wantReason || result.Error.NextStep == "" || probe.probes != 0 {
+					t.Fatalf("route failure not identified before probing: %d %q", code, out)
+				}
+				wantGuidance = result.Error.NextStep
+			} else {
+				var result diagnostics.Report
+				if code != 0 || json.Unmarshal([]byte(out), &result) != nil || result.Quality.Reason != diagnostics.QualityReasonNetworkError || result.Quality.Status != diagnostics.QualityUnavailable || result.Quality.PacketLossPct != nil || result.Quality.Reachable || result.MTU.Verified {
+					t.Fatalf("explicit error was fabricated into quality/MTU measurement: %d %q", code, out)
+				}
+			}
+			code, out, stderr = execDiagnose(t, root, impl, probe, "link", "diagnose", "--all", "--json")
+			var batch healthCenterResponse
+			if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &batch) != nil || batch.Total != 1 || batch.Unknown != 1 || len(batch.Checks) != 1 || batch.Checks[0].ReasonCode != wantReason || batch.Checks[0].NextStep != wantGuidance || strings.Contains(out, "NEVER_LOG") {
+				t.Fatalf("batch lost the actual failure or guidance: %d %q %q", code, out, stderr)
+			}
+			var menu strings.Builder
+			code = menuCheckOneConnection(link.ID, &menu, &menu, &runtimeOptions{stateRoot: root, backends: []backend.Backend{impl}, probeRunner: probe})
+			normalized := strings.Join(strings.Fields(menu.String()), " ")
+			if !strings.Contains(normalized, wantGuidance) || strings.Contains(normalized, "NEVER_LOG") || strings.Contains(normalized, "ICMP probe facility unavailable") || (routeFailure && (code != 1 || probe.probes != 0)) || (!routeFailure && code != 0) {
+				t.Fatalf("menu lost guidance or probed unverified route: %d %q", code, normalized)
+			}
+		})
 	}
 }

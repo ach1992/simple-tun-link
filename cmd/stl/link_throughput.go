@@ -285,7 +285,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			"throughput_peer_unverified", "the exact peer Link Address did not pass preflight",
 			"Check the selected Link's peer response with link diagnose; no throughput test ran.")
 	}
-	route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
+	route, err := (linux.RouteResolver{Runner: runner}).ResolveFrom(ctx, record.Desired.Addresses.Peer.Addr(), record.Desired.Addresses.Local.Addr())
 	if err != nil || route.Source != record.Desired.Addresses.Local.Addr() ||
 		route.Device != iface || route.Gateway.IsValid() || ctx.Err() != nil {
 		return throughputFailure(out, errOut, asJSON, stlerr.CodeInspect,
@@ -391,7 +391,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			observer = prepareThroughputObserver(ctx, record.Desired, iface, measurement.interfaceIndex, runner, measurement.quality)
 		}
 		// Recheck after local tool inspection and optional statistics sampling.
-		route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, record.Desired.Addresses.Peer.Addr())
+		route, err := (linux.RouteResolver{Runner: runner}).ResolveFrom(ctx, record.Desired.Addresses.Peer.Addr(), record.Desired.Addresses.Local.Addr())
 		if err != nil || route.Device != iface || route.Source != record.Desired.Addresses.Local.Addr() || route.Gateway.IsValid() || ctx.Err() != nil {
 			return fail(direction, stlerr.CodeInspect, "throughput_route_unverified", "peer route changed before benchmark", "Check the owned Link route; no further test ran.")
 		}

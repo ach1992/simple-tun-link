@@ -114,6 +114,10 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 	}
 	measurement, err := inspectLinkDiagnostic(ctx, record.Desired, *options, manualMTU, sampleInner)
 	if err != nil {
+		if public := diagnostics.RoutePreflightError(err); ctx.Err() == nil && public != nil {
+			public.Operation = "link_diagnose"
+			return readCommandPublicError(stdout, stderr, jsonOutput, public)
+		}
 		code := stlerr.CodeOf(err)
 		if record.Desired.Backend == domain.BackendSpoof {
 			observation := stlerr.Public(err)

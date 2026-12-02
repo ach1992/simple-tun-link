@@ -94,7 +94,7 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   Interface identity, alias and MTU are rechecked before and after the
   additional probe. The optional `inner_datagram_sample` reports the requested
   IPv4 bytes (including headers) and outcome: `reply`, `too_large`,
-  `timeout`, `unsupported` or `unavailable`. A reply must match the
+  `timeout`, `network_error`, `unsupported` or `unavailable`. A reply must match the
   requested ICMP length. A timeout is not a size ceiling. This sample
   neither discovers outer PMTU nor proposes or applies an MTU; the
   normal five-echo statistics remain separate. It is mutually exclusive
@@ -217,6 +217,12 @@ the route-derived physical underlay source/device/MTU toward the saved
 provenance and the **private** peer route and source, without estimating
 underlay PMTU. A replaced
 interface under a reused name or mismatched route blocks measurement.
+For saved source addresses, route observation uses the source-specific kernel
+lookup (`ip route get PEER from LOCAL`), not an unbound default-route suggestion.
+This supports policy routing and does not establish remote reachability.
+An unverified underlay or private peer route is reported with
+`diagnostic_underlay_route_unverified` or `diagnostic_private_route_unverified`
+and a read-only next step. It is not a measured peer outage.
 
 `DFProber.Probe(ctx, link, packetBytes)` probes the inner IPv4
 datagram size (including the 20-byte IPv4 plus 8-byte ICMP headers),
@@ -232,6 +238,13 @@ and summary; reject truncated or unexpected tool output.
 | `too_large` | A definite local/remote packet size rejection |
 | `timeout` | Confirmed send without reply; no PMTU upper bound established |
 | `unsupported` | Missing/unavailable probe capability |
+| `network_error` | Explicit local/network error (for example ICMP host unreachable); neither a missing probe facility nor a silent timeout |
+
+A network error yields `probe_network_error` in quality/MTU reasons (where
+applicable) and `link_probe_network_error` in the all-Link result. Quality
+remains unavailable or partial; an explicit error does not add a silent
+lost packet to the measurement. Check the local route, peer setup and
+carrier/handshake separately.
 
 A canceled process, malformed stdout or tool failure is not
 automatically a reply, a lost packet or a measured MTU.

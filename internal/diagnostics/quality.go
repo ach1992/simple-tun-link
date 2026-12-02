@@ -30,13 +30,20 @@ const (
 type QualityReason string
 
 const (
-	QualityReasonNone        QualityReason = ""
-	QualityReasonNoProbe     QualityReason = "probe_adapter_unavailable"
-	QualityReasonUnsupported QualityReason = "probe_unsupported"
-	QualityReasonProbeError  QualityReason = "probe_error"
-	QualityReasonTooLarge    QualityReason = "small_packet_too_large"
-	QualityReasonWindowEnded QualityReason = "observation_window_ended"
+	QualityReasonNone         QualityReason = ""
+	QualityReasonNoProbe      QualityReason = "probe_adapter_unavailable"
+	QualityReasonUnsupported  QualityReason = "probe_unsupported"
+	QualityReasonNetworkError QualityReason = "probe_network_error"
+	QualityReasonProbeError   QualityReason = "probe_error"
+	QualityReasonTooLarge     QualityReason = "small_packet_too_large"
+	QualityReasonWindowEnded  QualityReason = "observation_window_ended"
 )
+
+// NetworkProbeSummary and NetworkProbeNextStep are shared operator guidance
+// for an explicit local/network ICMP error, distinct from a missing probe
+// facility or a silently unanswered echo.
+const NetworkProbeSummary = "ICMP reported a local or network error; reachability measurement is incomplete."
+const NetworkProbeNextStep = "Check the selected Link route, peer setup and carrier/handshake; this error alone does not prove all traffic is down."
 
 // QualityResult is intentionally secret-free and distinguishes "no valid RTT"
 // from a legitimate zero-millisecond measurement by using nullable metrics.
@@ -128,6 +135,8 @@ func (s *qualitySeries) record(sample ProbeSample, failed bool) bool {
 	switch {
 	case failed:
 		reason = QualityReasonProbeError
+	case sample.Outcome == ProbeNetworkError:
+		reason = QualityReasonNetworkError
 	case sample.Outcome == ProbeUnsupported:
 		reason = QualityReasonUnsupported
 	case sample.Outcome == ProbeTooLarge:

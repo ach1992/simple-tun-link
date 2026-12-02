@@ -28,7 +28,7 @@ func (r queueTestRunner) Run(ctx context.Context, name string, args ...string) (
 	switch cmd {
 	case "tc -s -j qdisc show dev stltest0":
 		return linux.CommandResult{Stdout: []byte(r.queues)}, r.queueErr
-	case "ip -4 -json route get 10.80.20.1":
+	case "ip -4 -json route get 10.80.20.1 from 10.80.20.0":
 		if r.routeErr != nil {
 			return linux.CommandResult{}, r.routeErr
 		}
@@ -51,7 +51,7 @@ func (r queueTestRunner) Run(ctx context.Context, name string, args ...string) (
 func TestQueueObservationDoesNotSumHierarchyOrExposeOptions(t *testing.T) {
 	ctx := context.Background()
 	link := diagnosticLink()
-	r := queueTestRunner{index: 7, statsRunner: statsRunner{route: `[{"dev":"stltest0","prefsrc":"10.80.20.0"}]`}}
+	r := queueTestRunner{index: 7, statsRunner: statsRunner{route: `[{"dev":"stltest0","from":"10.80.20.0"}]`}}
 	s := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner"}
 	r.queues = `[{"kind":"htb","handle":"1:","root":true,"drops":9,"backlog":300,"qlen":2,"options":{"secret":"DO_NOT_EXPOSE"}},{"kind":"fq_codel","handle":"10:","parent":"1:1","drops":5,"backlog":300,"qlen":2},{"kind":"pfifo","handle":"20:","parent":"1:2","drops":0}]`
 	before, err := ReadOptionalPrivateQueues(ctx, link, "stltest0", r, s)
@@ -100,7 +100,7 @@ func TestQueueObservationDoesNotSumHierarchyOrExposeOptions(t *testing.T) {
 }
 
 func TestOptionalQueueVerificationDistinguishesUnavailableFromConflict(t *testing.T) {
-	base := queueTestRunner{index: 7, queues: `[{"kind":"fq_codel","handle":"1:","root":true,"drops":2}]`, statsRunner: statsRunner{route: `[{"dev":"stltest0","prefsrc":"10.80.20.0"}]`}}
+	base := queueTestRunner{index: 7, queues: `[{"kind":"fq_codel","handle":"1:","root":true,"drops":2}]`, statsRunner: statsRunner{route: `[{"dev":"stltest0","from":"10.80.20.0"}]`}}
 	sample := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner"}
 	valid := `[{"ifindex":7,"ifname":"stltest0","ifalias":"owner","mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":"10.80.20.0","prefixlen":31}]}]`
 	for _, tc := range []struct {
@@ -120,7 +120,7 @@ func TestOptionalQueueVerificationDistinguishesUnavailableFromConflict(t *testin
 		{"mtu", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `1400`, `1300`, 1) }, true},
 		{"address", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `10.80.20.0`, `10.80.20.4`, 1) }, true},
 		{"down", func(r *queueTestRunner) { r.identityJSON = strings.Replace(valid, `["UP"]`, `[]`, 1) }, true},
-		{"route", func(r *queueTestRunner) { r.route = `[{"dev":"foreign0","prefsrc":"10.80.20.0"}]` }, true},
+		{"route", func(r *queueTestRunner) { r.route = `[{"dev":"foreign0","from":"10.80.20.0"}]` }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := base

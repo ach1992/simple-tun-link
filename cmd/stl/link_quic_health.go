@@ -141,6 +141,9 @@ func inspectQUICQuality(ctx context.Context, link domain.Link, options runtimeOp
 	}
 	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, observed.Interface, runner, sampleInner)
 	if err != nil {
+		if diagnostics.RoutePreflightError(err) != nil {
+			return linkDiagnostic{}, err
+		}
 		return linkDiagnostic{}, quicHealthError(link, "quic_quality_unverified", "private QUIC peer quality observation is unavailable")
 	}
 	return linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality,

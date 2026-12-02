@@ -39,6 +39,40 @@ func TestRouteResolverUsesActualPeerAndPreferredSource(t *testing.T) {
 	}
 }
 
+func TestRouteResolverObservesSelectedSourcePolicy(t *testing.T) {
+	peer := netip.MustParseAddr("203.0.113.9")
+	local := netip.MustParseAddr("198.51.100.1")
+	want := []string{"-4", "-json", "route", "get", peer.String(), "from", local.String()}
+	for _, tc := range []struct {
+		name, response string
+		fail           bool
+	}{
+		{"bound policy route", `[{"dst":"203.0.113.9","dev":"qa301b","from":"198.51.100.1","table":"301","mtu":1400}]`, false},
+		{"preferred source differs", `[{"dev":"qa301b","from":"198.51.100.1","prefsrc":"192.0.2.1","mtu":1400}]`, false},
+		{"missing bound source", `[{"dev":"qa301b","prefsrc":"198.51.100.1"}]`, true},
+		{"wrong bound source", `[{"dev":"qa301b","from":"192.0.2.1","prefsrc":"198.51.100.1"}]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{result: CommandResult{Stdout: []byte(tc.response)}}
+			route, err := (RouteResolver{Runner: runner}).ResolveFrom(context.Background(), peer, local)
+			if !reflect.DeepEqual(runner.args, want) || (err != nil) != tc.fail {
+				t.Fatalf("route=%+v err=%v args=%v", route, err, runner.args)
+			}
+			if !tc.fail && (route.Source != local || route.Device != "qa301b" || route.MTU != 1400) {
+				t.Fatalf("incorrect bound route: %+v", route)
+			}
+		})
+	}
+	runner := &fakeRunner{err: errors.New("network unavailable")}
+	if _, err := (RouteResolver{Runner: runner}).ResolveFrom(context.Background(), peer, local); !errors.Is(err, runner.err) || !reflect.DeepEqual(runner.args, want) {
+		t.Fatalf("source-specific failure was lost or retried unbound: %v %v", err, runner.args)
+	}
+	runner.args = nil
+	if _, err := (RouteResolver{Runner: runner}).ResolveFrom(context.Background(), peer, netip.MustParseAddr("::1")); err == nil || len(runner.args) != 0 {
+		t.Fatal("invalid source family reached kernel")
+	}
+}
+
 func TestRouteResolverSupportsIPv6AndSourceFallback(t *testing.T) {
 	runner := &fakeRunner{result: CommandResult{Stdout: []byte(`[{"dst":"2001:db8::20","dev":"ens3","src":"2001:db8::10"}]`)}}
 	peer := netip.MustParseAddr("2001:db8::20")

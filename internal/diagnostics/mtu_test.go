@@ -164,6 +164,7 @@ func TestAutoMTUFallbackMustBeExplicitlyUnverified(t *testing.T) {
 	}{
 		{"no adapter", nil, MTUReasonNoProbe, 0},
 		{"unsupported", &thresholdProber{always: ProbeUnsupported}, MTUReasonUnsupported, 1},
+		{"network error", &thresholdProber{always: ProbeNetworkError}, MTUReasonNetworkError, 1},
 		{"all timeouts", &thresholdProber{always: ProbeTimeout}, MTUReasonUnreachable, 2},
 		{"failed tool", &thresholdProber{err: errors.New("do not leak private key")}, MTUReasonProbeError, 1},
 	} {
