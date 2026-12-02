@@ -399,10 +399,15 @@ budget. Shared maintenance acquisition and empty-state cleanup use the
 same configured budget; shared host-policy reconciliation remains
 cancelable. A shared or unrecoverable failure still stops Restore; an
 independent recoverable failure does not consume another Link's budget.
-The CLI responds to SIGINT/SIGTERM through its existing cancellation and
-owned compensation paths. Tool-level timeouts, protocol limits, resource
-claims and rollback safety checks remain in force. These environment
-settings are not persisted in State and do not change other processes.
+An expired exact Link-lock wait is reported for that Link without applying
+it; independent eligible Links still receive their own budgets unless
+the parent Restore was canceled.
+During active configurable lifecycle and replacement actions, SIGINT or
+SIGTERM cancels the operation and uses the existing owned compensation
+paths, including with a zero outer deadline. Tool-level timeouts, protocol
+limits, resource claims and rollback safety checks remain in force. These
+environment settings are not persisted in State and do not change other
+processes.
 
 ### Repair and endpoint-local MTU edit
 

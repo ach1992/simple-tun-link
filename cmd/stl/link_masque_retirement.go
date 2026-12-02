@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,7 +41,7 @@ func linkMASQUERetirementCommand(args []string, out, errOut io.Writer, options *
 		return masqueCommandError("retire-masque", jsonOutput, id, stlerr.CodeState,
 			"MASQUE retirement Engine unavailable", out, errOut)
 	}
-	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), 3*time.Minute)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(3 * time.Minute)
 	if timeoutErr != nil {
 		return masqueCommandError("retire-masque", jsonOutput, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 	}

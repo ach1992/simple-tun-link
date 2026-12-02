@@ -267,7 +267,7 @@ func linkWSSCommand(args []string, in io.Reader, out, errOut io.Writer, options 
 		if err != nil {
 			return wssCommandError(operation, jsonOut, "", stlerr.CodeState, "engine/credential store unavailable", out, errOut)
 		}
-		ctx, cancel, timeoutErr := signalLinkOperationContext()
+		ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 		if timeoutErr != nil {
 			return wssCommandError(operation, jsonOut, "", stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 		}
@@ -372,7 +372,7 @@ func createWSS(in io.Reader, output string, out, errOut io.Writer, jsonOut bool,
 	if err != nil {
 		return wssCommandError(operation, jsonOut, id, stlerr.CodeState, "Engine initialization unavailable", out, errOut)
 	}
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return wssCommandError(operation, jsonOut, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 	}

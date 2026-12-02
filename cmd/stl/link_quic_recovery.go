@@ -42,7 +42,7 @@ func linkQUICReconcileCommand(args []string, out, errOut io.Writer, options *run
 	if err != nil {
 		return quicCommandError(operation, isJSON, id, stlerr.CodeState, "canonical Engine unavailable", out, errOut)
 	}
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return quicCommandError(operation, isJSON, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 	}

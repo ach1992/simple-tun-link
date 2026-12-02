@@ -267,7 +267,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 			"cannot initialize Link Engine; no success is confirmed", preflightEvidence(), nil)
 	}
 
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, nil, timeoutErr.Error(), preflightEvidence(), nil)
 	}

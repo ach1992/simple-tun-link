@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -200,7 +199,7 @@ func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 	}
 	localCredential := []byte(local.SecretWireValue())
 	defer clear(localCredential)
-	timed, cancel, timeoutErr := signalLinkOperationContext()
+	timed, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeInvalid, id, timeoutErr.Error())
 	}
@@ -286,7 +285,7 @@ func executeSenderResume(link domain.Link, digest string, isJSON bool, out, errO
 	if err != nil {
 		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeState, link.ID, "cannot initialize WireGuard resume runtime")
 	}
-	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeInvalid, link.ID, timeoutErr.Error())
 	}

@@ -357,7 +357,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
-		ctx, cancel := operationContext(context.Background(), budget)
+		ctx, cancel := signalOperationContext(budget)
 		defer cancel()
 		result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
 			if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
@@ -454,7 +454,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 			if err != nil {
 				return spoofCLIError(err, stderr)
 			}
-			ctx, cancel := operationContext(context.Background(), budget)
+			ctx, cancel := signalOperationContext(budget)
 			defer cancel()
 			result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
 				if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
@@ -507,7 +507,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
-		ctx, cancel := operationContext(context.Background(), budget)
+		ctx, cancel := signalOperationContext(budget)
 		defer cancel()
 		result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
 			if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {

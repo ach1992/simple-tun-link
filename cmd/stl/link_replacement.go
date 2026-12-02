@@ -272,7 +272,7 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 	default:
 		return invalid()
 	}
-	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return readCommandError(out, errOut, jsonOutput, stlerr.CodeInvalid, "link_replace", timeoutErr.Error())
 	}

@@ -177,7 +177,10 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			// A failed backend is independent when rollback completed and the
 			// shared state/lock system remains trustworthy. A shared-state,
 			// unknown, or incomplete-rollback failure stops the batch.
-			if ctx.Err() != nil || !canContinueRestore(failure) {
+			if ctx.Err() != nil {
+				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), errors.Join(perLinkFailures...), failure))
+			}
+			if !canContinueRestore(failure) {
 				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore halted after a shared or unrecoverable failure", errors.Join(errors.Join(perLinkFailures...), failure))
 			}
 			perLinkFailures = append(perLinkFailures, failure)
@@ -318,6 +321,18 @@ func quicRestoreRecoveryRequired(snapshot state.Snapshot, id domain.LinkID) *stl
 func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result, bool, error) {
 	release, err := e.locks.Acquire(ctx, []domain.ResourceClaim{linkLock(id)})
 	if err != nil {
+		// Only a positively observed deadline during exact Link-lock
+		// admission is an independent pre-effect conflict. Shared State,
+		// other lock failures and uncertain effects keep their stop policy.
+		// RestoreAll still gives parent cancellation precedence.
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded {
+			busy := stlerr.Wrap(stlerr.CodeConflict, "restore", string(id), "", "selected Link lock wait exceeded its operation deadline; no Link effect attempted", err)
+			busy.ReasonCode = "restore_link_lock_timeout"
+			busy.NextStep = "Wait for the active Link operation to finish, then retry Restore or Repair the selected Link."
+			return Result{}, false, stlerr.WithEvidence(busy, stlerr.OperationEvidence{
+				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required",
+			})
+		}
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot lock persisted Link", err)
 	}
 	defer release()

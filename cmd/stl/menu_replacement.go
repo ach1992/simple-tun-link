@@ -109,7 +109,7 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 					continue
 				}
 			}
-			ctx, cancel := operationContext(context.Background(), budget)
+			ctx, cancel := signalOperationContext(budget)
 			r, actionErr := executeReplacementActionAtPhase(ctx, options, action, id, domain.Link{}, op.Confirmation, false, token == "COMMIT", op.Phase)
 			cancel()
 			code := 0
@@ -163,7 +163,7 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		if err != nil {
 			return p.failed(err)
 		}
-		ctx, cancel := operationContext(context.Background(), budget)
+		ctx, cancel := signalOperationContext(budget)
 		r, err := executeReplacementAction(ctx, options, "preview", selected, successor, "", false, false)
 		cancel()
 		if err != nil {
@@ -174,7 +174,7 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		if !confirmReplacementMenu(input, reader, out, "STAGE") {
 			return 0
 		}
-		ctx, cancel = operationContext(context.Background(), budget)
+		ctx, cancel = signalOperationContext(budget)
 		// The displayed dependent identities are part of the exact
 		// confirmation digest. Stage consent does not itself cut traffic.
 		code := runReplacementAction(ctx, options, out, errOut, false, "stage", selected, successor, r.Confirmation, len(r.KnownDependents) > 0, false)

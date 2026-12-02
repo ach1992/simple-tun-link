@@ -386,7 +386,7 @@ func createMASQUE(in io.Reader, output string, local masqueLocalOptions, jsonOut
 	if err != nil {
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodeState, "MASQUE Engine initialization unavailable", out, errOut)
 	}
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 	}
@@ -480,7 +480,7 @@ func importOrResumeMASQUE(op string, in io.Reader, confirmation string, local ma
 	if err != nil {
 		return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeState, "MASQUE Engine unavailable", out, errOut)
 	}
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 	}

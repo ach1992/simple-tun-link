@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"testing"
@@ -209,17 +212,7 @@ func TestRestoreDependencyOrderNestedParentBeforeChildren(t *testing.T) {
 func TestRestoreEachLinkGetsIndependentBudget(t *testing.T) {
 	b := newFakeBackend()
 	engine, store := newEngine(t, b)
-	a := linkFor(t, "stl-restore-budget-a", "10.80.72.0/31", "10.80.72.1/31")
-	z := linkFor(t, "stl-restore-budget-b", "10.80.73.0/31", "10.80.73.1/31")
-	a.ID = "lnk_00000000000000000000000000000001"
-	z.ID = "lnk_00000000000000000000000000000002"
-	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
-		s.Upsert(state.LinkRecord{Desired: a})
-		s.Upsert(state.LinkRecord{Desired: z})
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	a, z := seedRestoreBudgetPair(t, store)
 	var firstDeadline time.Time
 	engine.SetRestoreModuleBootstrap(func(ctx context.Context, link domain.Link) error {
 		deadline, ok := ctx.Deadline()
@@ -239,5 +232,173 @@ func TestRestoreEachLinkGetsIndependentBudget(t *testing.T) {
 	results, err := engine.RestoreAllWithLinkTimeout(context.Background(), time.Second)
 	if err == nil || len(results) != 1 || results[0].LinkID != z.ID || b.applyCount != 1 {
 		t.Fatalf("expected first timeout and independent second success: results=%v err=%v applyCount=%d", results, err, b.applyCount)
+	}
+}
+
+// Exercise the actual cross-process file lock, not a module-bootstrap
+// failure that was already classified as independent.
+func TestRestoreSelectedLinkLockDeadlineDoesNotExhaustCollection(t *testing.T) {
+	for _, parentDeadline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parentDeadline=%t", parentDeadline), func(t *testing.T) {
+			b := newFakeBackend()
+			engine, store := newEngine(t, b)
+			first, second := seedRestoreBudgetPair(t, store)
+			before, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstRecord, _ := before.Find(first.ID)
+			release, err := engine.locks.Acquire(context.Background(), []domain.ResourceClaim{linkLock(first.ID)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+
+			ctx := context.Background()
+			if parentDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+			}
+			results, err := engine.RestoreAllWithLinkTimeout(ctx, time.Second)
+			if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected visible deadline failure: %+v %v", results, err)
+			}
+			if parentDeadline {
+				if ctx.Err() != context.DeadlineExceeded || len(results) != 0 || b.applyCount != 0 {
+					t.Fatalf("parent deadline failed to stop collection: %+v applies=%d", results, b.applyCount)
+				}
+			} else {
+				if stlerr.CodeOf(err) != stlerr.CodeApply || len(results) != 1 || results[0].LinkID != second.ID || b.applyCount != 1 {
+					t.Fatalf("independent sibling skipped or inaccurate failure: %+v applies=%d err=%v", results, b.applyCount, err)
+				}
+				joined, ok := errors.Unwrap(err).(interface{ Unwrap() []error })
+				if !ok || len(joined.Unwrap()) != 1 {
+					t.Fatal("missing selected Link failure")
+				}
+				failure := stlerr.Public(joined.Unwrap()[0])
+				if failure.ObjectID != string(first.ID) || failure.Code != stlerr.CodeConflict ||
+					failure.ReasonCode != "restore_link_lock_timeout" || failure.NextStep == "" {
+					t.Fatalf("inaccurate selected Link failure: %+v", failure)
+				}
+				requireOperationEvidence(t, failure, "preflight", "not_attempted", "no_commit_attempted", "not_required")
+				if _, ok := b.present[second.ID]; !ok {
+					t.Fatal("independent sibling was not restored")
+				}
+			}
+			if _, ok := b.present[first.ID]; ok {
+				t.Fatal("busy Link received Apply")
+			}
+			after, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := after.Find(first.ID)
+			if !ok || !reflect.DeepEqual(got, firstRecord) {
+				t.Fatal("busy Link ownership or intent changed")
+			}
+			if parentDeadline && !reflect.DeepEqual(before, after) {
+				t.Fatal("parent deadline changed persisted State")
+			}
+			if err := release(); err != nil {
+				t.Fatal(err)
+			}
+			retryCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			retryRelease, err := engine.locks.Acquire(retryCtx, []domain.ResourceClaim{linkLock(first.ID), linkLock(second.ID)})
+			if err != nil {
+				t.Fatalf("Restore stranded Link locks: %v", err)
+			}
+			if err := retryRelease(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func seedRestoreBudgetPair(t *testing.T, store *state.FileStore) (domain.Link, domain.Link) {
+	t.Helper()
+	first := linkFor(t, "restore-lock-a", "10.80.74.0/31", "10.80.74.1/31")
+	second := linkFor(t, "restore-lock-b", "10.80.75.0/31", "10.80.75.1/31")
+	first.ID = "lnk_00000000000000000000000000000001"
+	second.ID = "lnk_00000000000000000000000000000002"
+	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+		for _, link := range []domain.Link{first, second} {
+			s.Upsert(state.LinkRecord{Desired: link, OwnedResources: []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: link.DisplayName}}})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return first, second
+}
+
+type restoreLockFailure struct {
+	err error
+}
+
+func (l restoreLockFailure) Acquire(context.Context, []domain.ResourceClaim) (func() error, error) {
+	return nil, l.err
+}
+
+type restoreLoadFailure struct {
+	state.Store
+	calls int
+}
+
+func (s *restoreLoadFailure) Load(ctx context.Context) (state.Snapshot, error) {
+	s.calls++
+	if s.calls > 1 {
+		return state.Snapshot{}, errors.New("injected shared State read failure")
+	}
+	return s.Store.Load(ctx)
+}
+
+func TestRestoreIndependentBudgetStillStopsSharedOrUncertainFailure(t *testing.T) {
+	for _, mode := range []string{"lock_io", "unproven_deadline", "shared_state", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			b := newFakeBackend()
+			engine, store := newEngine(t, b)
+			first, second := seedRestoreBudgetPair(t, store)
+			before, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "lock_io":
+				engine.locks = restoreLockFailure{err: errors.New("injected lock I/O failure")}
+			case "unproven_deadline":
+				engine.locks = restoreLockFailure{err: context.DeadlineExceeded}
+			case "shared_state":
+				engine.store = &restoreLoadFailure{Store: store}
+			case "rollback":
+				engine.backends, err = backend.NewRegistry(&failingApplyBackend{fakeBackend: b, undoFails: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			results, err := engine.RestoreAllWithLinkTimeout(context.Background(), time.Second)
+			if stlerr.CodeOf(err) != stlerr.CodeState || len(results) != 0 {
+				t.Fatalf("unrecoverable failure did not stop collection: %+v %v", results, err)
+			}
+			if _, ok := b.present[second.ID]; ok {
+				t.Fatal("sibling applied despite shared or uncertain failure")
+			}
+			if mode == "rollback" {
+				if _, ok := b.present[first.ID]; !ok || b.applyCount != 1 {
+					t.Fatal("test did not exercise incomplete rollback")
+				}
+				joined, ok := errors.Unwrap(err).(interface{ Unwrap() []error })
+				if !ok || len(joined.Unwrap()) == 0 || stlerr.CodeOf(joined.Unwrap()[len(joined.Unwrap())-1]) != stlerr.CodeRollback {
+					t.Fatalf("rollback failure was not retained: %v", err)
+				}
+			} else if b.applyCount != 0 {
+				t.Fatal("pre-effect failure unexpectedly applied backend")
+			}
+			after, err := store.Load(context.Background())
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("failed restore changed durable State: %v", err)
+			}
+		})
 	}
 }

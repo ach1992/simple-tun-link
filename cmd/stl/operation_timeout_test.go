@@ -30,14 +30,10 @@ func TestConfiguredOperationTimeout(t *testing.T) {
 	}
 }
 
-func TestOperationTimeoutOverridePreservesParentCancellation(t *testing.T) {
-	t.Setenv(lifecycleTimeoutEnv, "0")
+func TestOperationContextPreservesParentCancellation(t *testing.T) {
 	parent, stop := context.WithCancel(context.Background())
 	defer stop()
-	ctx, cancel, err := linkOperationContext(parent, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx, cancel := operationContext(parent, 0)
 	defer cancel()
 	if _, ok := ctx.Deadline(); ok {
 		t.Fatal("explicit zero retained outer deadline")
@@ -46,13 +42,9 @@ func TestOperationTimeoutOverridePreservesParentCancellation(t *testing.T) {
 	if ctx.Err() != context.Canceled {
 		t.Fatal("parent cancellation was lost")
 	}
-	t.Setenv(lifecycleTimeoutEnv, "48h")
 	parent, stop = context.WithTimeout(context.Background(), time.Minute)
 	defer stop()
-	ctx, cancel, err = linkOperationContext(parent, 5*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx, cancel = operationContext(parent, 48*time.Hour)
 	defer cancel()
 	want, _ := parent.Deadline()
 	got, ok := ctx.Deadline()

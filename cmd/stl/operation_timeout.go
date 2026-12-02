@@ -37,21 +37,19 @@ func operationContext(parent context.Context, duration time.Duration) (context.C
 	return context.WithTimeout(parent, duration)
 }
 
-func linkOperationContext(parent context.Context, fallback time.Duration) (context.Context, context.CancelFunc, error) {
+// Scope signal handling to the active operation, not interactive prompts.
+// An explicit zero removes only the deadline, never signal cancellation.
+func signalOperationContext(duration time.Duration) (context.Context, context.CancelFunc) {
+	root, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := operationContext(root, duration)
+	return ctx, func() { cancel(); stop() }
+}
+
+func signalLinkOperationContext(fallback time.Duration) (context.Context, context.CancelFunc, error) {
 	d, err := configuredOperationTimeout(lifecycleTimeoutEnv, fallback)
 	if err != nil {
 		return nil, nil, err
 	}
-	ctx, cancel := operationContext(parent, d)
+	ctx, cancel := signalOperationContext(d)
 	return ctx, cancel, nil
-}
-
-func signalLinkOperationContext() (context.Context, context.CancelFunc, error) {
-	root, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	ctx, cancel, err := linkOperationContext(root, lifecycleTimeLimit)
-	if err != nil {
-		stop()
-		return nil, nil, err
-	}
-	return ctx, func() { cancel(); stop() }, nil
 }

@@ -235,7 +235,7 @@ func linkCreateIPsecCommand(args []string, input io.Reader, out, errOut io.Write
 			"cannot construct validated SENSITIVE IPsec Quick Link", nil)
 	}
 	defer offer.ClearRecipientCredential()
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInvalid, op, id, timeoutErr.Error(), nil)
 	}
@@ -324,7 +324,7 @@ func executeIPsecRecipientImport(encoded, confirmation string, id domain.LinkID,
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeState, op, id,
 			"protected IPsec recipient key store is unavailable", nil)
 	}
-	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInvalid, op, id, timeoutErr.Error(), nil)
 	}
@@ -390,7 +390,7 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeState, op, id,
 			"cannot initialize protected IPsec Engine", nil)
 	}
-	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInvalid, op, id, timeoutErr.Error(), nil)
 	}

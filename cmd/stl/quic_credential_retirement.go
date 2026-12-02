@@ -95,7 +95,7 @@ func linkQUICRetireCommand(args []string, out, errOut io.Writer, options *runtim
 	if err != nil {
 		return readCommandError(out, errOut, isJSON, stlerr.CodeState, "quic_retire", "Engine unavailable")
 	}
-	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
 	if timeoutErr != nil {
 		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "quic_retire", timeoutErr.Error())
 	}
