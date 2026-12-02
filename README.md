@@ -183,7 +183,20 @@ If removal or another operation reports partial/unknown effects, use
 
 ## Update or uninstall
 
-Use `sudo stl menu` → **Update** to choose an available
+**Update to the latest official GitHub Stable release** on each
+already-installed STL server with the checked bootstrap below. It
+selects the architecture automatically and runs the explicit Update
+transaction, not a fresh Install. No version number needs to be changed.
+Review the [State compatibility and rollback guidance](docs/INSTALL.md#current-state-compatibility-and-rollback)
+before updating.
+
+~~~bash
+/usr/bin/env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM="${TERM-}" ${NO_COLOR+NO_COLOR=1} STL_NO_CLEAR="$([ "${STL_NO_CLEAR:-}" = 1 ] && printf 1)" /bin/bash -c 'set -eo pipefail; umask 077; f=$(/usr/bin/mktemp); trap '\''/bin/rm -f -- "$f"'\'' EXIT; /usr/bin/curl -q -fLSs --proto "=https" --proto-redir "=https" --connect-timeout 10 --max-time 45 https://github.com/ach1992/simple-tun-link/releases/latest/download/stl-bootstrap.sh | /usr/bin/head -c 131073 > "$f"; [ -s "$f" ] && [ "$(/usr/bin/wc -c < "$f")" -le 131072 ] && /bin/bash -n "$f" && /bin/bash "$f" "$@"' stl update
+~~~
+
+Verify the installed version with `stl version`.
+
+Alternatively, use `sudo stl menu` → **Update** to choose an available
 official GitHub release, an operator-trusted complete HTTPS release
 file, or another verified local/Mirror method. The supported choices
 depend on the version currently installed.
