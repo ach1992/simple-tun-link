@@ -16,7 +16,6 @@ permissions:
 
 jobs:
   plan:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
       cross_backend: ${{ steps.scope.outputs.cross_backend }}
@@ -25,85 +24,70 @@ jobs:
       managed_wg: ${{ steps.scope.outputs.managed_wg }}
       masque: ${{ steps.scope.outputs.masque }}
       package: ${{ steps.scope.outputs.package }}
+      core: ${{ steps.scope.outputs.core }}
+      core_scope: ${{ steps.scope.outputs.core_scope }}
+      install: ${{ steps.scope.outputs.install }}
+      bootstrap: ${{ steps.scope.outputs.bootstrap }}
+      mirror: ${{ steps.scope.outputs.mirror }}
+      snapshot: ${{ steps.scope.outputs.snapshot }}
+      spoof: ${{ steps.scope.outputs.spoof }}
+      guard: ${{ steps.scope.outputs.guard }}
+      syntax: ${{ steps.scope.outputs.syntax }}
+      docs: ${{ steps.scope.outputs.docs }}
+      routing: ${{ steps.scope.outputs.routing }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Select additional qualification from exact Git comparison
+      - name: Select validation from the effective Git comparison
         id: scope
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+          CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
-          args=(--base "$BASE" --head "$HEAD")
+          args=(--base "$BASE" --head "$HEAD" --candidate "$CANDIDATE")
           if [[ "$FULL" == true ]]; then args+=(--full); fi
           python3 scripts/ci/plan.py "${args[@]}" >> "$GITHUB_OUTPUT"
+      - name: Documentation command contract (no build or installation)
+        if: steps.scope.outputs.docs == 'true'
+        run: bash scripts/ci/check_docs.sh
+      - name: Tracked fixture syntax and canonical installer identity
+        if: steps.scope.outputs.syntax == 'true'
+        run: python3 scripts/ci/check_syntax.py
+      - name: Qualification routing and gate regression
+        if: steps.scope.outputs.routing == 'true'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/test_plan.py
 
-  go:
+  validate:
+    needs: plan
+    if: needs.plan.outputs.core == 'true' || needs.plan.outputs.install == 'true' || needs.plan.outputs.bootstrap == 'true' || needs.plan.outputs.mirror == 'true' || needs.plan.outputs.snapshot == 'true' || needs.plan.outputs.guard == 'true' || (needs.plan.outputs.spoof == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
+        if: needs.plan.outputs.core == 'true' || needs.plan.outputs.mirror == 'true' || needs.plan.outputs.snapshot == 'true' || needs.plan.outputs.guard == 'true' || needs.plan.outputs.spoof == 'true'
         with:
           go-version-file: go.mod
           cache: true
-      - name: Toolchain
-        run: go version
-      - name: Formatting
+      - name: Go formatting, vet and tests
+        if: needs.plan.outputs.core == 'true'
+        env:
+          STL_CI_CORE_SCOPE: ${{ needs.plan.outputs.core_scope }}
         run: |
           files="$(gofmt -l .)"
           if [ -n "$files" ]; then
-            gofmt -d .
+            printf '%s\n' "$files"
             exit 1
           fi
-      - name: Privileged E2E runner syntax (no host mutation)
-        run: |
-          bash -n scripts/quick-install.sh
-          bash -n scripts/test-quick-install.sh
-          bash -n scripts/e2e/quick-bootstrap-sudo-guest.sh
-          bash -n scripts/prepare-mirror.sh
-          bash -n scripts/test-mirror-install.sh
-          bash -n scripts/e2e/gre-netns.sh
-          bash -n scripts/e2e/l2tpv3-netns.sh
-          bash -n scripts/e2e/gre-multipeer-netns.sh
-          bash -n scripts/e2e/cross-backend-docker.sh
-          bash -n scripts/e2e/snapshot-install-smoke.sh
-          bash -n scripts/e2e/local-one-command-docker.sh
-          bash -n scripts/e2e/installed-mirror-update-guest.sh
-          python3 -c 'import ast; ast.parse(open("scripts/e2e/installed-mirror-fixture.py").read())'
-          python3 -c 'import ast; ast.parse(open("scripts/e2e/terminal-offline-update.py").read())'
-          bash -n scripts/local-install-entrypoint.sh
-          bash -n scripts/e2e/wireguard-netns.sh
-          bash -n scripts/e2e/wss-wg-ingress-netns.sh
-          bash -n scripts/e2e/wss-managed-wireguard-r1.sh
-          bash -n scripts/e2e/wss-managed-wireguard-matrix.sh
-          bash -n scripts/e2e/wss-reconnect-systemd.sh
-          bash -n scripts/e2e/quic-helper-systemd.sh
-          bash -n scripts/e2e/quic-managed-wireguard.sh
-          bash -n scripts/e2e/masque-managed-lifecycle.sh
-          bash -n scripts/e2e/spoof-managed-local-queue.sh
-          python3 -c 'import ast; ast.parse(open("scripts/e2e/quic-managed-supervisor.py").read())'
-          python3 -c 'import ast; ast.parse(open("scripts/e2e/l2tpv3-tcp.py").read())'
-          python3 -c 'import ast,sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' scripts/e2e/wss-negative-probe.py scripts/e2e/wss-r1-supervisor.py scripts/e2e/wss-r2-nft-crash.py scripts/e2e/wss-r2-legacy-drift.py scripts/e2e/wss-r2-wg-crash.py scripts/e2e/wss-r4-partial-wg.py scripts/e2e/wss-r4-guard-interloper.py
-          bash -n scripts/e2e/ipsec-two-peer-netns.sh
-          bash -n scripts/e2e/ipsec-installed-systemd.sh
-          bash -n scripts/e2e/ipsec-managed-prepare-systemd.sh
-          bash -n scripts/e2e/package-prepare-docker.sh
-      - name: Canonical installer embedded byte-identity
-        run: |
-          bash -n scripts/install.sh
-          cmp -s scripts/install.sh cmd/stl/canonical-installer.sh
-      - name: CI qualification routing tests
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/test_plan.py
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        run: go test ./...
+          python3 scripts/ci/core.py
       - name: Spoof local TUN queue and readiness (no carrier traffic)
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: needs.plan.outputs.spoof == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -117,24 +101,31 @@ jobs:
             STL_SPOOF_STARTUP_ACCEPTANCE=1 "$1" -test.run "^TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute$" -test.v
           ' bash "$fixture/spoofhost.test"
       - name: Managed Spoof local TX Queue (real helper, no carrier traffic)
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: needs.plan.outputs.spoof == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: bash scripts/e2e/spoof-managed-local-queue.sh
       - name: Mixed WSS and QUIC guard provenance fixtures
+        if: needs.plan.outputs.guard == 'true'
         run: go test -tags stl_e2e_lab ./internal/linux -run TestManagedWGIngressSiblings -count=1
-      - name: Offline installer regression
+      - name: Offline canonical installer and requirements regression
+        if: needs.plan.outputs.install == 'true'
         run: |
           bash scripts/test-install.sh
           bash scripts/test-install-requirements.sh
-          bash scripts/test-quick-install.sh
-          bash scripts/test-mirror-install.sh
+      - name: Verified first-hop bootstrap regression
+        if: needs.plan.outputs.bootstrap == 'true'
+        run: bash scripts/test-quick-install.sh
+      - name: Offline HTTPS Mirror regression
+        if: needs.plan.outputs.mirror == 'true'
+        run: bash scripts/test-mirror-install.sh
       - name: Transferable architecture-specific local bundle smoke
+        if: needs.plan.outputs.snapshot == 'true'
         run: GOTOOLCHAIN=local bash scripts/e2e/snapshot-install-smoke.sh
 
   # No connected server is touched. Prove the literal service property on
   # disposable GitHub-hosted systemd 249 and a newer systemd environment.
   wss-reconnect-systemd:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.managed_wg != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.managed_wg == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +150,7 @@ jobs:
   # is a tagged namespace adapter. Actual PID 1 is tested in the matrix above.
   quic-managed-kernel:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.managed_wg != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.managed_wg == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -246,7 +237,7 @@ jobs:
   # The fixture owns its services and veth; never run on a connected server.
   masque-managed-systemd:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.masque != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.masque == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -276,20 +267,36 @@ jobs:
 
   cross-backend:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.cross_backend != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.cross_backend == 'true'
     uses: ./.github/workflows/cross-backend-e2e.yml
 
   ipsec-provision:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.ipsec != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.ipsec == 'true'
     uses: ./.github/workflows/ipsec-provision-e2e.yml
 
   l2tpv3:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.l2tpv3 != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.l2tpv3 == 'true'
     uses: ./.github/workflows/l2tpv3-e2e.yml
 
   package-prepare:
     needs: plan
-    if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.plan.result != 'success' || needs.plan.outputs.package != 'false')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.package == 'true'
     uses: ./.github/workflows/package-prepare-e2e.yml
+
+  # Preserve the existing required status context. A selected E2E failure,
+  # cancellation or unexpected skip cannot be hidden behind a green Go job.
+  go:
+    needs: [plan, validate, wss-reconnect-systemd, quic-managed-kernel, masque-managed-systemd, cross-backend, ipsec-provision, l2tpv3, package-prepare]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify complete selected validation
+        env:
+          STL_CI_NEEDS: ${{ toJSON(needs) }}
+          STL_CI_NATIVE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: python3 scripts/ci/check_gate.py

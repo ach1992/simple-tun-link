@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Run Go vet/tests for the selected package and its actual test consumers."""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def affected(packages, scope, root):
+    by_dir = {str(Path(p["Dir"]).relative_to(root)): p for p in packages}
+    if not scope or not scope.keys() <= by_dir.keys():
+        return ["./..."]
+    sources = {by_dir[d]["ImportPath"] for d, production in scope.items() if production}
+    tests = {by_dir[d]["ImportPath"] for d in scope}
+    # First follow actual production reverse imports transitively. Then add
+    # test-only consumers of that closure. Test imports do not alter packages
+    # importing their production package.
+    while True:
+        expanded = sources | {p["ImportPath"] for p in packages
+                              if sources.intersection(p.get("Imports", []))}
+        if expanded == sources:
+            break
+        sources = expanded
+    tests.update(sources)
+    tests.update(p["ImportPath"] for p in packages if sources.intersection(
+        p.get("TestImports", []) + p.get("XTestImports", [])))
+    return sorted(tests) or ["./..."]
+
+
+def go_packages():
+    data = subprocess.check_output(["go", "list", "-json", "./..."], text=True)
+    decoder = json.JSONDecoder()
+    packages = []
+    while data.strip():
+        package, end = decoder.raw_decode(data.lstrip())
+        packages.append(package)
+        data = data.lstrip()[end:]
+    return packages
+
+
+def main():
+    scope = json.loads(os.environ.get("STL_CI_CORE_SCOPE", "{}"))
+    if scope:
+        packages = affected(go_packages(), scope, Path.cwd())
+    else:
+        packages = ["./..."]
+    print("Go validation packages: " + " ".join(packages), flush=True)
+    subprocess.run(["go", "vet", *packages], check=True)
+    subprocess.run(["go", "test", *packages], check=True)
+
+
+if __name__ == "__main__":
+    main()
