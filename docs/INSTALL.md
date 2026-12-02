@@ -1146,12 +1146,11 @@ to the earlier v3 and v4 compatibility requirements.
 ### State v6: explicit QUIC obfuscation and rollback
 
 **Historical State v6** introduced selected QUIC obfuscation mode and
-optional Salamander material fingerprint. The **current runtime writes
-State v7**, adding MASQUE lifecycle and retirement receipts; the current
-reader also accepts valid historical State v1–v6 and migrates it on a
-successful State mutation. Existing Plain configuration/material bytes remain
-valid; old State cannot graft new mode or fingerprint fields. Installing a
-binary alone does not mutate State.
+optional Salamander material fingerprint. State v7 added MASQUE lifecycle
+and retirement receipts. Existing Plain configuration/material bytes remain
+valid; old State cannot graft new mode or fingerprint fields.
+See [current State compatibility](#current-state-compatibility-and-rollback)
+for the current writer and migration boundary.
 
 Preserve a consistent private backup of State, credentials and original
 receiver handoffs before upgrade. A pre-v6 executable, including official
@@ -1163,17 +1162,27 @@ old material appear compatible.
 The canonical confirmed downgrade path has one additional verified
 **historical** empty conversion: **v6 → v5 for target v0.1.17**, only
 when the original snapshot contains exactly `schema_version` and an
-empty `links` array, with no duplicate or aliased fields. The current
-State **v7 cannot be directly downleveled through this v6-to-v5 path**.
+empty `links` array, with no duplicate or aliased fields. State **v7 or newer cannot be directly downleveled through this v6-to-v5 path**.
 Any saved Link, operation journal, removal/abandonment receipt (including
 a retired receipt), extra field or ambiguous evidence refuses conversion.
 This does not provide active-Link or credential rollback, and does not
 infer contracts for other unverified release tags.
 
-**Do not treat installer binary rollback as State rollback.** Once any new
-runtime has written schema v3, pre-v3 STL executables cannot read that State
-and must fail closed. On a failed new-version rollout, prefer a verified
-**v3-compatible roll-forward** after reconciling installer transaction journals,
+### Current State compatibility and rollback
+
+Stable **v0.1.38 writes State v11** on successful State mutation and reads
+valid historical State v1–v10. State v8 added local pause intent, v9 local TX
+Queue policy, v10 staged replacement journals, and v11 separates original
+MASQUE material MTU from endpoint-local helper startup MTU and binds tuning
+edits to exact prior intent. Legacy State cannot grant authority through
+fields introduced in newer schemas. Reading or installing alone does not
+rewrite State; older saved Links retain their applicable legacy intent and
+protected material.
+
+**Do not treat installer binary rollback as State rollback.** Once v0.1.38
+has written State v11, a pre-v11 reader (including v0.1.37) cannot manage it.
+On a failed new-version rollout, prefer a verified
+**schema-compatible roll-forward** after reconciling installer transaction journals,
 installed executable identity, protected State and systemd/Link ownership. An
 older binary may be restored only if an operator has independently established
 that the preserved State format and runtime/backend dependencies still match

@@ -211,9 +211,9 @@ reads must not write migration State or silently acquire host authority.
 ### Explicit QUIC obfuscation / State v6 acceptance
 
 Historical **State v6** introduced explicit QUIC obfuscation and read valid
-v1–v5 snapshots without read-time migration writes. The **current runtime
-writes State v7** and reads valid historical v1–v6; follow the
-[current State and rollback guidance](INSTALL.md#state-v6-explicit-quic-obfuscation-and-rollback).
+v1–v5 snapshots without read-time migration writes. Follow the
+[current State and rollback guidance](INSTALL.md#current-state-compatibility-and-rollback)
+for the current writer and supported migration boundary.
 Preserve the historical v6 compatibility acceptance below: verify preserved
 v5 Plain Link/config/material
 identity, rejection of obfuscation fields grafted into older State, and

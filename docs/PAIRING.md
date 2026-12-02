@@ -219,7 +219,8 @@ payloads. Its bounded JSON receiver file uses schema_version=1,
 sender/receiver public Link objects, receiver_wireguard_private_key and
 receiver_tls (four receiver-local mTLS CA/leaf/key/bearer files). WSS fields
 were introduced in versioned ordinary State v4 **without** private material
-and remain readable in the current State v6 schema.
+and remain readable under the
+[current State compatibility rules](INSTALL.md#current-state-compatibility-and-rollback).
 The creator generates both endpoint keys and the independent Link-specific
 authorization token once. The CA signing key is intentionally discarded,
 not stored with the receiver file. Receiver import checks exact reciprocal
