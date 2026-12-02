@@ -47,8 +47,8 @@ type fakeGREProbeRunner struct {
 func (r *fakeGREProbeRunner) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
 	r.calls = append(r.calls, name+" "+strings.Join(args, " "))
 	switch {
-	case name == "ip" && strings.Join(args, " ") == "-4 -json route get 192.0.2.20":
-		return linux.CommandResult{Stdout: []byte(`[{"dst":"192.0.2.20","dev":"eth0","prefsrc":"192.0.2.10","mtu":1420}]`)}, nil
+	case name == "ip" && strings.Join(args, " ") == "-4 -json route get 192.0.2.20 from 192.0.2.10":
+		return linux.CommandResult{Stdout: []byte(`[{"dst":"192.0.2.20","dev":"eth0","from":"192.0.2.10","mtu":1420}]`)}, nil
 	case name == "ip" && strings.Join(args, " ") == "-json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
 	case name == "ip" && strings.Join(args, " ") == "-4 -json address show dev "+r.name:

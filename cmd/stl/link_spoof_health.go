@@ -65,8 +65,8 @@ func inspectSpoofQuality(ctx context.Context, link domain.Link, opts runtimeOpti
 	}
 	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, device, runner, sampleInner)
 	if err != nil {
-		failure := stlerr.New(stlerr.CodeInspect, "spoof_health", string(link.ID), "spoof",
-			"Spoof authenticated carrier was observed, but the private IPv4 ICMP quality probe was not verified")
+		failure := stlerr.Wrap(stlerr.CodeInspect, "spoof_health", string(link.ID), "spoof",
+			"Spoof authenticated carrier was observed, but the private IPv4 ICMP quality probe was not verified", err)
 		failure.ReasonCode = "spoof_private_icmp_unverified"
 		failure.NextStep = "Inspect peer private routes, ICMP policy and current Spoof status; the probe failure is not proof that the carrier has disconnected."
 		return linkDiagnostic{}, failure

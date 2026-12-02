@@ -43,8 +43,8 @@ func (r *scriptedLinuxRunner) Run(_ context.Context, name string, args ...string
 	r.calls = append(r.calls, strings.Join(append([]string{name}, args...), " "))
 	cmd := strings.Join(args, " ")
 	switch {
-	case name == "ip" && cmd == "-4 -json route get 192.0.2.20":
-		raw := fmt.Sprintf(`[{"dst":"192.0.2.20","dev":"eth0","prefsrc":%q,"mtu":%d}]`, r.routeSource, r.routeMTU)
+	case name == "ip" && cmd == "-4 -json route get 192.0.2.20 from 192.0.2.10":
+		raw := fmt.Sprintf(`[{"dst":"192.0.2.20","dev":"eth0","from":%q,"mtu":%d}]`, r.routeSource, r.routeMTU)
 		return linux.CommandResult{Stdout: []byte(raw)}, nil
 	case name == "ip" && cmd == "-json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
@@ -87,7 +87,7 @@ func TestLinuxPreflightUsesRealUnderlayPathAndExactLocalLinkAddress(t *testing.T
 		t.Fatalf("route-aware constraints wrong: %+v err=%v", constraints, err)
 	}
 	want := []string{
-		"ip -4 -json route get 192.0.2.20",
+		"ip -4 -json route get 192.0.2.20 from 192.0.2.10",
 		"ip -json link show dev eth0",
 		"ip -4 -json address show dev stltest0",
 	}
@@ -175,11 +175,26 @@ func TestLinuxPingOutcomeClassificationRejectsUnprovenReplies(t *testing.T) {
 	}{
 		{"confirmed reply", linux.CommandResult{Stdout: []byte(reply)}, nil, ProbeReply, false},
 		{"actual unanswered", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, 100% packet loss")}, empty, ProbeTimeout, false},
-		{"network error is not silent packet loss", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss")}, empty, ProbeUnsupported, false},
+		{"network error is not silent packet loss", linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss")}, empty, ProbeNetworkError, false},
+		{"field host unreachable", linux.CommandResult{Stdout: []byte("From 10.80.20.0 icmp_seq=1 Destination Host Unreachable\n1 packets transmitted, 0 received, +1 errors, 100% packet loss")}, empty, ProbeNetworkError, false},
+		{"local route unreachable", linux.CommandResult{Stderr: []byte("ping: connect: Network is unreachable")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeNetworkError, false},
 		{"local fragmentation", linux.CommandResult{Stderr: []byte("ping: local error: message too long")}, empty, ProbeTooLarge, false},
 		{"remote fragmentation", linux.CommandResult{Stdout: []byte("From 192.0.2.1 icmp_seq=1 Frag needed and DF set")}, empty, ProbeTooLarge, false},
 		{"missing tool", linux.CommandResult{}, fmt.Errorf("spawn: %w", exec.ErrNotFound), ProbeUnsupported, false},
-		{"unsupported ping option", linux.CommandResult{}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeUnsupported, false},
+		{"source bind failure", linux.CommandResult{Stderr: []byte("ping: bind: Cannot assign requested address")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeNetworkError, false},
+		{"device bind failure", linux.CommandResult{Stderr: []byte("ping: SO_BINDTODEVICE stlqa301none: No such device")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeNetworkError, false},
+		{"unknown interface", linux.CommandResult{Stderr: []byte("ping: unknown iface: stlqa301none")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeNetworkError, false},
+		{"device binding denied", linux.CommandResult{Stderr: []byte("ping: SO_BINDTODEVICE stltest0: Operation not permitted")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeNetworkError, false},
+		{"missing child executable", linux.CommandResult{Stderr: []byte("env: 'ping': No such file or directory")}, &linux.CommandError{Command: "env", ExitCode: 127}, ProbeUnsupported, false},
+		{"unsupported ping option", linux.CommandResult{Stderr: []byte("ping: invalid option -- 'M'")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeUnsupported, false},
+		{"unsupported DF mode", linux.CommandResult{Stderr: []byte("ping: invalid -M argument: do")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeUnsupported, false},
+		{"ICMP socket permission", linux.CommandResult{Stderr: []byte("ping: socktype: SOCK_RAW\nping: socket: Operation not permitted\nping: => missing cap_net_raw+p capability or setuid?")}, &linux.CommandError{Command: "env", ExitCode: 2}, ProbeUnsupported, false},
+		{"unknown exit two", linux.CommandResult{}, &linux.CommandError{Command: "env", ExitCode: 2}, "", true},
+		{"unknown execution failure", linux.CommandResult{Stderr: []byte("ping: memory allocation failed: DO_NOT_LEAK_PRIVATE_TOKEN")}, &linux.CommandError{Command: "env", ExitCode: 2}, "", true},
+		{"unknown exit 127", linux.CommandResult{}, &linux.CommandError{Command: "env", ExitCode: 127}, "", true},
+		{"interrupted size rejection", linux.CommandResult{Stderr: []byte("ping: local error: message too long")}, &linux.CommandError{Command: "env", ExitCode: 1, TimedOut: true}, "", true},
+		{"canceled bind failure", linux.CommandResult{Stderr: []byte("ping: bind: Cannot assign requested address")}, &linux.CommandError{Command: "env", ExitCode: 2, Canceled: true}, "", true},
+		{"canceled reply", linux.CommandResult{Stdout: []byte(reply)}, context.Canceled, "", true},
 		{"false summary", linux.CommandResult{Stdout: []byte("1 packets transmitted, 1 received, 0% packet loss")}, nil, "", true},
 		{"truncated reply", linux.CommandResult{Stdout: []byte(strings.Replace(reply, "64 bytes", "48 bytes", 1))}, nil, "", true},
 		{"wrong peer", linux.CommandResult{Stdout: []byte(strings.Replace(reply, "bytes from 10.80.20.1", "bytes from 10.80.20.99", 1))}, nil, "", true},

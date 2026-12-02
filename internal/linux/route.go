@@ -30,6 +30,7 @@ type ipRoute struct {
 	Device      string       `json:"dev"`
 	Preferred   string       `json:"prefsrc"`
 	Source      string       `json:"src"`
+	From        string       `json:"from"`
 	MTU         int          `json:"mtu"`
 	Metrics     routeMetrics `json:"metrics"`
 }
@@ -70,6 +71,20 @@ func (m *routeMetrics) UnmarshalJSON(raw []byte) error {
 // Resolve asks the kernel for the route to the actual peer instead of guessing
 // from the default interface or consulting an external public-IP service.
 func (r RouteResolver) Resolve(ctx context.Context, peer netip.Addr) (Route, error) {
+	return r.resolve(ctx, peer, netip.Addr{})
+}
+
+// ResolveFrom observes the route for an explicitly selected source. Unlike
+// Resolve, the kernel's preferred source is not the operator's bound source.
+// A source-policy route may legitimately differ from the default suggestion.
+func (r RouteResolver) ResolveFrom(ctx context.Context, peer, source netip.Addr) (Route, error) {
+	if !source.IsValid() || source.IsUnspecified() || source.BitLen() != peer.BitLen() {
+		return Route{}, fmt.Errorf("valid source address of the peer's family is required")
+	}
+	return r.resolve(ctx, peer, source)
+}
+
+func (r RouteResolver) resolve(ctx context.Context, peer, boundSource netip.Addr) (Route, error) {
 	if r.Runner == nil {
 		return Route{}, fmt.Errorf("route resolver runner is required")
 	}
@@ -85,7 +100,11 @@ func (r RouteResolver) Resolve(ctx context.Context, peer netip.Addr) (Route, err
 	if peer.Is6() {
 		family = "-6"
 	}
-	result, err := r.Runner.Run(ctx, binary, family, "-json", "route", "get", peer.String())
+	args := []string{family, "-json", "route", "get", peer.String()}
+	if boundSource.IsValid() {
+		args = append(args, "from", boundSource.String())
+	}
+	result, err := r.Runner.Run(ctx, binary, args...)
 	if err != nil {
 		return Route{}, fmt.Errorf("route lookup failed: %w", err)
 	}
@@ -103,7 +122,11 @@ func (r RouteResolver) Resolve(ctx context.Context, peer netip.Addr) (Route, err
 	}
 
 	sourceText := strings.TrimSpace(row.Preferred)
-	if sourceText == "" {
+	if boundSource.IsValid() {
+		// iproute2 emits "from" for a source-bound lookup. A preferred
+		// source in that response cannot attest the requested binding.
+		sourceText = strings.TrimSpace(row.From)
+	} else if sourceText == "" {
 		sourceText = strings.TrimSpace(row.Source)
 	}
 	if sourceText == "" {
@@ -113,8 +136,8 @@ func (r RouteResolver) Resolve(ctx context.Context, peer netip.Addr) (Route, err
 	if err != nil {
 		return Route{}, fmt.Errorf("parse route source address: %w", err)
 	}
-	if source.BitLen() != peer.BitLen() {
-		return Route{}, fmt.Errorf("route source address family does not match peer")
+	if source.BitLen() != peer.BitLen() || (boundSource.IsValid() && source != boundSource) {
+		return Route{}, fmt.Errorf("route source does not match the requested address or family")
 	}
 
 	var gateway netip.Addr

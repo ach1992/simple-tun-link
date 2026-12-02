@@ -25,14 +25,15 @@ const (
 
 // ProbeOutcome distinguishes an observed reply, an actual fragmentation/
 // packet-too-large rejection, a timeout, and an unavailable probe facility.
-// A timeout is NOT evidence of a size-specific PMTU ceiling.
+// A timeout or network error is NOT evidence of a size-specific PMTU ceiling.
 type ProbeOutcome string
 
 const (
-	ProbeReply       ProbeOutcome = "reply"
-	ProbeTooLarge    ProbeOutcome = "too_large"
-	ProbeTimeout     ProbeOutcome = "timeout"
-	ProbeUnsupported ProbeOutcome = "unsupported"
+	ProbeReply        ProbeOutcome = "reply"
+	ProbeTooLarge     ProbeOutcome = "too_large"
+	ProbeTimeout      ProbeOutcome = "timeout"
+	ProbeUnsupported  ProbeOutcome = "unsupported"
+	ProbeNetworkError ProbeOutcome = "network_error"
 )
 
 type ProbeSample struct {
@@ -77,12 +78,13 @@ const (
 type MTUReason string
 
 const (
-	MTUReasonNone        MTUReason = ""
-	MTUReasonNoProbe     MTUReason = "probe_adapter_unavailable"
-	MTUReasonUnsupported MTUReason = "probe_unsupported"
-	MTUReasonUnreachable MTUReason = "no_confirmed_reachability"
-	MTUReasonProbeError  MTUReason = "probe_error"
-	MTUReasonProbeLimit  MTUReason = "probe_limit_reached"
+	MTUReasonNone         MTUReason = ""
+	MTUReasonNoProbe      MTUReason = "probe_adapter_unavailable"
+	MTUReasonUnsupported  MTUReason = "probe_unsupported"
+	MTUReasonNetworkError MTUReason = "probe_network_error"
+	MTUReasonUnreachable  MTUReason = "no_confirmed_reachability"
+	MTUReasonProbeError   MTUReason = "probe_error"
+	MTUReasonProbeLimit   MTUReason = "probe_limit_reached"
 )
 
 // MTUResult separates confidence from the proposed MTU. A fallback is NOT
@@ -188,6 +190,9 @@ func SelectMTU(ctx context.Context, link domain.Link, c MTUConstraints, prober D
 			return ProbeReply, nil
 		case ProbeTooLarge, ProbeTimeout:
 			return sample.Outcome, nil
+		case ProbeNetworkError:
+			r.Reason = MTUReasonNetworkError
+			return ProbeUnsupported, nil
 		case ProbeUnsupported:
 			r.Reason = MTUReasonUnsupported
 			return ProbeUnsupported, nil

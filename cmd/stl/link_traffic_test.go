@@ -77,9 +77,9 @@ func (r *passiveTrafficRunner) Run(_ context.Context, name string, args ...strin
 		if r.mode == "ancillary_conflict" {
 			index++
 		}
-	case "ip -4 -json route get " + r.link.Addresses.Peer.Addr().String():
+	case "ip -4 -json route get " + r.link.Addresses.Peer.Addr().String() + " from " + r.link.Addresses.Local.Addr().String():
 		if r.mode == "bad_route" {
-			return linux.CommandResult{Stdout: []byte(`[{"dev":"foreign0","prefsrc":"192.0.2.1"}]`)}, nil
+			return linux.CommandResult{Stdout: []byte(`[{"dev":"foreign0","from":"192.0.2.1"}]`)}, nil
 		}
 		if r.captured != nil && r.qdiscs == 1 {
 			select {
@@ -87,7 +87,7 @@ func (r *passiveTrafficRunner) Run(_ context.Context, name string, args ...strin
 			default:
 			}
 		}
-		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dev":%q,"prefsrc":%q}]`, r.iface, r.link.Addresses.Local.Addr().String()))}, nil
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dev":%q,"from":%q}]`, r.iface, r.link.Addresses.Local.Addr().String()))}, nil
 	case "tc -s -j qdisc show dev " + r.iface:
 		r.qdiscs++
 		if r.mode == "no_tc" {

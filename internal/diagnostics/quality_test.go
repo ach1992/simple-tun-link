@@ -144,6 +144,7 @@ func TestQualityUnsupportedAndInvalidSamplesRemainUnavailable(t *testing.T) {
 		reason QualityReason
 	}{
 		{"unsupported", ProbeSample{Outcome: ProbeUnsupported}, QualityReasonUnsupported},
+		{"network error", ProbeSample{Outcome: ProbeNetworkError}, QualityReasonNetworkError},
 		{"unknown status", ProbeSample{Outcome: "undefined"}, QualityReasonProbeError},
 		{"negative RTT", ProbeSample{Outcome: ProbeReply, RTT: -time.Second}, QualityReasonProbeError},
 		{"RTT beyond deadline", ProbeSample{Outcome: ProbeReply, RTT: 9 * time.Second}, QualityReasonProbeError},

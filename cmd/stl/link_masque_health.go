@@ -43,7 +43,7 @@ func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOpt
 	}
 	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner, sampleInner)
 	if err != nil {
-		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "private MASQUE ICMP observation unavailable")
+		return linkDiagnostic{}, stlerr.Wrap(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "private MASQUE ICMP observation unavailable", err)
 	}
 	queue := projectMASQUEQueue(record, observed, true)
 	report.TXQueue = &queue

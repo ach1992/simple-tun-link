@@ -54,6 +54,12 @@ func TestMenuFivePingResultIsNotCumulativeTrafficOrLongTermStability(t *testing.
 			absent: []string{"0/0 replies", "100% packet loss", "Peer disconnected"},
 		},
 		{
+			name:    "local or network ICMP error",
+			quality: diagnostics.QualityResult{Status: diagnostics.QualityUnavailable, Reason: diagnostics.QualityReasonNetworkError},
+			want:    []string{"[UNKNOWN]  Not measured", "ICMP reported a local or network error", "Check the selected Link route", "does not prove all traffic is down"},
+			absent:  []string{"ICMP probe facility unavailable", "100% packet loss", "Peer disconnected"},
+		},
+		{
 			name: "partial probe results",
 			quality: diagnostics.QualityResult{Status: diagnostics.QualityPartial,
 				PacketsSent: 3, PacketsReceived: 2, Reason: diagnostics.QualityReasonProbeError},

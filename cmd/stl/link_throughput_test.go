@@ -37,14 +37,14 @@ type throughputPreflightRunner struct {
 }
 
 func (r *throughputPreflightRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
-	if name == "ip" && strings.Join(args, " ") == "-4 -json route get "+r.link.Addresses.Peer.Addr().String() {
+	if name == "ip" && strings.Join(args, " ") == "-4 -json route get "+r.link.Addresses.Peer.Addr().String()+" from "+r.link.Addresses.Local.Addr().String() {
 		source := r.link.Addresses.Local.Addr().String()
 		device := r.name
 		if r.badRoute {
 			device = "eth0"
 		}
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(
-			`[{"dst":%q,"dev":%q,"prefsrc":%q}]`, r.link.Addresses.Peer.Addr().String(), device, source))}, nil
+			`[{"dst":%q,"dev":%q,"from":%q}]`, r.link.Addresses.Peer.Addr().String(), device, source))}, nil
 	}
 	return r.readGREProbeRunner.Run(ctx, name, args...)
 }

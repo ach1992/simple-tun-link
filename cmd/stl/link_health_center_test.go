@@ -35,8 +35,8 @@ func (r *healthRunner) Run(_ context.Context, name string, args ...string) (linu
 	call := name + " " + strings.Join(args, " ")
 	r.commands = append(r.commands, call)
 	switch call {
-	case "ip -4 -json route get 192.0.2.2":
-		return linux.CommandResult{Stdout: []byte(`[{"dst":"192.0.2.2","dev":"eth0","prefsrc":"192.0.2.1","mtu":1420}]`)}, nil
+	case "ip -4 -json route get 192.0.2.2 from 192.0.2.1":
+		return linux.CommandResult{Stdout: []byte(`[{"dst":"192.0.2.2","dev":"eth0","from":"192.0.2.1","mtu":1420}]`)}, nil
 	case "ip -json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
 	}

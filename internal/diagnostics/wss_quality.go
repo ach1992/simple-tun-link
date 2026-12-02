@@ -45,12 +45,12 @@ func verifyPrivateLinkInterface(ctx context.Context, link domain.Link, iface str
 	if !matchesPrivateInterface(tunnel, link, iface) {
 		return tunnel, fmt.Errorf("selected private interface address does not match saved Link: %w", errPrivateInterfaceConflict)
 	}
-	route, err := (linux.RouteResolver{Runner: runner}).Resolve(ctx, link.Addresses.Peer.Addr())
+	route, err := (linux.RouteResolver{Runner: runner}).ResolveFrom(ctx, link.Addresses.Peer.Addr(), link.Addresses.Local.Addr())
 	if err != nil {
-		return tunnel, err
+		return tunnel, routePreflightFailure(link, true, err)
 	}
 	if route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() {
-		return tunnel, fmt.Errorf("private peer route or source identity changed: %w", errPrivateInterfaceConflict)
+		return tunnel, routePreflightFailure(link, true, errPrivateInterfaceConflict)
 	}
 	return tunnel, nil
 }
@@ -79,7 +79,10 @@ func ObservePrivateLinkQuality(ctx context.Context, link domain.Link, iface stri
 	// Never carry evidence across a detected interface replacement or MTU change.
 	check := func() error {
 		current, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
-		if err != nil || current.IfIndex != tunnel.IfIndex || current.IfAlias != tunnel.IfAlias || current.MTU != tunnel.MTU {
+		if err != nil {
+			return err
+		}
+		if current.IfIndex != tunnel.IfIndex || current.IfAlias != tunnel.IfAlias || current.MTU != tunnel.MTU {
 			return fmt.Errorf("private Link interface identity or MTU changed during sample")
 		}
 		return nil
@@ -99,7 +102,7 @@ func ObservePrivateLinkQuality(ctx context.Context, link domain.Link, iface stri
 	sample := InnerDatagramSample{RequestedBytes: tunnel.MTU, Outcome: "unavailable"}
 	if probeErr == nil {
 		switch probe.Outcome {
-		case ProbeReply, ProbeTimeout, ProbeTooLarge, ProbeUnsupported:
+		case ProbeReply, ProbeTimeout, ProbeTooLarge, ProbeUnsupported, ProbeNetworkError:
 			sample.Outcome = string(probe.Outcome)
 		}
 	}

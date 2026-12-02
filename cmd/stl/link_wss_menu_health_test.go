@@ -32,8 +32,8 @@ func (r *localWSSHealthRunner) Run(ctx context.Context, name string, args ...str
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf("%d\n", r.listenPort))}, nil
 	case cmd == "ip -4 -json address show dev "+r.iface:
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":33,"ifname":%q,"mtu":1420,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":30}]}]`, r.iface, r.addr))}, nil
-	case cmd == "ip -4 -json route get "+r.peer:
-		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":%q,"dev":%q,"prefsrc":%q}]`, r.peer, r.iface, r.addr))}, nil
+	case cmd == "ip -4 -json route get "+r.peer+" from "+r.addr:
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":%q,"dev":%q,"from":%q}]`, r.peer, r.iface, r.addr))}, nil
 	case name == "env":
 		full := strings.Contains(cmd, "-s 1392 ") && r.allowFullSample
 		if (!strings.Contains(cmd, "-s 56 ") && !full) ||

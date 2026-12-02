@@ -102,6 +102,8 @@ func menuProbeReason(reason diagnostics.QualityReason) string {
 	switch reason {
 	case diagnostics.QualityReasonProbeError:
 		return "Probe error; ping result is unknown"
+	case diagnostics.QualityReasonNetworkError:
+		return diagnostics.NetworkProbeSummary
 	case diagnostics.QualityReasonUnsupported, diagnostics.QualityReasonNoProbe:
 		return "ICMP probe facility unavailable"
 	case diagnostics.QualityReasonTooLarge:
@@ -115,6 +117,8 @@ func menuProbeReason(reason diagnostics.QualityReason) string {
 
 func menuHealthNext(out io.Writer, quality diagnostics.QualityResult) {
 	switch {
+	case quality.Reason == diagnostics.QualityReasonNetworkError:
+		menuNotice(out, "WARNING", diagnostics.NetworkProbeNextStep)
 	case quality.Status == diagnostics.QualityMeasured && quality.PacketsSent > 0 && quality.PacketsReceived == quality.PacketsSent:
 		menuNotice(out, "OK", "Peer answered all pings in this short check; long-term stability is not proven.")
 	case quality.PacketsSent > 0 && quality.PacketsReceived == quality.PacketsSent:
@@ -222,7 +226,7 @@ func menuCheckOneConnection(id domain.LinkID, out, errOut io.Writer, options *ru
 	}
 	menuHealthMeasurements(out, result.MTU, result.Quality, rx, tx, unit, handshake)
 	if result.MTU.Mode == "not_measured" {
-		menuHealthLine(out, "Path MTU", "INFO", "Stream-carrier PMTU not measured; this check used five private ICMP probes")
+		menuHealthLine(out, "Path MTU", "INFO", "Outer-path MTU not measured; this check uses bounded private ICMP probes")
 	}
 	if statusCode != 0 {
 		menuNotice(out, "WARNING", "Cumulative counters could not be checked separately; ping results are independent.")

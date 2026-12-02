@@ -66,6 +66,9 @@ func (r Report) Summary() string {
 	if r.Quality.Status == QualityUnavailable && r.Quality.Reason != QualityReasonNone {
 		status += "; reason=" + string(r.Quality.Reason)
 	}
+	if r.Quality.Reason == QualityReasonNetworkError {
+		status += "; " + NetworkProbeSummary + " " + NetworkProbeNextStep
+	}
 	if r.InnerDatagramSample != nil {
 		status += fmt.Sprintf("; inner IPv4 DF echo at %d bytes: %s (not outer PMTU)", r.InnerDatagramSample.RequestedBytes, r.InnerDatagramSample.Outcome)
 	}

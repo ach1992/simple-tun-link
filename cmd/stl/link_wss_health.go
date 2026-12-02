@@ -94,7 +94,7 @@ func inspectWSSQuality(ctx context.Context, link domain.Link, options runtimeOpt
 	// route. No TCP/TLS/underlay path-MTU claim is made by these five echoes.
 	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner, sampleInner)
 	if err != nil {
-		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "wss_health", string(link.ID), "", "WSS private peer quality observation unverified")
+		return linkDiagnostic{}, stlerr.Wrap(stlerr.CodeInspect, "wss_health", string(link.ID), "", "WSS private peer quality observation unverified", err)
 	}
 	return linkDiagnostic{report: report, mtu: report.MTU, quality: report.Quality,
 		rx: observed.RXBytes, tx: observed.TXBytes, counterUnit: "bytes",

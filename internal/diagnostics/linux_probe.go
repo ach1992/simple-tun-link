@@ -144,12 +144,12 @@ func PreflightLinux(ctx context.Context, link domain.Link, o LinuxProbeOptions) 
 		return MTUConstraints{}, fmt.Errorf("Linux diagnostics requires backend-provided encapsulation overhead")
 	}
 	ip, _ := o.binaries()
-	route, err := (linux.RouteResolver{Runner: o.Runner, IPBinary: ip}).Resolve(ctx, link.Underlay.Peer)
+	route, err := (linux.RouteResolver{Runner: o.Runner, IPBinary: ip}).ResolveFrom(ctx, link.Underlay.Peer, link.Underlay.Local)
 	if err != nil {
-		return MTUConstraints{}, fmt.Errorf("inspect Link underlay route: %w", err)
+		return MTUConstraints{}, routePreflightFailure(link, false, err)
 	}
 	if route.Source != link.Underlay.Local || !validDevice(route.Device) {
-		return MTUConstraints{}, fmt.Errorf("Link underlay route does not match the selected source/device")
+		return MTUConstraints{}, routePreflightFailure(link, false, nil)
 	}
 	underlay, err := inspectLinuxInterface(ctx, o.Runner, ip, false, route.Device)
 	if err != nil {
@@ -206,6 +206,8 @@ func NewLinuxDFProber(link domain.Link, o LinuxProbeOptions) (*LinuxDFProber, er
 }
 
 var pingReply = regexp.MustCompile(`(?m)^(\d+) bytes from ([0-9.]+): icmp_seq=1\b[^\n]*\btime=([0-9]+(?:\.[0-9]+)?) ms`)
+var pingErrors = regexp.MustCompile(`(?m)^1 packets transmitted, 0 received, \+[1-9][0-9]* errors?,`)
+
 var pingStats = regexp.MustCompile(`(?m)^1 packets transmitted, ([01]) received,`)
 
 func pingTooLarge(output string) bool {
@@ -215,24 +217,81 @@ func pingTooLarge(output string) bool {
 		strings.Contains(lower, "packet too big") || strings.Contains(lower, "packet too large")
 }
 
-func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr, packetBytes int) (ProbeSample, error) {
-	output := string(result.Stdout)
-	if pingTooLarge(output + "\n" + string(result.Stderr)) {
-		return ProbeSample{Outcome: ProbeTooLarge}, nil
+// pingNetworkError recognizes explicit local source/device binding,
+// routing failures and ICMP unreachable reports. A verified preflight
+// cannot guarantee that the source and interface still exist at bind time.
+// Never infer a remote outage or expose the raw subprocess output.
+func pingNetworkError(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, ": bind:") ||
+		strings.Contains(lower, ": so_bindtodevice ") ||
+		strings.Contains(lower, ": so_bindtodevice:") ||
+		strings.Contains(lower, ": unknown iface:") ||
+		strings.Contains(lower, "cannot assign requested address") ||
+		strings.Contains(lower, "destination host unreachable") ||
+		strings.Contains(lower, "destination net unreachable") ||
+		strings.Contains(lower, "destination network unreachable") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "network is down") ||
+		strings.Contains(lower, "no route to host")
+}
+
+// An exit code alone is not evidence that the probe facility is missing.
+// Recognize explicit option/DF rejection and ICMP socket admission failure
+// from iputils. Other execution failures remain unclassified.
+func pingUnsupported(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	if strings.Contains(lower, ": invalid option --") ||
+		strings.Contains(lower, ": unrecognized option") ||
+		strings.Contains(lower, ": illegal option --") ||
+		strings.Contains(lower, ": invalid -m argument:") {
+		return true
 	}
+	return strings.Contains(lower, ": socktype: sock_") &&
+		(strings.Contains(lower, ": socket: operation not permitted") ||
+			strings.Contains(lower, ": socket: permission denied") ||
+			strings.Contains(lower, ": socket: address family not supported by protocol") ||
+			strings.Contains(lower, ": socket: protocol not supported"))
+}
+
+func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr, packetBytes int) (ProbeSample, error) {
+	output, stderr := string(result.Stdout), string(result.Stderr)
 	if runErr != nil {
+		var cmdErr *linux.CommandError
+		knownExit := errors.As(runErr, &cmdErr)
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) ||
+			(knownExit && (cmdErr.TimedOut || cmdErr.Canceled)) {
+			return ProbeSample{}, fmt.Errorf("Linux ICMP probe execution was interrupted")
+		}
 		if errors.Is(runErr, exec.ErrNotFound) {
 			return ProbeSample{Outcome: ProbeUnsupported}, nil
 		}
-		var cmdErr *linux.CommandError
-		if !errors.As(runErr, &cmdErr) {
+		if !knownExit {
 			return ProbeSample{}, fmt.Errorf("execute Linux ICMP probe failed")
 		}
-		if cmdErr.TimedOut || cmdErr.Canceled {
-			return ProbeSample{}, fmt.Errorf("Linux ICMP probe execution was interrupted")
-		}
-		if cmdErr.ExitCode != 1 {
+		// The production invocation uses env LC_ALL=C ping ...; an
+		// explicitly missing child executable exits via env, not ping.
+		if cmdErr.ExitCode == 127 && strings.HasPrefix(stderr, "env: ") &&
+			strings.HasSuffix(strings.TrimSpace(stderr), ": No such file or directory") {
 			return ProbeSample{Outcome: ProbeUnsupported}, nil
+		}
+		if cmdErr.ExitCode != 1 && cmdErr.ExitCode != 2 {
+			return ProbeSample{}, fmt.Errorf("execute Linux ICMP probe failed")
+		}
+		diagnostic := output + "\n" + stderr
+		// Only a completed failure with actual size/network evidence can
+		// classify a rejection; interrupted or unknown execution cannot.
+		if pingTooLarge(diagnostic) {
+			return ProbeSample{Outcome: ProbeTooLarge}, nil
+		}
+		if pingNetworkError(diagnostic) {
+			return ProbeSample{Outcome: ProbeNetworkError}, nil
+		}
+		if cmdErr.ExitCode == 2 {
+			if pingUnsupported(stderr) {
+				return ProbeSample{Outcome: ProbeUnsupported}, nil
+			}
+			return ProbeSample{}, fmt.Errorf("Linux ICMP probe failed with an unclassified execution error")
 		}
 	}
 	stats := pingStats.FindStringSubmatch(output)
@@ -242,8 +301,8 @@ func parsePingSample(result linux.CommandResult, runErr error, peer netip.Addr, 
 	if stats[1] == "0" {
 		// iputils includes an explicit errors counter for local/tool or
 		// ICMP error replies. They are not silent transmitted-packet loss.
-		if strings.Contains(output, " errors,") {
-			return ProbeSample{Outcome: ProbeUnsupported}, nil
+		if runErr != nil && pingErrors.MatchString(output) {
+			return ProbeSample{Outcome: ProbeNetworkError}, nil
 		}
 		if runErr != nil {
 			return ProbeSample{Outcome: ProbeTimeout}, nil
