@@ -5,6 +5,12 @@ set -Eeuo pipefail
 umask 077
 
 fail() { printf 'SNAPSHOT_INSTALL_SMOKE_FAILED=%s\n' "$1" >&2; exit 1; }
+bundle_input=''
+case $# in
+  0) ;;
+  2) [[ $1 == --bundle ]] || fail 'usage: snapshot-install-smoke.sh [--bundle exact-snapshot-directory]'; bundle_input=$2 ;;
+  *) fail 'usage: snapshot-install-smoke.sh [--bundle exact-snapshot-directory]' ;;
+esac
 [[ $EUID -ne 0 ]] || fail 'run as an unprivileged user'
 [[ $(uname -s) == Linux ]] || fail 'Linux required'
 for tool in git go sha256sum cmp mktemp python3; do
@@ -36,9 +42,17 @@ mkdir -m 0700 "$scratch/prefix" "$scratch/prefix/bin" "$scratch/prefix/lib"
 
 # Builder already requires a clean exact HEAD, records its commit and creates
 # both architecture binaries, manifest and checksums without publishing.
-GOTOOLCHAIN=local bash scripts/build-artifacts.sh --snapshot "$scratch/bundle"
+if [[ -n $bundle_input ]]; then
+  [[ -d $bundle_input && ! -L $bundle_input && -O $bundle_input ]] || fail 'existing bundle must be an owned directory'
+  # The package fixture built this exact source on the same native runner.
+  # Treat its bundle as read-only; all extraction and mutation use scratch.
+  bundle=$(cd "$bundle_input" && pwd -P)
+else
+  GOTOOLCHAIN=local bash scripts/build-artifacts.sh --snapshot "$scratch/bundle"
+  bundle="$scratch/bundle"
+fi
 (
-  cd "$scratch/bundle"
+  cd "$bundle"
   sha256sum --check SHA256SUMS
   grep -Fx "commit=$source_sha" BUILD-MANIFEST.txt >/dev/null ||
     fail 'manifest commit mismatch'
@@ -47,17 +61,17 @@ GOTOOLCHAIN=local bash scripts/build-artifacts.sh --snapshot "$scratch/bundle"
   grep -Fx 'mode=snapshot' BUILD-MANIFEST.txt >/dev/null ||
     fail 'manifest mode mismatch'
 )
-native_binary="$scratch/bundle/stl_dev-${short_sha}_linux_${arch}"
+native_binary="$bundle/stl_dev-${short_sha}_linux_${arch}"
 [[ -x $native_binary ]] || fail 'native artifact missing'
 native_sha="$(sha256sum "$native_binary" | awk '{print $1}')"
 
 # Verify that each transferable package has precisely the allowed leaf files:
 # no traversal, links, extra helper downloads, or mixed architecture binaries.
 for packaged_arch in amd64 arm64; do
-  archive="$scratch/bundle/stl_dev-${short_sha}_linux_${packaged_arch}_local-install.tar.gz"
+  archive="$bundle/stl_dev-${short_sha}_linux_${packaged_arch}_local-install.tar.gz"
   [[ -f $archive ]] || fail "missing local installation archive $packaged_arch"
   archive_name=$(basename -- "$archive")
-  outer_digest=$(awk -v name="$archive_name" '$2 == name {print $1}' "$scratch/bundle/SHA256SUMS")
+  outer_digest=$(awk -v name="$archive_name" '$2 == name {print $1}' "$bundle/SHA256SUMS")
   [[ $outer_digest =~ ^[0-9a-f]{64}$ ]] || fail 'missing outer archive checksum'
   unpack="$scratch/archive-$packaged_arch"
   # Exercise the canonical pre-extraction guard, including exact member type,
@@ -82,20 +96,20 @@ done
 # The single-file entrypoint is source/arch bound and consists of a strict
 # one-command bootstrap plus EXACTLY the checked legacy archive bytes.
 for packaged_arch in amd64 arm64; do
-  archive="$scratch/bundle/stl_dev-${short_sha}_linux_${packaged_arch}_local-install.tar.gz"
-  one_file="$scratch/bundle/stl_dev-${short_sha}_linux_${packaged_arch}_local-install.sh"
+  archive="$bundle/stl_dev-${short_sha}_linux_${packaged_arch}_local-install.tar.gz"
+  one_file="$bundle/stl_dev-${short_sha}_linux_${packaged_arch}_local-install.sh"
   [[ -f $one_file ]] || fail "missing one-file installer: $packaged_arch"
   tail -c "$(stat -c %s -- "$archive")" -- "$one_file" | cmp -s - "$archive" ||
     fail "one-file embedded archive is not exact: $packaged_arch"
-  one_file_sha=$(awk -v name="$(basename -- "$one_file")" '$2 == name {print $1}' "$scratch/bundle/SHA256SUMS")
+  one_file_sha=$(awk -v name="$(basename -- "$one_file")" '$2 == name {print $1}' "$bundle/SHA256SUMS")
   [[ $one_file_sha =~ ^[0-9a-f]{64}$ &&
      $(sha256sum -- "$one_file" | awk '{print $1}') == "$one_file_sha" ]] ||
     fail "missing/wrong release-wide one-file checksum: $packaged_arch"
 done
-one_file="$scratch/bundle/stl_dev-${short_sha}_linux_${arch}_local-install.sh"
+one_file="$bundle/stl_dev-${short_sha}_linux_${arch}_local-install.sh"
 foreign_arch=arm64
 [[ $arch == amd64 ]] || foreign_arch=amd64
-foreign="$scratch/bundle/stl_dev-${short_sha}_linux_${foreign_arch}_local-install.sh"
+foreign="$bundle/stl_dev-${short_sha}_linux_${foreign_arch}_local-install.sh"
 if bash "$foreign" --prefix "$scratch/prefix" > "$scratch/wrong-arch.log" 2>&1; then
   fail 'wrong-architecture one-command installer was accepted'
 fi

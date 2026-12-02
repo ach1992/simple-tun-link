@@ -157,8 +157,9 @@ func TestOperatorUnifiedCreateAllPlainBackends(t *testing.T) {
 			opts := &runtimeOptions{
 				stateRoot: root, backends: []backend.Backend{chosen},
 				probeRunner: &guidedTestRunner{}, mtuManager: guidedMTUFake{},
-				moduleObserve: func(context.Context, string) linux.KernelModuleState { return linux.KernelModuleLoaded },
-				createLinkID:  func() (domain.LinkID, error) { return createTestID, nil },
+				packagePreview: readyGuidedPackagePreview,
+				moduleObserve:  func(context.Context, string) linux.KernelModuleState { return linux.KernelModuleLoaded },
+				createLinkID:   func() (domain.LinkID, error) { return createTestID, nil },
 			}
 			code, out, errText := runGuidedTest(opts, "1\n"+test.choice+"\n192.0.2.20\n\nn\nYES\nn\n8\n")
 			if code != 0 || len(f.applies) != 1 {
@@ -207,6 +208,7 @@ func TestOperatorBuiltInModulesReachCanonicalCreateWithoutPrepare(t *testing.T) 
 			opts := &runtimeOptions{
 				stateRoot: root, backends: []backend.Backend{chosen},
 				probeRunner: &guidedTestRunner{}, mtuManager: guidedMTUFake{},
+				packagePreview: readyGuidedPackagePreview,
 				moduleObserve: func(context.Context, string) linux.KernelModuleState {
 					return linux.KernelModuleBuiltin
 				},
@@ -424,8 +426,9 @@ func TestOperatorManualIPIPNativeWithoutSetupLink(t *testing.T) {
 	build := func(root string, f backend.Backend) *runtimeOptions {
 		return &runtimeOptions{stateRoot: root, backends: []backend.Backend{f},
 			probeRunner: &guidedTestRunner{}, mtuManager: guidedMTUFake{},
-			moduleObserve: func(context.Context, string) linux.KernelModuleState { return linux.KernelModuleLoaded },
-			createLinkID:  func() (domain.LinkID, error) { return createTestID, nil }}
+			packagePreview: readyGuidedPackagePreview,
+			moduleObserve:  func(context.Context, string) linux.KernelModuleState { return linux.KernelModuleLoaded },
+			createLinkID:   func() (domain.LinkID, error) { return createTestID, nil }}
 	}
 	a := build(firstRoot, f1)
 	b := build(secondRoot, f2)

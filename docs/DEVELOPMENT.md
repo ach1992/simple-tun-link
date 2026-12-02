@@ -111,12 +111,17 @@ Tests are evidence, not ceremony. Add and execute checks when they can
 catch a real behavior, security, state, compatibility, concurrency or
 rollback problem. During implementation prefer focused deterministic
 checks, then the required broad/exact-candidate gates when stable.
+Use existing injected adapters for unrelated external effects in unit and
+operator-flow tests; retain dedicated real installer, signed APT, PTY and
+native kernel acceptance at their owning boundaries.
 Do not repeatedly run expensive whole-system suites as a proxy for
 understanding changed code. Do not add duplicate tests for trivial
 language behavior or unchanged surfaces.
 
-For a stable Go candidate run the repository-required acceptance
-commands (plus the exact-candidate GitHub CI):
+For a stable broad, shared or otherwise unclassified Go candidate run the
+repository-required acceptance commands (plus exact-candidate GitHub CI).
+For an isolated change use the affected package/test consumers and the
+applicable gates below:
 
 ~~~sh
 test -z "$(gofmt -l .)"
@@ -143,23 +148,51 @@ go test ./...
 
 ### CI selection and evidence
 
-The always-present `go` gate runs formatting, vet, source tests,
-installer regressions and the AMD64 offline snapshot smoke.
-For a same-repository PR, [the CI planner](../scripts/ci/plan.py)
-compares the exact base and head Git commits and selects additional
-qualification only for known isolated changes. Shared Engine, State,
-kernel, CLI dispatch, dependency, CI and unknown changes select all
-suites; missing/divergent comparison or planner failure also runs the
-full qualification. Multiple changed areas select their union. A skipped
-suite is **not** an E2E pass. Check the plan log and the exact candidate
-results before acceptance.
+The always-present required `go` status aggregates the actual selected
+validation. It cannot pass when a required plan or selected job fails,
+is cancelled or unexpectedly skips. Branch protection is unchanged.
+One [planner](../scripts/ci/plan.py) uses a raw Git tree comparison and
+batched reads of classification inputs. Every hosted job pins the same
+effective event commit, including an outdated PR's merge tree. A missing,
+divergent, changed-mode or unknown input keeps the broad fallback. Mixed
+changes take the union. The planner publishes one structured selection;
+the required gate checks the complete job set and expected outcomes.
 
-To request every suite for an otherwise narrow PR, apply the `full-ci`
-label before opening, reopening or updating it. This is an explicit
-override of the path selection, not permission to run privileged tests
-on a connected host. A new PR revision cancels superseded CI runs;
-main integration evidence is kept separate. The same-repository
-and disposable-host prerequisites still apply.
+- Prose in README/docs and proven ordinary Go comments need no product
+  build, dependency setup or functional suite. [Literal documentation
+  checks](../scripts/ci/check_docs.sh) still check shared installer commands;
+  actual executable examples trigger the applicable bootstrap, Mirror or
+  native package checks. Comment classification preserves compiler/build
+  directives, raw strings and cgo; a missing preinstalled Go classifier
+  falls back conservatively, without installing a toolchain for docs.
+- Only direct human-rendering label/title/prose literals recognized by the
+  [lexical classifier](../scripts/ci/semantic.go) qualify for the narrower
+  CLI/presentation route. Action tokens, command-bearing guidance, other
+  strings and ambiguous source changes are not presumed nonfunctional.
+  Keep package/IPsec PTY checks when the changed screens may affect them.
+- Isolated Go changes use the actual reverse production and test-import
+  closure from `go list`; ordinary isolated test-only changes need their own
+  package, not a product artifact build. Preserve full Go checks for shared,
+  dependency, configuration, CI or otherwise uncertain changes. Preserve
+  architecture-specific snapshot/build proof for production inputs. Exact
+  test-data ownership includes the WSS fixtures. New packages and non-Go
+  inputs are not presumed to belong to a known validation boundary. The
+  explicit `go vet` pass covers the default vet subset of `go test`.
+- Native E2E remains same-repository PR-only, selected by actual backend and
+  fixture boundaries. Maintain these mappings when a new consumer appears.
+  The plan/required job summary identifies selected and not-run checks;
+  skipped is **not** PASS. Main may reuse a successful same-repository PR
+  run only when GitHub's merge association, exact effective tree, previous
+  base, selection/package-scope receipt and successful required gate agree.
+  Missing, different or inaccessible evidence runs local validation as
+  normal. This is integrated source-tree evidence, not a new commit-specific
+  artifact build or release qualification. Independent review and release
+  verification remain separate gates.
+
+Apply `full-ci` before opening/reopening/updating the PR to request the full
+suite. New PR revisions cancel superseded runs; unrelated main integrations
+retain separate evidence. No production or connected-host effects are
+implied by the override.
 
 **Privileged host/network operations require separate authorization
 and a dedicated disposable VM/guest**. The `STL_E2E_DISPOSABLE_HOST`

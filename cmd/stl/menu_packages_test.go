@@ -91,7 +91,21 @@ func TestUnprivilegedOrRedirectedPackagePreviewCannotConsumeCreateInput(t *testi
 	// A read-only inventory is permitted, but root operation is not.
 	// Redirected/scripted input cannot authorize managed IPsec preparation;
 	// a false return requests root-TTY PREPARE, never a privileged effect.
-	result := menuPrepareSelectedPackages(reader, nil, &output, &errors, plan, nil)
+	// Supply a successfully resolved missing prerequisite and an isolated
+	// runtime. The real root/TTY gate must reject the scripted input;
+	// a host-specific APT failure is not evidence of that gate.
+	previews := 0
+	opts := &runtimeOptions{packagePreview: func(_ context.Context, selected tunnelOption) (selectedPackagePreview, error) {
+		if selected != plan {
+			t.Fatalf("unexpected preview selection: %+v", selected)
+		}
+		previews++
+		return selectedPackagePreview{packages: "iproute2 strongswan-swanctl", missing: "strongswan-swanctl", aptInstall: "strongswan-swanctl=1"}, nil
+	}}
+	result := menuPrepareSelectedPackages(reader, nil, &output, &errors, plan, opts)
+	if previews != 1 || !strings.Contains(output.String(), "need an installed root terminal") || reader.Len() != len("PREPARE\nALLOW-IPSEC-PACKAGES\n") {
+		t.Fatalf("read-only preview did not exercise the real TTY gate or consumed input: %q", output.String())
+	}
 	if result.canContinue || result.approvedSelectedPlan {
 		t.Fatalf("redirected IPsec input obtained preparation consent: %+v", result)
 	}

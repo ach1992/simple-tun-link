@@ -30,6 +30,11 @@ grep -qx "commit=$source_sha" "$root/bundle/BUILD-MANIFEST.txt" || fail wrong_bu
  cd "$root/bundle"
  sha256sum -c SHA256SUMS >/dev/null
 ) || fail bundle_checksum_mismatch
+# Same exact native ARM64 proof, using the just-built verified bundle rather
+# than compiling and compressing both architectures a second time.
+if [[ $arch == arm64 ]]; then
+  GOTOOLCHAIN=local bash scripts/e2e/snapshot-install-smoke.sh --bundle "$root/bundle"
+fi
 archive="$root/bundle/stl_dev-${short_sha}_linux_${arch}_local-install.tar.gz"
 [[ -f $archive ]] || fail missing_local_install_archive
 # Execute the INSTALL.md single-file command from transferred bytes in native

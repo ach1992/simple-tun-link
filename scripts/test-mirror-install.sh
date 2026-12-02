@@ -427,7 +427,7 @@ export STL_MIRROR_PREFIX="$scratch/new-prefix"
 mkdir -p "$STL_MIRROR_PREFIX/bin" "$STL_MIRROR_PREFIX/lib"
 : > "$STL_MIRROR_SUDO_RECORD"
 
-one_liner=$(grep -m1 '^/usr/bin/env -i HOME=/ .*stl.example.com/install.sh' "$repo/docs/MIRROR.md")
+one_liner=$(grep -m1 '^/usr/bin/env -i HOME=/ .*stl\.example\.com/install\.sh' "$repo/docs/MIRROR.md")
 first_hop_sha=$(sed -n 's/^BOOTSTRAP_SHA256=//p' "$scratch/prepared.log")
 [[ $first_hop_sha =~ ^[0-9a-f]{64}$ ]] ||
   { echo 'MIRROR_TEST_FAIL: preparer did not provide pinned first-hop checksum' >&2; exit 1; }
@@ -493,7 +493,7 @@ done
 # Literal official first hop has no independent first-hop SHA pin (publisher
 # trust remains out of band), but it must still ignore hostile inherited
 # startup hooks, functions, and PATH before any Bash or download starts.
-official_clean=$(grep -m1 '^/usr/bin/env -i HOME=/ .*stl-bootstrap.sh' "$repo/docs/INSTALL.md")
+official_clean=$(grep -m1 '^/usr/bin/env -i HOME=/ .*stl-bootstrap\.sh' "$repo/docs/INSTALL.md")
 [[ -n $official_clean ]] || { echo 'MIRROR_TEST_FAIL: official literal missing' >&2; exit 1; }
 official_clean=${official_clean/https:\/\/github.com\/ach1992\/simple-tun-link\/releases\/latest\/download\/stl-bootstrap.sh/$base\/official-newline-fit.sh}
 official_clean=${official_clean/\/bin\/bash -c /CURL_CA_BUNDLE=$scratch\/cert.crt NO_PROXY=localhost,127.0.0.1 \/bin\/bash -c }
@@ -558,7 +558,7 @@ fi
 # the same trailing-LF bypass. Only its first-hop URL is redirected to the
 # isolated TLS fixture; the payload is deliberately harmless (no sudo).
 official_url='https://github.com/ach1992/simple-tun-link/releases/latest/download/stl-bootstrap.sh'
-mapfile -t official_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap.sh' "$repo/docs/INSTALL.md")
+mapfile -t official_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap\.sh' "$repo/docs/INSTALL.md")
 [[ ${#official_commands[@]} -eq 3 ]] ||
   { echo 'MIRROR_TEST_FAIL: expected three published official commands' >&2; exit 1; }
 for official_line in "${official_commands[@]}"; do

@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -34,16 +34,12 @@ jobs:
           cache: true
       - name: Exact source and isolated host preflight
         run: |
-          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           test ! -e /.dockerenv
           test -z "$(git status --porcelain)"
           docker version
-      # The core go job already runs the complete AMD64 snapshot smoke.
-      # Keep the native ARM64 proof here, once per package qualification,
-      # independently of the cross-backend network matrix.
-      - name: Native ARM64 offline snapshot acceptance
-        if: matrix.runner == 'ubuntu-24.04-arm'
-        run: bash scripts/e2e/snapshot-install-smoke.sh
+      # The ARM64 package fixture reuses its exact built bundle for the
+      # native snapshot smoke before the real APT/installer scenarios.
       - name: Real native-arch local archive and signed APT provisioning
         env:
           STL_E2E_DISPOSABLE_HOST: approved

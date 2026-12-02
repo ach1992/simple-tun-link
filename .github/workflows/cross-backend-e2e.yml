@@ -1,5 +1,5 @@
 # Privileged release matrix runs only on a fresh GitHub-hosted disposable
-# VM, never on a connected operator/Agent host. PR head is pinned exactly;
+# VM, never on a connected operator/Agent host. the effective PR merge commit is pinned exactly;
 # this job has no write token, caches no guest credentials and uses isolated
 # --network none Docker guests with source-bound root-driver safety checks.
 name: Disposable cross-backend release E2E
@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -44,7 +44,7 @@ jobs:
           cache: true
       - name: Source and host identity
         run: |
-          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           test -z "$(git status --porcelain)"
           printf 'CROSS_BACKEND_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
           uname -a

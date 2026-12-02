@@ -3,10 +3,13 @@
 This repository is the authoritative implementation home for simple-tun-link.
 
 Before coding:
-1. Read docs/PROJECT-SPEC.md.
-2. Read docs/ARCHITECTURE.md.
-3. Read the relevant open GitHub Issue and ADRs.
-4. Inspect current code/tests before changing behavior.
+1. Read the applicable sections of docs/PROJECT-SPEC.md and
+   docs/ARCHITECTURE.md (use headings/search; read the full relevant contract
+   for broad or architectural changes). Do not repeatedly load unrelated
+   carrier runbooks, historical test reports or already established facts.
+2. Read the current owning GitHub Issue and applicable ADRs. Follow linked
+   evidence only for material decisions, gaps or acceptance.
+3. Inspect current code/tests before changing behavior.
 
 Hard boundaries:
 - GRE Native is the v0.1 default.
@@ -62,7 +65,12 @@ Validation economics:
 - During implementation, use the narrowest high-signal test that can change the next decision; do not repeatedly run the full suite while the candidate is still changing.
 - Do not add tests for trivial/compiler-guaranteed behavior or duplicate an already stronger behavioral proof.
 - Race/fuzz/repeated stress/cross-compile/privileged E2E are risk-triggered, not default rituals.
-- Once a Go candidate is stable, run the required acceptance gate once: `test -z "$(gofmt -l .)"`, `go vet ./...`, `go test ./...`, then exact-candidate CI. Re-run only evidence invalidated by later changes.
+- Once the candidate is stable, apply the affected validation described in
+  [Development Guide: CI selection](docs/DEVELOPMENT.md#ci-selection-and-evidence).
+  Full Go formatting/vet/test remains the fallback for shared, unknown or
+  broad Go changes. Do not run functional CI locally or remotely merely
+  because prose or a proven ordinary comment changed. Follow exact-candidate
+  required CI; rerun only invalidated evidence.
 
 Privileged/network tests run only in disposable namespaces/environments and must preserve the AI Server Agent control plane.
 
