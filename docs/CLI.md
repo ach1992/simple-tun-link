@@ -404,8 +404,12 @@ it; independent eligible Links still receive their own budgets unless
 the parent Restore was canceled.
 During active configurable lifecycle and replacement actions, SIGINT or
 SIGTERM cancels the operation and uses the existing owned compensation
-paths, including with a zero outer deadline. Tool-level timeouts, protocol
-limits, resource claims and rollback safety checks remain in force. These
+paths, including with a zero outer deadline. Replacement preview/stage
+receives and validates complete stdin before starting the execution budget
+or intercepting signals. An interrupt while waiting for input terminates
+the command without waiting for EOF or starting an Engine action.
+Tool-level timeouts, protocol limits, resource claims and rollback safety
+checks remain in force. These
 environment settings are not persisted in State and do not change other
 processes.
 
