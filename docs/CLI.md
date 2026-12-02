@@ -1347,10 +1347,10 @@ its receipt retryable; a retired Link ID cannot be reused. Arbitrary
 must be separately retired from their external storage after confirmation.
 WSS management first used State v4; Stable v0.1.16 introduced State v5
 for managed QUIC; State v6 added versioned QUIC obfuscation/material
-contracts. The current runtime writes **State v7** for MASQUE-aware Link
-and retirement history. Older binaries must not manage snapshots written
-by an unsupported newer schema; in particular, do not strip v7 receipts or
-change schema numbers to force a downlevel install.
+contracts; State v7 added MASQUE-aware Link and retirement history.
+See [current State compatibility and rollback](INSTALL.md#current-state-compatibility-and-rollback)
+for the current writer. Never strip receipts or change schema numbers
+to force an older executable to manage newer State.
 
 ### Ubuntu AppArmor confinement of `wg` (WSS host preflight)
 
@@ -1830,8 +1830,9 @@ emits private offer v1 (Plain); creator v2 emits private offer v2 and supports
 both modes. Old offers remain Plain-only and cannot graft the new field or
 secret. Public response schema **1** adds only the safe mode label to QUIC
 preview/diagnostics; secrets remain confined to protected material. Desired
-input, creator input, private offer, public response and persisted **State v7**
-are independent version contracts.
+input, creator input, private offer, public response and persisted State
+are independent version contracts. See
+[current State compatibility](INSTALL.md#current-state-compatibility-and-rollback).
 
 ### Status, practical diagnostics and removal
 
