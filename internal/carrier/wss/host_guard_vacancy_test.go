@@ -47,7 +47,7 @@ func (r *wssGuardVacancyStub) RunBounded(_ context.Context, _ linux.CaptureLimit
 		}
 		raw, _ := json.Marshal(map[string]any{"nftables": rows})
 		return linux.CommandResult{Stdout: raw}, nil
-	case call == "ss -H -u -l -n":
+	case call == "ss -H -u -l -n sport = :"+strconv.Itoa(int(r.port)):
 		if r.socketOccupied {
 			return linux.CommandResult{Stdout: []byte(fmt.Sprintf("UNCONN 0 0 0.0.0.0:%d 0.0.0.0:*\n", r.port))}, nil
 		}
@@ -165,7 +165,7 @@ func TestWSSHostRemoveGuardFailsClosedBeforeNFTDeletion(t *testing.T) {
 			}
 			for _, call := range run.calls {
 				if !strings.HasPrefix(call, "nft -j list") && !strings.HasPrefix(call, "wg show") &&
-					call != "ss -H -u -l -n" {
+					call != "ss -H -u -l -n sport = :"+strconv.Itoa(int(run.port)) {
 					t.Fatalf("unsafe command dispatched: %s", call)
 				}
 			}

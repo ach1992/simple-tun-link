@@ -260,16 +260,14 @@ func TestCanonicalSTLExecutableAcceptsProvenAliasOnly(t *testing.T) {
 	}
 }
 
-func TestProductionRestoreContextHasBoundedDeadline(t *testing.T) {
+func TestProductionRestoreContextHasNoAggregateDeadline(t *testing.T) {
 	ctx, cancel := restoreRunContext()
-	defer cancel()
-	until, ok := ctx.Deadline()
-	if !ok {
-		t.Fatal("production restore has no timeout")
+	if _, ok := ctx.Deadline(); ok {
+		t.Fatal("aggregate restore deadline reintroduced a scale-dependent limit")
 	}
-	remaining := time.Until(until)
-	if remaining < restoreOperationTimeout-time.Minute || remaining > restoreOperationTimeout {
-		t.Fatalf("unexpected operation deadline: %v", remaining)
+	cancel()
+	if ctx.Err() == nil {
+		t.Fatal("restore cancellation was lost")
 	}
 }
 

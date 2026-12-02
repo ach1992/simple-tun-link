@@ -6,10 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"slices"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
@@ -238,9 +235,10 @@ func linkCreateIPsecCommand(args []string, input io.Reader, out, errOut io.Write
 			"cannot construct validated SENSITIVE IPsec Quick Link", nil)
 	}
 	defer offer.ClearRecipientCredential()
-	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	ctx, cancel := context.WithTimeout(signalCtx, lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInvalid, op, id, timeoutErr.Error(), nil)
+	}
 	defer cancel()
 	writer := writeSensitiveHandoff
 	if opts.writeHandoff != nil {
@@ -326,7 +324,10 @@ func executeIPsecRecipientImport(encoded, confirmation string, id domain.LinkID,
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeState, op, id,
 			"protected IPsec recipient key store is unavailable", nil)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInvalid, op, id, timeoutErr.Error(), nil)
+	}
 	defer cancel()
 	result, err := engine.ImportIPsecRecipientAdmitted(ctx, encoded, confirmation, keys,
 		lockedImportReceiverAdmission(opts))
@@ -389,7 +390,10 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeState, op, id,
 			"cannot initialize protected IPsec Engine", nil)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return ipsecFailure(out, errOut, isJSON, stlerr.CodeInvalid, op, id, timeoutErr.Error(), nil)
+	}
 	defer cancel()
 	if args[0] == "retire-ipsec" {
 		keys, keyErr := ipsecbackend.NewPSKStore(opts.stateRoot)

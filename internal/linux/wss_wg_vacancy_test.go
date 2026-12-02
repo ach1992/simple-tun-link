@@ -43,10 +43,10 @@ func TestWSSGuardVacancyGlobalAgreementAndFailClosed(t *testing.T) {
 	local := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))
 	other := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("b", 32)))
 	original := map[string]string{
-		"wg show interfaces":      "foreign0",
-		"wg show all public-key":  "foreign0 " + other + "\n",
-		"wg show all listen-port": "foreign0 51872\n",
-		"ss -H -u -l -n":          "UNCONN 0 0 0.0.0.0:51872 0.0.0.0:*\n",
+		"wg show interfaces":            "foreign0",
+		"wg show all public-key":        "foreign0 " + other + "\n",
+		"wg show all listen-port":       "foreign0 51872\n",
+		"ss -H -u -l -n sport = :51871": "",
 	}
 	cases := []struct {
 		name    string
@@ -85,16 +85,16 @@ func TestWSSGuardVacancyGlobalAgreementAndFailClosed(t *testing.T) {
 			m["wg show interfaces"] = ""
 			m["wg show all public-key"] = ""
 			m["wg show all listen-port"] = ""
-			m["ss -H -u -l -n"] = "UNCONN 0 0 0.0.0.0:51871 0.0.0.0:*\n"
+			m["ss -H -u -l -n sport = :51871"] = "UNCONN 0 0 0.0.0.0:51871 0.0.0.0:*\n"
 		}, true, false},
 		{"migrated_live_socket_ipv6", func(m map[string]string) {
 			m["wg show interfaces"] = ""
 			m["wg show all public-key"] = ""
 			m["wg show all listen-port"] = ""
-			m["ss -H -u -l -n"] = "UNCONN 0 0 [::]:51871 [::]:*\n"
+			m["ss -H -u -l -n sport = :51871"] = "UNCONN 0 0 [::]:51871 [::]:*\n"
 		}, true, false},
 		{"malformed_socket_inventory", func(m map[string]string) {
-			m["ss -H -u -l -n"] = "INCOMPLETE\n"
+			m["ss -H -u -l -n sport = :51871"] = "INCOMPLETE\n"
 		}, true, true},
 		{"missing_key_row", func(m map[string]string) { m["wg show all public-key"] = "" }, true, true},
 		{"missing_port_row", func(m map[string]string) { m["wg show all listen-port"] = "" }, true, true},
@@ -167,7 +167,7 @@ func TestWSSGuardVacancyGlobalAgreementAndFailClosed(t *testing.T) {
 	if clear, err := WSSGlobalWGKernelVacant(context.Background(), run, "wg", local, 51871); err == nil || clear {
 		t.Fatalf("unavailable global inventory proved vacancy: %v", err)
 	}
-	run = &wssVacancyRunner{result: original, fail: "ss -H -u -l -n"}
+	run = &wssVacancyRunner{result: original, fail: "ss -H -u -l -n sport = :51871"}
 	if clear, err := WSSGlobalWGKernelVacant(context.Background(), run, "wg", local, 51871); err == nil || clear {
 		t.Fatalf("unavailable birthplace socket inventory proved vacancy: %v", err)
 	}
@@ -181,10 +181,10 @@ func TestWSSGlobalWGKernelVacantRejectsEachSuccessfulWGDiagnostic(t *testing.T) 
 	for _, command := range []string{"wg show interfaces", "wg show all public-key", "wg show all listen-port"} {
 		t.Run(command, func(t *testing.T) {
 			r := &wssVacancyRunner{result: map[string]string{
-				"wg show interfaces":      "",
-				"wg show all public-key":  "",
-				"wg show all listen-port": "",
-				"ss -H -u -l -n":          "",
+				"wg show interfaces":            "",
+				"wg show all public-key":        "",
+				"wg show all listen-port":       "",
+				"ss -H -u -l -n sport = :51871": "",
 			}, stderrFor: command}
 			vacant, err := WSSGlobalWGKernelVacant(context.Background(), r, "wg", key, 51871)
 			if err == nil || vacant || strings.Contains(err.Error(), "SENSITIVE_FOREIGN_WG_STDERR") {
@@ -194,7 +194,7 @@ func TestWSSGlobalWGKernelVacantRejectsEachSuccessfulWGDiagnostic(t *testing.T) 
 	}
 	ordinary := &wssVacancyRunner{result: map[string]string{
 		"wg show interfaces": "", "wg show all public-key": "",
-		"wg show all listen-port": "", "ss -H -u -l -n": "",
+		"wg show all listen-port": "", "ss -H -u -l -n sport = :51871": "",
 	}}
 	vacant, err := WSSGlobalWGKernelVacant(context.Background(), ordinary, "wg", key, 51871)
 	if err != nil || !vacant {

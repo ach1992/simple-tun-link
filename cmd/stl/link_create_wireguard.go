@@ -2,16 +2,12 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"slices"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
@@ -203,9 +199,10 @@ func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 	}
 	localCredential := []byte(local.SecretWireValue())
 	defer clear(localCredential)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	timed, cancel := context.WithTimeout(ctx, lifecycleTimeLimit)
+	timed, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeInvalid, id, timeoutErr.Error())
+	}
 	defer cancel()
 	// The Engine owns staging and publication ordering under the SAME
 	// maintenance + Link lock as normal Ensure/Remove/recipient Import.
@@ -288,7 +285,10 @@ func executeSenderResume(link domain.Link, digest string, isJSON bool, out, errO
 	if err != nil {
 		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeState, link.ID, "cannot initialize WireGuard resume runtime")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeInvalid, link.ID, timeoutErr.Error())
+	}
 	defer cancel()
 	keys, err := wgbackend.NewKeyStore(opts.stateRoot)
 	if err != nil {

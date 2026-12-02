@@ -122,7 +122,7 @@ func (f *mockKernel) RunBounded(ctx context.Context, lim linux.CaptureLimits,
 		case "peers":
 			return linux.CommandResult{}, nil
 		}
-	case name == "ss" && len(args) == 4:
+	case name == "ss" && len(args) == 5 && args[0] == "-H" && args[1] == "-u" && (args[2] == "-l" || args[2] == "-a") && args[3] == "-n" && strings.HasPrefix(args[4], "sport = :"):
 		return linux.CommandResult{}, nil
 	case name == "ip" && reflect.DeepEqual(args, []string{"-details", "-json", "link", "show"}):
 		rows := []map[string]any{{"ifindex": 1, "ifname": "lo"}}

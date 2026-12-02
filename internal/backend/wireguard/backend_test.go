@@ -189,7 +189,7 @@ func (f *fakeKernel) RunBounded(ctx context.Context, limits linux.CaptureLimits,
 	if err := ctx.Err(); err != nil {
 		return linux.CommandResult{}, err
 	}
-	if binary == "ss" && reflect.DeepEqual(args, []string{"-H", "-u", "-l", "-n"}) {
+	if binary == "ss" && (len(args) == 5 && reflect.DeepEqual(args[:4], []string{"-H", "-u", "-l", "-n"}) && strings.HasPrefix(args[4], "sport = :")) {
 		return linux.CommandResult{}, nil // fixed synthetic host has no UDP sockets
 	}
 	out, err := f.Run(ctx, binary, args...)

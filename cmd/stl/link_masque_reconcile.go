@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,7 +38,10 @@ func linkMASQUEReconcileCommand(args []string, out, errOut io.Writer, options *r
 	if err != nil {
 		return masqueCommandError("reconcile-masque", jsonOutput, id, stlerr.CodeState, "MASQUE recovery Engine unavailable", out, errOut)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(3 * time.Minute)
+	if timeoutErr != nil {
+		return masqueCommandError("reconcile-masque", jsonOutput, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+	}
 	defer cancel()
 	protectedRemoval, protectedErr := prepareProtectedHandoffForMASQUERecovery(options, id)
 	result, err := engine.ReconcileMASQUE(ctx, id)

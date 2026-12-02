@@ -2,17 +2,12 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"slices"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
 	wg "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
@@ -381,11 +376,6 @@ func quicEngine(options *runtimeOptions) (*app.Engine, *wg.KeyStore, error) {
 	}
 	return engine, keys, nil
 }
-func quicCtx() (context.Context, context.CancelFunc) {
-	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
-	return ctx, func() { cancel(); stop() }
-}
 func linkQUICCommand(args []string, in io.Reader, out, errOut io.Writer, options *runtimeOptions) int {
 	jsonOut := slices.Contains(args, "--json")
 	if len(args) == 0 {
@@ -484,7 +474,10 @@ func linkQUICCommand(args []string, in io.Reader, out, errOut io.Writer, options
 		if err != nil {
 			return quicCommandError(operation, jsonOut, "", stlerr.CodeState, "engine/credential store unavailable", out, errOut)
 		}
-		ctx, cancel := quicCtx()
+		ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+		if timeoutErr != nil {
+			return quicCommandError(operation, jsonOut, "", stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+		}
 		defer cancel()
 		var result app.Result
 		if operation == "import-quic" {
@@ -592,7 +585,10 @@ func createQUIC(in io.Reader, output string, out, errOut io.Writer, jsonOut bool
 	if err != nil {
 		return quicCommandError(operation, jsonOut, id, stlerr.CodeState, "Engine initialization unavailable", out, errOut)
 	}
-	ctx, cancel := quicCtx()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return quicCommandError(operation, jsonOut, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+	}
 	defer cancel()
 	secret := []byte(local.SecretWireValue())
 	defer clear(secret)

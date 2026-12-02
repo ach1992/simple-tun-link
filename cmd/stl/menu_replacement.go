@@ -24,6 +24,10 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		return 2
 	}
 	p := createPrompts{reader: reader, out: out, errOut: errOut}
+	budget, timeoutErr := configuredOperationTimeout(lifecycleTimeoutEnv, lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return p.failed(timeoutErr)
+	}
 	store := state.NewFileStore(createStateRoot(options))
 	for {
 		s, err := store.Load(context.Background())
@@ -105,7 +109,7 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 					continue
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
+			ctx, cancel := signalOperationContext(budget)
 			r, actionErr := executeReplacementActionAtPhase(ctx, options, action, id, domain.Link{}, op.Confirmation, false, token == "COMMIT", op.Phase)
 			cancel()
 			code := 0
@@ -159,7 +163,7 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		if err != nil {
 			return p.failed(err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
+		ctx, cancel := signalOperationContext(budget)
 		r, err := executeReplacementAction(ctx, options, "preview", selected, successor, "", false, false)
 		cancel()
 		if err != nil {
@@ -170,7 +174,7 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		if !confirmReplacementMenu(input, reader, out, "STAGE") {
 			return 0
 		}
-		ctx, cancel = context.WithTimeout(context.Background(), lifecycleTimeLimit)
+		ctx, cancel = signalOperationContext(budget)
 		// The displayed dependent identities are part of the exact
 		// confirmation digest. Stage consent does not itself cut traffic.
 		code := runReplacementAction(ctx, options, out, errOut, false, "stage", selected, successor, r.Confirmation, len(r.KnownDependents) > 0, false)

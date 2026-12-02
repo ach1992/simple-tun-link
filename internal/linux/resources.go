@@ -221,7 +221,14 @@ func AllStateUDPPortVacant(ctx context.Context, runner BoundedRunner, port uint1
 	if ctx == nil || runner == nil || port == 0 || ctx.Err() != nil {
 		return false, fmt.Errorf("current UDP socket inventory requires valid inputs")
 	}
-	out, err := runner.RunBounded(ctx, CaptureLimits{Stdout: 1 << 20, Stderr: 64 << 10}, "ss", "-H", "-u", "-a", "-n")
+	return udpPortVacant(ctx, runner, port, "-a")
+}
+
+// Limit the inventory to the selected local port, not the host's total
+// socket count. Keep bounded capture and fail closed on incomplete results.
+func udpPortVacant(ctx context.Context, runner BoundedRunner, port uint16, stateFlag string) (bool, error) {
+	out, err := runner.RunBounded(ctx, CaptureLimits{Stdout: 1 << 20, Stderr: 64 << 10},
+		"ss", "-H", "-u", stateFlag, "-n", "sport = :"+strconv.Itoa(int(port)))
 	if err != nil || ctx.Err() != nil || len(out.Stdout) > 1<<20 || len(out.Stderr) != 0 {
 		return false, fmt.Errorf("current UDP socket inventory incomplete or unavailable")
 	}
@@ -230,6 +237,11 @@ func AllStateUDPPortVacant(ctx context.Context, runner BoundedRunner, port uint1
 		return false, fmt.Errorf("current UDP socket inventory malformed")
 	}
 	_, occupied := ports[port]
+	// A numeric source-port filter must not return unrelated ports or
+	// wildcard-only rows. Such output is not reliable evidence of vacancy.
+	if len(ports) > 1 || (!occupied && strings.TrimSpace(string(out.Stdout)) != "") {
+		return false, fmt.Errorf("current UDP socket inventory did not match selected port")
+	}
 	return !occupied, nil
 }
 

@@ -8,12 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"os"
-	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -270,9 +267,10 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 			"cannot initialize Link Engine; no success is confirmed", preflightEvidence(), nil)
 	}
 
-	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	ctx, cancel := context.WithTimeout(signalCtx, lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, nil, timeoutErr.Error(), preflightEvidence(), nil)
+	}
 	defer cancel()
 	// Capture the exact menu-owned receiver offer before the Engine retires
 	// committed Link identity and credentials. This read never blocks the

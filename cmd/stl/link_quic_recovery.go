@@ -42,7 +42,10 @@ func linkQUICReconcileCommand(args []string, out, errOut io.Writer, options *run
 	if err != nil {
 		return quicCommandError(operation, isJSON, id, stlerr.CodeState, "canonical Engine unavailable", out, errOut)
 	}
-	ctx, cancel := quicCtx()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return quicCommandError(operation, isJSON, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+	}
 	defer cancel()
 	recover := engine.ReconcileQUICAfterKernelExtinction
 	detail := "reconciliation refused or unconfirmed; preserve the original journal and credentials. This operation requires a verified later host kernel boot, complete original material, and exact host vacancy"

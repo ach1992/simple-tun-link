@@ -95,7 +95,7 @@ func inspectOrphanLockOnlyRoot(root string) error {
 		}
 	}
 	files, err := os.ReadDir(locksPath)
-	if err != nil || len(files) > 4096 {
+	if err != nil {
 		return errors.New("state lock inventory cannot be verified")
 	}
 	for _, entry := range files {
@@ -272,12 +272,11 @@ func walkMaintenanceJSONValue(decoder *json.Decoder, depth int) error {
 }
 
 // readUnambiguousUninstallState pins the actual regular inode and inspects
-// the ORIGINAL bounded JSON bytes, not FileStore's permissive decoded
+// the ORIGINAL JSON bytes, not FileStore's permissive decoded
 // Snapshot. Under its existing maintenance lock, Uninstall must not decide
 // zero Links from a duplicate or aliased field that json.Unmarshal hides.
 func readUnambiguousUninstallState(path string, expected os.FileInfo) ([]byte, error) {
-	const maxStateBytes = 16 << 20 // FileStore's current authoritative bound.
-	if !expected.Mode().IsRegular() || expected.Size() <= 0 || expected.Size() > maxStateBytes {
+	if !expected.Mode().IsRegular() || expected.Size() <= 0 {
 		return nil, errors.New("uninstall State size/type is untrusted")
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -291,8 +290,8 @@ func readUnambiguousUninstallState(path string, expected os.FileInfo) ([]byte, e
 		opened.Mode().Perm()&0o077 != 0 || opened.Size() != expected.Size() {
 		return nil, errors.New("Uninstall State identity or privacy changed")
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > maxStateBytes || int64(len(raw)) != opened.Size() {
+	raw, err := io.ReadAll(file)
+	if err != nil || len(raw) == 0 || int64(len(raw)) != opened.Size() {
 		return nil, errors.New("Uninstall State read is incomplete or untrusted")
 	}
 	if err := verifyMaintenanceJSONUnique(raw); err != nil {

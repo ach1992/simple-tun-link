@@ -365,19 +365,18 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	const maxStateBytes = 16 << 20
-	if info.Size() > maxStateBytes {
-		return Snapshot{}, fmt.Errorf("state file exceeds %d bytes", maxStateBytes)
+	if !info.Mode().IsRegular() {
+		return Snapshot{}, fmt.Errorf("desired-state path is not a regular file")
 	}
-	// Parse the exact same bounded bytes for strict decoding and legacy
-	// version checks. A legacy document must not gain managed-host behavior
-	// merely because the current domain.Link type now recognizes MTU.
-	raw, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
+	// The canonical private writer atomically publishes complete snapshots.
+	// Read the same original bytes for strict decoding and legacy authority
+	// checks, without a size quota that can strand a writer-produced State.
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("read state: %w", err)
 	}
-	if len(raw) > maxStateBytes {
-		return Snapshot{}, fmt.Errorf("state file exceeds %d bytes", maxStateBytes)
+	if int64(len(raw)) != info.Size() {
+		return Snapshot{}, fmt.Errorf("desired-state file changed size during read")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()

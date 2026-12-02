@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
@@ -18,7 +19,16 @@ import (
 // failure, so the CLI can report actual partial progress without concealing
 // a failed reapply.
 func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
-	maintenanceRelease, err := e.acquireMaintenance(ctx)
+	return e.RestoreAllWithLinkTimeout(ctx, 0)
+}
+
+// RestoreAllWithLinkTimeout gives each Link its own operation budget, rather
+// than making unrelated Links consume a single fixed startup deadline.
+// A zero budget leaves the caller's context as the only deadline.
+func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Duration) ([]Result, error) {
+	gateCtx, cancelGate := restoreStepContext(ctx, perLink)
+	maintenanceRelease, err := e.acquireMaintenance(gateCtx)
+	cancelGate()
 	if err != nil {
 		return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "maintenance gate unavailable; no restore attempted", err)
 	}
@@ -42,7 +52,7 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 	// A committed Spoof Remove receipt is an authorization to resume only
 	// that exact original retirement. Do this before considering the host's
 	// last restore-unit owner; a crash during Remove cannot strand secrets.
-	spoofRetireFailures := e.restorePendingSpoofRetirements(ctx, snapshot)
+	spoofRetireFailures := e.restorePendingSpoofRetirements(ctx, snapshot, perLink)
 	if len(snapshot.SpoofRemovalReceipts) != 0 {
 		snapshot, err = e.store.Load(ctx)
 		if err != nil {
@@ -80,11 +90,13 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 		// Recheck under the same narrowly scoped lock used by every desired
 		// state/persistence transition. A missing file or mount is not proof
 		// that an existing reboot unit should be removed.
-		release, lockErr := e.locks.Acquire(ctx, []domain.ResourceClaim{restoreLockClaim()})
+		cleanupCtx, cancelCleanup := restoreStepContext(ctx, perLink)
+		defer cancelCleanup()
+		release, lockErr := e.locks.Acquire(cleanupCtx, []domain.ResourceClaim{restoreLockClaim()})
 		if lockErr != nil {
 			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot lock restore persistence", lockErr)
 		}
-		fresh, reconcileErr := e.store.Load(ctx)
+		fresh, reconcileErr := e.store.Load(cleanupCtx)
 		if reconcileErr == nil && len(fresh.Links) == 0 && len(fresh.MASQUEOperations) > 0 {
 			reconcileErr = stlerr.New(stlerr.CodeConflict, "restore_all", "", "masque",
 				"pending MASQUE pre-effect journal forbids restore-unit cleanup")
@@ -105,16 +117,16 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 			if witness, ok := e.store.(interface {
 				HasCommittedState(context.Context) (bool, error)
 			}); ok {
-				committed, reconcileErr = witness.HasCommittedState(ctx)
+				committed, reconcileErr = witness.HasCommittedState(cleanupCtx)
 			}
 			if reconcileErr == nil {
 				if committed {
 					// A durable empty snapshot permits removing only STL's
 					// owned unit (also retries failed last-owner cleanup).
-					reconcileErr = e.restorePersistence.RemoveRestore(ctx)
+					reconcileErr = e.restorePersistence.RemoveRestore(cleanupCtx)
 				} else {
 					var installed bool
-					installed, reconcileErr = e.restorePersistence.IsRestoreInstalled(ctx)
+					installed, reconcileErr = e.restorePersistence.IsRestoreInstalled(cleanupCtx)
 					if reconcileErr == nil && installed {
 						reconcileErr = stlerr.New(stlerr.CodeState, "restore_all", "", "", "restore unit exists but persisted desired state is missing")
 					}
@@ -157,13 +169,18 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 		if err := ctx.Err(); err != nil {
 			return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(err, errors.Join(perLinkFailures...)))
 		}
-		result, present, err := e.restorePersisted(ctx, record.Desired.ID)
+		linkCtx, cancel := restoreStepContext(ctx, perLink)
+		result, present, err := e.restorePersisted(linkCtx, record.Desired.ID)
+		cancel()
 		if err != nil {
 			failure := contextualize(err, stlerr.CodeApply, "restore", record.Desired, "cannot restore persisted Link")
 			// A failed backend is independent when rollback completed and the
 			// shared state/lock system remains trustworthy. A shared-state,
 			// unknown, or incomplete-rollback failure stops the batch.
-			if ctx.Err() != nil || !canContinueRestore(failure) {
+			if ctx.Err() != nil {
+				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), errors.Join(perLinkFailures...), failure))
+			}
+			if !canContinueRestore(failure) {
 				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore halted after a shared or unrecoverable failure", errors.Join(errors.Join(perLinkFailures...), failure))
 			}
 			perLinkFailures = append(perLinkFailures, failure)
@@ -185,6 +202,14 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 			fmt.Sprintf("%d independent Link(s) could not be restored", len(perLinkFailures)), errors.Join(perLinkFailures...))
 	}
 	return results, nil
+}
+
+// A fresh deadline bounds one independent operation, not the collection.
+func restoreStepContext(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if budget > 0 {
+		return context.WithTimeout(ctx, budget)
+	}
+	return context.WithCancel(ctx)
 }
 
 // Restore the underlay producer before any Link that routes through its
@@ -296,6 +321,18 @@ func quicRestoreRecoveryRequired(snapshot state.Snapshot, id domain.LinkID) *stl
 func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result, bool, error) {
 	release, err := e.locks.Acquire(ctx, []domain.ResourceClaim{linkLock(id)})
 	if err != nil {
+		// Only a positively observed deadline during exact Link-lock
+		// admission is an independent pre-effect conflict. Shared State,
+		// other lock failures and uncertain effects keep their stop policy.
+		// RestoreAll still gives parent cancellation precedence.
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded {
+			busy := stlerr.Wrap(stlerr.CodeConflict, "restore", string(id), "", "selected Link lock wait exceeded its operation deadline; no Link effect attempted", err)
+			busy.ReasonCode = "restore_link_lock_timeout"
+			busy.NextStep = "Wait for the active Link operation to finish, then retry Restore or Repair the selected Link."
+			return Result{}, false, stlerr.WithEvidence(busy, stlerr.OperationEvidence{
+				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required",
+			})
+		}
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot lock persisted Link", err)
 	}
 	defer release()

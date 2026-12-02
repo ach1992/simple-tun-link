@@ -40,10 +40,6 @@ const usage = "simple-tun-link (stl)\n\nUsage:\n  stl help\n  stl menu\n  stl up
 
 const jsonSchemaVersion = 1
 
-// Leave room for orderly, bounded owned rollback before systemd's 35-minute
-// oneshot startup ceiling (see the generated restore unit).
-const restoreOperationTimeout = 30 * time.Minute
-
 type runtimeOptions struct {
 	stateRoot   string
 	stateStore  state.Store // test-only publication failure injection
@@ -657,16 +653,17 @@ func canonicalSTLExecutable(executable string) (string, error) {
 	return canonical, nil
 }
 
-// Systemd sends SIGTERM when the service is stopped/times out. Deliver the
-// signal as graceful Engine cancellation rather than interrupting host-state
-// cleanup, and bound ordinary restores independently of systemd.
+// A systemd stop or operator interrupt reaches the same graceful Engine
+// cancellation. Restore has no aggregate deadline; each Link has its own.
 func restoreRunContext() (context.Context, context.CancelFunc) {
-	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	ctx, cancel := context.WithTimeout(signalCtx, restoreOperationTimeout)
-	return ctx, func() { cancel(); stop() }
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 func restoreWithContext(ctx context.Context, options runtimeOptions, stdout, stderr io.Writer) int {
+	perLink, err := configuredOperationTimeout(restoreLinkTimeoutEnv, defaultRestoreLinkTimeout)
+	if err != nil {
+		return readCommandError(stdout, stderr, false, stlerr.CodeInvalid, "link_restore", err.Error())
+	}
 	engine, err := buildRuntimeEngine(options)
 	if err != nil {
 		public := stlerr.WithGuidance(stlerr.New(stlerr.CodeState, "restore_all", "", "",
@@ -674,7 +671,7 @@ func restoreWithContext(ctx context.Context, options runtimeOptions, stdout, std
 		fmt.Fprintf(stderr, "%s\nReason: %s\nNext: %s\n", public, public.ReasonCode, public.NextStep)
 		return 1
 	}
-	results, err := engine.RestoreAll(ctx)
+	results, err := engine.RestoreAllWithLinkTimeout(ctx, perLink)
 	if err != nil {
 		// Keep progress and public code, never the underlying backend/tool
 		// cause (which may include credentials or unexpected kernel output).

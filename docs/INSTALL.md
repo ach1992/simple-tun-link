@@ -1183,6 +1183,17 @@ stripping MTU policy fields, discarding state/credentials, or manually deleting
 owned network/systemd resources. Escalate unresolved or ambiguous state rather
 than reporting a successful rollback.
 
+**Restore-unit compatibility:** The canonical Restore unit no longer
+has an aggregate systemd startup ceiling. An existing exact canonical
+35-minute unit is migrated through successful Engine persistence Ensure
+(for example, during an operator-planned Restore or Repair); installing
+only a new executable does not rewrite an existing unit. Until migration,
+the previous unit's startup deadline still applies at boot. No service
+restart is performed by unit migration. An older executable may reject
+the new exact unit or State beyond its former size ceiling. Verify the
+State and unit together when assessing rollback compatibility; do not
+manually edit an owned unit to bypass ownership admission.
+
 A fatal interruption (power loss, `SIGKILL`) between rename and record sync
 may require manual reconciliation. The installer synchronizes prepared binaries and rollback sources before
 publication, syncs canonical identities and directories after rename, and

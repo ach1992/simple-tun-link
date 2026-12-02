@@ -349,3 +349,42 @@ func TestIPsecPausedReconstructionReconciliationPinsGeneration(t *testing.T) {
 		t.Fatal("proven recovery did not converge to exact paused intent")
 	}
 }
+
+func TestIPsecReapplyBeyondFormerJournalCountCeiling(t *testing.T) {
+	ctx := context.Background()
+	f, store, target := newIPsecGenerationFixture(t, true, false, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1320})
+	f.loadVICI = true
+	const count = 4097
+	if err := store.Update(ctx, func(s *state.Snapshot) error {
+		for i := 0; i < count; i++ {
+			id := domain.LinkID(fmt.Sprintf("lnk_%08x%024x", i+1, i+1))
+			link := stagedIPsecLink(id, fmt.Sprintf("10.85.%d.%d/31", i*2/256, i*2%256))
+			profile, err := ipsec.NewProfile(link)
+			if err != nil {
+				return err
+			}
+			s.Links = append(s.Links, state.LinkRecord{Desired: link, OwnedResources: profile.ResourceClaims()})
+			s.IPsecReapplyOperations = append(s.IPsecReapplyOperations, state.IPsecReapplyOperation{
+				Intent: link, Nonce: fmt.Sprintf("%032x", i+1), Phase: state.IPsecVICIPrepared,
+			})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.ActivateSaved(ctx, target.ID, ActivationRequest{Action: "resume"}); err != nil {
+		t.Fatalf("independent reapply rejected by existing journal count: %v", err)
+	}
+	after, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := after.Find(target.ID)
+	if !ok || rec.Paused || f.mtu != 1320 || !slices.Equal(before.IPsecReapplyOperations, after.IPsecReapplyOperations) {
+		t.Fatal("reapply failed or unrelated durable journals changed")
+	}
+}

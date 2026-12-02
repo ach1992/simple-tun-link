@@ -234,6 +234,14 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 	if len(args) == 0 {
 		return 2
 	}
+	var budget time.Duration
+	if args[0] == "create-spoof" || args[0] == "import-spoof" || args[0] == "resume-spoof" {
+		var err error
+		budget, err = configuredOperationTimeout(lifecycleTimeoutEnv, 2*time.Minute)
+		if err != nil {
+			return spoofCLIError(err, stderr)
+		}
+	}
 	switch args[0] {
 	case "create-spoof":
 		f := flag.NewFlagSet("create-spoof", flag.ContinueOnError)
@@ -349,7 +357,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := signalOperationContext(budget)
 		defer cancel()
 		result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
 			if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
@@ -446,7 +454,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 			if err != nil {
 				return spoofCLIError(err, stderr)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := signalOperationContext(budget)
 			defer cancel()
 			result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
 				if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
@@ -499,7 +507,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := signalOperationContext(budget)
 		defer cancel()
 		result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
 			if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {

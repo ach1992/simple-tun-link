@@ -102,19 +102,11 @@ func WSSGlobalWGKernelVacant(ctx context.Context, runner BoundedRunner, wgBinary
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	sockets, err := runner.RunBounded(ctx, CaptureLimits{Stdout: 1 << 20, Stderr: 64 << 10},
-		"ss", "-H", "-u", "-l", "-n")
-	if err != nil || ctx.Err() != nil || len(sockets.Stdout) > 1<<20 ||
-		len(sockets.Stderr) != 0 {
-		return false, fmt.Errorf("guard-namespace UDP socket inventory incomplete or canceled")
-	}
-	ports, err := parseUDPListeners(string(sockets.Stdout))
+	vacant, err := udpPortVacant(ctx, runner, port, "-l")
 	if err != nil {
-		return false, fmt.Errorf("guard-namespace UDP socket inventory malformed")
+		return false, fmt.Errorf("guard-namespace UDP socket inventory unverified: %w", err)
 	}
-	if _, used := ports[port]; used {
-		occupied = true
-	}
+	occupied = occupied || !vacant
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

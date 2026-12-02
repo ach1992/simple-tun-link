@@ -7,10 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"slices"
-	"syscall"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
@@ -181,11 +178,6 @@ func masqueRuntime(options *runtimeOptions) (*app.Engine, *runtimeOptions, error
 	}
 	engine, err := buildRuntimeEngine(*options)
 	return engine, options, err
-}
-func masqueOperationContext() (context.Context, context.CancelFunc) {
-	root, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	ctx, cancel := context.WithTimeout(root, lifecycleTimeLimit)
-	return ctx, func() { cancel(); stop() }
 }
 
 // Local certificate paths are explicit operator input, never handoff data.
@@ -394,7 +386,10 @@ func createMASQUE(in io.Reader, output string, local masqueLocalOptions, jsonOut
 	if err != nil {
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodeState, "MASQUE Engine initialization unavailable", out, errOut)
 	}
-	ctx, cancel := masqueOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return masqueCommandError(op, jsonOutput, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+	}
 	defer cancel()
 	result, err := engine.EnsureWithMASQUEProvision(ctx, sender, func() error {
 		if err := masquehost.StageFiles(runtime.stateRoot, sender, ownFiles); err != nil {
@@ -485,7 +480,10 @@ func importOrResumeMASQUE(op string, in io.Reader, confirmation string, local ma
 	if err != nil {
 		return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeState, "MASQUE Engine unavailable", out, errOut)
 	}
-	ctx, cancel := masqueOperationContext()
+	ctx, cancel, timeoutErr := signalLinkOperationContext(lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return masqueCommandError(op, jsonOutput, offer.Receiver.ID, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+	}
 	defer cancel()
 	var result app.Result
 	if op == "import-masque" {

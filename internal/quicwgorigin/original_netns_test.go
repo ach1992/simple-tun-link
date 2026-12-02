@@ -26,8 +26,8 @@ func (r isolatedKernelReader) RunBounded(ctx context.Context, lim linux.CaptureL
 	if name == "ip" || name == "nft" {
 		return r.ExecRunner.RunBounded(ctx, lim, name, args...)
 	}
-	if name == "ss" && (reflect.DeepEqual(args, []string{"-H", "-u", "-l", "-n"}) ||
-		reflect.DeepEqual(args, []string{"-H", "-u", "-a", "-n"})) {
+	if name == "ss" && ((len(args) == 5 && reflect.DeepEqual(args[:4], []string{"-H", "-u", "-l", "-n"}) && strings.HasPrefix(args[4], "sport = :")) ||
+		(len(args) == 5 && reflect.DeepEqual(args[:4], []string{"-H", "-u", "-a", "-n"}) && strings.HasPrefix(args[4], "sport = :"))) {
 		return linux.CommandResult{}, nil
 	}
 	if name == "wg" && (reflect.DeepEqual(args, []string{"show", "interfaces"}) ||

@@ -1402,7 +1402,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		// Remove/Connect, not silently adopt or reload same-name objects.
 		if err := e.store.Update(ctx, func(s *state.Snapshot) error {
 			current, exists := s.Find(link.ID)
-			if !exists || current.Desired != link || !stateMatchesPrior(*s, link.ID, prior) || len(s.IPsecReapplyOperations) > 4096 {
+			if !exists || current.Desired != link || !stateMatchesPrior(*s, link.ID, prior) {
 				return fmt.Errorf("IPsec committed Link identity changed")
 			}
 			if _, prev := s.FindIPsecReapplyOperation(link.ID); prev {

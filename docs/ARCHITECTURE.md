@@ -354,7 +354,14 @@ protected credentials, receiver handoffs, operation journals and
 resource/maintenance locks live in separately controlled private
 paths. State records **committed desired Links**, not assertions
 about live kernel state. Each Link has a stable ID; multiple Links
-share the same store without becoming a singleton.
+share the same store without becoming a singleton. The canonical reader
+and Uninstall preflight do not impose an arbitrary aggregate snapshot-size
+or orphan-lock count quota. They retain strict original-byte validation,
+private identity checks at the existing trust boundaries, schema validation
+and atomic publication. Capacity depends on actual available memory and
+storage; State is still a complete JSON snapshot. An IPsec reapply journal
+is admitted by committed intent and per-Link exclusivity, not by the number
+of unrelated journals.
 
 State schema **v3** adds endpoint-local managed MTU. Valid legacy
 v1/v2 State is loaded without changing previously unmanaged
@@ -390,7 +397,14 @@ credentials and local MTU after reboot. The Engine owns enabling
 the restore unit before its first committed Link and retiring the
 unit after confirmed final-Link removal. The installer does not
 manage Link/network/systemd resources as a second lifecycle.
-Hosts without systemd may use nonpersistent/manual operation.
+Hosts without systemd may use nonpersistent/manual operation. Restore
+does not impose one aggregate startup deadline on the number of Links:
+the CLI provides a configurable budget for each Link (see
+[operation deadlines](CLI.md#operation-deadlines)). The canonical systemd
+unit uses `TimeoutStartSec=infinity`; the exact former 35-minute template
+is recognized for ownership-checked migration and rollback through the
+same persistence transaction. This does not authorize arbitrary edited
+units, drop-ins or other systemd resources.
 
 ### Staged transport replacement
 

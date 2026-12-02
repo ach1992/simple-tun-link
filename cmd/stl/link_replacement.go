@@ -272,14 +272,16 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 	default:
 		return invalid()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
-	defer cancel()
-	if action == "continue" && app.IsReplacementTerminalRecovery(confirmation) {
-		return recoverReplacementTerminal(ctx, options, out, errOut, jsonOutput, id, confirmation)
+	// Validate the configured execution budget before reading input. Do
+	// not intercept process signals while waiting on a synchronous reader:
+	// no Engine effect is possible until the complete input is validated.
+	budget, timeoutErr := configuredOperationTimeout(lifecycleTimeoutEnv, lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return readCommandError(out, errOut, jsonOutput, stlerr.CodeInvalid, "link_replace", timeoutErr.Error())
 	}
 	var successor domain.Link
 	if action == "preview" || action == "stage" {
-		s, err := state.NewFileStore(createStateRoot(options)).Load(ctx)
+		s, err := state.NewFileStore(createStateRoot(options)).Load(context.Background())
 		if err != nil {
 			return replacementFailure(out, errOut, jsonOutput, action, id, err)
 		}
@@ -295,6 +297,14 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 			}
 			return readCommandError(out, errOut, jsonOutput, code, "link_replace", "invalid or unsupported successor input")
 		}
+	}
+	// The active operation gets its own configured budget and graceful
+	// signal cancellation. The dispatcher and Engine re-read current State
+	// and perform their ordinary exact admission under canonical locks.
+	ctx, cancel := signalOperationContext(budget)
+	defer cancel()
+	if action == "continue" && app.IsReplacementTerminalRecovery(confirmation) {
+		return recoverReplacementTerminal(ctx, options, out, errOut, jsonOutput, id, confirmation)
 	}
 	return runReplacementAction(ctx, options, out, errOut, jsonOutput, action, id, successor, confirmation, allow, peer)
 }
