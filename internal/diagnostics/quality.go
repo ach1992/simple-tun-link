@@ -43,7 +43,7 @@ const (
 // for an explicit local/network ICMP error, distinct from a missing probe
 // facility or a silently unanswered echo.
 const NetworkProbeSummary = "ICMP reported a local or network error; reachability measurement is incomplete."
-const NetworkProbeNextStep = "Check the selected Link route, peer setup and carrier/handshake; this error alone does not prove all traffic is down."
+const NetworkProbeNextStep = "Check the selected Link route, local address and interface, peer setup and carrier/handshake; this error alone does not prove all traffic is down."
 
 // QualityResult is intentionally secret-free and distinguishes "no valid RTT"
 // from a legitimate zero-millisecond measurement by using nullable metrics.

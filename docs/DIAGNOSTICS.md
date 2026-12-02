@@ -237,17 +237,19 @@ and summary; reject truncated or unexpected tool output.
 | `reply` | A matching actual ICMP reply and parseable RTT |
 | `too_large` | A definite local/remote packet size rejection |
 | `timeout` | Confirmed send without reply; no PMTU upper bound established |
-| `unsupported` | Missing/unavailable probe capability |
-| `network_error` | Explicit local/network error (for example ICMP host unreachable); neither a missing probe facility nor a silent timeout |
+| `unsupported` | Positively identified missing executable, unsupported probe options or unavailable ICMP socket capability |
+| `network_error` | Explicit local/network error (for example source/device binding, route failure or ICMP host unreachable); neither a missing probe facility nor a silent timeout |
 
 A network error yields `probe_network_error` in quality/MTU reasons (where
 applicable) and `link_probe_network_error` in the all-Link result. Quality
 remains unavailable or partial; an explicit error does not add a silent
-lost packet to the measurement. Check the local route, peer setup and
-carrier/handshake separately.
-
-A canceled process, malformed stdout or tool failure is not
-automatically a reply, a lost packet or a measured MTU.
+lost packet to the measurement. Check the local address, interface, route,
+peer setup and carrier/handshake separately. An unclassified execution
+failure (including exit code 2 without positive evidence of a cause)
+uses the existing `probe_error` reason instead of `probe_unsupported`.
+Cancellation/interruption takes precedence over partial subprocess output.
+A canceled process, malformed stdout or tool failure is not automatically
+a reply, a lost packet or a measured MTU.
 
 ## Backend measurement requirements
 

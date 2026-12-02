@@ -44,13 +44,15 @@ func (b *readGREDiagnosticBackend) DiagnosticState(context.Context, domain.Link)
 }
 
 type readGREProbeRunner struct {
-	link             domain.Link
-	name             string
-	probes           int
-	commands         []string
-	observedIndex    int
-	routeErr         error
-	pingNetworkError bool
+	link                     domain.Link
+	name                     string
+	probes                   int
+	commands                 []string
+	observedIndex            int
+	routeErr                 error
+	pingRepliesBeforeFailure int
+	pingFailureResult        linux.CommandResult
+	pingFailureErr           error
 }
 
 func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
@@ -73,12 +75,12 @@ func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string)
 			return linux.CommandResult{}, errors.New("unexpected OS command")
 		}
 		r.probes++
-		if r.pingNetworkError {
-			return linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss\n")}, &linux.CommandError{Command: "env", ExitCode: 1}
-		}
 		if !strings.HasSuffix(str, " "+r.link.Addresses.Peer.Addr().String()) ||
 			!strings.Contains(str, " -I "+r.name+" -I "+r.link.Addresses.Local.Addr().String()+" ") {
 			return linux.CommandResult{}, fmt.Errorf("probe was not Link-scoped")
+		}
+		if r.pingFailureErr != nil && r.probes > r.pingRepliesBeforeFailure {
+			return r.pingFailureResult, r.pingFailureErr
 		}
 		peer := r.link.Addresses.Peer.Addr().String()
 		dataBytes, _ := strconv.Atoi(args[slices.Index(args, "-s")+1])
@@ -259,43 +261,106 @@ func TestInnerMTUSampleCLIAdmission(t *testing.T) {
 }
 
 func TestCLIDiagnoseRouteAndNetworkFailuresAcrossSurfaces(t *testing.T) {
-	for _, routeFailure := range []bool{true, false} {
-		t.Run(fmt.Sprintf("route_failure_%t", routeFailure), func(t *testing.T) {
+	exit2 := &linux.CommandError{Command: "env", ExitCode: 2}
+	sourceBind := linux.CommandResult{Stderr: []byte("ping: bind: Cannot assign requested address")}
+	for _, tc := range []struct {
+		name                 string
+		routeFailure         bool
+		result               linux.CommandResult
+		failure              error
+		repliesBeforeFailure int // includes the initial MTU probe
+		wantReason           diagnostics.QualityReason
+		wantMTUReason        diagnostics.MTUReason
+		wantMenu             string
+	}{
+		{name: "route failure", routeFailure: true},
+		{name: "ICMP host unreachable", result: linux.CommandResult{Stdout: []byte("1 packets transmitted, 0 received, +1 errors, 100% packet loss\n")}, failure: &linux.CommandError{Command: "env", ExitCode: 1}, wantReason: diagnostics.QualityReasonNetworkError, wantMTUReason: diagnostics.MTUReasonNetworkError, wantMenu: diagnostics.NetworkProbeSummary},
+		{name: "source binding", result: sourceBind, failure: exit2, wantReason: diagnostics.QualityReasonNetworkError, wantMTUReason: diagnostics.MTUReasonNetworkError, wantMenu: diagnostics.NetworkProbeSummary},
+		{name: "device binding", result: linux.CommandResult{Stderr: []byte("ping: SO_BINDTODEVICE stlqa301none: No such device")}, failure: exit2, wantReason: diagnostics.QualityReasonNetworkError, wantMTUReason: diagnostics.MTUReasonNetworkError, wantMenu: diagnostics.NetworkProbeSummary},
+		{name: "unknown execution failure", result: linux.CommandResult{Stderr: []byte("ping: memory allocation failed: NEVER_LOG")}, failure: exit2, wantReason: diagnostics.QualityReasonProbeError, wantMTUReason: diagnostics.MTUReasonProbeError, wantMenu: "Probe error; ping result is unknown"},
+		{name: "missing executable", result: linux.CommandResult{Stderr: []byte("env: 'ping': No such file or directory")}, failure: &linux.CommandError{Command: "env", ExitCode: 127}, wantReason: diagnostics.QualityReasonUnsupported, wantMTUReason: diagnostics.MTUReasonUnsupported, wantMenu: "ICMP probe facility unavailable"},
+		{name: "unsupported option", result: linux.CommandResult{Stderr: []byte("ping: invalid option -- 'M'")}, failure: exit2, wantReason: diagnostics.QualityReasonUnsupported, wantMTUReason: diagnostics.MTUReasonUnsupported, wantMenu: "ICMP probe facility unavailable"},
+		{name: "partial successful observation then local bind failure", result: sourceBind, failure: exit2, repliesBeforeFailure: 2, wantReason: diagnostics.QualityReasonNetworkError, wantMenu: diagnostics.NetworkProbeSummary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			root, link, impl, probe := fixtureDiagnose(t)
-			if routeFailure {
+			if tc.routeFailure {
 				probe.routeErr = errors.New("private_key=NEVER_LOG")
-			} else {
-				probe.pingNetworkError = true
+			}
+			probe.pingRepliesBeforeFailure, probe.pingFailureResult, probe.pingFailureErr = tc.repliesBeforeFailure, tc.result, tc.failure
+			partial := tc.repliesBeforeFailure > 0
+			assertMeasurement := func(mtu diagnostics.MTUResult, quality diagnostics.QualityResult) {
+				t.Helper()
+				if quality.Reason != tc.wantReason || mtu.Reason != tc.wantMTUReason || mtu.Verified != partial {
+					t.Fatalf("incorrect probe reason or MTU confidence: mtu=%+v quality=%+v", mtu, quality)
+				}
+				if partial {
+					if quality.Status != diagnostics.QualityPartial || quality.ProbeCalls != 2 ||
+						quality.PacketsSent != 1 || quality.PacketsReceived != 1 || !quality.Reachable ||
+						quality.PacketLossPct == nil || *quality.PacketLossPct != 0 || quality.AvgRTTMs == nil ||
+						mtu.SelectedMTU != 1396 {
+						t.Fatalf("lost confirmed evidence or fabricated loss: mtu=%+v quality=%+v", mtu, quality)
+					}
+				} else if quality.Status != diagnostics.QualityUnavailable || quality.ProbeCalls != 1 ||
+					quality.PacketsSent != 0 || quality.PacketsReceived != 0 || quality.PacketLossPct != nil ||
+					quality.Reachable || quality.AvgRTTMs != nil {
+					t.Fatalf("failed execution became a measurement: %+v", quality)
+				}
 			}
 			code, out, stderr := execDiagnose(t, root, impl, probe, "link", "diagnose", string(link.ID), "--json")
 			if stderr != "" || strings.Contains(out, "NEVER_LOG") {
 				t.Fatalf("unsafe response: %q %q", out, stderr)
 			}
-			wantReason := "link_probe_network_error"
-			wantGuidance := diagnostics.NetworkProbeNextStep
-			if routeFailure {
-				wantReason = "diagnostic_underlay_route_unverified"
+			wantBatchReason := "link_probe_incomplete"
+			wantGuidance := ""
+			if tc.routeFailure {
+				wantBatchReason = "diagnostic_underlay_route_unverified"
 				var result linkReadErrorResponse
-				if code != 1 || json.Unmarshal([]byte(out), &result) != nil || result.Error == nil || result.Error.ReasonCode != wantReason || result.Error.NextStep == "" || probe.probes != 0 {
+				if code != 1 || json.Unmarshal([]byte(out), &result) != nil || result.SchemaVersion != 1 || result.Error == nil || result.Error.ReasonCode != wantBatchReason || result.Error.NextStep == "" || probe.probes != 0 {
 					t.Fatalf("route failure not identified before probing: %d %q", code, out)
 				}
 				wantGuidance = result.Error.NextStep
 			} else {
 				var result diagnostics.Report
-				if code != 0 || json.Unmarshal([]byte(out), &result) != nil || result.Quality.Reason != diagnostics.QualityReasonNetworkError || result.Quality.Status != diagnostics.QualityUnavailable || result.Quality.PacketLossPct != nil || result.Quality.Reachable || result.MTU.Verified {
-					t.Fatalf("explicit error was fabricated into quality/MTU measurement: %d %q", code, out)
+				if code != 0 || json.Unmarshal([]byte(out), &result) != nil || result.SchemaVersion != 1 {
+					t.Fatalf("changed diagnostic report/exit contract: %d %q", code, out)
+				}
+				assertMeasurement(result.MTU, result.Quality)
+				if tc.wantReason == diagnostics.QualityReasonNetworkError {
+					wantBatchReason = "link_probe_network_error"
+					wantGuidance = diagnostics.NetworkProbeNextStep
+				}
+				probe.probes = 0
+				humanCode, human, humanErr := execDiagnose(t, root, impl, probe, "link", "diagnose", string(link.ID))
+				if humanCode != 0 || humanErr != "" || !strings.Contains(human, string(tc.wantReason)) ||
+					(wantGuidance != "" && !strings.Contains(human, wantGuidance)) || strings.Contains(human, "NEVER_LOG") {
+					t.Fatalf("human diagnosis lost the classification: %d %q %q", humanCode, human, humanErr)
 				}
 			}
+			probe.probes = 0
 			code, out, stderr = execDiagnose(t, root, impl, probe, "link", "diagnose", "--all", "--json")
 			var batch healthCenterResponse
-			if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &batch) != nil || batch.Total != 1 || batch.Unknown != 1 || len(batch.Checks) != 1 || batch.Checks[0].ReasonCode != wantReason || batch.Checks[0].NextStep != wantGuidance || strings.Contains(out, "NEVER_LOG") {
+			if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &batch) != nil || batch.SchemaVersion != 1 || batch.Total != 1 || batch.Unknown != 1 || len(batch.Checks) != 1 || batch.Checks[0].ReasonCode != wantBatchReason || batch.Checks[0].NextStep == "" || (wantGuidance != "" && batch.Checks[0].NextStep != wantGuidance) || strings.Contains(out, "NEVER_LOG") {
 				t.Fatalf("batch lost the actual failure or guidance: %d %q %q", code, out, stderr)
 			}
+			if !tc.routeFailure {
+				if batch.Checks[0].Observed == nil {
+					t.Fatal("batch lost the quality/MTU observation")
+				}
+				assertMeasurement(batch.Checks[0].Observed.MTU, batch.Checks[0].Observed.Quality)
+			}
+			probe.probes = 0
 			var menu strings.Builder
 			code = menuCheckOneConnection(link.ID, &menu, &menu, &runtimeOptions{stateRoot: root, backends: []backend.Backend{impl}, probeRunner: probe})
 			normalized := strings.Join(strings.Fields(menu.String()), " ")
-			if !strings.Contains(normalized, wantGuidance) || strings.Contains(normalized, "NEVER_LOG") || strings.Contains(normalized, "ICMP probe facility unavailable") || (routeFailure && (code != 1 || probe.probes != 0)) || (!routeFailure && code != 0) {
-				t.Fatalf("menu lost guidance or probed unverified route: %d %q", code, normalized)
+			if (tc.wantMenu != "" && !strings.Contains(normalized, tc.wantMenu)) ||
+				(wantGuidance != "" && !strings.Contains(normalized, wantGuidance)) ||
+				strings.Contains(normalized, "NEVER_LOG") ||
+				(tc.wantReason != diagnostics.QualityReasonUnsupported && strings.Contains(normalized, "ICMP probe facility unavailable")) ||
+				strings.Contains(normalized, "100% packet loss") ||
+				(tc.routeFailure && (code != 1 || probe.probes != 0)) || (!tc.routeFailure && code != 0) ||
+				(partial && !strings.Contains(normalized, "1/1 replies (0% packet loss); test interrupted")) {
+				t.Fatalf("menu lost guidance, fabricated loss or probed unverified route: %d %q", code, normalized)
 			}
 		})
 	}
