@@ -49,8 +49,8 @@ func (r appIsolatedNFTGuardRunner) RunBounded(ctx context.Context, lim linux.Cap
 		reflect.DeepEqual(args, []string{"show", "all", "public-key"}) ||
 		reflect.DeepEqual(args, []string{"show", "all", "listen-port"})):
 		return linux.CommandResult{Stdout: []byte{}}, nil
-	case name == "ss" && (reflect.DeepEqual(args, []string{"-H", "-u", "-l", "-n"}) ||
-		reflect.DeepEqual(args, []string{"-H", "-u", "-a", "-n"})):
+	case name == "ss" && ((len(args) == 5 && reflect.DeepEqual(args[:4], []string{"-H", "-u", "-l", "-n"}) && strings.HasPrefix(args[4], "sport = :")) ||
+		(len(args) == 5 && reflect.DeepEqual(args[:4], []string{"-H", "-u", "-a", "-n"}) && strings.HasPrefix(args[4], "sport = :"))):
 		return linux.CommandResult{Stdout: []byte{}}, nil
 	}
 	return linux.CommandResult{}, fmt.Errorf("unexpected isolated nft test query")

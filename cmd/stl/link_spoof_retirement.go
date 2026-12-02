@@ -35,7 +35,10 @@ func linkSpoofRetirementCommand(args []string, out, errOut io.Writer, options *r
 	if err != nil {
 		return spoofCLIError(err, errOut)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), 3*time.Minute)
+	if timeoutErr != nil {
+		return spoofCLIError(timeoutErr, errOut)
+	}
 	defer cancel()
 	if err := engine.RetireSpoofCredential(ctx, id); err != nil {
 		return spoofCLIError(err, errOut)

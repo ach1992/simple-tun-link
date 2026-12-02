@@ -375,6 +375,35 @@ stl doctor ipsec [--json]
 stl maintenance pre-uninstall --json
 ~~~
 
+### Operation deadlines
+
+Long Link lifecycle operations use their existing per-command defaults
+(typically five minutes; protected Spoof operations use two minutes and
+selected retirement/reconciliation commands use three minutes). Set
+`STL_LIFECYCLE_TIMEOUT` in the command or menu process environment to
+override those outer operation budgets. A positive Go duration, such as
+`15m` or `2h`, is accepted; `0` disables the outer deadline. Invalid
+explicit values fail rather than silently choosing another budget.
+
+For example:
+
+~~~sh
+STL_LIFECYCLE_TIMEOUT=15m stl link repair LINK_ID --confirm LINK_ID
+STL_RESTORE_LINK_TIMEOUT=2h stl link restore --all
+~~~
+
+Restore gives each saved Link and individual pending Spoof retirement its
+own budget (30 minutes by default), without a fixed whole-collection
+deadline. `STL_RESTORE_LINK_TIMEOUT=0` disables that outer per-operation
+budget. Shared maintenance acquisition and empty-state cleanup use the
+same configured budget; shared host-policy reconciliation remains
+cancelable. A shared or unrecoverable failure still stops Restore; an
+independent recoverable failure does not consume another Link's budget.
+The CLI responds to SIGINT/SIGTERM through its existing cancellation and
+owned compensation paths. Tool-level timeouts, protocol limits, resource
+claims and rollback safety checks remain in force. These environment
+settings are not persisted in State and do not change other processes.
+
 ### Repair and endpoint-local MTU edit
 
 Choose **My tunnels -> Repair tunnel** to reapply the selected saved local

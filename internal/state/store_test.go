@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -229,5 +230,58 @@ func TestLocalActivationStateVersionBoundary(t *testing.T) {
 				t.Fatalf("migration: %+v", s)
 			}
 		}
+	}
+}
+
+func TestFileStoreWriterProducedStateBeyondFormerSizeCeiling(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store := NewFileStore(root)
+	const count = 8192
+	name := strings.Repeat("n", 2048)
+	if err := store.Update(ctx, func(s *Snapshot) error {
+		for i := 0; i < count; i++ {
+			a := netip.AddrFrom4([4]byte{10, 180, byte(i * 2 >> 8), byte(i * 2)})
+			link := testLink(t, domain.LinkID(fmt.Sprintf("lnk_%032x", i+1)),
+				netip.PrefixFrom(a, 31).String(), netip.PrefixFrom(a.Next(), 31).String())
+			link.DisplayName = name
+			s.Links = append(s.Links, LinkRecord{Desired: link})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() <= 16<<20 || info.Mode().Perm() != 0600 {
+		t.Fatalf("fixture did not cross former ceiling in private State: %d bytes, mode %o", info.Size(), info.Mode().Perm())
+	}
+	s, err := store.Load(ctx)
+	if err != nil || len(s.Links) != count {
+		t.Fatalf("writer-produced State could not be read: count=%d err=%v", len(s.Links), err)
+	}
+	first, last := s.Links[0].Desired, s.Links[count-1].Desired
+	if first.DisplayName != name || last.DisplayName != name {
+		t.Fatal("large State lost intent")
+	}
+	if err := store.Update(ctx, func(s *Snapshot) error {
+		if !s.Delete(first.ID) {
+			return errors.New("first Link missing")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.Load(ctx)
+	if err != nil || len(after.Links) != count-1 {
+		t.Fatalf("large State mutation failed: count=%d err=%v", len(after.Links), err)
+	}
+	if _, ok := after.Find(first.ID); ok {
+		t.Fatal("removed Link reappeared")
+	}
+	if rec, ok := after.Find(last.ID); !ok || rec.Desired != last {
+		t.Fatal("unrelated Link changed")
 	}
 }

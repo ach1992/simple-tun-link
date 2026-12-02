@@ -42,7 +42,10 @@ func linkMASQUERetirementCommand(args []string, out, errOut io.Writer, options *
 		return masqueCommandError("retire-masque", jsonOutput, id, stlerr.CodeState,
 			"MASQUE retirement Engine unavailable", out, errOut)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), 3*time.Minute)
+	if timeoutErr != nil {
+		return masqueCommandError("retire-masque", jsonOutput, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
+	}
 	defer cancel()
 	// A pending/remotely verified committed MASQUE Remove has a durable,
 	// generation-bound receipt even after the original journal is consumed.

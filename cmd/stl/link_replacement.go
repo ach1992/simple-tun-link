@@ -272,7 +272,10 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 	default:
 		return invalid()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeLimit)
+	ctx, cancel, timeoutErr := linkOperationContext(context.Background(), lifecycleTimeLimit)
+	if timeoutErr != nil {
+		return readCommandError(out, errOut, jsonOutput, stlerr.CodeInvalid, "link_replace", timeoutErr.Error())
+	}
 	defer cancel()
 	if action == "continue" && app.IsReplacementTerminalRecovery(confirmation) {
 		return recoverReplacementTerminal(ctx, options, out, errOut, jsonOutput, id, confirmation)

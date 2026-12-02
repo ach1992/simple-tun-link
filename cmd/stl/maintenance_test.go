@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -231,5 +232,47 @@ func TestPreUninstallStateRootSymlinkRejected(t *testing.T) {
 	if err := inspectUninstallReady(context.Background(), root, fakeUninstallUnit{},
 		func(string) error { return nil }); err == nil {
 		t.Fatal("symlinked state root must block uninstall")
+	}
+}
+
+func TestUninstallAdmissionBeyondFormerStateSizeCeiling(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "state.json")
+	padding := strings.Repeat(" ", 16<<20)
+	payload := fmt.Sprintf("{\"schema_version\":%d,\"links\":%s[]}", state.SchemaVersion, padding)
+	if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectUninstallReady(context.Background(), root, fakeUninstallUnit{}, func(string) error { return nil }); err != nil {
+		t.Fatalf("valid empty State rejected solely for size: %v", err)
+	}
+	duplicate := strings.TrimSuffix(payload, "}") + ",\"links\":[]}"
+	if err := os.WriteFile(path, []byte(duplicate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectUninstallReady(context.Background(), root, fakeUninstallUnit{}, func(string) error { return nil }); err == nil {
+		t.Fatal("duplicate field in large State authorized Uninstall")
+	}
+}
+
+func TestUncommittedLockInventoryBeyondFormerCountCeiling(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "locks")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4097; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%064x.lock", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := inspectOrphanLockOnlyRoot(root); err != nil {
+		t.Fatalf("valid lock-only footprint rejected solely for count: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "foreign"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectOrphanLockOnlyRoot(root); err == nil {
+		t.Fatal("foreign entry authorized orphan cleanup")
 	}
 }

@@ -294,12 +294,12 @@ func TestSystemdEnablementStatesRequireDurableIdentity(t *testing.T) {
 	}
 }
 
-func TestSystemdRestoreUnitHasBoundedOneShotStartup(t *testing.T) {
+func TestSystemdRestoreUnitHasNoAggregateStartupCeiling(t *testing.T) {
 	unit, err := renderRestoreSystemdUnit("/usr/local/bin/stl")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fragment := range []string{"Type=oneshot", "TimeoutStartSec=35min", "ExecStart=/usr/local/bin/stl link restore --all", "After=network-online.target simple-tun-link-ipsec.service", "Wants=network-online.target"} {
+	for _, fragment := range []string{"Type=oneshot", "TimeoutStartSec=infinity", "ExecStart=/usr/local/bin/stl link restore --all", "After=network-online.target simple-tun-link-ipsec.service", "Wants=network-online.target"} {
 		if !strings.Contains(unit, fragment) {
 			t.Fatalf("restore unit missing %s", fragment)
 		}
@@ -419,4 +419,42 @@ func TestRemoveRestoreCanceledEnablementInspectionNeverClaimsSafeNoop(t *testing
 		t.Fatalf("canceled inspection was accepted as a safe cleanup: %v", err)
 	}
 	expectSystemdOperations(t, runner.commands, "systemctl is-enabled ")
+}
+
+func TestSystemdRestoreMigratesExactLegacyTimeoutTemplate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, restoreSystemdUnitName)
+	current, err := renderRestoreSystemdUnit("/usr/local/bin/stl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(current, "TimeoutStartSec=infinity", "TimeoutStartSec=35min", 1)
+	if !isOwnedSystemdUnit([]byte(legacy)) || isOwnedSystemdUnit([]byte(strings.Replace(current, "TimeoutStartSec=infinity", "TimeoutStartSec=41min", 1))) {
+		t.Fatal("legacy canonical admission generalized to an arbitrary unit")
+	}
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingRunner{enabled: map[string]bool{restoreSystemdUnitName: true}}
+	manager := SystemdPersistence{Runner: runner, UnitDir: dir, VerifyExecutable: func(string) error { return nil }, VerifyUnitPath: func(string) error { return nil }}
+	undo, changed, err := manager.EnsureRestore(context.Background(), "/usr/local/bin/stl")
+	if err != nil || !changed || undo == nil {
+		t.Fatalf("legacy unit migration: changed=%t err=%v", changed, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != current || !runner.enabled[restoreSystemdUnitName] {
+		t.Fatal("migration did not preserve enabled canonical unit")
+	}
+	if err := undo(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != legacy || !runner.enabled[restoreSystemdUnitName] {
+		t.Fatal("migration rollback did not preserve exact prior unit")
+	}
+	for _, command := range runner.commands {
+		if strings.Contains(command, " --now") || strings.Contains(command, " start ") || strings.Contains(command, " restart ") {
+			t.Fatal("migration touched live service activation")
+		}
+	}
 }

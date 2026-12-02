@@ -95,7 +95,10 @@ func linkQUICRetireCommand(args []string, out, errOut io.Writer, options *runtim
 	if err != nil {
 		return readCommandError(out, errOut, isJSON, stlerr.CodeState, "quic_retire", "Engine unavailable")
 	}
-	ctx, cancel := quicCtx()
+	ctx, cancel, timeoutErr := signalLinkOperationContext()
+	if timeoutErr != nil {
+		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "quic_retire", timeoutErr.Error())
+	}
 	defer cancel()
 	if err := engine.RetireQUICCredential(ctx, id); err != nil {
 		return readCommandError(out, errOut, isJSON, stlerr.CodeOf(err), "quic_retire", "QUIC credential retirement unconfirmed; preserve the removal or abandonment receipt and protected files until exact host absence is verified")

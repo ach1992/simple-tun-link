@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -202,5 +203,41 @@ func TestRestoreDependencyOrderNestedParentBeforeChildren(t *testing.T) {
 		ordered[2].Desired.ID != child.ID ||
 		ordered[3].Desired.ID != grandchild.ID {
 		t.Fatalf("restored descendants before producers or reordered independent sibling: %+v", ordered)
+	}
+}
+
+func TestRestoreEachLinkGetsIndependentBudget(t *testing.T) {
+	b := newFakeBackend()
+	engine, store := newEngine(t, b)
+	a := linkFor(t, "stl-restore-budget-a", "10.80.72.0/31", "10.80.72.1/31")
+	z := linkFor(t, "stl-restore-budget-b", "10.80.73.0/31", "10.80.73.1/31")
+	a.ID = "lnk_00000000000000000000000000000001"
+	z.ID = "lnk_00000000000000000000000000000002"
+	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+		s.Upsert(state.LinkRecord{Desired: a})
+		s.Upsert(state.LinkRecord{Desired: z})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var firstDeadline time.Time
+	engine.SetRestoreModuleBootstrap(func(ctx context.Context, link domain.Link) error {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("missing per-Link deadline")
+		}
+		if link.ID == a.ID {
+			firstDeadline = deadline
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if ctx.Err() != nil || !deadline.After(firstDeadline) {
+			t.Fatal("second Link inherited exhausted first-Link budget")
+		}
+		return nil
+	})
+	results, err := engine.RestoreAllWithLinkTimeout(context.Background(), time.Second)
+	if err == nil || len(results) != 1 || results[0].LinkID != z.ID || b.applyCount != 1 {
+		t.Fatalf("expected first timeout and independent second success: results=%v err=%v applyCount=%d", results, err, b.applyCount)
 	}
 }

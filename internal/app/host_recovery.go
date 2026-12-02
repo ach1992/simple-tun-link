@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -69,21 +70,23 @@ func (e *Engine) cleanupRestoreIfSettled(ctx context.Context) error {
 // Every retry uses the same Link lock/Host identity as the explicit command.
 // Errors are returned per original Link; unrelated persisted Links still
 // restore independently and the common Restore unit stays installed.
-func (e *Engine) restorePendingSpoofRetirements(ctx context.Context, snapshot state.Snapshot) []error {
+func (e *Engine) restorePendingSpoofRetirements(ctx context.Context, snapshot state.Snapshot, perLink time.Duration) []error {
 	var failures []error
 	for _, receipt := range snapshot.SpoofRemovalReceipts {
 		if receipt.Retired {
 			continue
 		}
 		id := receipt.Link.ID
-		unlock, err := e.locks.Acquire(ctx, []domain.ResourceClaim{linkLock(id)})
+		stepCtx, cancel := restoreStepContext(ctx, perLink)
+		unlock, err := e.locks.Acquire(stepCtx, []domain.ResourceClaim{linkLock(id)})
 		if err == nil {
-			err = e.retireSpoofCredentialLocked(ctx, id)
+			err = e.retireSpoofCredentialLocked(stepCtx, id)
 			unlockErr := unlock()
 			if err == nil {
 				err = unlockErr
 			}
 		}
+		cancel()
 		if err != nil {
 			failures = append(failures, fmt.Errorf("resume original Spoof credential retirement %s: %w", id, err))
 		}

@@ -962,7 +962,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-TimeoutStartSec=35min
+TimeoutStartSec=infinity
 ExecStart=%s link restore --all
 
 [Install]
@@ -980,7 +980,7 @@ func hasSTLUnitMarker(content []byte) bool {
 // isOwnedSystemdUnit recognizes only the exact canonical STL-rendered
 // service template, not arbitrary root-owned text bearing the public marker.
 // Every directive, its order, and the single restore command must match.
-// This includes the unchanged officially published v0.1.8-v0.1.12 template.
+// The exact previously shipped 35-minute template is also recognized.
 func isOwnedSystemdUnit(content []byte) bool {
 	if !hasSTLUnitMarker(content) {
 		return false
@@ -1000,7 +1000,14 @@ func isOwnedSystemdUnit(content []byte) bool {
 		return false
 	}
 	rendered, err := renderRestoreSystemdUnit(strings.TrimSuffix(command, restoreArgs))
-	return err == nil && bytes.Equal(content, []byte(rendered))
+	return err == nil && matchesRestoreTemplate(content, rendered)
+}
+
+// Admit the exact previously shipped canonical unit for guarded migration
+// and rollback. Never generalize this to arbitrary TimeoutStartSec values.
+func matchesRestoreTemplate(content []byte, rendered string) bool {
+	return bytes.Equal(content, []byte(rendered)) ||
+		bytes.Equal(content, []byte(strings.Replace(rendered, "TimeoutStartSec=infinity", "TimeoutStartSec=35min", 1)))
 }
 
 // Default production persistence has ONE supported executable identity.
@@ -1012,7 +1019,7 @@ func (p SystemdPersistence) trustsRestoreUnitContent(content []byte) bool {
 	}
 	if p.UnitDir == "" || filepath.Clean(p.UnitDir) == "/etc/systemd/system" {
 		expected, err := renderRestoreSystemdUnit("/usr/local/bin/stl")
-		return err == nil && bytes.Equal(content, []byte(expected))
+		return err == nil && matchesRestoreTemplate(content, expected)
 	}
 	return true
 }

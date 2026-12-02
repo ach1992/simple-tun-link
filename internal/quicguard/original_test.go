@@ -79,9 +79,9 @@ func (r *guardTestRunner) RunBounded(ctx context.Context, _ linux.CaptureLimits,
 		out.Stdout = []byte(r.wgPublic)
 	case "wg show all listen-port":
 		out.Stdout = []byte(r.wgPorts)
-	case "ss -H -u -l -n":
+	case "ss -H -u -l -n sport = :51820":
 		out.Stdout = []byte(r.ssListen)
-	case "ss -H -u -a -n":
+	case "ss -H -u -a -n sport = :51820":
 		out.Stdout = []byte(r.ssAll)
 	default:
 		return linux.CommandResult{}, fmt.Errorf("unplanned fake host observation")
@@ -250,7 +250,7 @@ func TestOriginalGuardStrictCreateAndOneTimeReadback(t *testing.T) {
 	}
 	expected := []string{"nft -j list ruleset", "iptables -V", "ip6tables -V", "iptables-legacy-save", "ip6tables-legacy-save",
 		"nft -j list tables", "wg show interfaces", "wg show all public-key", "wg show all listen-port",
-		"ss -H -u -l -n", "ss -H -u -a -n", "nft -j list tables", "nft -j list table inet " + runner.table}
+		"ss -H -u -l -n sport = :51820", "ss -H -u -a -n sport = :51820", "nft -j list tables", "nft -j list table inet " + runner.table}
 	if !reflect.DeepEqual(expected, runner.calls) {
 		t.Fatalf("host readback order/coverage differs: %q", runner.calls)
 	}
