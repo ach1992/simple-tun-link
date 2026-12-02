@@ -28,7 +28,7 @@ def affected(packages, scope, root):
 
 
 def go_packages():
-    data = subprocess.check_output(["go", "list", "-json", "./..."], text=True)
+    data = subprocess.check_output(["go", "list", "-json=Dir,ImportPath,Imports,TestImports,XTestImports", "./..."], text=True)
     decoder = json.JSONDecoder()
     packages = []
     while data.strip():
@@ -46,7 +46,8 @@ def main():
         packages = ["./..."]
     print("Go validation packages: " + " ".join(packages), flush=True)
     subprocess.run(["go", "vet", *packages], check=True)
-    subprocess.run(["go", "test", *packages], check=True)
+    # The explicit full vet pass above covers go test's default subset.
+    subprocess.run(["go", "test", "-vet=off", *packages], check=True)
 
 
 if __name__ == "__main__":

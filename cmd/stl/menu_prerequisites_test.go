@@ -308,8 +308,9 @@ func TestOnDemandKernelPreparationNeverRunsFromScriptsOrRedirects(t *testing.T) 
 	var out, errOut bytes.Buffer
 	root := t.TempDir()
 	opts := &runtimeOptions{stateRoot: root,
-		probeRunner: &guidedTestRunner{capabilityFail: true},
-		backends:    nil,
+		probeRunner:    &guidedTestRunner{capabilityFail: true},
+		packagePreview: readyGuidedPackagePreview,
+		backends:       nil,
 	}
 	// This invalid/uncertain GRE native observation cannot load any module
 	// without a validated Linux on-disk module AND privileged real TTY.

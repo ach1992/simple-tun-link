@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Exact Git, lexical, dependency and required-gate routing regressions."""
 import os
+import json
+import re
+from copy import deepcopy
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
 
-from plan import ALL, select, compare, plan, semantics
+from plan import ALL, select, compare, plan, semantics, input_receipt, core_scope, local_required
 from core import affected
 from check_gate import failures, NATIVE, CORE
+from reuse import previous_run
 
 
 class PlanTests(unittest.TestCase):
@@ -22,7 +26,7 @@ class PlanTests(unittest.TestCase):
             (["internal/backend/gre/backend.go"], {"core", "snapshot", "cross_backend", "masque"}),
             (["internal/backend/l2tpv3/link.go", "internal/backend/masque/backend.go"],
              {"core", "snapshot", "l2tpv3", "masque"}),
-            (["internal/backend/wireguard/host.go"], {"core", "snapshot", "cross_backend", "managed_wg", "guard"}),
+            (["internal/backend/wireguard/host.go"], {"core", "snapshot", "cross_backend", "managed_wg", "guard", "package"}),
             (["internal/backend/ipsec/native.go"], {"core", "snapshot", "cross_backend", "ipsec", "package"}),
             (["internal/carrier/quic/helper_pin.go"], {"core", "snapshot", "managed_wg", "guard", "package"}),
             (["scripts/install.sh"], {"core", "install", "bootstrap", "mirror", "snapshot", "package", "ipsec", "syntax"}),
@@ -129,11 +133,16 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(plan("0" * 40, head)[0], ALL)
                 self.assertEqual(plan(base, base)[0], ALL)  # wrong checkout
                 git("switch", "-q", "-c", "other", base)
-                Path("docs/CLI.md").write_text("target advanced")
+                Path("docs/target.md").write_text("target advanced")
                 target = commit("advanced target")
                 git("switch", "-q", "main")
                 self.assertEqual(plan(target, head)[0], ALL)
                 self.assertEqual(plan(base, head, candidate=target)[0], ALL)
+                git("-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "merge", "--no-ff", "-qm", "effective merge", target)
+                effective = git("rev-parse", "HEAD")
+                self.assertEqual(plan(target, effective, candidate=head)[0], ALL)
+                self.assertNotEqual(git("rev-parse", f"{effective}^{{tree}}"), git("rev-parse", f"{head}^{{tree}}"))
+                head = effective
                 Path("README.md").chmod(0o755)
                 mode = commit("mode changed")
                 self.assertEqual(plan(head, mode)[0], ALL)
@@ -157,10 +166,87 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(affected(packages, {"a": False}, root), ["a"])
         self.assertEqual(affected(packages, {"unknown": True}, root), ["./..."])
 
+    def test_fixture_and_unknown_nested_inputs(self):
+        fixture = "internal/carrier/wss/testdata/restrictions-v11.yaml"
+        self.assertEqual(select([fixture]), {"core", "managed_wg", "guard"})
+        self.assertEqual(core_scope([fixture], {}, {"core"}), {"internal/carrier/wss": False})
+        for path in ("internal/carrier/wss/new/config.yaml", "internal/carrier/wss/new/subpackage.go",
+                     "internal/carrier/wss/new/subpackage_test.go", "internal/app/new_test.go"):
+            contents = {path: (None, b"package example\n")} if path.endswith(".go") else {}
+            self.assertEqual(select([path], contents), ALL)
+
+    def test_workflow_contract(self):
+        root = Path(__file__).resolve().parents[2]
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        jobs = set(re.findall(r"^  ([a-z0-9_-]+):$", ci.split("jobs:\n", 1)[1], re.M))
+        self.assertEqual(jobs, {"plan", "validate", "go", *NATIVE})
+        for suite in ALL:
+            self.assertNotIn(f"needs.plan.outputs.{suite} ==", ci)
+            self.assertNotIn(f"steps.scope.outputs.{suite} ==", ci)
+            self.assertRegex(ci, rf"fromJSON\([^\n]*?\)\.{re.escape(suite)}\b")
+        for name, suite in NATIVE.items():
+            section = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [a-z0-9_-]+:\n|\Z)", ci, re.M | re.S)
+            self.assertIsNotNone(section)
+            self.assertRegex(section[1], rf"fromJSON\([^\n]*?\)\.{re.escape(suite)}\b")
+        needs = re.search(r"^  go:\n    needs: \[([^\]]+)\]", ci, re.M)
+        self.assertIsNotNone(needs)
+        self.assertEqual({name.strip() for name in needs[1].split(",")}, jobs - {"go"})
+        for workflow in (root / ".github/workflows").glob("*.yml"):
+            text = workflow.read_text()
+            checkouts = re.findall(r"- uses: actions/checkout@[^\n]+\n((?: +[^\n]*\n)*?)(?=      - |\Z)", text)
+            self.assertEqual(len(checkouts), text.count("- uses: actions/checkout@"), workflow.name)
+            for checkout in checkouts:
+                self.assertIn("ref: ${{ github.sha }}", checkout, workflow.name)
+                self.assertIn("persist-credentials: false", checkout, workflow.name)
+
+    def test_exact_tree_reuse(self):
+        repo = "owner/repo"
+        base, head, source, tree = (ch * 40 for ch in "abcd")
+        fingerprint = input_receipt(base, tree, {"core"}, {"internal/example": True})
+        self.assertNotEqual(fingerprint, input_receipt(base, tree, {"core"}, {"internal/example": False}))
+        self.assertNotEqual(fingerprint, input_receipt(head, tree, {"core"}, {"internal/example": True}))
+        merged = "2026-12-02T14:20:50Z"
+        pr = {"merged_at": merged, "merge_commit_sha": head,
+              "base": {"sha": base, "ref": "main", "repo": {"full_name": repo}},
+              "head": {"sha": source, "repo": {"full_name": repo}}}
+        run = {"event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": source,
+               "path": ".github/workflows/ci.yml", "repository": {"full_name": repo},
+               "head_repository": {"full_name": repo}, "head_commit": {"tree_id": tree}, "id": 123, "run_attempt": 1}
+        jobs = [{"name": name, "status": "completed", "conclusion": "success", "completed_at": merged,
+                 "steps": []} for name in ("plan", "validate", "go")]
+        jobs[0]["steps"] = [{"name": f"Validation inputs {fingerprint}", "status": "completed", "conclusion": "success"}]
+        evidence = {"prs": [pr], "runs": {"workflow_runs": [run]}, "jobs": {"jobs": jobs, "total_count": len(jobs)}}
+        def attempt(data):
+            def api(path):
+                if "/commits/" in path:
+                    return data["prs"]
+                if "/workflows/" in path:
+                    return data["runs"]
+                self.assertIn("/runs/123/attempts/1/jobs", path)
+                return data["jobs"]
+            return previous_run(api, repo, base, head, tree, fingerprint)
+        self.assertEqual(attempt(evidence), 123)
+        for mutation in (
+            lambda e: e["prs"][0]["base"].update(sha=head),
+            lambda e: e["prs"][0]["head"]["repo"].update(full_name="fork/repo"),
+            lambda e: e["prs"][0].update(merge_commit_sha=source),
+            lambda e: e["runs"]["workflow_runs"][0].update(event="push"),
+            lambda e: e["runs"]["workflow_runs"][0]["head_commit"].update(tree_id=source),
+            lambda e: e["jobs"].update(total_count=4),
+            lambda e: e["jobs"]["jobs"][0]["steps"][0].update(name="Validation inputs wrong"),
+            lambda e: e["jobs"]["jobs"][1].update(conclusion="skipped"),
+            lambda e: e["jobs"]["jobs"][2].update(conclusion="failure"),
+            lambda e: e["jobs"]["jobs"][2].update(completed_at="2026-12-02T14:21:00Z"),
+        ):
+            data = deepcopy(evidence)
+            mutation(data)
+            self.assertIsNone(attempt(data))
+
     def test_required_gate(self):
-        flags = set(NATIVE.values()) | set(CORE) | {"spoof", "syntax", "docs", "routing"}
         def receipt(selected, eligible):
-            result = {"plan": {"result": "success", "outputs": {flag: str(flag in selected).lower() for flag in flags}}}
+            outputs = {"selection": json.dumps({flag: flag in selected for flag in ALL}),
+                       "local_required": str(local_required(selected, eligible)).lower()}
+            result = {"plan": {"result": "success", "outputs": outputs}}
             result.update({name: {"result": "success" if eligible and flag in selected else "skipped"} for name, flag in NATIVE.items()})
             result["validate"] = {"result": "success" if set(CORE).intersection(selected) or (eligible and "spoof" in selected) else "skipped"}
             return result
@@ -177,8 +263,15 @@ class PlanTests(unittest.TestCase):
         result["plan"]["result"] = "failure"
         self.assertTrue(failures(result, True))
         result = receipt({"docs"}, True)
-        del result["plan"]["outputs"]["core"]
+        del result["plan"]["outputs"]["selection"]
         self.assertTrue(failures(result, True))
+        result = receipt({"core"}, False)
+        result["plan"]["outputs"]["reused_run"] = "123"
+        result["validate"]["result"] = "skipped"
+        self.assertEqual(failures(result, False, "push"), [])
+        self.assertTrue(failures(result, False, "pull_request"))
+        result["validate"]["result"] = "success"
+        self.assertTrue(failures(result, False, "push"))
 
 
 if __name__ == "__main__":

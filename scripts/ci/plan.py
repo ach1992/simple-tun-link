@@ -2,6 +2,8 @@
 """Select validation from an exact effective Git tree comparison."""
 
 import argparse
+import hashlib
+import io
 import os
 import json
 import re
@@ -16,22 +18,33 @@ SUITES = frozenset(("cross_backend", "ipsec", "l2tpv3", "managed_wg",
 LOCAL = frozenset(("core", "install", "bootstrap", "mirror", "snapshot",
                    "spoof", "guard", "syntax", "docs", "routing"))
 ALL = SUITES | LOCAL
+# Local executable work uses one definition shared by selection and gate.
+LOCAL_EXEC = frozenset(("core", "install", "bootstrap", "mirror", "snapshot", "guard"))
 
-# Narrow only established boundaries. Shared Engine, State, kernel,
-# CLI dispatcher, dependencies, CI and unknown paths deliberately fall back
-# to ALL. Multiple changed areas take the union, not the first match.
-AREAS = (
-    (("internal/backend/masque/", "internal/carrier/masque/",
-      "internal/masquehost/"), ("masque",)),
-    (("internal/backend/gre/",), ("cross_backend", "masque")),
-    (("internal/backend/ipip/",), ("cross_backend",)),
-    (("internal/backend/wireguard/",), ("cross_backend", "managed_wg")),
-    (("internal/backend/l2tpv3/",), ("l2tpv3",)),
-    (("internal/backend/ipsec/",), ("cross_backend", "ipsec", "package")),
-    (("internal/carrier/wss/", "internal/carrier/quic/",
-      "internal/quichelper/", "internal/quicguard/", "internal/quicwgkey/",
-      "internal/quicwgorigin/"), ("managed_wg", "package")),
-)
+
+def local_required(selected, eligible):
+    return bool(LOCAL_EXEC.intersection(selected) or (eligible and "spoof" in selected))
+
+# Narrow only audited package boundaries, not arbitrary descendants. New
+# packages, non-Go inputs and shared Engine/State/configuration retain full
+# qualification until their actual consumers are established.
+AREAS = {
+    **dict.fromkeys(("internal/backend/masque", "internal/carrier/masque",
+                     "internal/masquehost"), ("masque",)),
+    "internal/backend/gre": ("cross_backend", "masque"),
+    "internal/backend/ipip": ("cross_backend",),
+    "internal/backend/wireguard": ("cross_backend", "managed_wg", "package"),
+    "internal/backend/l2tpv3": ("l2tpv3",),
+    "internal/backend/ipsec": ("cross_backend", "ipsec", "package"),
+    **dict.fromkeys(("internal/carrier/wss", "internal/carrier/quic",
+                     "internal/quichelper", "internal/quicguard",
+                     "internal/quicwgkey", "internal/quicwgorigin"),
+                    ("managed_wg", "package")),
+}
+# Fixture ownership is exact; future non-Go inputs are not guessed from an
+# extension or a directory prefix. This fixture is read by command_test.go.
+TEST_DATA = {"internal/carrier/wss/testdata/restrictions-v11.yaml": "internal/carrier/wss",
+             "internal/linux/testdata/wss_wg_ingress.nft": "internal/linux"}
 
 # cmd/stl is a shared Go package, not a collection of isolated packages.
 # Admit only inspected backend-specific entry points / fixtures here.
@@ -72,9 +85,7 @@ EXACT = {
         "LICENSE", "THIRD-PARTY-NOTICES.txt",
         "scripts/local-install-entrypoint.sh",
         "scripts/quick-install.sh", "scripts/render-stable-bootstrap.sh",
-        "scripts/prepare-mirror.sh", "scripts/test-install.sh",
-        "scripts/test-install-requirements.sh", "scripts/test-quick-install.sh",
-        "scripts/test-mirror-install.sh", "scripts/e2e/package-prepare-docker.sh",
+        "scripts/prepare-mirror.sh", "scripts/e2e/package-prepare-docker.sh",
         "scripts/e2e/local-one-command-docker.sh",
         "scripts/e2e/quick-bootstrap-sudo-guest.sh",
         "scripts/e2e/installed-mirror-update-guest.sh",
@@ -103,15 +114,50 @@ def documentation(path):
         path.startswith("docs/") and path.endswith(".md"))
 
 
-def read_blob(sha, path):
-    """Read exact Git bytes, not untrusted paths or a working-tree symlink."""
-    entry = subprocess.check_output(["git", "ls-tree", "-z", sha, "--", ":(literal)" + path])
-    if not entry:
-        return None
-    mode, kind, oid = entry.split(b"\t", 1)[0].split()
-    if mode not in (b"100644", b"100755") or kind != b"blob":
-        raise ValueError("nonregular changed input")
-    return subprocess.check_output(["git", "cat-file", "blob", oid.decode("ascii")])
+def changed_entries(base, head):
+    """One exact raw diff: paths, modes and full Git object identities."""
+    raw = subprocess.check_output(["git", "diff", "--raw", "--no-renames",
+                                  "--no-abbrev", "-z", base, head, "--"])
+    if not raw:
+        return {}
+    fields = raw[:-1].split(b"\0")
+    if raw[-1:] != b"\0" or len(fields) % 2:
+        raise ValueError("malformed raw diff")
+    entries = {}
+    for meta, name in zip(fields[::2], fields[1::2]):
+        oldmode, newmode, oldoid, newoid, status = meta[1:].split()
+        modes = {b"000000", b"100644", b"100755"}
+        if (not meta.startswith(b":") or oldmode not in modes or newmode not in modes
+                or (oldmode != newmode and b"000000" not in (oldmode, newmode))
+                or status not in (b"A", b"D", b"M")
+                or not all(re.fullmatch(rb"[0-9a-f]{40}", oid) for oid in (oldoid, newoid))):
+            raise ValueError("changed mode or nonregular input")
+        entries[os.fsdecode(name)] = (oldoid if oldmode != b"000000" else None,
+                                     newoid if newmode != b"000000" else None)
+    return entries
+
+
+def read_contents(entries):
+    """Read only classification inputs, in one Git object batch."""
+    needed = {p: pair for p, pair in entries.items()
+              if p in DOC_INPUTS or p.endswith(".go")}
+    oids = sorted({oid for pair in needed.values() for oid in pair if oid is not None})
+    objects = {None: None}
+    if oids:
+        response = io.BytesIO(subprocess.check_output(["git", "cat-file", "--batch"],
+                                    input=b"\n".join(oids) + b"\n"))
+        for oid in oids:
+            actual, kind, size = response.readline().split()
+            if actual != oid or kind != b"blob":
+                raise ValueError("missing or nonblob classification input")
+            size = int(size)
+            value = response.read(size)
+            if len(value) != size or response.read(1) != b"\n":
+                raise ValueError("incomplete blob")
+            objects[oid] = value
+        if response.read(1):
+            raise ValueError("unexpected Git object response")
+    return {p: tuple(objects[oid] for oid in pair) for p, pair in needed.items()}
 
 
 def doc_changes(path, old, new):
@@ -144,7 +190,11 @@ FIXTURE_PACKAGES = frozenset(("cmd/stl", "internal/backend/ipsec", "internal/lin
 def ordinary_unit_test(path, contents):
     if contents is None or not path.startswith("internal/") or not path.endswith("_test.go"):
         return False
-    if os.path.dirname(path) in FIXTURE_PACKAGES:
+    directory = os.path.dirname(path)
+    if directory not in AREAS or directory in FIXTURE_PACKAGES:
+        return False
+    # Platform-suffixed or opt-in tests require the normal suite boundary.
+    if re.search(r"_(?:amd64|arm64|386|arm|riscv64|ppc64le|s390x|windows|darwin|freebsd)_test\.go$", path):
         return False
     for data in contents[path]:
         if data is None:
@@ -167,10 +217,15 @@ def select(paths, contents=None, semantic=None):
                 # Path-only callers cannot prove command bytes are unchanged.
                 if path in DOC_INPUTS:
                     selected.update(("docs", "bootstrap", "mirror", "package"))
-            else:
+            elif path in DOC_INPUTS:
                 selected.update(doc_changes(path, *contents[path]))
             continue
         if semantic.get(path) == "comment":
+            continue
+        if path in TEST_DATA:
+            # Both fixtures also feed the documented WSS qualification
+            # scripts. Keep the applicable hosted WSS/guard evidence.
+            selected.update(("core", "managed_wg"))
             continue
         if ordinary_unit_test(path, contents):
             selected.add("core")
@@ -191,12 +246,10 @@ def select(paths, contents=None, semantic=None):
         elif path in EXACT:
             selected.update(EXACT[path])
         else:
-            for prefixes, suites in AREAS:
-                if path.startswith(prefixes):
-                    selected.update(suites)
-                    break
-            else:
+            directory = os.path.dirname(path)
+            if directory not in AREAS or not path.endswith(".go"):
                 return ALL
+            selected.update(AREAS[directory])
         if path.endswith(".go"):
             selected.add("core")
             if not path.endswith("_test.go"):
@@ -221,16 +274,18 @@ def select(paths, contents=None, semantic=None):
     return frozenset(selected)
 
 
-def compare(base, head):
+def compare_entries(base, head):
     """Return all changed paths, including old and new names for renames."""
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
         raise ValueError("missing or invalid commit identity")
     if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != head:
         raise ValueError("checkout does not match requested head")
     subprocess.run(["git", "merge-base", "--is-ancestor", base, head], check=True)
-    data = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"])
-    return [os.fsdecode(path) for path in data.split(b"\0") if path]
+    return changed_entries(base, head)
+
+
+def compare(base, head):
+    return list(compare_entries(base, head))
 
 
 def semantics(contents):
@@ -271,6 +326,9 @@ def core_scope(paths, classified, selected):
     for path in paths:
         if documentation(path) or classified.get(path) == "comment":
             continue
+        if path in TEST_DATA:
+            result.setdefault(TEST_DATA[path], False)
+            continue
         if not path.endswith(".go"):
             # Mixed installer/configuration input must keep the full Go gate.
             return {}
@@ -283,29 +341,36 @@ def plan(base, head, force=False, candidate=None):
     if force:
         return ALL, "explicit full-ci", {}
     try:
-        paths = compare(base, head)
+        entries = compare_entries(base, head)
+        paths = list(entries)
         if candidate:
             if not re.fullmatch(r"[0-9a-f]{40}", candidate):
                 raise ValueError("invalid PR source identity")
             subprocess.run(["git", "merge-base", "--is-ancestor", base, candidate], check=True)
             subprocess.run(["git", "diff", "--quiet", head, candidate, "--"], check=True)
-        contents = {path: (read_blob(base, path), read_blob(head, path)) for path in paths}
-        # A mode change, even with equal bytes, is not comment/prose evidence.
-        raw = subprocess.check_output(["git", "diff", "--raw", "--no-renames", "-z", base, head, "--"])
-        entries = raw.split(b"\0")
-        for meta in entries[::2]:
-            if meta:
-                oldmode, newmode = meta[1:].split()[:2]
-                if oldmode != newmode and oldmode != b"000000" and newmode != b"000000":
-                    return ALL, "changed file mode; full qualification", {}
         if not paths:
             return frozenset(), "verified identical Git trees", {}
+        # A single known broad input makes all other classifications moot.
+        # Avoid reading source blobs or launching the lexical helper then.
+        for path in paths:
+            if (not path.endswith(".go") and not documentation(path)
+                    and path not in EXACT and path not in TEST_DATA
+                    and path not in ("scripts/ci/check_docs.sh", "scripts/test-install.sh",
+                                     "scripts/test-install-requirements.sh", "scripts/test-quick-install.sh",
+                                     "scripts/test-mirror-install.sh")):
+                return ALL, "shared or unknown input; full qualification", {}
+        contents = read_contents(entries)
         classified = semantics(contents)
         selected = select(paths, contents, classified)
         return selected, (f"complete comparison ({len(paths)} paths; "
                 f"{len(classified)} proven comment/display-only source changes)"), core_scope(paths, classified, selected)
     except (ValueError, OSError, subprocess.CalledProcessError, UnicodeError):
         return ALL, "comparison unavailable or stale base; full qualification", {}
+
+
+def input_receipt(base, tree, selected, scope):
+    payload = [base, tree, sorted(selected), scope]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def main():
@@ -322,9 +387,14 @@ def main():
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as output:
             output.write(message + "\n\nNot selected is not a PASS. Native jobs remain same-repository PR-only.\n")
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != args.head:
+        raise ValueError("validation checkout does not match event source")
+    print("receipt=" + input_receipt(args.base, tree, selected, scope))
     print("core_scope=" + json.dumps(scope, separators=(",", ":")))
-    for suite in sorted(ALL):
-        print(f"{suite}={'true' if suite in selected else 'false'}")
+    selection = {suite: suite in selected for suite in sorted(ALL)}
+    print("selection=" + json.dumps(selection, separators=(",", ":")))
+    print("local_required=" + str(local_required(selected, os.environ.get("NATIVE_ELIGIBLE") == "true")).lower())
 
 
 if __name__ == "__main__":

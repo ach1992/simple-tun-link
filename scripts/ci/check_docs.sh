@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 # Stable release bumps must keep the permanent first-hop install/update text.
-mapfile -t published_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap.sh' "$repo/docs/INSTALL.md")
+mapfile -t published_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap\.sh' "$repo/docs/INSTALL.md")
 [[ ${#published_commands[@]} -eq 3 ]] || {
   echo 'INSTALL.md must contain three verified official commands (latest, exact, update).' >&2
   exit 1
@@ -12,7 +12,7 @@ mapfile -t published_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap.
 # README exposes both complete Latest Stable Install and Update commands.
 # Keep them byte-identical to the corresponding canonical INSTALL.md commands.
 # All three canonical commands below remain independently tested.
-mapfile -t readme_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap.sh' "$repo/README.md")
+mapfile -t readme_commands < <(grep '^/usr/bin/env -i HOME=/ .*stl-bootstrap\.sh' "$repo/README.md")
 [[ ${#readme_commands[@]} -eq 2 ]] || {
   echo 'README must contain exactly two tested Latest Stable commands (install, update).' >&2
   exit 1
@@ -57,7 +57,7 @@ root_line=$(grep '^/usr/bin/env -i HOME=/root .*fail SHA256_MISMATCH' "$repo/doc
 sudo_line=$(grep '^/usr/bin/sudo /usr/bin/env -i HOME=/root .*fail SHA256_MISMATCH' "$repo/docs/INSTALL.md")
 [[ -n $root_line && $sudo_line == "/usr/bin/sudo $root_line" ]]
 printf '%s\n' "$root_line" "$sudo_line" | bash -n
-mirror_line=$(grep -m1 '^/usr/bin/env -i HOME=/ .*stl.example.com/install.sh' "$repo/docs/MIRROR.md")
+mirror_line=$(grep -m1 '^/usr/bin/env -i HOME=/ .*stl\.example\.com/install\.sh' "$repo/docs/MIRROR.md")
 [[ -n $mirror_line ]]
 printf '%s\n' "$mirror_line" | bash -n
 echo 'DOCUMENTED_INSTALL_COMMANDS=PASS'

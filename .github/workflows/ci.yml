@@ -17,24 +17,15 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
-      cross_backend: ${{ steps.scope.outputs.cross_backend }}
-      ipsec: ${{ steps.scope.outputs.ipsec }}
-      l2tpv3: ${{ steps.scope.outputs.l2tpv3 }}
-      managed_wg: ${{ steps.scope.outputs.managed_wg }}
-      masque: ${{ steps.scope.outputs.masque }}
-      package: ${{ steps.scope.outputs.package }}
-      core: ${{ steps.scope.outputs.core }}
+      selection: ${{ steps.scope.outputs.selection }}
       core_scope: ${{ steps.scope.outputs.core_scope }}
-      install: ${{ steps.scope.outputs.install }}
-      bootstrap: ${{ steps.scope.outputs.bootstrap }}
-      mirror: ${{ steps.scope.outputs.mirror }}
-      snapshot: ${{ steps.scope.outputs.snapshot }}
-      spoof: ${{ steps.scope.outputs.spoof }}
-      guard: ${{ steps.scope.outputs.guard }}
-      syntax: ${{ steps.scope.outputs.syntax }}
-      docs: ${{ steps.scope.outputs.docs }}
-      routing: ${{ steps.scope.outputs.routing }}
+      local_required: ${{ steps.scope.outputs.local_required }}
+      reused_run: ${{ steps.reuse.outputs.run_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -48,35 +39,49 @@ jobs:
           HEAD: ${{ github.sha }}
           CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          NATIVE_ELIGIBLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           args=(--base "$BASE" --head "$HEAD" --candidate "$CANDIDATE")
           if [[ "$FULL" == true ]]; then args+=(--full); fi
           python3 scripts/ci/plan.py "${args[@]}" >> "$GITHUB_OUTPUT"
       - name: Documentation command contract (no build or installation)
-        if: steps.scope.outputs.docs == 'true'
+        if: fromJSON(steps.scope.outputs.selection || '{}').docs
         run: bash scripts/ci/check_docs.sh
       - name: Tracked fixture syntax and canonical installer identity
-        if: steps.scope.outputs.syntax == 'true'
+        if: fromJSON(steps.scope.outputs.selection || '{}').syntax
         run: python3 scripts/ci/check_syntax.py
       - name: Qualification routing and gate regression
-        if: steps.scope.outputs.routing == 'true'
+        if: fromJSON(steps.scope.outputs.selection || '{}').routing
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/test_plan.py
+
+      - name: Validation inputs ${{ steps.scope.outputs.receipt }}
+        run: echo 'Exact comparison and selection recorded; see required gate for result.'
+      - name: Reuse exact previously validated integration inputs
+        id: reuse
+        if: github.event_name == 'push' && steps.scope.outputs.local_required == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+          RECEIPT: ${{ steps.scope.outputs.receipt }}
+        run: python3 scripts/ci/reuse.py
 
   validate:
     needs: plan
-    if: needs.plan.outputs.core == 'true' || needs.plan.outputs.install == 'true' || needs.plan.outputs.bootstrap == 'true' || needs.plan.outputs.mirror == 'true' || needs.plan.outputs.snapshot == 'true' || needs.plan.outputs.guard == 'true' || (needs.plan.outputs.spoof == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: needs.plan.outputs.reused_run == '' && needs.plan.outputs.local_required == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v7
-        if: needs.plan.outputs.core == 'true' || needs.plan.outputs.mirror == 'true' || needs.plan.outputs.snapshot == 'true' || needs.plan.outputs.guard == 'true' || needs.plan.outputs.spoof == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').core || fromJSON(needs.plan.outputs.selection || '{}').mirror || fromJSON(needs.plan.outputs.selection || '{}').snapshot || fromJSON(needs.plan.outputs.selection || '{}').guard || fromJSON(needs.plan.outputs.selection || '{}').spoof
         with:
           go-version-file: go.mod
           cache: true
       - name: Go formatting, vet and tests
-        if: needs.plan.outputs.core == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').core
         env:
           STL_CI_CORE_SCOPE: ${{ needs.plan.outputs.core_scope }}
         run: |
@@ -87,7 +92,7 @@ jobs:
           fi
           python3 scripts/ci/core.py
       - name: Spoof local TUN queue and readiness (no carrier traffic)
-        if: needs.plan.outputs.spoof == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: fromJSON(needs.plan.outputs.selection || '{}').spoof && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -101,31 +106,31 @@ jobs:
             STL_SPOOF_STARTUP_ACCEPTANCE=1 "$1" -test.run "^TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute$" -test.v
           ' bash "$fixture/spoofhost.test"
       - name: Managed Spoof local TX Queue (real helper, no carrier traffic)
-        if: needs.plan.outputs.spoof == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: fromJSON(needs.plan.outputs.selection || '{}').spoof && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: bash scripts/e2e/spoof-managed-local-queue.sh
       - name: Mixed WSS and QUIC guard provenance fixtures
-        if: needs.plan.outputs.guard == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').guard
         run: go test -tags stl_e2e_lab ./internal/linux -run TestManagedWGIngressSiblings -count=1
       - name: Offline canonical installer and requirements regression
-        if: needs.plan.outputs.install == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').install
         run: |
           bash scripts/test-install.sh
           bash scripts/test-install-requirements.sh
       - name: Verified first-hop bootstrap regression
-        if: needs.plan.outputs.bootstrap == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').bootstrap
         run: bash scripts/test-quick-install.sh
       - name: Offline HTTPS Mirror regression
-        if: needs.plan.outputs.mirror == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').mirror
         run: bash scripts/test-mirror-install.sh
       - name: Transferable architecture-specific local bundle smoke
-        if: needs.plan.outputs.snapshot == 'true'
+        if: fromJSON(needs.plan.outputs.selection || '{}').snapshot
         run: GOTOOLCHAIN=local bash scripts/e2e/snapshot-install-smoke.sh
 
   # No connected server is touched. Prove the literal service property on
   # disposable GitHub-hosted systemd 249 and a newer systemd environment.
   wss-reconnect-systemd:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.managed_wg == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').managed_wg
     strategy:
       fail-fast: false
       matrix:
@@ -134,6 +139,9 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -150,7 +158,7 @@ jobs:
   # is a tagged namespace adapter. Actual PID 1 is tested in the matrix above.
   quic-managed-kernel:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.managed_wg == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').managed_wg
     strategy:
       fail-fast: false
       matrix:
@@ -159,6 +167,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -237,7 +248,7 @@ jobs:
   # The fixture owns its services and veth; never run on a connected server.
   masque-managed-systemd:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.masque == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').masque
     strategy:
       fail-fast: false
       matrix:
@@ -247,7 +258,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -267,22 +278,22 @@ jobs:
 
   cross-backend:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.cross_backend == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').cross_backend
     uses: ./.github/workflows/cross-backend-e2e.yml
 
   ipsec-provision:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.ipsec == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').ipsec
     uses: ./.github/workflows/ipsec-provision-e2e.yml
 
   l2tpv3:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.l2tpv3 == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').l2tpv3
     uses: ./.github/workflows/l2tpv3-e2e.yml
 
   package-prepare:
     needs: plan
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.package == 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.selection || '{}').package
     uses: ./.github/workflows/package-prepare-e2e.yml
 
   # Preserve the existing required status context. A selected E2E failure,
@@ -294,9 +305,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify complete selected validation
         env:
           STL_CI_NEEDS: ${{ toJSON(needs) }}
+          STL_CI_EVENT: ${{ github.event_name }}
           STL_CI_NATIVE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-        run: python3 scripts/ci/check_gate.py
+        run: python3 -B scripts/ci/check_gate.py

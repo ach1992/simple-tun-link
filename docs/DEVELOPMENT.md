@@ -111,6 +111,9 @@ Tests are evidence, not ceremony. Add and execute checks when they can
 catch a real behavior, security, state, compatibility, concurrency or
 rollback problem. During implementation prefer focused deterministic
 checks, then the required broad/exact-candidate gates when stable.
+Use existing injected adapters for unrelated external effects in unit and
+operator-flow tests; retain dedicated real installer, signed APT, PTY and
+native kernel acceptance at their owning boundaries.
 Do not repeatedly run expensive whole-system suites as a proxy for
 understanding changed code. Do not add duplicate tests for trivial
 language behavior or unchanged surfaces.
@@ -148,9 +151,12 @@ go test ./...
 The always-present required `go` status aggregates the actual selected
 validation. It cannot pass when a required plan or selected job fails,
 is cancelled or unexpectedly skips. Branch protection is unchanged.
-One [planner](../scripts/ci/plan.py) uses complete Git comparisons for
-PR effective trees and main pushes. A missing, divergent, changed-mode or
-unknown input keeps the broad fallback. Mixed changes take the union.
+One [planner](../scripts/ci/plan.py) uses a raw Git tree comparison and
+batched reads of classification inputs. Every hosted job pins the same
+effective event commit, including an outdated PR's merge tree. A missing,
+divergent, changed-mode or unknown input keeps the broad fallback. Mixed
+changes take the union. The planner publishes one structured selection;
+the required gate checks the complete job set and expected outcomes.
 
 - Prose in README/docs and proven ordinary Go comments need no product
   build, dependency setup or functional suite. [Literal documentation
@@ -168,13 +174,20 @@ unknown input keeps the broad fallback. Mixed changes take the union.
   closure from `go list`; ordinary isolated test-only changes need their own
   package, not a product artifact build. Preserve full Go checks for shared,
   dependency, configuration, CI or otherwise uncertain changes. Preserve
-  architecture-specific snapshot/build proof for production inputs.
+  architecture-specific snapshot/build proof for production inputs. Exact
+  test-data ownership includes the WSS fixtures. New packages and non-Go
+  inputs are not presumed to belong to a known validation boundary. The
+  explicit `go vet` pass covers the default vet subset of `go test`.
 - Native E2E remains same-repository PR-only, selected by actual backend and
   fixture boundaries. Maintain these mappings when a new consumer appears.
   The plan/required job summary identifies selected and not-run checks;
-  skipped is **not** PASS. Main checks the affected integration inputs
-  without repeating native PR qualification. Independent review and release
-  verification are separate gates.
+  skipped is **not** PASS. Main may reuse a successful same-repository PR
+  run only when GitHub's merge association, exact effective tree, previous
+  base, selection/package-scope receipt and successful required gate agree.
+  Missing, different or inaccessible evidence runs local validation as
+  normal. This is integrated source-tree evidence, not a new commit-specific
+  artifact build or release qualification. Independent review and release
+  verification remain separate gates.
 
 Apply `full-ci` before opening/reopening/updating the PR to request the full
 suite. New PR revisions cancel superseded runs; unrelated main integrations

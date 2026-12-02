@@ -96,7 +96,23 @@ func tokens(source string, display bool) ([]lexeme, bool) {
 	return result, scan.ErrorCount == 0
 }
 
+func buildPrefix(source string) string {
+	set := token.NewFileSet()
+	f, err := parser.ParseFile(set, "source.go", source, parser.PackageClauseOnly|parser.ParseComments)
+	if err != nil {
+		return source
+	}
+	prefix := source[:set.Position(f.Package).Offset]
+	if strings.Contains(prefix, "//go:build") || strings.Contains(prefix, "+build") {
+		return prefix
+	}
+	return ""
+}
+
 func classify(path string, pair [2]string) string {
+	if buildPrefix(pair[0]) != buildPrefix(pair[1]) {
+		return ""
+	}
 	// Do not let a whitespace/comment-only route bypass formatting. If the
 	// runner's preinstalled Go cannot parse/format it, use pinned full CI.
 	formatted, err := format.Source([]byte(pair[1]))
