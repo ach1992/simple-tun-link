@@ -159,10 +159,14 @@ on the peer's actual private address; then use the confirmed
 [connectivity diagnostics](docs/CLI.md#diagnostics-and-explicit-traffic).
 Choose TCP/UDP, direction, duration, streams and offered rate as needed. Add `--observe-load` for concurrent private RTT/loss samples and local counter deltas. This generates deliberate test traffic and is not required for normal use.
 
-**In development on main (not yet in v0.1.37):** selected-Link
-[Repair and local MTU edit](docs/CLI.md#repair-and-endpoint-local-mtu-edit)
-use the same owned Engine transaction through My tunnels and CLI/JSON.
-They do not recreate a removed saved Link or prove remote delivery.
+**Since v0.1.38:** selected-Link
+[Repair and local MTU edit](docs/CLI.md#repair-and-endpoint-local-mtu-edit),
+[Pause, Resume and Restart](docs/CLI.md#pause-resume-and-restart-local-activation)
+where supported, and [TX Queue tuning](docs/CLI.md#edit-tx-queue) use
+the canonical owned lifecycle through My tunnels and CLI/JSON.
+These operations do not recreate removed saved Links or prove remote delivery.
+See the [CLI reference](docs/CLI.md) for staged transport replacement,
+operator-selected traffic observations and configurable operation budgets.
 
 To remove **one** saved tunnel, choose
 **My tunnels → Remove this tunnel** and confirm. The equivalent
