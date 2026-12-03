@@ -184,7 +184,7 @@ echo "APT_NATIVE_WG_SIGNED_PHASED_CANDIDATE=PASS"
 # The same annotation must not make a foreign index eligible.
 cat > "$apt_cache" <<MOCK
 #!/bin/bash
-printf "  Candidate: %s\\n     %s 500 (phased 10%)\\n        500 http://thirdparty.invalid fake/main amd64 Packages\\n" "$candidate_version" "$candidate_version"
+printf "  Candidate: %s\\n     %s 500 (phased 10%%)\\n        500 http://thirdparty.invalid fake/main amd64 Packages\\n" "$candidate_version" "$candidate_version"
 MOCK
 chmod 0755 "$apt_cache"
 if bash /mnt/stl-install.sh prepare --backends native,wireguard \
