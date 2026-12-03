@@ -164,9 +164,27 @@ apt_cache=$(command -v apt-cache)
 candidate_version=$(apt-cache policy wireguard-tools | sed -n "s/^  Candidate: //p")
 [[ -n $candidate_version && $candidate_version != "(none)" ]] || fail missing_candidate_version
 mv -- "$apt_cache" /tmp/stl-e2e-source-apt-cache-original
+# Exercise the real signed candidate/source path with the valid version-row
+# annotation emitted by APT for phased distribution updates. Keep all real
+# candidate versions, index mappings and signature verification unchanged.
 cat > "$apt_cache" <<MOCK
 #!/bin/bash
-printf "  Candidate: %s\\n     %s 500\\n        500 http://thirdparty.invalid fake/main amd64 Packages\\n" "$candidate_version" "$candidate_version"
+set -o pipefail
+if [[ \${1:-} == policy ]]; then
+  /tmp/stl-e2e-source-apt-cache-original "\$@" | sed -E "/^[[:space:]]+(\\\\*\\\\*\\\\*[[:space:]]+)?[^[:space:]]+[[:space:]]+-?[0-9]+\\$/s/\\$/ (phased 10%)/"
+else
+  exec /tmp/stl-e2e-source-apt-cache-original "\$@"
+fi
+MOCK
+chmod 0755 "$apt_cache"
+phased_plan=$(bash /mnt/stl-install.sh requirements --backends native,wireguard) || fail signed_phased_candidate_preview_failed
+grep -Fxq "missing_packages=wireguard-tools" <<< "$phased_plan" || fail signed_phased_candidate_missing_set_changed
+grep -q "^apt_install=.*wireguard-tools=" <<< "$phased_plan" || fail signed_phased_candidate_plan_missing
+echo "APT_NATIVE_WG_SIGNED_PHASED_CANDIDATE=PASS"
+# The same annotation must not make a foreign index eligible.
+cat > "$apt_cache" <<MOCK
+#!/bin/bash
+printf "  Candidate: %s\\n     %s 500 (phased 10%)\\n        500 http://thirdparty.invalid fake/main amd64 Packages\\n" "$candidate_version" "$candidate_version"
 MOCK
 chmod 0755 "$apt_cache"
 if bash /mnt/stl-install.sh prepare --backends native,wireguard \
