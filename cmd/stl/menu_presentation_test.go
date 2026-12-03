@@ -511,7 +511,7 @@ func TestTwentyFourColumnRealMenuManageNavigation(t *testing.T) {
 			// Status -> Connection details -> Diagnose, then leave safely.
 			tty.send("1")
 			tty.expect("[UNKNOWN]")
-			tty.expect("Enter to continue...")
+			tty.expect("S: sample, Enter: back:")
 			tty.send("")
 			tty.expect("Choose an action: ")
 			tty.send("4")

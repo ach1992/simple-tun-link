@@ -355,10 +355,98 @@ route and saved identity between the two sequential tests. SIGINT and
 SIGTERM cancel the command and its subprocess; a long test deliberately
 holds the Link lifecycle lease longer.
 
+### Independent endpoint throughput evidence
+
+The existing numerical throughput result is unchanged. Each completed
+direction also includes `native_evidence.evidence_schema_version: 1`;
+`requested_udp_payload_bytes` is present when an explicit UDP payload was
+requested, distinct from the tool's actual selected `udp_payload_bytes`.
+The top-level CLI JSON schema stays at 1 (additive fields). Discover this
+contract by the evidence version field and the `throughput-report` command
+in `stl help`. Older releases, absent or unknown evidence versions, and
+partial/unavailable evidence are not independently qualified.
+
+For a single direction, the remote operator can separately run a native
+one-off server bound to its real private Link address and interface, with
+compact JSON output. Replace both examples with that endpoint's actual
+address/interface and chosen port. Capture the report locally on that host,
+not through iperf3's client-side server-output forwarding:
+
+~~~sh
+umask 077
+iperf3 --server --bind 10.80.20.1 --bind-dev YOUR_LINK_IF --port 5201 --one-off --interval 0 --json > peer-report.json
+stl link throughput-report --stdin --json < peer-report.json
+~~~
+
+Start the server before the existing confirmed client invocation. Check
+the native server exited successfully before projecting its complete
+report. The projector is offline, requires neither privilege nor saved State, does not
+start a listener, and accepts one compact native server JSON document. Use
+separate one-off sessions for send/receive when independently collecting
+both directions, or separately capture each complete native server document
+from a listener accepting sequential sessions. Collect both reports from
+the same actual run; a separate benchmark cannot supply evidence for an
+earlier session. Protect any raw native files; delete task-owned
+files after extracting the necessary evidence. The projector never emits
+raw cookie, host/system descriptions, native error strings or server output.
+
+Both the client result and the server projection expose the same nested
+evidence shape:
+
+- `status` is `complete` only for a locally correlatable native session,
+  workload, local aggregate and all observed stream tuples; `partial` or
+  `unavailable` includes a stable reason. It does **not** qualify a paired
+  result. `peer_correlation: not_performed` explicitly means no independent
+  peer has been correlated by STL. The offline projector exits nonzero for
+  incomplete/unavailable or invalid input.
+- `session_cookie_sha256` is the SHA-256 digest of the actual native
+  36-byte iperf3 cookie, not a generated identifier or authentication
+  proof. `endpoint_role` is client/server as reported by native
+  connection metadata; `traffic_role` is sender/receiver for the reported
+  reverse setting. `report_origin` distinguishes the STL client invocation
+  from a supplied native server report, whose actual acquisition provenance
+  must be established independently by the caller.
+- `reported_workload` preserves reported protocol, duration, parallel
+  streams, reverse, selected block/payload size, target bitrate per stream,
+  pacing/defaults and socket buffer information where present. Omitted
+  fields are unknown, not zero. The client result separately retains the
+  requested options. `observed_control_peer` is the native control peer,
+  not a data-stream identifier.
+- `streams` contains native local socket numbers and actual observed
+  local/remote IP:port pairs (IPv6 addresses, if reported, are bracketed).
+  Local socket numbers only identify streams **within the same report**.
+  `local_aggregate` and optional per-stream `local_metric` contain bytes,
+  elapsed seconds and native reported bits/s for the **local traffic role**,
+  plus native start/end offsets when available. Receiver-local goodput is
+  the receiver aggregate, not the sender's estimate. In particular, some
+  UDP native receiver reports expose zero or inconsistent per-stream
+  byte counts despite a positive aggregate. Receiver per-stream metrics
+  are only projected when all native roles, identities and byte totals
+  agree; otherwise `stream_metric_status: unverified_udp_receiver` and
+  omitted metrics explicitly preserve that limitation. Other per-stream
+  metric status values are complete, partial and unavailable; identity
+  evidence can remain complete without all per-stream metrics.
+
+To qualify a pair, acquire both reports independently at their respective
+endpoints, check the evidence version/status and origins, match the
+session-cookie digest and reported protocol, reverse, duration, stream
+count, actual block/payload size and pacing against the intended workload,
+require opposite endpoint and traffic roles, and match **every** unique
+stream by reciprocal local/remote tuple. Do not match local socket numbers,
+array positions, configured Link endpoints alone or the server's control
+peer port. Reject contradictory fields or unmatched/missing reports;
+do not infer unknown workload fields. If only the client result exists,
+the original numeric aggregate remains useful but is not independent
+two-endpoint evidence. For reverse mode the client is the local receiver;
+the separate server is the sender. No matching cookie/tuple proves
+cryptographic authentication, current link health, an unchanged WAN path
+or sustained capacity.
+
 ### Shared local traffic evidence
 
-Explicit `link status ID --sample DURATION` and the Local status menu's
-Sample traffic action reuse verified local interface reads without
+Explicit `link status ID --sample DURATION`, the selected-tunnel
+Live traffic action and the Local status Sample traffic shortcut reuse
+verified local interface reads without
 generating traffic. Capture windows bracket kernel reads with monotonic
 timing; the interval is the midpoint difference, with earliest/latest
 elapsed bounds retained. Short ownership checks and matching saved

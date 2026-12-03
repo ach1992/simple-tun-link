@@ -344,6 +344,7 @@ stl link status <link-id> [--sample <duration>] [--json]
 stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]
 stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]
 stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]
+stl link throughput-report --stdin --json
 
 stl link preview --stdin [--json]
 stl link import --stdin --confirm <preview-token> [--json]
@@ -1110,11 +1111,12 @@ may omit unverified counters rather than reporting false zeros.
 
 ### Passive traffic sample
 
-From a selected tunnel, choose **Local status**, then **S — Sample
-traffic**. Enter a duration (default `3s`, for example `30s` or `1m`).
+From a selected tunnel, choose **15 — Live traffic**, or choose
+**Local status**, then **S — Sample traffic**. Enter a duration (default `3s`, for example `30s` or `1m`).
 Enter repeats the default at the duration prompt; `0` returns without
 sampling. Ctrl+C cancels an ongoing sample. After a result, sample again
-or press Enter to return. Ordinary Local status remains immediate.
+or press Enter to return. The prompt explicitly lists both actions.
+Ordinary Local status remains immediate.
 
 CLI and automation use the same observation:
 
@@ -1214,6 +1216,13 @@ With both directions, output contains `measurements` in requested order
 and `status: complete` or `partial`; a failed second direction retains the
 verified first result and exits nonzero with a reason and next step.
 No missing metric becomes a fabricated zero.
+
+For independently correlatable session and stream evidence, capture the
+native report at the separately authorized peer as described in
+[DIAGNOSTICS.md: independent endpoint evidence](DIAGNOSTICS.md#independent-endpoint-throughput-evidence).
+The additive `native_evidence` object has its own version and completeness
+status. `stl link throughput-report --stdin --json` projects a compact
+native server report without contacting the network or reading Link State.
 
 Add `--observe-load` to measure private ICMP RTT/loss (including p50/p95)
 during each iperf client invocation, approximately one echo per second,

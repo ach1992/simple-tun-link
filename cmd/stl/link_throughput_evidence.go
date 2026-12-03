@@ -1,0 +1,355 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/netip"
+	"strings"
+
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
+)
+
+const throughputReportUsage = "stl link throughput-report --stdin --json"
+
+// Native iperf3 fields shared by the numerical projection and the independent
+// endpoint report. Never publish the raw document, errors or arbitrary strings.
+type iperfReport struct {
+	Error string `json:"error"`
+	Start struct {
+		Version       string          `json:"version"`
+		Cookie        string          `json:"cookie"`
+		Connected     []iperfSocket   `json:"connected"`
+		Connecting    *iperfEndpoint  `json:"connecting_to"`
+		Accepted      *iperfEndpoint  `json:"accepted_connection"`
+		SocketBuffer  *uint64         `json:"sock_bufsize"`
+		SendBuffer    *uint64         `json:"sndbuf_actual"`
+		ReceiveBuffer *uint64         `json:"rcvbuf_actual"`
+		Test          *iperfTestStart `json:"test_start"`
+	} `json:"start"`
+	End struct {
+		Sent     *iperfSummary `json:"sum_sent"`
+		Received *iperfSummary `json:"sum_received"`
+		Streams  []struct {
+			Sender   *iperfSummary `json:"sender"`
+			Receiver *iperfSummary `json:"receiver"`
+			UDP      *iperfSummary `json:"udp"`
+		} `json:"streams"`
+	} `json:"end"`
+}
+
+type iperfTestStart struct {
+	Protocol string   `json:"protocol"`
+	Streams  int      `json:"num_streams"`
+	Duration int      `json:"duration"`
+	Reverse  *int     `json:"reverse"`
+	Bidir    *int     `json:"bidir"`
+	Blksize  int      `json:"blksize"`
+	Bitrate  *float64 `json:"target_bitrate"`
+	FQRate   *float64 `json:"fqrate"`
+	Omit     *int     `json:"omit"`
+	Bytes    *uint64  `json:"bytes"`
+	Blocks   *uint64  `json:"blocks"`
+	TOS      *uint64  `json:"tos"`
+	Interval *float64 `json:"interval"`
+}
+
+type iperfEndpoint struct {
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+type iperfSocket struct {
+	Socket     *int   `json:"socket"`
+	LocalHost  string `json:"local_host"`
+	LocalPort  int    `json:"local_port"`
+	RemoteHost string `json:"remote_host"`
+	RemotePort int    `json:"remote_port"`
+}
+
+// A cookie digest correlates native sessions; it is not authentication.
+// Socket numbers identify streams only within this report, not across hosts.
+type nativeThroughputEvidence struct {
+	Version             int                       `json:"evidence_schema_version"`
+	Status              string                    `json:"status"`
+	Reason              string                    `json:"reason,omitempty"`
+	Origin              string                    `json:"report_origin"`
+	PeerCorrelation     string                    `json:"peer_correlation"`
+	SessionCookieSHA256 string                    `json:"session_cookie_sha256,omitempty"`
+	NativeVersion       string                    `json:"iperf3_version,omitempty"`
+	EndpointRole        string                    `json:"endpoint_role,omitempty"`
+	TrafficRole         string                    `json:"traffic_role,omitempty"`
+	Workload            *nativeThroughputWorkload `json:"reported_workload,omitempty"`
+	ControlPeer         *netip.AddrPort           `json:"observed_control_peer,omitempty"`
+	LocalAggregate      *nativeThroughputMetric   `json:"local_aggregate,omitempty"`
+	Streams             []nativeThroughputStream  `json:"streams,omitempty"`
+	StreamMetricStatus  string                    `json:"stream_metric_status,omitempty"`
+}
+
+type nativeThroughputWorkload struct {
+	Protocol       string   `json:"protocol"`
+	Parallel       int      `json:"parallel"`
+	Seconds        int      `json:"seconds"`
+	Reverse        bool     `json:"reverse"`
+	BlockBytes     *int     `json:"block_bytes,omitempty"`
+	TargetBitrate  *float64 `json:"target_bitrate_bps_per_stream,omitempty"`
+	FQRate         *float64 `json:"fq_rate_bps,omitempty"`
+	OmitSeconds    *int     `json:"omit_seconds,omitempty"`
+	ReportInterval *float64 `json:"report_interval_seconds,omitempty"`
+	TOS            *uint64  `json:"tos,omitempty"`
+	SocketBuffer   *uint64  `json:"socket_buffer_bytes,omitempty"`
+	SendBuffer     *uint64  `json:"send_buffer_bytes,omitempty"`
+	ReceiveBuffer  *uint64  `json:"receive_buffer_bytes,omitempty"`
+}
+
+type nativeThroughputMetric struct {
+	Bytes         uint64   `json:"bytes"`
+	Seconds       float64  `json:"seconds"`
+	BitsPerSecond float64  `json:"bits_per_second"`
+	Start         *float64 `json:"start_seconds,omitempty"`
+	End           *float64 `json:"end_seconds,omitempty"`
+}
+
+type nativeThroughputStream struct {
+	Socket int                     `json:"local_socket"`
+	Local  netip.AddrPort          `json:"observed_local"`
+	Remote netip.AddrPort          `json:"observed_remote"`
+	Metric *nativeThroughputMetric `json:"local_metric,omitempty"`
+}
+
+func nativeAddrPort(host string, port int) (netip.AddrPort, bool) {
+	a, err := netip.ParseAddr(host)
+	if err != nil || a.Zone() != "" || a.Unmap().IsUnspecified() || port <= 0 || port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(a.Unmap(), uint16(port)), true
+}
+
+func nativeMetric(m *iperfSummary, seconds int) *nativeThroughputMetric {
+	if m == nil || m.Bytes == nil || m.Bitrate == nil || m.Seconds == nil ||
+		!finiteNonnegative(*m.Bitrate) || !finiteNonnegative(*m.Seconds) || *m.Seconds <= 0 ||
+		*m.Seconds > float64(seconds)+throughputBenchmarkOverhead.Seconds() {
+		return nil
+	}
+	out := &nativeThroughputMetric{Bytes: *m.Bytes, Seconds: *m.Seconds, BitsPerSecond: *m.Bitrate}
+	if m.Start != nil && m.End != nil && finiteNonnegative(*m.Start) && finiteNonnegative(*m.End) && *m.End >= *m.Start {
+		out.Start, out.End = m.Start, m.End
+	}
+	return out
+}
+
+func nativeOptionalRate(v *float64) *float64 {
+	if v == nil || !finiteNonnegative(*v) {
+		return nil
+	}
+	return v
+}
+
+// Complete means the report provides locally correlatable session/stream
+// evidence. It never means that a peer report was obtained or authenticated.
+func projectNativeThroughput(r iperfReport, expectedRole, origin string) *nativeThroughputEvidence {
+	e := &nativeThroughputEvidence{Version: 1, Status: "unavailable", Origin: origin, PeerCorrelation: "not_performed"}
+	unavailable := func(reason string) *nativeThroughputEvidence { e.Reason = reason; return e }
+	if r.Error != "" || r.Start.Test == nil {
+		return unavailable("native_report_incomplete")
+	}
+	if r.Start.Connecting != nil && r.Start.Accepted == nil {
+		e.EndpointRole = "client"
+	} else if r.Start.Accepted != nil && r.Start.Connecting == nil {
+		e.EndpointRole = "server"
+	} else {
+		return unavailable("native_endpoint_role_unavailable")
+	}
+	if expectedRole != "" && e.EndpointRole != expectedRole {
+		return unavailable("native_endpoint_role_mismatch")
+	}
+	t := r.Start.Test
+	if (t.Protocol != "TCP" && t.Protocol != "UDP") || t.Streams < 1 || t.Streams > maxThroughputStreams ||
+		t.Duration < 1 || t.Duration > maxThroughputSeconds || t.Reverse == nil || (*t.Reverse != 0 && *t.Reverse != 1) ||
+		t.Bidir == nil || *t.Bidir != 0 || (t.Omit != nil && *t.Omit != 0) ||
+		(t.Bytes != nil && *t.Bytes != 0) || (t.Blocks != nil && *t.Blocks != 0) {
+		return unavailable("native_workload_unverified")
+	}
+	e.Status = "partial"
+	e.Workload = &nativeThroughputWorkload{Protocol: strings.ToLower(t.Protocol), Parallel: t.Streams, Seconds: t.Duration,
+		Reverse: *t.Reverse == 1, TargetBitrate: nativeOptionalRate(t.Bitrate), FQRate: nativeOptionalRate(t.FQRate),
+		OmitSeconds: t.Omit, ReportInterval: nativeOptionalRate(t.Interval), TOS: t.TOS,
+		SocketBuffer: r.Start.SocketBuffer, SendBuffer: r.Start.SendBuffer, ReceiveBuffer: r.Start.ReceiveBuffer}
+	if t.Blksize > 0 {
+		e.Workload.BlockBytes = &t.Blksize
+	}
+	if m := iperf3TCPBindVersion.FindStringSubmatch(r.Start.Version); len(m) == 3 {
+		e.NativeVersion = "3." + m[1]
+		if m[2] != "" {
+			e.NativeVersion += "." + m[2]
+		}
+	}
+	localSender := (e.EndpointRole == "client") != e.Workload.Reverse
+	e.TrafficRole = "receiver"
+	localSummary := r.End.Received
+	control := r.Start.Accepted
+	if e.EndpointRole == "client" {
+		control = r.Start.Connecting
+	}
+	if ap, ok := nativeAddrPort(control.Host, control.Port); ok {
+		e.ControlPeer = &ap
+	}
+	if localSender {
+		e.TrafficRole = "sender"
+		localSummary = r.End.Sent
+	}
+	e.LocalAggregate = nativeMetric(localSummary, t.Duration)
+	// iperf3 generates a 36-byte cookie. Hash the actual cookie, not
+	// requested endpoint fields; never export the native token.
+	if len(r.Start.Cookie) == 36 {
+		digest := sha256.Sum256([]byte(r.Start.Cookie))
+		e.SessionCookieSHA256 = hex.EncodeToString(digest[:])
+	}
+	type tuple struct{ Local, Remote netip.AddrPort }
+	tuples := make(map[tuple]bool, t.Streams)
+	sockets := make(map[int]bool, t.Streams)
+	invalidStreams := false
+	for _, c := range r.Start.Connected {
+		local, lok := nativeAddrPort(c.LocalHost, c.LocalPort)
+		remote, rok := nativeAddrPort(c.RemoteHost, c.RemotePort)
+		key := tuple{local, remote}
+		if !lok || !rok || c.Socket == nil || *c.Socket < 0 || sockets[*c.Socket] || tuples[key] {
+			invalidStreams = true
+			continue
+		}
+		sockets[*c.Socket], tuples[key] = true, true
+		e.Streams = append(e.Streams, nativeThroughputStream{Socket: *c.Socket, Local: local, Remote: remote})
+	}
+	if invalidStreams {
+		return unavailable("native_stream_endpoints_unverified")
+	}
+	if len(e.Streams) != t.Streams {
+		return unavailable("native_stream_endpoints_incomplete")
+	}
+	if e.SessionCookieSHA256 == "" || e.ControlPeer == nil || e.LocalAggregate == nil || e.NativeVersion == "" {
+		return unavailable("native_session_or_local_metric_unavailable")
+	}
+	if e.Workload.BlockBytes == nil || e.Workload.TargetBitrate == nil {
+		return unavailable("native_workload_fields_unavailable")
+	}
+	e.StreamMetricStatus = "unavailable"
+	metrics := make(map[int]*nativeThroughputMetric, t.Streams)
+	duplicates := make(map[int]bool)
+	for _, s := range r.End.Streams {
+		m := s.Receiver
+		if localSender {
+			m = s.Sender
+		}
+		if t.Protocol == "UDP" {
+			m = s.UDP
+			if m != nil && (m.Sender == nil || *m.Sender != localSender) {
+				continue
+			}
+		}
+		if m == nil || m.Socket == nil || !sockets[*m.Socket] {
+			continue
+		}
+		if _, exists := metrics[*m.Socket]; exists {
+			duplicates[*m.Socket] = true
+		}
+		metrics[*m.Socket] = nativeMetric(m, t.Duration)
+	}
+	count := 0
+	for i := range e.Streams {
+		stream := &e.Streams[i]
+		if !duplicates[stream.Socket] {
+			stream.Metric = metrics[stream.Socket]
+		}
+		if stream.Metric != nil {
+			count++
+		}
+	}
+	if count == len(e.Streams) {
+		e.StreamMetricStatus = "complete"
+	} else if count > 0 {
+		e.StreamMetricStatus = "partial"
+	}
+	// Some native UDP receiver reports (including iperf3 3.18 server)
+	// put sender-side or zero bytes in the per-stream objects even when
+	// the local receiver aggregate is positive. Expose receiver stream
+	// metrics only when all native roles, identities and byte totals agree.
+	if t.Protocol == "UDP" && !localSender {
+		total := uint64(0)
+		valid := count == len(e.Streams)
+		for _, stream := range e.Streams {
+			if stream.Metric == nil || stream.Metric.Bytes > ^uint64(0)-total {
+				valid = false
+				break
+			}
+			total += stream.Metric.Bytes
+		}
+		if !valid || total != e.LocalAggregate.Bytes {
+			e.StreamMetricStatus = "unverified_udp_receiver"
+			for i := range e.Streams {
+				e.Streams[i].Metric = nil
+			}
+		}
+	}
+	e.Status = "complete"
+	return e
+}
+
+// A contradictory observed client endpoint is a failed measurement, rather
+// than an otherwise successful aggregate attributed to a different Link.
+func (e *nativeThroughputEvidence) matchesClientEndpoints(local, peer netip.Addr, port int) bool {
+	if e == nil {
+		return true
+	}
+	if e.EndpointRole != "" && e.EndpointRole != "client" {
+		return false
+	}
+	if e.ControlPeer != nil && (e.ControlPeer.Addr() != peer.Unmap() || int(e.ControlPeer.Port()) != port) {
+		return false
+	}
+	for _, s := range e.Streams {
+		if s.Local.Addr() != local.Unmap() || s.Remote.Addr() != peer.Unmap() || int(s.Remote.Port()) != port {
+			return false
+		}
+	}
+	return true
+}
+
+// Project one independently captured native server report without starting
+// traffic, accessing State, or asserting where/how the caller obtained it.
+func throughputReportCommand(args []string, input io.Reader, out, errOut io.Writer) int {
+	fail := func(code stlerr.Code, reason, summary string) int {
+		e := stlerr.New(code, "link_throughput_report", "", "", summary)
+		e.ReasonCode = reason
+		e.NextStep = "Provide a complete native iperf3 one-off server JSON report captured locally with --interval 0; do not use a client peer summary."
+		return readCommandPublicError(out, errOut, true, e)
+	}
+	if len(args) != 2 || args[0] != "--stdin" || args[1] != "--json" {
+		return fail(stlerr.CodeInvalid, "invalid_request", "usage: "+throughputReportUsage)
+	}
+	limit := (throughputOptions{parallel: maxThroughputStreams}).captureLimit()
+	raw, err := io.ReadAll(io.LimitReader(input, int64(limit)+1))
+	if err != nil || len(raw) > limit {
+		return fail(stlerr.CodeInvalid, "native_report_unreadable", "cannot read compact native report")
+	}
+	defer clear(raw)
+	var r iperfReport
+	if json.Unmarshal(raw, &r) != nil || r.Error != "" || r.Start.Accepted == nil || r.Start.Connecting != nil {
+		return fail(stlerr.CodeInvalid, "native_report_unverified", "not a completed native server report")
+	}
+	e := projectNativeThroughput(r, "server", "provided_native_server_report")
+	report := struct {
+		SchemaVersion int                       `json:"schema_version"`
+		Operation     string                    `json:"operation"`
+		Evidence      *nativeThroughputEvidence `json:"native_evidence"`
+	}{jsonSchemaVersion, "link_throughput_report", e}
+	if json.NewEncoder(out).Encode(report) != nil {
+		fmt.Fprintln(errOut, "failed to encode native throughput report")
+		return 1
+	}
+	if e.Status != "complete" {
+		return 1
+	}
+	return 0
+}

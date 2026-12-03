@@ -68,6 +68,9 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 		}
 		menuSection(out, "Tunnel actions")
 		menuOption(out, "1", "Local status", "Read-only")
+		if !selectedRecord.Paused && menuTrafficInteractive(input, out) {
+			menuOption(out, "15", "Live traffic", "Sample current local RX/TX; no test traffic")
+		}
 		menuOption(out, "2", "Check connection", "Read-only diagnostics")
 		if selected.Backend == domain.BackendWireGuardWSS || selected.Backend == domain.BackendWireGuardQUIC || selected.Backend == domain.BackendMASQUE {
 			menuActionOption(out, "3", "Share Setup Link", "Original sender offer only; may require private file", "SHOW")
@@ -129,9 +132,16 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				fmt.Fprintln(out, "Local status not confirmed. Saved tunnel unchanged.")
 			}
 			if code == 0 && !selectedRecord.Paused {
-				menuTrafficAfterStatus(input, reader, out, errOut, options, id)
+				menuTrafficAfterStatus(input, reader, out, errOut, options, selected)
 				continue
 			}
+		case "15":
+			if selectedRecord.Paused || !menuTrafficInteractive(input, out) {
+				menuNotice(out, "WARNING", "Live traffic requires an active tunnel and an interactive terminal.")
+				break
+			}
+			menuTrafficFlow(reader, out, errOut, options, selected, true)
+			continue
 		case "2", "d":
 			if code := menuCheckOneConnection(id, out, errOut, options); code != 0 && !menuEscapeCapable(out) {
 				fmt.Fprintln(out, "Connection not verified; check peer setup and firewall.")

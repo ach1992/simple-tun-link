@@ -107,9 +107,28 @@ ip -n "$ns_a" -4 route get 10.90.20.2 | grep -F 'dev stltdecoya' >/dev/null
 ip -n "$ns_a" -j -s link show dev stltdataa > "$temp/intended_before.json"
 ip -n "$ns_a" -j -s link show dev stltdecoya > "$temp/decoy_before.json"
 
+if [[ -n "${STL_E2E_PREBUILT_TEST:-}" ]]; then
+  [[ "${STL_E2E_PREBUILT_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+     -x "$STL_E2E_PREBUILT_TEST" &&
+     "$(sha256sum "$STL_E2E_PREBUILT_TEST" | awk '{print $1}')" == "$STL_E2E_PREBUILT_SHA256" ]] || {
+    echo 'REFUSED: unverified throughput test executable' >&2
+    exit 2
+  }
+fi
+
+# Reuse the exact source-bound test binary and already acquired endpoint
+# reports; this projection step sends no additional traffic.
+project_native_reports() {
+  if [[ -n "${STL_E2E_PREBUILT_TEST:-}" ]]; then
+    env STL_LIVE_IPERF_CLIENT_REPORT="$temp/client.json" \
+      STL_LIVE_IPERF_SERVER_REPORT="$temp/server.json" \
+      "$STL_E2E_PREBUILT_TEST" -test.run '^TestThroughputLiveNativeCaptureFiles$' -test.v -test.count=1
+  fi
+}
+
 # Peer listener exists only by explicit test authorization and only at the
 # synthetic private Link Address; the test cannot reach an external peer.
-ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2   --port 5201 --one-off --json > "$temp/server.json" 2> "$temp/server.err" &
+ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2   --port 5201 --one-off --interval 0 --json > "$temp/server.json" 2> "$temp/server.err" &
 server_pid=$!
 listening=0
 for _ in $(seq 1 50); do
@@ -169,6 +188,8 @@ print(f"THROUGHPUT_DECOY_TX_BYTES={decoy}")
 print("THROUGHPUT_DATA_PATH_LOCAL_NETNS=PASS")
 PY
 
+project_native_reports
+
 # Exercise the new operator-selected reverse, parallel, rate, UDP payload,
 # and port settings. Keep the same two isolated private paths. The
 # receiver's measured bytes, not a sender-only result, must be nonzero.
@@ -181,7 +202,7 @@ for mode in tcp_reverse udp_send udp_reverse; do
   ip -n "$ns_a" -j -s link show dev stltdataa > "$temp/intended_before.json"
   ip -n "$ns_a" -j -s link show dev stltdecoya > "$temp/decoy_before.json"
   ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2 --bind-dev stltdatab \
-    --port 5202 --one-off --json > "$temp/server.json" 2> "$temp/server.err" &
+    --port 5202 --one-off --interval 0 --json > "$temp/server.json" 2> "$temp/server.err" &
   server_pid=$!
   listening=0
   for _ in $(seq 1 50); do
@@ -232,20 +253,15 @@ if min(intended, sent["bytes"], received["bytes"]) < 128*1024 or decoy >= 8192:
     raise SystemExit(f"FAILED: {mode} incomplete or wrong device: intended={intended} decoy={decoy} received={received['bytes']}")
 print(f"THROUGHPUT_{mode.upper()}_CONTROL_AND_DATA_DEVICE_BOUND=PASS receiver_bytes={received['bytes']} intended={intended} decoy={decoy}")
 PY
+  project_native_reports
 done
 
 # The same fresh pair also verifies the actual Go observer against real
 # iperf3, iproute2 stats64 and ICMP. Reuse the source-bound test binary
 # built for the existing cross-backend guest.
 if [[ -n "${STL_E2E_PREBUILT_TEST:-}" ]]; then
-  [[ "${STL_E2E_PREBUILT_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
-     -x "$STL_E2E_PREBUILT_TEST" &&
-     "$(sha256sum "$STL_E2E_PREBUILT_TEST" | awk '{print $1}')" == "$STL_E2E_PREBUILT_SHA256" ]] || {
-    echo 'REFUSED: unverified observation test executable' >&2
-    exit 2
-  }
   ip netns exec "$ns_b" iperf3 --server --bind 10.90.19.2 --bind-dev stltdatab \
-    --port 5203 --one-off --json > "$temp/server.json" 2> "$temp/server.err" &
+    --port 5203 --one-off --interval 0 --json > "$temp/server.json" 2> "$temp/server.err" &
   server_pid=$!
   listening=0
   for _ in $(seq 1 50); do
