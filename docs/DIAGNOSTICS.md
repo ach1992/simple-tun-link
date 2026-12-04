@@ -386,12 +386,20 @@ child is attested. Native connection errors are categorized only when
 the native report supports that conclusion; other failures use
 `throughput_native_failed`. Cancellation/deadline outcomes and partial
 native evidence never turn an incomplete attempt into a qualified
-measurement. The second direction retains the first completed receipt and
-reports its own failed attempt; it does not repeat preflight.
+measurement. A parseable failed native report retains independently
+validated session digest, version, start time, workload, endpoint and
+local metrics when available; mismatching endpoint attribution and
+ambiguous stream inventory are not published as selected-Link evidence.
+Raw native errors and cookies never appear. The second direction retains
+the first completed receipt and reports its own failed attempt; it does
+not repeat preflight.
 
 The `attempt.attachment` contains admitted addresses/interface, the
-optional selected passive attachment, and before/after observations of
-actual local interface index and MTU when available. `observed_same`
+optional selected passive attachment (retained even if later preflight
+or capability checks fail), and before/after observations of actual local
+interface index and MTU when available. A decoded contradiction remains
+`changed`; an unavailable route/inventory without a known contradiction
+is `unknown`. A returned interface row alone is not a route proof. `observed_same`
 means only the observed boundaries agree, not continuous traversal.
 `unknown` and `changed` must not qualify attachment-sensitive ranking.
 Legacy numerical results remain useful separately from attachment
@@ -399,12 +407,19 @@ qualification. No extra payload test is sent for these observations.
 The recorded client invocation timestamps are local wall-clock evidence,
 not proof of synchronized clocks or end-to-end PMTU.
 
-SIGINT/SIGTERM and deadlines stop/reap the direct native child. For
-transient benchmark/probe processes the Linux parent-death signal also
-terminates the child if the wrapper is killed. Abrupt wrapper death
+SIGINT/SIGTERM and deadlines stop/reap the direct native child.
+The transient runner also requests Linux parent-death signaling; actual
+ordinary iperf3 children have been verified to terminate on wrapper
+SIGKILL. This is conditional, not universal: Linux can clear the signal
+on credential-changing exec or effective credential changes
+([PR_SET_PDEATHSIG](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)).
+A capability-bearing ping can therefore survive abrupt wrapper death
+until its own single-echo native wait expires (reproduced in an isolated
+network namespace). No new probes are launched by a dead wrapper.
+The payload cleanup receipt does not attest probe cleanup. Abrupt death
 cannot produce a final receipt; the caller must treat it as unknown
-and must not automatically repeat the attempt. This is not a supervisor
-for unrelated processes or persistent services.
+and must not automatically repeat the attempt. No privilege setting,
+global capability, daemon or unrelated process is changed.
 
 ### Independent endpoint throughput evidence
 

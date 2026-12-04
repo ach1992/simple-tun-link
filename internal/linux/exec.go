@@ -85,8 +85,10 @@ type FileRunner interface {
 // when the caller's context does not expire sooner.
 type ExecRunner struct {
 	Timeout time.Duration
-	// ParentBound is only for transient direct native children which must
-	// not outlive their caller. Persistent helpers must not opt in.
+	// ParentBound requests Linux parent-death signaling for transient
+	// direct native children. Exec credential changes (including privileged
+	// ping builds) can clear it. It is not a descendant or unconditional
+	// lifetime guarantee. Persistent helpers must not opt in.
 	ParentBound bool
 }
 

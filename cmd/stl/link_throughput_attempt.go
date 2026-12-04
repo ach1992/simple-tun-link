@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -129,7 +130,7 @@ func throughputNativeFailure(raw []byte) string {
 	return "throughput_native_failed"
 }
 
-func partialThroughputNativeEvidence(raw []byte, o throughputOptions) *nativeThroughputEvidence {
+func partialThroughputNativeEvidence(raw []byte, o throughputOptions, local, peer netip.Addr) *nativeThroughputEvidence {
 	if len(raw) == 0 || len(raw) > o.captureLimit() {
 		return nil
 	}
@@ -138,11 +139,27 @@ func partialThroughputNativeEvidence(raw []byte, o throughputOptions) *nativeThr
 		return nil
 	}
 	e := projectNativeThroughput(r, "client", "stl_client_invocation")
-	// A partial/failed attempt cannot establish a qualified measurement,
-	// even when a superficially complete document happens to be present.
-	if e.Status == "complete" {
-		e.Status = "partial"
+	// A failed attempt cannot qualify as a completed sample, even if
+	// the native document contains complete-looking aggregates.
+	if !e.matchesClientEndpoints(local, peer, o.port) || e.EndpointRole != "client" {
+		e.Reason = "native_client_endpoint_unverified"
+		// Do not export foreign endpoints or attribute their metrics to
+		// the selected Link. Session/workload/time remain native facts.
+		e.ControlPeer, e.Streams, e.LocalAggregate = nil, nil, nil
+		e.LocalRoleVerified, e.StreamMetricStatus = false, ""
+	} else if e.streamInventoryInvalid {
+		// A repeated socket or tuple is ambiguous, including the first
+		// occurrence. Retain independent aggregate and start metadata.
+		e.Streams, e.StreamMetricStatus = nil, ""
+	}
+	if e.Reason == "" {
 		e.Reason = "native_attempt_not_verified"
+	}
+	if e.SessionCookieSHA256 != "" || e.NativeVersion != "" || e.NativeStartUnix != nil ||
+		e.Workload != nil || e.ControlPeer != nil || len(e.Streams) != 0 || e.LocalAggregate != nil {
+		e.Status = "partial"
+	} else {
+		e.Status = "unavailable"
 	}
 	return e
 }

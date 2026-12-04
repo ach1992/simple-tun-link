@@ -78,22 +78,23 @@ type iperfSocket struct {
 // A cookie digest correlates native sessions; it is not authentication.
 // Socket numbers identify streams only within this report, not across hosts.
 type nativeThroughputEvidence struct {
-	Version             int                       `json:"evidence_schema_version"`
-	Status              string                    `json:"status"`
-	Reason              string                    `json:"reason,omitempty"`
-	Origin              string                    `json:"report_origin"`
-	PeerCorrelation     string                    `json:"peer_correlation"`
-	SessionCookieSHA256 string                    `json:"session_cookie_sha256,omitempty"`
-	NativeVersion       string                    `json:"iperf3_version,omitempty"`
-	EndpointRole        string                    `json:"endpoint_role,omitempty"`
-	TrafficRole         string                    `json:"traffic_role,omitempty"`
-	Workload            *nativeThroughputWorkload `json:"reported_workload,omitempty"`
-	ControlPeer         *netip.AddrPort           `json:"observed_control_peer,omitempty"`
-	LocalAggregate      *nativeThroughputMetric   `json:"local_aggregate,omitempty"`
-	Streams             []nativeThroughputStream  `json:"streams,omitempty"`
-	StreamMetricStatus  string                    `json:"stream_metric_status,omitempty"`
-	LocalRoleVerified   bool                      `json:"local_role_verified"`
-	NativeStartUnix     *int64                    `json:"native_start_unix,omitempty"`
+	Version                int                       `json:"evidence_schema_version"`
+	Status                 string                    `json:"status"`
+	Reason                 string                    `json:"reason,omitempty"`
+	Origin                 string                    `json:"report_origin"`
+	PeerCorrelation        string                    `json:"peer_correlation"`
+	SessionCookieSHA256    string                    `json:"session_cookie_sha256,omitempty"`
+	NativeVersion          string                    `json:"iperf3_version,omitempty"`
+	EndpointRole           string                    `json:"endpoint_role,omitempty"`
+	TrafficRole            string                    `json:"traffic_role,omitempty"`
+	Workload               *nativeThroughputWorkload `json:"reported_workload,omitempty"`
+	ControlPeer            *netip.AddrPort           `json:"observed_control_peer,omitempty"`
+	LocalAggregate         *nativeThroughputMetric   `json:"local_aggregate,omitempty"`
+	Streams                []nativeThroughputStream  `json:"streams,omitempty"`
+	StreamMetricStatus     string                    `json:"stream_metric_status,omitempty"`
+	LocalRoleVerified      bool                      `json:"local_role_verified"`
+	NativeStartUnix        *int64                    `json:"native_start_unix,omitempty"`
+	streamInventoryInvalid bool
 }
 
 type nativeThroughputWorkload struct {
@@ -187,32 +188,71 @@ func nativeOptionalRate(v *float64) *float64 {
 func projectNativeThroughput(r iperfReport, expectedRole, origin string) *nativeThroughputEvidence {
 	e := &nativeThroughputEvidence{Version: 1, Status: "unavailable", Origin: origin, PeerCorrelation: "not_performed"}
 	unavailable := func(reason string) *nativeThroughputEvidence { e.Reason = reason; return e }
-	if r.Error != "" || r.Start.Test == nil {
-		return unavailable("native_report_incomplete")
+	// These native start facts do not depend on workload or completion.
+	if len(r.Start.Cookie) == 36 {
+		digest := sha256.Sum256([]byte(r.Start.Cookie))
+		e.SessionCookieSHA256 = hex.EncodeToString(digest[:])
 	}
+	if m := iperf3TCPBindVersion.FindStringSubmatch(r.Start.Version); len(m) == 3 {
+		e.NativeVersion = "3." + m[1]
+		if m[2] != "" {
+			e.NativeVersion += "." + m[2]
+		}
+	}
+	if r.Start.Timestamp != nil && r.Start.Timestamp.Unix != nil && *r.Start.Timestamp.Unix > 0 {
+		e.NativeStartUnix = r.Start.Timestamp.Unix
+	}
+	var control *iperfEndpoint
 	if r.Start.Connecting != nil && r.Start.Accepted == nil {
-		e.EndpointRole = "client"
+		e.EndpointRole, control = "client", r.Start.Connecting
 	} else if r.Start.Accepted != nil && r.Start.Connecting == nil {
-		e.EndpointRole = "server"
-	} else {
-		return unavailable("native_endpoint_role_unavailable")
+		e.EndpointRole, control = "server", r.Start.Accepted
 	}
-	if expectedRole != "" && e.EndpointRole != expectedRole {
-		return unavailable("native_endpoint_role_mismatch")
+	if control != nil {
+		if ap, ok := nativeAddrPort(control.Host, control.Port); ok {
+			e.ControlPeer = &ap
+		}
+	}
+	// Preserve independently observed tuples even if test_start or final
+	// metrics are absent. Never infer endpoints from requested addresses.
+	type tuple struct{ Local, Remote netip.AddrPort }
+	tuples := make(map[tuple]bool)
+	sockets := make(map[int]bool)
+
+	for _, c := range r.Start.Connected {
+		local, lok := nativeAddrPort(c.LocalHost, c.LocalPort)
+		remote, rok := nativeAddrPort(c.RemoteHost, c.RemotePort)
+		key := tuple{local, remote}
+		if !lok || !rok || c.Socket == nil || *c.Socket < 0 || sockets[*c.Socket] || tuples[key] {
+			e.streamInventoryInvalid = true
+			continue
+		}
+		sockets[*c.Socket], tuples[key] = true, true
+		e.Streams = append(e.Streams, nativeThroughputStream{Socket: *c.Socket, Local: local, Remote: remote})
+	}
+	if r.Start.Test == nil {
+		return unavailable("native_report_incomplete")
 	}
 	t := r.Start.Test
 	if (t.Protocol != "TCP" && t.Protocol != "UDP") || t.Streams < 1 || t.Streams > maxThroughputStreams ||
-		t.Duration < 1 || t.Duration > maxThroughputSeconds || t.Reverse == nil || (*t.Reverse != 0 && *t.Reverse != 1) ||
-		t.Bidir == nil || *t.Bidir != 0 || (t.Omit != nil && *t.Omit != 0) ||
-		(t.Bytes != nil && *t.Bytes != 0) || (t.Blocks != nil && *t.Blocks != 0) {
+		t.Duration < 1 || t.Duration > maxThroughputSeconds || t.Reverse == nil || (*t.Reverse != 0 && *t.Reverse != 1) {
 		return unavailable("native_workload_unverified")
 	}
 	e.Status = "partial"
 	e.Workload = &nativeThroughputWorkload{Protocol: strings.ToLower(t.Protocol), Parallel: t.Streams, Seconds: t.Duration,
 		Reverse: *t.Reverse == 1, TargetBitrate: nativeOptionalRate(t.Bitrate), FQRate: nativeOptionalRate(t.FQRate),
-		OmitSeconds: t.Omit, ReportInterval: nativeOptionalRate(t.Interval), TOS: t.TOS,
-		SocketBuffer: r.Start.SocketBuffer, SendBuffer: r.Start.SendBuffer, ReceiveBuffer: r.Start.ReceiveBuffer,
-		TargetBytes: t.Bytes, TargetBlocks: t.Blocks, Bidir: t.Bidir}
+		ReportInterval: nativeOptionalRate(t.Interval),
+		SocketBuffer:   r.Start.SocketBuffer, SendBuffer: r.Start.SendBuffer, ReceiveBuffer: r.Start.ReceiveBuffer,
+		TargetBytes: t.Bytes, TargetBlocks: t.Blocks}
+	if t.Omit != nil && *t.Omit >= 0 {
+		e.Workload.OmitSeconds = t.Omit
+	}
+	if t.TOS != nil && *t.TOS <= 255 {
+		e.Workload.TOS = t.TOS
+	}
+	if t.Bidir != nil && (*t.Bidir == 0 || *t.Bidir == 1) {
+		e.Workload.Bidir = t.Bidir
+	}
 	if t.Protocol == "TCP" {
 		if r.Start.TCPMSSDefault != nil && *r.Start.TCPMSSDefault > 0 {
 			e.Workload.TCPControlMSS = r.Start.TCPMSSDefault
@@ -221,28 +261,25 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 			e.Workload.TCPConfiguredMSS = r.Start.TCPMSS
 		}
 	}
-	if r.Start.Timestamp != nil && r.Start.Timestamp.Unix != nil && *r.Start.Timestamp.Unix > 0 {
-		e.NativeStartUnix = r.Start.Timestamp.Unix
-	}
-	if t.Blksize > 0 {
+	if (t.Protocol == "TCP" && t.Blksize > 0 && t.Blksize <= maxTCPBlockBytes) ||
+		(t.Protocol == "UDP" && t.Blksize >= 16 && t.Blksize <= 65507) {
 		e.Workload.BlockBytes = &t.Blksize
 	}
-	if m := iperf3TCPBindVersion.FindStringSubmatch(r.Start.Version); len(m) == 3 {
-		e.NativeVersion = "3." + m[1]
-		if m[2] != "" {
-			e.NativeVersion += "." + m[2]
-		}
+	if e.EndpointRole == "" {
+		return unavailable("native_endpoint_role_unavailable")
+	}
+	if expectedRole != "" && e.EndpointRole != expectedRole {
+		return unavailable("native_endpoint_role_mismatch")
+	}
+	// Unsupported or unknown native workload shapes are useful start
+	// observations, but never establish a comparable local measurement.
+	if t.Bidir == nil || *t.Bidir != 0 || (t.Omit != nil && *t.Omit != 0) ||
+		(t.Bytes != nil && *t.Bytes != 0) || (t.Blocks != nil && *t.Blocks != 0) {
+		return unavailable("native_workload_unverified")
 	}
 	localSender := (e.EndpointRole == "client") != e.Workload.Reverse
 	e.TrafficRole = "receiver"
 	localSummary := r.End.Received
-	control := r.Start.Accepted
-	if e.EndpointRole == "client" {
-		control = r.Start.Connecting
-	}
-	if ap, ok := nativeAddrPort(control.Host, control.Port); ok {
-		e.ControlPeer = &ap
-	}
 	if localSender {
 		e.TrafficRole = "sender"
 		localSummary = r.End.Sent
@@ -253,28 +290,7 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	// Do not infer a missing native flag or qualify a contradictory one.
 	e.LocalAggregate = nativeMetric(localSummary, t.Duration, localSender, t.Protocol)
 	e.LocalRoleVerified = e.LocalAggregate != nil
-	// iperf3 generates a 36-byte cookie. Hash the actual cookie, not
-	// requested endpoint fields; never export the native token.
-	if len(r.Start.Cookie) == 36 {
-		digest := sha256.Sum256([]byte(r.Start.Cookie))
-		e.SessionCookieSHA256 = hex.EncodeToString(digest[:])
-	}
-	type tuple struct{ Local, Remote netip.AddrPort }
-	tuples := make(map[tuple]bool, t.Streams)
-	sockets := make(map[int]bool, t.Streams)
-	invalidStreams := false
-	for _, c := range r.Start.Connected {
-		local, lok := nativeAddrPort(c.LocalHost, c.LocalPort)
-		remote, rok := nativeAddrPort(c.RemoteHost, c.RemotePort)
-		key := tuple{local, remote}
-		if !lok || !rok || c.Socket == nil || *c.Socket < 0 || sockets[*c.Socket] || tuples[key] {
-			invalidStreams = true
-			continue
-		}
-		sockets[*c.Socket], tuples[key] = true, true
-		e.Streams = append(e.Streams, nativeThroughputStream{Socket: *c.Socket, Local: local, Remote: remote})
-	}
-	if invalidStreams {
+	if e.streamInventoryInvalid {
 		return unavailable("native_stream_endpoints_unverified")
 	}
 	if len(e.Streams) != t.Streams {
@@ -356,6 +372,9 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 				e.Streams[i].Metric = nil
 			}
 		}
+	}
+	if r.Error != "" {
+		return unavailable("native_report_incomplete")
 	}
 	e.Status = "complete"
 	return e

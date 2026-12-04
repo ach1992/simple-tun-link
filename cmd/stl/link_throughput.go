@@ -252,8 +252,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		e.ReasonCode, e.NextStep = diagnostics.IPsecRuntimeNotRegisteredReason, ipsecDoctorNextStep
 		return writeThroughputAttemptError(out, errOut, asJSON, e, attempt)
 	}
-	// Use the same shared direct-child supervision for transient probes
-	// without changing any persistent helper's execution policy.
+	// Request best-effort Linux parent-death signaling for transient
+	// probes. Credential-changing executables can clear that signal;
+	// do not claim the payload child's cleanup receipt covers probes.
 	localOptions := *opts
 	if native, ok := localOptions.probeRunner.(linux.ExecRunner); ok {
 		native.ParentBound = true
@@ -279,6 +280,12 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		expectedAttachment = &a
 	}
 	attempt.AdmittedRevision = throughputLinkRevision(record)
+	admittedInterface, _ := trafficInterface(record)
+	newAttachment := func(iface string) *throughputAttachment {
+		return &throughputAttachment{Interface: iface, LocalAddress: record.Desired.Addresses.Local.String(),
+			PeerAddress: record.Desired.Addresses.Peer.String(), Selected: expectedAttachment, Status: "unknown"}
+	}
+	attempt.Attachment = newAttachment(admittedInterface)
 	// All active diagnostics run under the throughput lease. QUIC's
 	// non-reentrant Engine observation above was passive only.
 	var measurement linkDiagnostic
@@ -300,6 +307,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
+		if diagnostics.PrivateLinkAttachmentChanged(inspectErr) {
+			attempt.Attachment.Status = "changed"
+		}
 		if errors.Is(inspectErr, diagnostics.ErrSelectedPrivateLinkChanged) {
 			attempt.Preflight = "not_attempted"
 			return failAttempt(stlerr.CodeConflict, "throughput_expected_attachment_changed", "selected private attachment changed before active preflight", "Refresh Link status; no traffic was attempted.")
@@ -337,6 +347,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
+		if diagnostics.PrivateLinkAttachmentChanged(inspectErr) {
+			attempt.Attachment.Status = "changed"
+		}
 		if errors.Is(inspectErr, diagnostics.ErrSelectedPrivateLinkChanged) {
 			attempt.Preflight = "not_attempted"
 			return failAttempt(stlerr.CodeConflict, "throughput_expected_attachment_changed", "selected private attachment changed before active preflight", "Refresh Link status; no traffic was attempted.")
@@ -350,8 +363,12 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		measurement = observed
 	}
 	iface := throughputMeasuredInterface(measurement, record.Desired.Backend)
+	if safeThroughputInterface(iface) && attempt.Attachment.Interface == "" {
+		attempt.Attachment.Interface = iface
+	}
 	if expectedAttachment != nil && (iface != expectedAttachment.Interface ||
 		(measurement.interfaceIndex > 0 && measurement.interfaceIndex != expectedAttachment.IfIndex)) {
+		attempt.Attachment.Status = "changed"
 		return failAttempt(stlerr.CodeConflict,
 			"throughput_expected_attachment_changed", "Link attachment changed during preflight", "Refresh Link status; no benchmark was started.")
 	}
@@ -365,6 +382,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 	route, err := (linux.RouteResolver{Runner: runner}).ResolveFrom(ctx, record.Desired.Addresses.Peer.Addr(), record.Desired.Addresses.Local.Addr())
 	if err != nil || route.Source != record.Desired.Addresses.Local.Addr() ||
 		route.Device != iface || route.Gateway.IsValid() || ctx.Err() != nil {
+		if err == nil && (route.Source != record.Desired.Addresses.Local.Addr() || route.Device != iface || route.Gateway.IsValid()) {
+			attempt.Attachment.Status = "changed"
+		}
 		return failAttempt(stlerr.CodeInspect,
 			"throughput_route_unverified", "peer Link Address route or source is not exact",
 			"Repair the owned Link route; no throughput test ran.")
@@ -414,7 +434,10 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		LinkID: id, Backend: record.Desired.Backend, Direction: "both_sequential", Status: "complete",
 		Measurements: []linkThroughputResult{}}
 	directions := o.directions()
+	var nativeRaw []byte
 	fail := func(direction string, code stlerr.Code, reason, summary, next string) int {
+		attempt.PartialNativeEvidence = partialThroughputNativeEvidence(nativeRaw, o,
+			record.Desired.Addresses.Local.Addr(), record.Desired.Addresses.Peer.Addr())
 		if len(batch.Measurements) == 0 || len(directions) == 1 {
 			return failAttempt(code, reason, summary, next)
 		}
@@ -444,7 +467,8 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		attempt.Stage = "client_admission"
 		attempt.Outcome = "failed"
 		attempt.PayloadClient, attempt.ChildCleanup = "not_started", "not_applicable"
-		attempt.Attachment = &throughputAttachment{Interface: iface, LocalAddress: record.Desired.Addresses.Local.String(), PeerAddress: record.Desired.Addresses.Peer.String(), Selected: expectedAttachment, Status: "unknown"}
+		attempt.Attachment = newAttachment(iface)
+		nativeRaw = nil
 		attempt.PartialNativeEvidence = nil
 		attempt.ClientInvocationStart, attempt.ClientInvocationEnd = nil, nil
 		if ctx.Err() != nil {
@@ -469,19 +493,24 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		// Recheck after local tool inspection and optional statistics sampling.
 		route, err := (linux.RouteResolver{Runner: runner}).ResolveFrom(ctx, record.Desired.Addresses.Peer.Addr(), record.Desired.Addresses.Local.Addr())
 		if err != nil || route.Device != iface || route.Source != record.Desired.Addresses.Local.Addr() || route.Gateway.IsValid() || ctx.Err() != nil {
+			if err == nil && (route.Device != iface || route.Source != record.Desired.Addresses.Local.Addr() || route.Gateway.IsValid()) {
+				attempt.Attachment.Status = "changed"
+			}
 			return fail(direction, stlerr.CodeInspect, "throughput_route_unverified", "peer route changed before benchmark", "Check the owned Link route; no further test ran.")
 		}
 		before, attachmentErr := diagnostics.ObservePrivateLinkAttachment(ctx, record.Desired, iface, runner)
-		if attachmentErr == nil {
+		if before.IfIndex > 0 && safeThroughputInterface(before.Interface) {
 			attempt.Attachment.Before = &before
-			if (measurement.interfaceIndex > 0 && before.IfIndex != measurement.interfaceIndex) ||
-				(expectedAttachment != nil && before != *expectedAttachment) {
-				attempt.Attachment.Status = "changed"
-				if expectedAttachment != nil {
-					return fail(direction, stlerr.CodeConflict, "throughput_expected_attachment_changed", "Link attachment changed before benchmark", "Refresh Link status; no further client was started.")
-				}
+		}
+		if diagnostics.PrivateLinkAttachmentChanged(attachmentErr) ||
+			(attempt.Attachment.Before != nil && ((measurement.interfaceIndex > 0 && before.IfIndex != measurement.interfaceIndex) ||
+				(expectedAttachment != nil && before != *expectedAttachment))) {
+			attempt.Attachment.Status = "changed"
+			if expectedAttachment != nil {
+				return fail(direction, stlerr.CodeConflict, "throughput_expected_attachment_changed", "Link attachment changed before benchmark", "Refresh Link status; no further client was started.")
 			}
-		} else if expectedAttachment != nil {
+		}
+		if attachmentErr != nil && expectedAttachment != nil {
 			return fail(direction, stlerr.CodeInspect, "throughput_expected_attachment_changed", "expected Link attachment could not be reverified", "Refresh Link status; no further client was started.")
 		}
 		benchCtx, finish := context.WithTimeout(ctx, time.Duration(seconds)*time.Second+throughputBenchmarkOverhead)
@@ -497,6 +526,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		beginUTC, endUTC := started.UTC(), ended.UTC()
 		attempt.ClientInvocationStart, attempt.ClientInvocationEnd = &beginUTC, &endUTC
 		attempt.execution(result.Execution)
+		nativeRaw = result.Stdout
 		defer clear(result.Stdout)
 		defer clear(result.Stderr)
 		benchErr := benchCtx.Err()
@@ -506,13 +536,11 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		finish()
 		if ctx.Err() != nil || benchErr != nil {
 			attempt.failure(errors.Join(ctx.Err(), benchErr))
-			attempt.PartialNativeEvidence = partialThroughputNativeEvidence(result.Stdout, o)
 			return fail(direction, stlerr.CodeInspect, "throughput_interrupted",
 				"operation expired before the benchmark could be verified", "Recheck Link state and explicitly retry; no complete measurement was recorded for this direction.")
 		}
 		if err != nil {
 			attempt.failure(err)
-			attempt.PartialNativeEvidence = partialThroughputNativeEvidence(result.Stdout, o)
 			code, reason := stlerr.CodeInspect, throughputNativeFailure(result.Stdout)
 			if errors.Is(err, linux.ErrOutputLimit) {
 				return fail(direction, stlerr.CodeInspect, "throughput_output_limit", "iperf3 exceeded bounded report capture", "Inspect the local tool and peer; the incomplete result was not published.")
@@ -530,7 +558,6 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 				"Recheck the Link and explicitly retry; the expired observation was not published.")
 		}
 		if err != nil {
-			attempt.PartialNativeEvidence = partialThroughputNativeEvidence(result.Stdout, o)
 			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
 				"Inspect the separately managed peer listener and explicitly retry.")
 		}
@@ -539,19 +566,17 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 				"Inspect the local tool, route and separately managed peer listener before retrying.")
 		}
 		after, afterErr := diagnostics.ObservePrivateLinkAttachment(ctx, record.Desired, iface, runner)
-		if afterErr == nil {
+		if after.IfIndex > 0 && safeThroughputInterface(after.Interface) {
 			attempt.Attachment.After = &after
-			if attempt.Attachment.Before != nil {
-				if attempt.Attachment.Status != "changed" {
-					attempt.Attachment.Status = "observed_same"
-				}
-				if before != after {
-					attempt.Attachment.Status = "changed"
-				}
-			}
+		}
+		if diagnostics.PrivateLinkAttachmentChanged(afterErr) ||
+			(attempt.Attachment.Before != nil && attempt.Attachment.After != nil && before != after) {
+			attempt.Attachment.Status = "changed"
+		} else if attachmentErr == nil && afterErr == nil && attempt.Attachment.Status != "changed" {
+			attempt.Attachment.Status = "observed_same"
 		}
 		if ctx.Err() != nil {
-			attempt.PartialNativeEvidence = partialThroughputNativeEvidence(result.Stdout, o)
+
 			return fail(direction, stlerr.CodeInspect, "throughput_interrupted", "operation expired during attachment observation", "Refresh Link status and explicitly retry.")
 		}
 		// Numeric legacy measurement remains useful, but independent
@@ -565,7 +590,7 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		if observer != nil {
 			projected.Load = observer.finish(ctx)
 			if ctx.Err() != nil {
-				attempt.PartialNativeEvidence = partialThroughputNativeEvidence(result.Stdout, o)
+
 				return fail(direction, stlerr.CodeInspect, "throughput_interrupted", "operation expired during final observation", "Explicitly retry after checking Link state.")
 			}
 		}

@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PR_SET_PDEATHSIG = 1
@@ -697,13 +698,20 @@ def run_lab():
         reject("private test process supervisor did not become ready")
     sequence = 0
 
-    def cli(peer, args, contents=b"", succeeds=True, interrupted=False, timeout=70, activation_failure=False):
+    def cli(peer, args, contents=b"", succeeds=True, interrupted=False, timeout=70, activation_failure=False,
+            window_ms=0, version_delay_ms=0):
         nonlocal sequence
         sequence += 1
         env = os.environ.copy()
         env.update({"STL_QUIC_LAB_PEER": peer, "STL_QUIC_LAB_ARGS": json.dumps(["link"] + args)})
         env.pop("STL_QUIC_LAB_FAIL_AFTER_HANDOFF", None)
         env.pop("STL_QUIC_LAB_FAIL_AFTER_ACTIVATION_START", None)
+        env.pop("STL_QUIC_LAB_WINDOW_MS", None)
+        env.pop("STL_QUIC_LAB_VERSION_DELAY_MS", None)
+        if window_ms:
+            env["STL_QUIC_LAB_WINDOW_MS"] = str(window_ms)
+        if version_delay_ms:
+            env["STL_QUIC_LAB_VERSION_DELAY_MS"] = str(version_delay_ms)
         if activation_failure:
             env["STL_QUIC_LAB_FAIL_AFTER_ACTIVATION_START"] = "1"
         if interrupted:
@@ -879,15 +887,29 @@ def run_lab():
             return receiver["local_aggregate"]["bytes"]
 
         for label, link, subnet in (("wireguard", native_id, "10.246.3"), ("quic", first_id, "10.246.1")):
+            old_revision, old_iface, old_index = selection("alpha", link)
+            original_record = record("alpha", link)
+            old_policy = original_record["desired"].get("tx_queue", {})
+            old_packets = old_policy.get("packets")
+            new_packets = 258 if old_packets == 257 else 257
+            changed = cli("alpha", ["set-tx-queue", link, str(new_packets), "--confirm", link, "--json"])
             revision, iface, index = selection("alpha", link)
+            current = record("alpha", link)
+            if (changed.get("desired_changed") is not True or current["desired"]["id"] != link or
+                    current["desired"].get("tx_queue", {}).get("packets") != new_packets or
+                    revision == old_revision or iface != old_iface or index != old_index):
+                reject("actual Engine same-ID transition or fresh revision unavailable")
             _, peer_iface, _ = selection("beta", link)
             port = 45201
             before = private_packets("alpha", iface)
-            stale = cli("alpha", request_args(link, "v1:" + "0" * 64, index, port) + ["--json"], succeeds=False)
-            if (stale["attempt"]["active_preflight"] != "not_attempted" or
+            stale = cli("alpha", request_args(link, old_revision, old_index, port) + ["--json"], succeeds=False)
+            if (stale["error"]["reason_code"] != "throughput_expected_link_changed" or
+                    stale["attempt"]["expected_link_revision"] != old_revision or
+                    stale["attempt"]["active_preflight"] != "not_attempted" or
                     stale["attempt"]["payload_client"] != "not_started" or before != private_packets("alpha", iface)):
-                reject("stale selection emitted private traffic")
-            print("THROUGHPUT_STALE_ZERO_PRIVATE_PACKETS=" + label, flush=True)
+                reject("previously valid stale selection emitted private traffic")
+            print("THROUGHPUT_SAME_ID_ENGINE_STALE_ZERO_PRIVATE_PACKETS=" + label +
+                  " revision_changed=true id_retained=true ifindex_retained=true rx_delta=0 tx_delta=0", flush=True)
             for protocol, direction in (("tcp", "send"), ("udp", "receive")):
                 listener = start_native_server(subnet, peer_iface, port)
                 try:
@@ -913,6 +935,11 @@ def run_lab():
                           " receiver_bytes=" + str(received), flush=True)
                 finally:
                     stop_native(listener)
+            print("THROUGHPUT_SAME_ID_FRESH_REVISION_PASS=" + label, flush=True)
+            # Restore this fixture's original queue intent for the existing
+            # subsequent lifecycle checks. This is a normal Engine operation.
+            restore = str(old_packets) if old_policy.get("managed", False) else "unmanaged"
+            cli("alpha", ["set-tx-queue", link, restore, "--confirm", link, "--json"])
 
         # A listener is deliberately absent, so a real client failure must
         # not become a complete measurement or a fabricated cleanup receipt.
@@ -924,6 +951,79 @@ def run_lab():
                 refused["error"]["reason_code"] != "throughput_server_unavailable"):
             reject("actual native listener absence misclassified")
         print("THROUGHPUT_NATIVE_LISTENER_ABSENT=PASS", flush=True)
+
+        def timing_receipt(label, report, window, delay, started):
+            a = report["attempt"]
+            elapsed = round((time.monotonic() - started) * 1000)
+            facts = {k: a[k] for k in ("stage", "outcome", "active_preflight", "payload_client", "owned_child_cleanup")}
+            facts.update({"case": label, "selected_window_ms": window, "controlled_local_delay_ms": delay,
+                          "elapsed_ms": elapsed, "reason": report.get("error", {}).get("reason_code", "")})
+            print("THROUGHPUT_ACTUAL_TIMING=" + json.dumps(facts, sort_keys=True), flush=True)
+            return a
+
+        # A real selected-window invocation with slow local version
+        # verification still has enough time for actual native payload.
+        listener = start_native_server("10.246.3", peer_iface, port)
+        try:
+            started = time.monotonic()
+            report = cli("alpha", request_args(native_id, revision, index, port) + ["--json"],
+                         window_ms=8000, version_delay_ms=700)
+            a = timing_receipt("slow_verification_admitted", report, 8000, 700, started)
+            raw, _ = listener.communicate(timeout=15)
+            server = cli("beta", ["throughput-report", "--stdin", "--json"], raw)
+            if listener.returncode or a["outcome"] != "completed" or a["owned_child_cleanup"] != "reaped":
+                reject("real selected-window admission failed")
+            qualified_pair(report, server, "tcp", "send")
+        finally:
+            stop_native(listener)
+
+        # An expiring selected window during the real preflight/version
+        # sequence must not start the payload client. Keep the independent
+        # listener available so its absence cannot explain the refusal.
+        listener = start_native_server("10.246.3", peer_iface, port)
+        try:
+            started = time.monotonic()
+            report = cli("alpha", request_args(native_id, revision, index, port) + ["--json"], succeeds=False,
+                         window_ms=2200, version_delay_ms=5000)
+            a = timing_receipt("slow_verification_window_expired", report, 2200, 5000, started)
+            if (a["outcome"] != "expired" or a["stage"] != "local_capability" or a["active_preflight"] != "observed" or
+                    a["payload_client"] != "not_started" or a["owned_child_cleanup"] != "not_applicable" or listener.poll() is not None):
+                reject("expired local verification started or misclassified native client")
+        finally:
+            stop_native(listener)
+
+        # A receiver-owned listener expires while the sender is in a
+        # controlled local verification delay; the native connection is
+        # actually attempted once, without an invented readiness wait.
+        listener = start_native_server("10.246.3", peer_iface, port)
+        timer = threading.Timer(0.4, listener.terminate)
+        try:
+            started = time.monotonic()
+            timer.start()
+            report = cli("alpha", request_args(native_id, revision, index, port) + ["--json"], succeeds=False,
+                         window_ms=6000, version_delay_ms=1000)
+            a = timing_receipt("receiver_window_expired", report, 6000, 1000, started)
+            if (a["stage"] != "native_client" or a["outcome"] != "failed" or a["payload_client"] != "started" or
+                    a["owned_child_cleanup"] != "reaped" or report["error"]["reason_code"] != "throughput_server_unavailable"):
+                reject("receiver-owned window expiry misclassified")
+        finally:
+            timer.cancel()
+            timer.join()
+            stop_native(listener)
+
+        # Expiry after a real client starts: the caller-selected context
+        # (not a product limit) cancels the exact native child.
+        listener = start_native_server("10.246.3", peer_iface, port)
+        try:
+            started = time.monotonic()
+            report = cli("alpha", request_args(native_id, revision, index, port, seconds=20) + ["--json"], succeeds=False,
+                         window_ms=4000)
+            a = timing_receipt("native_client_window_expired", report, 4000, 0, started)
+            if (a["stage"] != "native_client" or a["outcome"] != "expired" or a["payload_client"] != "started" or
+                    a["owned_child_cleanup"] != "reaped" or "received_mbps" in report):
+                reject("expired native window did not produce truthful reaping evidence")
+        finally:
+            stop_native(listener)
 
         # Observe the actual CLI's exact owned iperf3 child and the canonical
         # lock, not a process-name sweep or a simulated execution receipt.
@@ -973,6 +1073,19 @@ def run_lab():
                     else:
                         fcntl.flock(lock, fcntl.LOCK_UN)
                         reject("canonical Link lease not held during native client")
+                if sig == signal.SIGINT:
+                    # Competing real throughput invocation while the
+                    # established first native client owns the exact lease.
+                    started = time.monotonic()
+                    competing = cli("alpha", request_args(native_id, revision, index, port) + ["--json"],
+                                    succeeds=False, window_ms=400)
+                    a = timing_receipt("competing_link_lease_window_expired", competing, 400, 0, started)
+                    if (a["stage"] != "local_identity" or a["outcome"] != "expired" or
+                            a["active_preflight"] != "not_attempted" or a["payload_client"] != "not_started" or
+                            a["owned_child_cleanup"] != "not_applicable" or
+                            competing["error"]["reason_code"] != "throughput_link_busy" or client.poll() is not None or
+                            select.select([child_fd], [], [], 0)[0]):
+                        reject("competing expired invocation interfered with active lease/client")
                 client.send_signal(sig)
                 output, _ = client.communicate(timeout=10)
                 if client.returncode == 0 or not select.select([child_fd], [], [], 5)[0]:

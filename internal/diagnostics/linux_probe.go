@@ -184,7 +184,10 @@ func PreflightLinux(ctx context.Context, link domain.Link, o LinuxProbeOptions) 
 	// after the backend's own live identity observation.
 	if _, selected := ctx.Value(selectedPrivateLinkKey{}).(PrivateLinkAttachment); selected {
 		privateRoute, err := (linux.RouteResolver{Runner: o.Runner, IPBinary: ip}).ResolveFrom(ctx, link.Addresses.Peer.Addr(), link.Addresses.Local.Addr())
-		if err != nil || privateRoute.Device != tunnel.IfName || privateRoute.Source != link.Addresses.Local.Addr() || privateRoute.Gateway.IsValid() {
+		if err != nil {
+			return MTUConstraints{}, routePreflightFailure(link, true, err)
+		}
+		if privateRoute.Device != tunnel.IfName || privateRoute.Source != link.Addresses.Local.Addr() || privateRoute.Gateway.IsValid() {
 			return MTUConstraints{}, ErrSelectedPrivateLinkChanged
 		}
 	}

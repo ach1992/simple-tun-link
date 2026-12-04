@@ -13,7 +13,10 @@ import (
 // already owner-verified private Link without sending traffic.
 func VerifyPrivateLinkIdentity(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (int, error) {
 	a, err := ObservePrivateLinkAttachment(ctx, link, iface, runner)
-	return a.MTU, err
+	if err != nil {
+		return 0, err
+	}
+	return a.MTU, nil
 }
 
 // PrivateLinkAttachment is a passive exact-address and route observation.
@@ -43,18 +46,27 @@ func checkSelectedPrivateLink(ctx context.Context, observed linuxProbeInterfaceJ
 	return nil
 }
 
+// If interface inventory is complete but route/identity verification fails,
+// the observation is returned with the error. Only nil error proves the
+// exact private attachment; a returned row alone does not attest its route.
 func ObservePrivateLinkAttachment(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (PrivateLinkAttachment, error) {
 	tunnel, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
-	if err != nil {
+	if !privateInterfaceInventoryComplete(tunnel) {
 		return PrivateLinkAttachment{}, err
 	}
-	return PrivateLinkAttachment{Interface: tunnel.IfName, IfIndex: tunnel.IfIndex, MTU: tunnel.MTU}, nil
+	return PrivateLinkAttachment{Interface: tunnel.IfName, IfIndex: tunnel.IfIndex, MTU: tunnel.MTU}, err
 }
 
 // A decoded conflicting observation is distinct from a failed command or
 // incomplete inventory. Optional callers may retain prior primary evidence
 // only in the latter case.
 var errPrivateInterfaceConflict = errors.New("private interface identity changed")
+
+// PrivateLinkAttachmentChanged reports a positively decoded contradiction,
+// not a failed command, incomplete inventory or canceled observation.
+func PrivateLinkAttachmentChanged(err error) bool {
+	return errors.Is(err, errPrivateInterfaceConflict) || errors.Is(err, ErrSelectedPrivateLinkChanged)
+}
 
 func privateInterfaceInventoryComplete(row linuxProbeInterfaceJSON) bool {
 	return row.IfName != "" && row.IfIndex > 0 && row.MTU > 0 && row.Flags != nil && row.AddrInfo != nil
