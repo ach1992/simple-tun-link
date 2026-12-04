@@ -39,6 +39,13 @@ func nativeEvidenceFixture(server bool, reverse bool, protocol string) iperfRepo
 	if err := json.Unmarshal([]byte(raw), &r); err != nil {
 		panic(err)
 	}
+	localSender := (!server) != reverse
+	sender, receiver := true, false
+	if protocol == "TCP" {
+		sender, receiver = localSender, localSender
+	}
+	r.End.Sent.Sender, r.End.Received.Sender = &sender, &receiver
+	r.End.Streams[0].Sender.Sender, r.End.Streams[0].Receiver.Sender = &sender, &receiver
 	return r
 }
 
@@ -52,7 +59,8 @@ func nativeEvidencePairCorrelates(client, server *nativeThroughputEvidence) bool
 		client.EndpointRole != "client" || server.EndpointRole != "server" ||
 		client.TrafficRole == server.TrafficRole || client.SessionCookieSHA256 == "" ||
 		client.SessionCookieSHA256 != server.SessionCookieSHA256 || client.Workload == nil || server.Workload == nil ||
-		client.LocalAggregate == nil || server.LocalAggregate == nil {
+		client.LocalAggregate == nil || server.LocalAggregate == nil ||
+		!client.LocalRoleVerified || !server.LocalRoleVerified {
 		return false
 	}
 	c, s := client.Workload, server.Workload
@@ -197,5 +205,69 @@ func TestNativeUDPReceiverPerStreamCoherence(t *testing.T) {
 	e = projectNativeThroughput(r, "server", "provided_native_server_report")
 	if e.Status != "complete" || e.LocalAggregate.Bytes != 360000 || e.StreamMetricStatus != "unverified_udp_receiver" || e.Streams[0].Metric != nil {
 		t.Fatal("inconsistent native UDP receiver stream became measured zero")
+	}
+}
+
+func TestNativeThroughputRoleProvenance(t *testing.T) {
+	for _, protocol := range []string{"TCP", "UDP"} {
+		for _, server := range []bool{false, true} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/server=%t/reverse=%t", protocol, server, reverse), func(t *testing.T) {
+					r := nativeEvidenceFixture(server, reverse, protocol)
+					localSender := (!server) != reverse
+					m := r.End.Received
+					if localSender {
+						m = r.End.Sent
+					}
+					for _, marker := range []*bool{nil, new(bool)} {
+						if marker != nil {
+							*marker = !localSender
+						}
+						m.Sender = marker
+						e := projectNativeThroughput(r, "", "test")
+						if e.Status == "complete" || e.LocalRoleVerified || e.LocalAggregate != nil {
+							t.Fatal("qualified a missing or contradictory aggregate role")
+						}
+					}
+					m.Sender = &localSender
+					e := projectNativeThroughput(r, "", "test")
+					if e.Status != "complete" || !e.LocalRoleVerified {
+						t.Fatal("failed to qualify valid local role")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestNativeReceiverMetricsAndStreamRole(t *testing.T) {
+	r := nativeEvidenceFixture(true, false, "UDP")
+	packets, lost, loss, jitter := uint64(300), int64(-1), -0.33, 0.14
+	r.End.Received.Packets, r.End.Received.LostPackets, r.End.Received.Loss, r.End.Received.Jitter = &packets, &lost, &loss, &jitter
+	r.End.Streams[0].UDP = r.End.Streams[0].Receiver
+	e := projectNativeThroughput(r, "server", "test")
+	m := e.LocalAggregate
+	if e.Status != "complete" || m == nil || m.Packets == nil || *m.Packets != packets ||
+		m.LostPackets == nil || *m.LostPackets != lost || m.LossPct == nil || *m.LossPct != loss ||
+		m.JitterMs == nil || *m.JitterMs != jitter || m.LossInterpretation != "native_signed_anomaly" {
+		t.Fatal("independent receiver metrics were not preserved")
+	}
+	sender := true
+	r.End.Streams[0].UDP.Sender = &sender
+	e = projectNativeThroughput(r, "server", "test")
+	if e.Streams[0].Metric != nil || e.StreamMetricStatus != "unverified_udp_receiver" {
+		t.Fatal("qualified a contradictory stream")
+	}
+	r = nativeEvidenceFixture(true, true, "TCP")
+	retransmits := uint64(7)
+	r.End.Sent.Retransmits = &retransmits
+	e = projectNativeThroughput(r, "server", "test")
+	if e.LocalAggregate == nil || e.LocalAggregate.Retransmits == nil || *e.LocalAggregate.Retransmits != retransmits {
+		t.Fatal("missing native sender retransmits")
+	}
+	r.End.Streams[0].Sender.Sender = nil
+	e = projectNativeThroughput(r, "server", "test")
+	if e.Streams[0].Metric != nil || e.StreamMetricStatus == "complete" {
+		t.Fatal("qualified TCP stream without role marker")
 	}
 }

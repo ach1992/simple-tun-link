@@ -41,7 +41,10 @@ func benchmarkContext(link domain.Link, iperf string, start, end time.Time) *thr
 }
 
 type linkThroughputResult struct {
+	Attempt            *throughputAttempt           `json:"attempt,omitempty"`
 	NativeEvidence     *nativeThroughputEvidence    `json:"native_evidence"`
+	RequestedTCPBlock  *int                         `json:"requested_tcp_block_bytes,omitempty"`
+	TCPBlockBytes      *int                         `json:"tcp_block_bytes,omitempty"`
 	RequestedPayload   *int                         `json:"requested_udp_payload_bytes,omitempty"`
 	Comparison         *throughputComparisonContext `json:"comparison_context,omitempty"`
 	Load               *throughputLoadObservation   `json:"load_observation,omitempty"`
@@ -70,6 +73,7 @@ type linkThroughputResult struct {
 }
 
 type linkThroughputBatch struct {
+	Attempt         *throughputAttempt     `json:"attempt,omitempty"`
 	SchemaVersion   int                    `json:"schema_version"`
 	Operation       string                 `json:"operation"`
 	LinkID          domain.LinkID          `json:"link_id"`
@@ -120,7 +124,9 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 	}
 	if t.Protocol != strings.ToUpper(o.protocol) || t.Streams != o.parallel || t.Duration != o.seconds ||
 		t.Reverse == nil || *t.Reverse != reverse || (t.Bidir != nil && *t.Bidir != 0) ||
-		(o.bitrate != nil && (t.Bitrate == nil || *t.Bitrate != float64(*o.bitrate))) {
+		(o.bitrate != nil && (t.Bitrate == nil || *t.Bitrate != float64(*o.bitrate))) ||
+		(o.tcpBlock != 0 && t.Blksize != o.tcpBlock) ||
+		(t.Bytes != nil && *t.Bytes != 0) || (t.Blocks != nil && *t.Blocks != 0) {
 		return linkThroughputResult{}, fmt.Errorf("iperf measurement does not match requested test")
 	}
 	for _, item := range []*iperfSummary{r.End.Sent, r.End.Received} {
@@ -157,6 +163,12 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 			q.LostPackets, q.Packets, q.Loss, q.Jitter
 	} else {
 		out.Retransmits = r.End.Sent.Retransmits
+		if o.tcpBlock != 0 {
+			out.RequestedTCPBlock = &o.tcpBlock
+		}
+		if t.Blksize > 0 {
+			out.TCPBlockBytes = &t.Blksize
+		}
 	}
 	return out, nil
 }

@@ -12,11 +12,24 @@ import (
 // VerifyPrivateLinkIdentity confirms the address, interface and route of an
 // already owner-verified private Link without sending traffic.
 func VerifyPrivateLinkIdentity(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (int, error) {
+	a, err := ObservePrivateLinkAttachment(ctx, link, iface, runner)
+	return a.MTU, err
+}
+
+// PrivateLinkAttachment is a passive exact-address and route observation.
+// It is not a backend ownership proof or a path MTU measurement.
+type PrivateLinkAttachment struct {
+	Interface string `json:"interface"`
+	IfIndex   int    `json:"ifindex"`
+	MTU       int    `json:"mtu"`
+}
+
+func ObservePrivateLinkAttachment(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (PrivateLinkAttachment, error) {
 	tunnel, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
 	if err != nil {
-		return 0, err
+		return PrivateLinkAttachment{}, err
 	}
-	return tunnel.MTU, nil
+	return PrivateLinkAttachment{Interface: tunnel.IfName, IfIndex: tunnel.IfIndex, MTU: tunnel.MTU}, nil
 }
 
 // A decoded conflicting observation is distinct from a failed command or
@@ -59,9 +72,16 @@ func verifyPrivateLinkInterface(ctx context.Context, link domain.Link, iface str
 // ownership verification, plus one full-size echo only when explicitly requested.
 // No carrier overhead or outer PMTU is inferred.
 func ObservePrivateLinkQuality(ctx context.Context, link domain.Link, iface string, runner linux.Runner, sampleInner bool) (Report, error) {
+	return ObservePrivateLinkQualityAtIndex(ctx, link, iface, runner, sampleInner, 0)
+}
+
+func ObservePrivateLinkQualityAtIndex(ctx context.Context, link domain.Link, iface string, runner linux.Runner, sampleInner bool, expectedIndex int) (Report, error) {
 	tunnel, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
 	if err != nil {
 		return Report{}, err
+	}
+	if expectedIndex > 0 && tunnel.IfIndex != expectedIndex {
+		return Report{}, errPrivateInterfaceConflict
 	}
 	prober, err := NewLinuxDFProber(link, LinuxProbeOptions{Runner: runner, Interface: iface})
 	if err != nil {

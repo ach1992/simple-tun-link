@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"strings"
 
@@ -28,6 +29,11 @@ type iperfReport struct {
 		SendBuffer    *uint64         `json:"sndbuf_actual"`
 		ReceiveBuffer *uint64         `json:"rcvbuf_actual"`
 		Test          *iperfTestStart `json:"test_start"`
+		TCPMSSDefault *int            `json:"tcp_mss_default"`
+		TCPMSS        *int            `json:"tcp_mss"`
+		Timestamp     *struct {
+			Unix *int64 `json:"timesecs"`
+		} `json:"timestamp"`
 	} `json:"start"`
 	End struct {
 		Sent     *iperfSummary `json:"sum_sent"`
@@ -86,30 +92,43 @@ type nativeThroughputEvidence struct {
 	LocalAggregate      *nativeThroughputMetric   `json:"local_aggregate,omitempty"`
 	Streams             []nativeThroughputStream  `json:"streams,omitempty"`
 	StreamMetricStatus  string                    `json:"stream_metric_status,omitempty"`
+	LocalRoleVerified   bool                      `json:"local_role_verified"`
+	NativeStartUnix     *int64                    `json:"native_start_unix,omitempty"`
 }
 
 type nativeThroughputWorkload struct {
-	Protocol       string   `json:"protocol"`
-	Parallel       int      `json:"parallel"`
-	Seconds        int      `json:"seconds"`
-	Reverse        bool     `json:"reverse"`
-	BlockBytes     *int     `json:"block_bytes,omitempty"`
-	TargetBitrate  *float64 `json:"target_bitrate_bps_per_stream,omitempty"`
-	FQRate         *float64 `json:"fq_rate_bps,omitempty"`
-	OmitSeconds    *int     `json:"omit_seconds,omitempty"`
-	ReportInterval *float64 `json:"report_interval_seconds,omitempty"`
-	TOS            *uint64  `json:"tos,omitempty"`
-	SocketBuffer   *uint64  `json:"socket_buffer_bytes,omitempty"`
-	SendBuffer     *uint64  `json:"send_buffer_bytes,omitempty"`
-	ReceiveBuffer  *uint64  `json:"receive_buffer_bytes,omitempty"`
+	Protocol         string   `json:"protocol"`
+	Parallel         int      `json:"parallel"`
+	Seconds          int      `json:"seconds"`
+	Reverse          bool     `json:"reverse"`
+	BlockBytes       *int     `json:"block_bytes,omitempty"`
+	TargetBitrate    *float64 `json:"target_bitrate_bps_per_stream,omitempty"`
+	FQRate           *float64 `json:"fq_rate_bps,omitempty"`
+	OmitSeconds      *int     `json:"omit_seconds,omitempty"`
+	ReportInterval   *float64 `json:"report_interval_seconds,omitempty"`
+	TOS              *uint64  `json:"tos,omitempty"`
+	SocketBuffer     *uint64  `json:"socket_buffer_bytes,omitempty"`
+	SendBuffer       *uint64  `json:"send_buffer_bytes,omitempty"`
+	ReceiveBuffer    *uint64  `json:"receive_buffer_bytes,omitempty"`
+	TargetBytes      *uint64  `json:"target_bytes,omitempty"`
+	TargetBlocks     *uint64  `json:"target_blocks,omitempty"`
+	Bidir            *int     `json:"bidir,omitempty"`
+	TCPControlMSS    *int     `json:"tcp_control_mss_default,omitempty"`
+	TCPConfiguredMSS *int     `json:"tcp_configured_mss,omitempty"`
 }
 
 type nativeThroughputMetric struct {
-	Bytes         uint64   `json:"bytes"`
-	Seconds       float64  `json:"seconds"`
-	BitsPerSecond float64  `json:"bits_per_second"`
-	Start         *float64 `json:"start_seconds,omitempty"`
-	End           *float64 `json:"end_seconds,omitempty"`
+	Bytes              uint64   `json:"bytes"`
+	Seconds            float64  `json:"seconds"`
+	BitsPerSecond      float64  `json:"bits_per_second"`
+	Start              *float64 `json:"start_seconds,omitempty"`
+	End                *float64 `json:"end_seconds,omitempty"`
+	Retransmits        *uint64  `json:"tcp_retransmits,omitempty"`
+	Packets            *uint64  `json:"udp_packets,omitempty"`
+	LostPackets        *int64   `json:"udp_lost_packets,omitempty"`
+	LossPct            *float64 `json:"udp_loss_pct,omitempty"`
+	JitterMs           *float64 `json:"udp_jitter_ms,omitempty"`
+	LossInterpretation string   `json:"udp_loss_interpretation,omitempty"`
 }
 
 type nativeThroughputStream struct {
@@ -127,8 +146,8 @@ func nativeAddrPort(host string, port int) (netip.AddrPort, bool) {
 	return netip.AddrPortFrom(a.Unmap(), uint16(port)), true
 }
 
-func nativeMetric(m *iperfSummary, seconds int) *nativeThroughputMetric {
-	if m == nil || m.Bytes == nil || m.Bitrate == nil || m.Seconds == nil ||
+func nativeMetric(m *iperfSummary, seconds int, localSender bool, protocol string) *nativeThroughputMetric {
+	if m == nil || m.Sender == nil || *m.Sender != localSender || m.Bytes == nil || m.Bitrate == nil || m.Seconds == nil ||
 		!finiteNonnegative(*m.Bitrate) || !finiteNonnegative(*m.Seconds) || *m.Seconds <= 0 ||
 		*m.Seconds > float64(seconds)+throughputBenchmarkOverhead.Seconds() {
 		return nil
@@ -136,6 +155,22 @@ func nativeMetric(m *iperfSummary, seconds int) *nativeThroughputMetric {
 	out := &nativeThroughputMetric{Bytes: *m.Bytes, Seconds: *m.Seconds, BitsPerSecond: *m.Bitrate}
 	if m.Start != nil && m.End != nil && finiteNonnegative(*m.Start) && finiteNonnegative(*m.End) && *m.End >= *m.Start {
 		out.Start, out.End = m.Start, m.End
+	}
+	if protocol == "TCP" && localSender {
+		out.Retransmits = m.Retransmits
+	}
+	if protocol == "UDP" {
+		out.Packets = m.Packets
+		if !localSender {
+			out.LostPackets = m.LostPackets
+			if m.Loss != nil && !math.IsNaN(*m.Loss) && !math.IsInf(*m.Loss, 0) && *m.Loss <= 100 {
+				out.LossPct = m.Loss
+			}
+			out.JitterMs = nativeOptionalRate(m.Jitter)
+			if (out.LostPackets != nil && *out.LostPackets < 0) || (out.LossPct != nil && *out.LossPct < 0) {
+				out.LossInterpretation = "native_signed_anomaly"
+			}
+		}
 	}
 	return out
 }
@@ -176,7 +211,19 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	e.Workload = &nativeThroughputWorkload{Protocol: strings.ToLower(t.Protocol), Parallel: t.Streams, Seconds: t.Duration,
 		Reverse: *t.Reverse == 1, TargetBitrate: nativeOptionalRate(t.Bitrate), FQRate: nativeOptionalRate(t.FQRate),
 		OmitSeconds: t.Omit, ReportInterval: nativeOptionalRate(t.Interval), TOS: t.TOS,
-		SocketBuffer: r.Start.SocketBuffer, SendBuffer: r.Start.SendBuffer, ReceiveBuffer: r.Start.ReceiveBuffer}
+		SocketBuffer: r.Start.SocketBuffer, SendBuffer: r.Start.SendBuffer, ReceiveBuffer: r.Start.ReceiveBuffer,
+		TargetBytes: t.Bytes, TargetBlocks: t.Blocks, Bidir: t.Bidir}
+	if t.Protocol == "TCP" {
+		if r.Start.TCPMSSDefault != nil && *r.Start.TCPMSSDefault > 0 {
+			e.Workload.TCPControlMSS = r.Start.TCPMSSDefault
+		}
+		if r.Start.TCPMSS != nil && *r.Start.TCPMSS > 0 {
+			e.Workload.TCPConfiguredMSS = r.Start.TCPMSS
+		}
+	}
+	if r.Start.Timestamp != nil && r.Start.Timestamp.Unix != nil && *r.Start.Timestamp.Unix > 0 {
+		e.NativeStartUnix = r.Start.Timestamp.Unix
+	}
 	if t.Blksize > 0 {
 		e.Workload.BlockBytes = &t.Blksize
 	}
@@ -200,7 +247,12 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 		e.TrafficRole = "sender"
 		localSummary = r.End.Sent
 	}
-	e.LocalAggregate = nativeMetric(localSummary, t.Duration)
+	// The selected TCP sum's flag describes the reporting endpoint's
+	// local test role; UDP sums instead carry sender/receiver flags.
+	// In both cases only the sum for the actual local role is eligible.
+	// Do not infer a missing native flag or qualify a contradictory one.
+	e.LocalAggregate = nativeMetric(localSummary, t.Duration, localSender, t.Protocol)
+	e.LocalRoleVerified = e.LocalAggregate != nil
 	// iperf3 generates a 36-byte cookie. Hash the actual cookie, not
 	// requested endpoint fields; never export the native token.
 	if len(r.Start.Cookie) == 36 {
@@ -228,7 +280,18 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	if len(e.Streams) != t.Streams {
 		return unavailable("native_stream_endpoints_incomplete")
 	}
-	if e.SessionCookieSHA256 == "" || e.ControlPeer == nil || e.LocalAggregate == nil || e.NativeVersion == "" {
+	if e.ControlPeer != nil {
+		for _, stream := range e.Streams {
+			if stream.Remote.Addr() != e.ControlPeer.Addr() ||
+				(e.EndpointRole == "client" && stream.Remote.Port() != e.ControlPeer.Port()) {
+				return unavailable("native_stream_control_peer_mismatch")
+			}
+		}
+	}
+	if !e.LocalRoleVerified {
+		return unavailable("native_local_metric_role_or_value_unverified")
+	}
+	if e.SessionCookieSHA256 == "" || e.ControlPeer == nil || e.NativeVersion == "" {
 		return unavailable("native_session_or_local_metric_unavailable")
 	}
 	if e.Workload.BlockBytes == nil || e.Workload.TargetBitrate == nil {
@@ -237,6 +300,7 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	e.StreamMetricStatus = "unavailable"
 	metrics := make(map[int]*nativeThroughputMetric, t.Streams)
 	duplicates := make(map[int]bool)
+	unexpectedMetric := false
 	for _, s := range r.End.Streams {
 		m := s.Receiver
 		if localSender {
@@ -244,17 +308,18 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 		}
 		if t.Protocol == "UDP" {
 			m = s.UDP
-			if m != nil && (m.Sender == nil || *m.Sender != localSender) {
-				continue
-			}
 		}
-		if m == nil || m.Socket == nil || !sockets[*m.Socket] {
+		if m == nil {
+			continue
+		}
+		if m.Socket == nil || !sockets[*m.Socket] {
+			unexpectedMetric = true
 			continue
 		}
 		if _, exists := metrics[*m.Socket]; exists {
 			duplicates[*m.Socket] = true
 		}
-		metrics[*m.Socket] = nativeMetric(m, t.Duration)
+		metrics[*m.Socket] = nativeMetric(m, t.Duration, localSender, t.Protocol)
 	}
 	count := 0
 	for i := range e.Streams {
@@ -266,7 +331,7 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 			count++
 		}
 	}
-	if count == len(e.Streams) {
+	if count == len(e.Streams) && !unexpectedMetric {
 		e.StreamMetricStatus = "complete"
 	} else if count > 0 {
 		e.StreamMetricStatus = "partial"
@@ -277,7 +342,7 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	// metrics only when all native roles, identities and byte totals agree.
 	if t.Protocol == "UDP" && !localSender {
 		total := uint64(0)
-		valid := count == len(e.Streams)
+		valid := count == len(e.Streams) && !unexpectedMetric
 		for _, stream := range e.Streams {
 			if stream.Metric == nil || stream.Metric.Bytes > ^uint64(0)-total {
 				valid = false

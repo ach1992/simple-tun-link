@@ -246,7 +246,7 @@ func TestThroughputRedactsToolErrorsAndFailsClosedOnMalformedMetrics(t *testing.
 	id := string(link.ID)
 	tool.errorText = "private_key=<SECRET> hostname=secret-peer"
 	code, out, errText := callThroughput([]string{"link", "throughput", id, "--confirm", id, "--json"}, opts)
-	if code == 0 || !strings.Contains(out, "throughput_server_unavailable") ||
+	if code == 0 || !strings.Contains(out, "throughput_native_failed") ||
 		strings.Contains(out+errText, "private_key") || strings.Contains(out+errText, "secret-peer") {
 		t.Fatalf("iperf3 error not redacted: code=%d out=%s err=%s", code, out, errText)
 	}
@@ -375,7 +375,7 @@ func TestThroughputVersionFailureRedactedAndNoUnboundFallback(t *testing.T) {
 	tool.errorText = "secret data connection failure"
 	code, out, errText = callThroughput([]string{"link", "throughput", id, "--confirm", id, "--json"}, opts)
 	if code == 0 || tool.calls != 1 || tool.versionCalls != 2 ||
-		!strings.Contains(out, "throughput_server_unavailable") ||
+		!strings.Contains(out, "throughput_native_failed") ||
 		strings.Contains(out+errText, "secret") {
 		t.Fatalf("client failure was retried or leaked: %d %s %s", code, out, errText)
 	}
@@ -402,9 +402,8 @@ func TestThroughputMASQUEBoundInterfaceUsesManagedTUN(t *testing.T) {
 	}
 }
 
-// Induce a committed-state change only after the final quality probe, when
-// canonical QUIC inspection has already completed but before throughput
-// acquires its traffic lease and checks the saved owner again.
+// Induce a committed-state change after the final quality probe, simulating
+// an out-of-band writer that bypasses the canonical traffic lease.
 type postProbeDriftRunner struct {
 	*localWSSHealthRunner
 	afterFifth func(context.Context) error
@@ -413,7 +412,7 @@ type postProbeDriftRunner struct {
 
 func (r *postProbeDriftRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
 	if name == "ip" && strings.Join(args, " ") == "-4 -json -statistics address show dev "+r.iface {
-		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":33,"ifname":%q,"mtu":1420,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":30}],"stats64":{"rx":{"bytes":100},"tx":{"bytes":100}}}]`, r.iface, r.addr))}, nil
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":88,"ifname":%q,"mtu":1420,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":30}],"stats64":{"rx":{"bytes":100},"tx":{"bytes":100}}}]`, r.iface, r.addr))}, nil
 	}
 	result, err := r.localWSSHealthRunner.Run(ctx, name, args...)
 	return r.triggerDrift(ctx, result, err)
@@ -435,8 +434,9 @@ func (r *postProbeDriftRunner) triggerDrift(ctx context.Context, result linux.Co
 }
 
 func TestQUICThroughputAvoidsNestedEngineLockAndDetectsStateDrift(t *testing.T) {
-	for _, changeState := range []bool{false, true} {
-		t.Run(fmt.Sprintf("change_state=%t", changeState), func(t *testing.T) {
+	for _, scenario := range []string{"current", "state_changed_during_probe", "state_changed_before_lease", "stale_revision"} {
+		changeState := scenario == "state_changed_during_probe"
+		t.Run(scenario, func(t *testing.T) {
 			opts, offer, _, _ := quicSavedUIFixture(t)
 			link := offer.Sender
 			iface, _ := wgbackend.InterfaceName(link.ID)
@@ -463,7 +463,18 @@ func TestQUICThroughputAvoidsNestedEngineLockAndDetectsStateDrift(t *testing.T) 
 					return app.QUICInspection{}, err
 				}
 
-				return app.QUICInspection{Interface: iface, IfIndex: 77,
+				if scenario == "state_changed_before_lease" {
+					err := state.NewFileStore(opts.stateRoot).Update(ctx, func(s *state.Snapshot) error {
+						r, _ := s.Find(link.ID)
+						r.Desired.DisplayName = "changed_before_lease"
+						s.Upsert(r)
+						return nil
+					})
+					if err != nil {
+						return app.QUICInspection{}, err
+					}
+				}
+				return app.QUICInspection{Interface: iface, IfIndex: 33,
 					KernelPresent: true, GuardActive: true, HelperActive: true, HelperLoaded: true}, nil
 			}
 			opts.quicHelperObserver = func(context.Context, domain.Link) (quichelper.HelperDiagnostics, error) {
@@ -499,12 +510,19 @@ func TestQUICThroughputAvoidsNestedEngineLockAndDetectsStateDrift(t *testing.T) 
 					t.Errorf("throughput traffic is not protected by Link lease: %v", err)
 				}
 			}
-			code, output, stderr := callThroughput([]string{
-				"link", "throughput", string(link.ID), "--confirm", string(link.ID), "--observe-load", "--json"}, opts)
+			args := []string{"link", "throughput", string(link.ID), "--confirm", string(link.ID), "--observe-load"}
+			if scenario == "stale_revision" {
+				args = append(args, "--expected-link", "v1:"+strings.Repeat("0", 64))
+			}
+			code, output, stderr := callThroughput(append(args, "--json"), opts)
 			if !unlocked {
 				t.Fatal("canonical QUIC observer never acquired own lease")
 			}
-			if changeState {
+			if scenario == "state_changed_before_lease" || scenario == "stale_revision" {
+				if code == 0 || runner.probes != 0 || tool.calls != 0 {
+					t.Fatalf("stale QUIC selection emitted traffic: %d probes=%d calls=%d %s", code, runner.probes, tool.calls, output)
+				}
+			} else if changeState {
 				if code == 0 || !strings.Contains(output, "throughput_state_changed") || tool.calls != 0 {
 					t.Fatalf("changed state launched client: code=%d output=%s calls=%d stderr=%s",
 						code, output, tool.calls, stderr)

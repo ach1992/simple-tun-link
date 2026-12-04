@@ -343,8 +343,9 @@ stl link list [--json]
 stl link status <link-id> [--sample <duration>] [--json]
 stl link diagnose <link-id> [--mtu <bytes> | --sample-inner-mtu] [--json]
 stl link diagnose --all [--timeout <duration>] [--parallel <positive-count>] [--json]
-stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]
+stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--tcp-block <bytes>] [--expected-link <revision>] [--expected-ifindex <index>] [--port <1..65535>] [--observe-load] [--json]
 stl link throughput-report --stdin --json
+stl link throughput-capabilities --json
 
 stl link preview --stdin [--json]
 stl link import --stdin --confirm <preview-token> [--json]
@@ -1191,6 +1192,24 @@ exit after a single one). For example:
 sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --direction both --seconds 30 --parallel 4 --json
 sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --protocol udp --direction receive --seconds 10 --parallel 2 --bitrate 125000000 --payload 1200 --json
 ~~~
+
+Machine clients can first call `stl link throughput-capabilities --json`:
+this does not read Link State or send Link traffic. The typed capability
+describes the invocation/report contract, the local iperf3 compatibility
+observation, supported workload ranges and explicit UDP rate requirement.
+A missing or unverified tool is not eligible for a native invocation.
+Use `--tcp-block <bytes>` for an exact TCP write block (native range
+1–1048576); `--payload` remains UDP-only. No omitted bitrate is silently
+converted to zero/unlimited. Requested and reported block lengths are
+separate fields.
+
+Machine clients may pass `--expected-link <revision>` from
+`link list --json` or `link status --json` (field `throughput_revision`),
+and optionally `--expected-ifindex <index>` from a current verified
+local activation observation. An explicitly stale revision or attachment
+is refused before active Link probes, using the existing Link lease.
+The ordinary confirmation-only invocation remains supported. See the
+[attempt and attachment contract](DIAGNOSTICS.md#throughput-machine-contract).
 
 The second example requests 125 Mbit/s **per stream** (250 Mbit/s total
 offered load), not guaranteed delivered throughput. UDP requires explicit

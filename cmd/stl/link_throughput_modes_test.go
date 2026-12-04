@@ -91,7 +91,7 @@ func TestThroughputSequentialDirectionsRetainFirstVerifiedObservation(t *testing
 				}
 			case "peer_failure":
 				if code == 0 || tool.calls != 2 || batch.Status != "partial" || len(batch.Measurements) != 1 ||
-					batch.FailedDirection != "peer_to_local" || batch.Reason != "throughput_server_unavailable" {
+					batch.FailedDirection != "peer_to_local" || batch.Reason != "throughput_native_failed" {
 					t.Fatalf("missing partial failure: %d %+v", code, batch)
 				}
 			case "route_drift":
