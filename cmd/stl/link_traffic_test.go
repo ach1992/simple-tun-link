@@ -59,6 +59,11 @@ func (r *passiveTrafficRunner) Run(_ context.Context, name string, args ...strin
 			index = 78
 		}
 		n := r.snapshots * 100
+		if r.mode == "repeat" {
+			// Distinct deltas in consecutive windows expose a reused baseline
+			// or stale result, independently of real elapsed-time jitter.
+			n = r.snapshots * r.snapshots * 100
+		}
 		if r.mode == "zero" {
 			n = 100
 		}
@@ -270,7 +275,7 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 		color bool
 	}{{"color", 90, true}, {"narrow_no_color", 45, false}} {
 		t.Run(v.name, func(t *testing.T) {
-			link, opts, r, store := trafficFixture(t, "measured")
+			link, opts, r, store := trafficFixture(t, "repeat")
 			before, err := store.Load(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -307,12 +312,29 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 			tty.expect("AVERAGE TRAFFIC")
 			tty.expect("Receive (RX)")
 			tty.expect("Transmit (TX)")
+			tty.expect("CHANGES DURING SAMPLE")
+			tty.expect("RX 300 / TX 600 bytes")
 			tty.expect("Interface drops")
+			tty.expect("CUMULATIVE COUNTERS")
+			tty.expect("RX 400 / TX 800 bytes")
 			tty.expect("TX queue length")
 			tty.expect("Qdisc drop change")
 			tty.expect("NEXT CHECK")
 			tty.expect("Sample traffic")
 			tty.expect("S = sample, Enter = back:")
+			tty.send("s")
+			tty.expect("Sample duration [3s]")
+			tty.send("20ms")
+			tty.expect("AVERAGE TRAFFIC")
+			tty.expect("Receive (RX)")
+			tty.expect("Transmit (TX)")
+			tty.expect("CHANGES DURING SAMPLE")
+			tty.expect("RX 700 / TX 1400 bytes")
+			tty.expect("CUMULATIVE COUNTERS")
+			tty.expect("RX 1600 / TX 3200 bytes")
+			tty.expect("Sample traffic")
+			tty.expect("S = sample, Enter = back:")
+			// Cancelling a further duration must not read another snapshot.
 			tty.send("s")
 			tty.expect("Sample duration [3s]")
 			tty.send("0")
@@ -331,8 +353,12 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 				t.Fatal("NO_COLOR emitted ANSI")
 			}
 			after, err := store.Load(t.Context())
-			if err != nil || !reflect.DeepEqual(before, after) || r.probes != 0 || r.snapshots != 2 || strings.Contains(tty.all, link.DisplayName) {
+			if err != nil || !reflect.DeepEqual(before, after) || r.probes != 0 || strings.Contains(tty.all, link.DisplayName) {
 				t.Fatal("interactive sample mutated State, probed peer, or leaked display name")
+			}
+			if r.snapshots != 4 || r.qdiscs != 4 || strings.Count(tty.all, "AVERAGE TRAFFIC") != 2 {
+				t.Fatalf("expected two complete independent windows and no third sample: snapshots=%d queues=%d results=%d",
+					r.snapshots, r.qdiscs, strings.Count(tty.all, "AVERAGE TRAFFIC"))
 			}
 		})
 	}
