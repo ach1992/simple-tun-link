@@ -357,7 +357,7 @@ holds the Link lifecycle lease longer.
 
 ### Throughput machine contract
 
-The read-only `throughput-capabilities` command has schema version 1,
+Since v0.1.40, the read-only `throughput-capabilities` command has schema version 1,
 advertises the native evidence and attempt schema versions, and separates
 contract support from the local tool's `available`, `missing`, or
 `unverified` status. It does not imply Link or peer readiness.

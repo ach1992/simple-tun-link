@@ -1193,7 +1193,7 @@ sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --direction both --
 sudo stl link throughput YOUR_LINK_ID --confirm YOUR_LINK_ID --protocol udp --direction receive --seconds 10 --parallel 2 --bitrate 125000000 --payload 1200 --json
 ~~~
 
-Machine clients can first call `stl link throughput-capabilities --json`:
+Since v0.1.40, machine clients can first call `stl link throughput-capabilities --json`:
 this does not read Link State or send Link traffic. The typed capability
 describes the invocation/report contract, the local iperf3 compatibility
 observation, supported workload ranges and explicit UDP rate requirement.
