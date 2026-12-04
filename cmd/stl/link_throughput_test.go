@@ -260,7 +260,7 @@ func TestThroughputRedactsToolErrorsAndFailsClosedOnMalformedMetrics(t *testing.
 		`not-json`,
 		strings.Repeat("x", 65<<10),
 	} {
-		if result, err := parseThroughputOutput([]byte(raw), throughputOptions{id: link.ID, seconds: 3, parallel: 1, port: 5201, protocol: "tcp"}, link.Backend, "local_to_peer"); err == nil {
+		if result, err := parseThroughputOutput([]byte(raw), throughputOptions{id: link.ID, seconds: 3, parallel: 1, port: 5201, protocol: "tcp"}, link.Backend, "local_to_peer", link.Addresses.Local.Addr(), link.Addresses.Peer.Addr()); err == nil {
 			t.Fatalf("unverified numeric output treated as measurement: %+v", result)
 		}
 	}

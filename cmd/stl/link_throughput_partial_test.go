@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -221,5 +222,88 @@ func TestThroughputTerminalPartialEvidenceAndAttachment(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Normalization of socket identities must not hide a positively observed
+// wrong endpoint. Exercise the actual command with synthetic native reports
+// (no real traffic) for both error and completed numeric paths.
+func TestThroughputEndpointConflictSurvivesInvalidStreamIdentity(t *testing.T) {
+	for _, identity := range []string{"duplicate_socket", "missing_socket", "negative_socket", "missing_local_port", "missing_remote_port", "missing_remote_address"} {
+		for _, conflict := range []bool{false, true} {
+			for _, failed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/conflict=%t/native_error=%t", identity, conflict, failed), func(t *testing.T) {
+					_, link, opts, tool, _ := fixtureThroughput(t)
+					r := partialFixtureReport(t, link, false)
+					row := r.Start.Connected[0]
+					switch identity {
+					case "missing_socket":
+						row.Socket = nil
+					case "negative_socket":
+						negative := -1
+						row.Socket = &negative
+					case "missing_local_port":
+						row.LocalPort = 0
+					case "missing_remote_port":
+						row.RemotePort = 0
+					case "missing_remote_address":
+						row.RemoteHost = ""
+					}
+					if conflict {
+						if identity == "missing_remote_address" {
+							row.RemotePort = 5202
+						} else if identity == "missing_remote_port" {
+							row.RemoteHost = "192.0.2.44"
+						} else if identity == "missing_local_port" {
+							row.LocalHost = "192.0.2.45"
+						} else {
+							row.RemoteHost = "192.0.2.44"
+						}
+					}
+					r.Start.Connected = append(r.Start.Connected, row)
+					if failed {
+						r.Error = "RAW_PRIVATE_ERROR"
+					}
+					tool.output = nativeFixtureJSON(t, r)
+					id := string(link.ID)
+					code, raw, stderr := callThroughput([]string{"link", "throughput", id, "--confirm", id, "--json"}, opts)
+					var report struct {
+						Attempt      throughputAttempt         `json:"attempt"`
+						Native       *nativeThroughputEvidence `json:"native_evidence"`
+						ReceivedMbps *float64                  `json:"received_mbps"`
+					}
+					if err := json.Unmarshal([]byte(raw), &report); err != nil || stderr != "" || tool.calls != 1 {
+						t.Fatalf("invalid invocation receipt: code=%d err=%v", code, err)
+					}
+					if (code != 0) != (failed || conflict) {
+						t.Fatalf("endpoint mismatch was hidden or unknown-only inventory rejected: code=%d", code)
+					}
+					e := report.Native
+					if failed || conflict {
+						e = report.Attempt.PartialNativeEvidence
+						if report.Native != nil || report.ReceivedMbps != nil || report.Attempt.Outcome != "failed" {
+							t.Fatal("failed report published completed numeric measurement")
+						}
+					} else if report.ReceivedMbps == nil || *report.ReceivedMbps <= 0 {
+						t.Fatal("useful legacy result lost for unknown-only inventory")
+					}
+					if e == nil || e.Status == "complete" || e.SessionCookieSHA256 == "" || e.NativeVersion != "3.18" ||
+						e.Workload == nil || e.NativeStartUnix == nil || *e.NativeStartUnix != 1700000000 {
+						t.Fatal("safe native start evidence lost or falsely completed")
+					}
+					if conflict {
+						if e.Reason != "native_client_endpoint_mismatch" || e.ControlPeer != nil || e.LocalAggregate != nil || e.LocalRoleVerified || len(e.Streams) != 0 {
+							t.Fatal("known contradiction retained selected-Link endpoint or aggregate attribution")
+						}
+					} else if e.LocalAggregate == nil || !e.LocalRoleVerified || e.ControlPeer == nil || len(e.Streams) != 0 {
+						t.Fatal("unknown-only identity lost valid local aggregate or published ambiguous stream inventory")
+					}
+					if strings.Contains(raw, evidenceFixtureCookie) || strings.Contains(raw, "RAW_PRIVATE_ERROR") ||
+						strings.Contains(raw, "192.0.2.44") || strings.Contains(raw, "192.0.2.45") {
+						t.Fatal("native private text or foreign endpoint leaked")
+					}
+				})
+			}
+		}
 	}
 }

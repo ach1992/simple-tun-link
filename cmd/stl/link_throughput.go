@@ -552,18 +552,19 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 				fmt.Sprintf("Use compatible iperf3 and have the authorized peer explicitly listen on its Link Address port %d; STL never starts a server.", o.port))
 		}
 		attempt.Stage = "result_verification"
-		projected, err := parseThroughputOutput(result.Stdout, o, record.Desired.Backend, direction)
+		projected, err := parseThroughputOutput(result.Stdout, o, record.Desired.Backend, direction,
+			record.Desired.Addresses.Local.Addr(), record.Desired.Addresses.Peer.Addr())
 		if ctx.Err() != nil {
 			return fail(direction, stlerr.CodeInspect, "throughput_interrupted", "operation expired before results were verified",
 				"Recheck the Link and explicitly retry; the expired observation was not published.")
 		}
+		if errors.Is(err, errNativeClientEndpointConflict) {
+			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "native data sockets contradict the verified Link endpoints",
+				"Inspect the local tool, route and separately managed peer listener before retrying.")
+		}
 		if err != nil {
 			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
 				"Inspect the separately managed peer listener and explicitly retry.")
-		}
-		if !projected.NativeEvidence.matchesClientEndpoints(record.Desired.Addresses.Local.Addr(), record.Desired.Addresses.Peer.Addr(), o.port) {
-			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "native data sockets contradict the verified Link endpoints",
-				"Inspect the local tool, route and separately managed peer listener before retrying.")
 		}
 		after, afterErr := diagnostics.ObservePrivateLinkAttachment(ctx, record.Desired, iface, runner)
 		if after.IfIndex > 0 && safeThroughputInterface(after.Interface) {

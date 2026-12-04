@@ -390,9 +390,16 @@ measurement. A parseable failed native report retains independently
 validated session digest, version, start time, workload, endpoint and
 local metrics when available; mismatching endpoint attribution and
 ambiguous stream inventory are not published as selected-Link evidence.
-Raw native errors and cookies never appear. The second direction retains
-the first completed receipt and reports its own failed attempt; it does
-not repeat preflight.
+A known mismatching decoded address or remote port is checked before
+stream identity normalization, even when that row lacks a valid socket or
+complete tuple. Both completed numeric and partial paths share this
+check. A contradiction prevents selected-Link numeric success and
+suppresses endpoint/aggregate attribution in the failed receipt
+(`native_client_endpoint_mismatch`); unknown-only inventory remains
+unqualified for independent correlation without discarding safe numeric
+or start evidence. Raw native errors and cookies never appear.
+The second direction retains the first completed receipt and reports its
+own failed attempt; it does not repeat preflight.
 
 The `attempt.attachment` contains admitted addresses/interface, the
 optional selected passive attachment (retained even if later preflight

@@ -98,7 +98,7 @@ func TestNativeThroughputEndpointEvidence(t *testing.T) {
 			if !nativeEvidencePairCorrelates(c, s) || c.Streams[0].Socket == s.Streams[0].Socket ||
 				c.PeerCorrelation != "not_performed" || s.PeerCorrelation != "not_performed" ||
 				c.StreamMetricStatus != "complete" || s.StreamMetricStatus != "complete" ||
-				!c.matchesClientEndpoints(netip.MustParseAddr("10.70.0.1"), netip.MustParseAddr("10.70.0.2"), 5201) {
+				cr.conflictsWithClientEndpoints(netip.MustParseAddr("10.70.0.1"), netip.MustParseAddr("10.70.0.2"), 5201) {
 				t.Fatalf("uncorrelatable evidence: %+v %+v", c, s)
 			}
 			receiver := s
@@ -149,7 +149,7 @@ func TestNativeThroughputMissingOrConflictingClientEvidence(t *testing.T) {
 		t.Fatalf("contradictory native endpoint was not rejected: %d %s %s", code, output, stderr)
 	}
 	o := throughputOptions{id: link.ID, seconds: 3, parallel: 1, port: 5201, protocol: "tcp"}
-	legacy, err := parseThroughputOutput([]byte(goodIperfJSON), o, domain.BackendGRE, "local_to_peer")
+	legacy, err := parseThroughputOutput([]byte(goodIperfJSON), o, domain.BackendGRE, "local_to_peer", link.Addresses.Local.Addr(), link.Addresses.Peer.Addr())
 	if err != nil || legacy.NativeEvidence == nil || legacy.NativeEvidence.Status == "complete" ||
 		legacy.NativeEvidence.PeerCorrelation != "not_performed" || legacy.ReceivedBytes != 3712500 {
 		t.Fatal("missing native evidence changed legacy aggregate or was qualified", err)
@@ -269,5 +269,35 @@ func TestNativeReceiverMetricsAndStreamRole(t *testing.T) {
 	e = projectNativeThroughput(r, "server", "test")
 	if e.Streams[0].Metric != nil || e.StreamMetricStatus == "complete" {
 		t.Fatal("qualified TCP stream without role marker")
+	}
+}
+
+// Control-peer fields are independent observations too. Invalid or absent
+// fields must neither conceal a valid contradiction nor invent one.
+func TestNativeClientControlEndpointPartialFields(t *testing.T) {
+	local, peer := netip.MustParseAddr("10.70.0.1"), netip.MustParseAddr("10.70.0.2")
+	for _, tc := range []struct {
+		name, host string
+		port       int
+		conflict   bool
+	}{
+		{"matching_mapped", "::ffff:10.70.0.2", 5201, false},
+		{"missing_port", "10.70.0.2", 0, false},
+		{"missing_address", "", 5201, false},
+		{"malformed_address", "invalid", 5201, false},
+		{"unspecified_address", "0.0.0.0", 5201, false},
+		{"invalid_port", "10.70.0.2", 65536, false},
+		{"address_conflict_without_port", "192.0.2.44", 0, true},
+		{"address_conflict_with_invalid_port", "192.0.2.44", 65536, true},
+		{"port_conflict_without_address", "", 5202, true},
+		{"port_conflict_with_invalid_address", "invalid", 5202, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := nativeEvidenceFixture(false, false, "TCP")
+			r.Start.Connecting = &iperfEndpoint{Host: tc.host, Port: tc.port}
+			if r.conflictsWithClientEndpoints(local, peer, 5201) != tc.conflict {
+				t.Fatal("independently decoded control peer evidence misclassified")
+			}
+		})
 	}
 }

@@ -78,23 +78,22 @@ type iperfSocket struct {
 // A cookie digest correlates native sessions; it is not authentication.
 // Socket numbers identify streams only within this report, not across hosts.
 type nativeThroughputEvidence struct {
-	Version                int                       `json:"evidence_schema_version"`
-	Status                 string                    `json:"status"`
-	Reason                 string                    `json:"reason,omitempty"`
-	Origin                 string                    `json:"report_origin"`
-	PeerCorrelation        string                    `json:"peer_correlation"`
-	SessionCookieSHA256    string                    `json:"session_cookie_sha256,omitempty"`
-	NativeVersion          string                    `json:"iperf3_version,omitempty"`
-	EndpointRole           string                    `json:"endpoint_role,omitempty"`
-	TrafficRole            string                    `json:"traffic_role,omitempty"`
-	Workload               *nativeThroughputWorkload `json:"reported_workload,omitempty"`
-	ControlPeer            *netip.AddrPort           `json:"observed_control_peer,omitempty"`
-	LocalAggregate         *nativeThroughputMetric   `json:"local_aggregate,omitempty"`
-	Streams                []nativeThroughputStream  `json:"streams,omitempty"`
-	StreamMetricStatus     string                    `json:"stream_metric_status,omitempty"`
-	LocalRoleVerified      bool                      `json:"local_role_verified"`
-	NativeStartUnix        *int64                    `json:"native_start_unix,omitempty"`
-	streamInventoryInvalid bool
+	Version             int                       `json:"evidence_schema_version"`
+	Status              string                    `json:"status"`
+	Reason              string                    `json:"reason,omitempty"`
+	Origin              string                    `json:"report_origin"`
+	PeerCorrelation     string                    `json:"peer_correlation"`
+	SessionCookieSHA256 string                    `json:"session_cookie_sha256,omitempty"`
+	NativeVersion       string                    `json:"iperf3_version,omitempty"`
+	EndpointRole        string                    `json:"endpoint_role,omitempty"`
+	TrafficRole         string                    `json:"traffic_role,omitempty"`
+	Workload            *nativeThroughputWorkload `json:"reported_workload,omitempty"`
+	ControlPeer         *netip.AddrPort           `json:"observed_control_peer,omitempty"`
+	LocalAggregate      *nativeThroughputMetric   `json:"local_aggregate,omitempty"`
+	Streams             []nativeThroughputStream  `json:"streams,omitempty"`
+	StreamMetricStatus  string                    `json:"stream_metric_status,omitempty"`
+	LocalRoleVerified   bool                      `json:"local_role_verified"`
+	NativeStartUnix     *int64                    `json:"native_start_unix,omitempty"`
 }
 
 type nativeThroughputWorkload struct {
@@ -139,12 +138,24 @@ type nativeThroughputStream struct {
 	Metric *nativeThroughputMetric `json:"local_metric,omitempty"`
 }
 
-func nativeAddrPort(host string, port int) (netip.AddrPort, bool) {
+// An independently decodable address remains useful even when the other
+// fields of its socket tuple are missing or invalid.
+func nativeAddr(host string) (netip.Addr, bool) {
 	a, err := netip.ParseAddr(host)
-	if err != nil || a.Zone() != "" || a.Unmap().IsUnspecified() || port <= 0 || port > 65535 {
+	if err != nil || a.Zone() != "" || a.Unmap().IsUnspecified() {
+		return netip.Addr{}, false
+	}
+	return a.Unmap(), true
+}
+
+func validNativePort(port int) bool { return port > 0 && port <= 65535 }
+
+func nativeAddrPort(host string, port int) (netip.AddrPort, bool) {
+	a, ok := nativeAddr(host)
+	if !ok || !validNativePort(port) {
 		return netip.AddrPort{}, false
 	}
-	return netip.AddrPortFrom(a.Unmap(), uint16(port)), true
+	return netip.AddrPortFrom(a, uint16(port)), true
 }
 
 func nativeMetric(m *iperfSummary, seconds int, localSender bool, protocol string) *nativeThroughputMetric {
@@ -218,17 +229,25 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	type tuple struct{ Local, Remote netip.AddrPort }
 	tuples := make(map[tuple]bool)
 	sockets := make(map[int]bool)
+	invalidStreams := false
 
 	for _, c := range r.Start.Connected {
 		local, lok := nativeAddrPort(c.LocalHost, c.LocalPort)
 		remote, rok := nativeAddrPort(c.RemoteHost, c.RemotePort)
 		key := tuple{local, remote}
 		if !lok || !rok || c.Socket == nil || *c.Socket < 0 || sockets[*c.Socket] || tuples[key] {
-			e.streamInventoryInvalid = true
+			invalidStreams = true
 			continue
 		}
 		sockets[*c.Socket], tuples[key] = true, true
 		e.Streams = append(e.Streams, nativeThroughputStream{Socket: *c.Socket, Local: local, Remote: remote})
+	}
+	// The first row of a repeated socket/tuple is not privileged over
+	// later rows. Do not publish an ambiguous inventory, even in legacy
+	// numeric results. Client endpoint contradictions are checked on the
+	// decoded report, independently of this normalization.
+	if invalidStreams {
+		e.Streams = nil
 	}
 	if r.Start.Test == nil {
 		return unavailable("native_report_incomplete")
@@ -290,7 +309,7 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	// Do not infer a missing native flag or qualify a contradictory one.
 	e.LocalAggregate = nativeMetric(localSummary, t.Duration, localSender, t.Protocol)
 	e.LocalRoleVerified = e.LocalAggregate != nil
-	if e.streamInventoryInvalid {
+	if invalidStreams {
 		return unavailable("native_stream_endpoints_unverified")
 	}
 	if len(e.Streams) != t.Streams {
@@ -380,24 +399,31 @@ func projectNativeThroughput(r iperfReport, expectedRole, origin string) *native
 	return e
 }
 
-// A contradictory observed client endpoint is a failed measurement, rather
-// than an otherwise successful aggregate attributed to a different Link.
-func (e *nativeThroughputEvidence) matchesClientEndpoints(local, peer netip.Addr, port int) bool {
-	if e == nil {
+// Check the decoded native report, not the normalized stream inventory.
+// A valid address or remote port that contradicts the selected Link is
+// positive evidence even when its socket identity or the rest of its tuple
+// cannot be qualified. Unknown fields do not by themselves imply a mismatch.
+// Both ordinary numeric results and failed-attempt receipts use this check.
+func (r *iperfReport) conflictsWithClientEndpoints(local, peer netip.Addr, port int) bool {
+	if r.Start.Accepted != nil && r.Start.Connecting == nil {
 		return true
 	}
-	if e.EndpointRole != "" && e.EndpointRole != "client" {
-		return false
+	addressConflict := func(host string, expected netip.Addr) bool {
+		observed, ok := nativeAddr(host)
+		return ok && observed != expected.Unmap()
 	}
-	if e.ControlPeer != nil && (e.ControlPeer.Addr() != peer.Unmap() || int(e.ControlPeer.Port()) != port) {
-		return false
+	remoteConflict := func(host string, observedPort int) bool {
+		return addressConflict(host, peer) || (validNativePort(observedPort) && observedPort != port)
 	}
-	for _, s := range e.Streams {
-		if s.Local.Addr() != local.Unmap() || s.Remote.Addr() != peer.Unmap() || int(s.Remote.Port()) != port {
-			return false
+	if c := r.Start.Connecting; c != nil && remoteConflict(c.Host, c.Port) {
+		return true
+	}
+	for _, s := range r.Start.Connected {
+		if addressConflict(s.LocalHost, local) || remoteConflict(s.RemoteHost, s.RemotePort) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // Project one independently captured native server report without starting

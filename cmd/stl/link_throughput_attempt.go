@@ -138,19 +138,19 @@ func partialThroughputNativeEvidence(raw []byte, o throughputOptions, local, pee
 	if json.Unmarshal(raw, &r) != nil {
 		return nil
 	}
+	conflict := r.conflictsWithClientEndpoints(local, peer, o.port)
 	e := projectNativeThroughput(r, "client", "stl_client_invocation")
 	// A failed attempt cannot qualify as a completed sample, even if
 	// the native document contains complete-looking aggregates.
-	if !e.matchesClientEndpoints(local, peer, o.port) || e.EndpointRole != "client" {
+	if conflict || e.EndpointRole != "client" {
 		e.Reason = "native_client_endpoint_unverified"
+		if conflict {
+			e.Reason = "native_client_endpoint_mismatch"
+		}
 		// Do not export foreign endpoints or attribute their metrics to
 		// the selected Link. Session/workload/time remain native facts.
 		e.ControlPeer, e.Streams, e.LocalAggregate = nil, nil, nil
 		e.LocalRoleVerified, e.StreamMetricStatus = false, ""
-	} else if e.streamInventoryInvalid {
-		// A repeated socket or tuple is ambiguous, including the first
-		// occurrence. Retain independent aggregate and start metadata.
-		e.Streams, e.StreamMetricStatus = nil, ""
 	}
 	if e.Reason == "" {
 		e.Reason = "native_attempt_not_verified"

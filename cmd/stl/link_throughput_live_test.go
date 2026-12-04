@@ -100,7 +100,7 @@ func TestThroughputLiveIperfLoopback(t *testing.T) {
 
 func verifyNativeEndpointPair(t *testing.T, clientRaw, serverRaw []byte, o throughputOptions, direction, local, peer string) {
 	t.Helper()
-	got, err := parseThroughputOutput(clientRaw, o, domain.BackendGRE, direction)
+	got, err := parseThroughputOutput(clientRaw, o, domain.BackendGRE, direction, netip.MustParseAddr(local), netip.MustParseAddr(peer))
 	if err != nil || got.ReceivedBytes == 0 || got.SentBytes == 0 || got.Direction != direction ||
 		(o.protocol == "udp" && (got.UDPJitterMs == nil || got.UDPLossPct == nil || got.PayloadBytes == nil)) {
 		t.Fatalf("real tool output did not project correctly: %v", err)
@@ -114,7 +114,7 @@ func verifyNativeEndpointPair(t *testing.T, clientRaw, serverRaw []byte, o throu
 		t.Fatalf("independent server projection failed: code=%d error=%v", code, err)
 	}
 	c, s := got.NativeEvidence, peerReport.Evidence
-	if !nativeEvidencePairCorrelates(c, s) || !c.matchesClientEndpoints(netip.MustParseAddr(local), netip.MustParseAddr(peer), o.port) {
+	if !nativeEvidencePairCorrelates(c, s) {
 		t.Fatal("native independent endpoint evidence did not correlate")
 	}
 	var nativeReceiver iperfReport
@@ -228,7 +228,7 @@ func TestThroughputLiveObservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := parseThroughputOutput(result.Stdout, opts, link.Backend, "local_to_peer")
+	m, err := parseThroughputOutput(result.Stdout, opts, link.Backend, "local_to_peer", link.Addresses.Local.Addr(), link.Addresses.Peer.Addr())
 	if err != nil || m.ReceivedBytes == 0 {
 		t.Fatalf("transfer not verified: %+v %v", m, err)
 	}

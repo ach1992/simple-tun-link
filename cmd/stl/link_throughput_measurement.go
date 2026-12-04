@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -106,16 +108,21 @@ func finiteNonnegative(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
+var errNativeClientEndpointConflict = errors.New("native client endpoint contradicts selected Link")
+
 // Return only the verified numerical projection, never raw peer metadata or
 // tool errors. Sender/receiver are traffic endpoints, not necessarily the
 // machine running this command.
-func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backend, direction string) (linkThroughputResult, error) {
+func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backend, direction string, local, peer netip.Addr) (linkThroughputResult, error) {
 	if len(raw) == 0 || len(raw) > o.captureLimit() {
 		return linkThroughputResult{}, fmt.Errorf("unverified throughput output length")
 	}
 	var r iperfReport
 	if json.Unmarshal(raw, &r) != nil || r.Error != "" || r.End.Sent == nil || r.End.Received == nil || r.Start.Test == nil {
 		return linkThroughputResult{}, fmt.Errorf("unverified iperf completion")
+	}
+	if r.conflictsWithClientEndpoints(local, peer, o.port) {
+		return linkThroughputResult{}, errNativeClientEndpointConflict
 	}
 	t := r.Start.Test
 	reverse := 0
