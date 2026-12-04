@@ -1170,7 +1170,7 @@ infer contracts for other unverified release tags.
 
 ### Current State compatibility and rollback
 
-Stable **v0.1.38 writes State v11** on successful State mutation and reads
+Since Stable **v0.1.38**, STL writes **State v11** on successful State mutation and reads
 valid historical State v1–v10. State v8 added local pause intent, v9 local TX
 Queue policy, v10 staged replacement journals, and v11 separates original
 MASQUE material MTU from endpoint-local helper startup MTU and binds tuning
@@ -1180,7 +1180,8 @@ rewrite State; older saved Links retain their applicable legacy intent and
 protected material.
 
 **Do not treat installer binary rollback as State rollback.** Once v0.1.38
-has written State v11, a pre-v11 reader (including v0.1.37) cannot manage it.
+or a later v11 writer has written State v11, a pre-v11 reader (including
+v0.1.37) cannot manage it.
 On a failed new-version rollout, prefer a verified
 **schema-compatible roll-forward** after reconciling installer transaction journals,
 installed executable identity, protected State and systemd/Link ownership. An

@@ -357,7 +357,7 @@ holds the Link lifecycle lease longer.
 
 ### Independent endpoint throughput evidence
 
-The existing numerical throughput result is unchanged. Each completed
+Since v0.1.39, the existing numerical throughput result is unchanged. Each completed
 direction also includes `native_evidence.evidence_schema_version: 1`;
 `requested_udp_payload_bytes` is present when an explicit UDP payload was
 requested, distinct from the tool's actual selected `udp_payload_bytes`.

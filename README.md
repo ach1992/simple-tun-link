@@ -153,11 +153,17 @@ output. `status` checks local ownership/state; `diagnose`
 also probes peer reachability, so neither should be mistaken for
 a complete application test.
 
+**Since v0.1.39:** select a tunnel in **My tunnels**, then choose
+**Live traffic** to observe local RX/TX without sending test packets.
+See [passive traffic sampling](docs/CLI.md#passive-traffic-sample).
+
 For an **optional throughput test**, first run an `iperf3` listener
 on the peer's actual private address; then use the confirmed
 `stl link throughput` operation described in
 [connectivity diagnostics](docs/CLI.md#diagnostics-and-explicit-traffic).
 Choose TCP/UDP, direction, duration, streams and offered rate as needed. Add `--observe-load` for concurrent private RTT/loss samples and local counter deltas. This generates deliberate test traffic and is not required for normal use.
+Since v0.1.39, the machine-readable output also supports
+[independent endpoint throughput evidence](docs/DIAGNOSTICS.md#independent-endpoint-throughput-evidence).
 
 **Since v0.1.38:** selected-Link
 [Repair and local MTU edit](docs/CLI.md#repair-and-endpoint-local-mtu-edit),
