@@ -93,10 +93,63 @@ func TestQUICManagedLabCLI(t *testing.T) {
 		}
 		return nil
 	}
-	if code := runWithRuntimeInput(args, os.Stdin, os.Stdout, os.Stderr, runtime); code != 0 {
+	// Only this tagged fixture admits an externally selected context
+	// window or a controlled delay in the real native version read.
+	// Neither is a product timeout or a new CLI option.
+	var code int
+	windowRaw, delayRaw := os.Getenv("STL_QUIC_LAB_WINDOW_MS"), os.Getenv("STL_QUIC_LAB_VERSION_DELAY_MS")
+	if windowRaw != "" || delayRaw != "" {
+		if len(args) < 2 || args[0] != "link" || args[1] != "throughput" {
+			t.Fatal("test-only timing controls require throughput")
+		}
+		o, _, issue := parseThroughputArgs(args[1:])
+		if issue != nil {
+			t.Fatal("invalid fixture workload")
+		}
+		window, windowErr := strconv.Atoi(windowRaw)
+		if windowErr != nil || window <= 0 {
+			t.Fatal("positive selected fixture window required")
+		}
+		if delayRaw != "" {
+			delay, delayErr := strconv.Atoi(delayRaw)
+			if delayErr != nil || delay <= 0 {
+				t.Fatal("positive fixture verification delay required")
+			}
+			runtime.throughputRunner = quicLabDelayedThroughputRunner{
+				ExecRunner: linux.ExecRunner{ParentBound: true, Timeout: time.Duration(o.seconds)*time.Second + throughputBenchmarkOverhead},
+				delay:      time.Duration(delay) * time.Millisecond,
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(window)*time.Millisecond)
+		code = linkThroughputWithContext(ctx, args[1:], os.Stdout, os.Stderr, runtime)
+		cancel()
+	} else {
+		code = runWithRuntimeInput(args, os.Stdin, os.Stdout, os.Stderr, runtime)
+	}
+	if code != 0 {
 		trace.report(root, store, keys, args)
 		t.Fatalf("managed CLI exit=%d", code)
 	}
+}
+
+// The only synthetic input is the elapsed local delay. All successful
+// version reads, diagnostic probes, native clients and receipts are real.
+type quicLabDelayedThroughputRunner struct {
+	linux.ExecRunner
+	delay time.Duration
+}
+
+func (r quicLabDelayedThroughputRunner) RunBounded(ctx context.Context, limits linux.CaptureLimits, name string, args ...string) (linux.CommandResult, error) {
+	if name == "iperf3" && len(args) == 1 && args[0] == "--version" {
+		timer := time.NewTimer(r.delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return linux.CommandResult{Execution: &linux.ProcessExecution{}}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return r.ExecRunner.RunBounded(ctx, limits, name, args...)
 }
 
 // Diagnostics exist only in this tagged fixture. They never print a raw

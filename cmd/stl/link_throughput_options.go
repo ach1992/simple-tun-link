@@ -13,7 +13,8 @@ import (
 const (
 	maxThroughputSeconds = 86400
 	maxThroughputStreams = 128
-	throughputUsage      = "stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--port <1..65535>] [--observe-load] [--json]"
+	maxTCPBlockBytes     = 1 << 20
+	throughputUsage      = "stl link throughput <link-id> --confirm <link-id> [--seconds <1..86400>] [--direction send|receive|both] [--protocol tcp|udp] [--parallel <1..128>] [--bitrate <bits/s per stream>] [--payload <UDP bytes>] [--tcp-block <bytes>] [--expected-link <revision>] [--expected-ifindex <index>] [--port <1..65535>] [--observe-load] [--json]"
 )
 
 type throughputOptions struct {
@@ -22,6 +23,8 @@ type throughputOptions struct {
 	protocol, direction              string
 	bitrate                          *uint64
 	observeLoad                      bool
+	tcpBlock, expectedIfIndex        int
+	expectedRevision                 string
 }
 
 func (o throughputOptions) directions() []string {
@@ -67,6 +70,9 @@ func (o throughputOptions) clientArgs(local, peer, iface, direction string) []st
 		if o.payload != 0 {
 			args = append(args, "--length", strconv.Itoa(o.payload))
 		}
+	}
+	if o.protocol == "tcp" && o.tcpBlock != 0 {
+		args = append(args, "--length", strconv.Itoa(o.tcpBlock))
 	}
 	if direction == "peer_to_local" {
 		args = append(args, "--reverse")
@@ -131,7 +137,12 @@ func parseThroughputArgs(args []string) (throughputOptions, bool, *stlerr.Error)
 				return o, isJSON, usageError
 			}
 			o.protocol = value
-		case "--seconds", "--parallel", "--port", "--payload":
+		case "--expected-link":
+			if !validThroughputRevision(value) {
+				return o, isJSON, usageError
+			}
+			o.expectedRevision = value
+		case "--seconds", "--parallel", "--port", "--payload", "--tcp-block", "--expected-ifindex":
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 {
 				return o, isJSON, usageError
@@ -152,6 +163,13 @@ func parseThroughputArgs(args []string) (throughputOptions, bool, *stlerr.Error)
 					return o, isJSON, usageError
 				}
 				o.port = n
+			case "--tcp-block":
+				if n > maxTCPBlockBytes {
+					return o, isJSON, usageError
+				}
+				o.tcpBlock = n
+			case "--expected-ifindex":
+				o.expectedIfIndex = n
 			case "--payload":
 				// iperf UDP timestamp/counter header and IPv4 UDP payload bounds.
 				if n < 16 || n > 65507 {
@@ -174,7 +192,7 @@ func parseThroughputArgs(args []string) (throughputOptions, bool, *stlerr.Error)
 	}
 	// An offered UDP load, including an explicitly unlimited test, must
 	// be deliberate. Do not silently substitute the tool's default rate.
-	if (o.protocol == "udp" && o.bitrate == nil) || (o.protocol != "udp" && o.payload != 0) {
+	if (o.protocol == "udp" && o.bitrate == nil) || (o.protocol != "udp" && o.payload != 0) || (o.protocol != "tcp" && o.tcpBlock != 0) || (o.expectedIfIndex != 0 && o.expectedRevision == "") {
 		return o, isJSON, usageError
 	}
 	return o, isJSON, nil

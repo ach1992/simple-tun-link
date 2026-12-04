@@ -355,6 +355,79 @@ route and saved identity between the two sequential tests. SIGINT and
 SIGTERM cancel the command and its subprocess; a long test deliberately
 holds the Link lifecycle lease longer.
 
+### Throughput machine contract
+
+The read-only `throughput-capabilities` command has schema version 1,
+advertises the native evidence and attempt schema versions, and separates
+contract support from the local tool's `available`, `missing`, or
+`unverified` status. It does not imply Link or peer readiness.
+The existing native binding safety floor and explicit UDP consent apply.
+
+The additive `throughput_revision` in list/status binds the public Link
+configuration, committed resource claims and available nonsecret owned
+generation identifiers. Display text, protected material digests and
+private file paths are excluded. The value is an opaque versioned
+selection token, not authentication or a historical generation guarantee.
+`throughput_interface` is the committed interface claim when unambiguous.
+For live generation-sensitive selection pass the verified interface index
+as well. The provider admits the exact current saved revision and passive
+private interface/route before active probes; QUIC's preliminary Engine
+inspection is passive and revalidated under the canonical lease before
+quality traffic. Identical recreated configurations without a distinct
+generation/index cannot be distinguished by a configuration token alone.
+
+Each machine invocation provides an additive `attempt` on success or
+error. Its `attempt_schema_version` is 1. The stage, outcome, requested
+workload, expected/admitted revision, active-preflight status and payload
+client state are distinct. An unknown preflight is not proof of no traffic;
+a started client is not proof of payload delivery. `owned_child_cleanup`
+is `reaped`, `not_applicable`, or `unknown`; only the direct owned native
+child is attested. Native connection errors are categorized only when
+the native report supports that conclusion; other failures use
+`throughput_native_failed`. Cancellation/deadline outcomes and partial
+native evidence never turn an incomplete attempt into a qualified
+measurement. A parseable failed native report retains independently
+validated session digest, version, start time, workload, endpoint and
+local metrics when available; mismatching endpoint attribution and
+ambiguous stream inventory are not published as selected-Link evidence.
+A known mismatching decoded address or remote port is checked before
+stream identity normalization, even when that row lacks a valid socket or
+complete tuple. Both completed numeric and partial paths share this
+check. A contradiction prevents selected-Link numeric success and
+suppresses endpoint/aggregate attribution in the failed receipt
+(`native_client_endpoint_mismatch`); unknown-only inventory remains
+unqualified for independent correlation without discarding safe numeric
+or start evidence. Raw native errors and cookies never appear.
+The second direction retains the first completed receipt and reports its
+own failed attempt; it does not repeat preflight.
+
+The `attempt.attachment` contains admitted addresses/interface, the
+optional selected passive attachment (retained even if later preflight
+or capability checks fail), and before/after observations of actual local
+interface index and MTU when available. A decoded contradiction remains
+`changed`; an unavailable route/inventory without a known contradiction
+is `unknown`. A returned interface row alone is not a route proof. `observed_same`
+means only the observed boundaries agree, not continuous traversal.
+`unknown` and `changed` must not qualify attachment-sensitive ranking.
+Legacy numerical results remain useful separately from attachment
+qualification. No extra payload test is sent for these observations.
+The recorded client invocation timestamps are local wall-clock evidence,
+not proof of synchronized clocks or end-to-end PMTU.
+
+SIGINT/SIGTERM and deadlines stop/reap the direct native child.
+The transient runner also requests Linux parent-death signaling; actual
+ordinary iperf3 children have been verified to terminate on wrapper
+SIGKILL. This is conditional, not universal: Linux can clear the signal
+on credential-changing exec or effective credential changes
+([PR_SET_PDEATHSIG](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)).
+A capability-bearing ping can therefore survive abrupt wrapper death
+until its own single-echo native wait expires (reproduced in an isolated
+network namespace). No new probes are launched by a dead wrapper.
+The payload cleanup receipt does not attest probe cleanup. Abrupt death
+cannot produce a final receipt; the caller must treat it as unknown
+and must not automatically repeat the attempt. No privilege setting,
+global capability, daemon or unrelated process is changed.
+
 ### Independent endpoint throughput evidence
 
 Since v0.1.39, the existing numerical throughput result is unchanged. Each completed
@@ -362,8 +435,10 @@ direction also includes `native_evidence.evidence_schema_version: 1`;
 `requested_udp_payload_bytes` is present when an explicit UDP payload was
 requested, distinct from the tool's actual selected `udp_payload_bytes`.
 The top-level CLI JSON schema stays at 1 (additive fields). Discover this
-contract by the evidence version field and the `throughput-report` command
-in `stl help`. Older releases, absent or unknown evidence versions, and
+contract by the evidence version field and the non-traffic
+`stl link throughput-capabilities --json` command. For strict local-role
+qualification require `native_local_role_verification: true` and
+`native_evidence.local_role_verified: true`. Older releases, absent or unknown evidence versions, and
 partial/unavailable evidence are not independently qualified.
 
 For a single direction, the remote operator can separately run a native
@@ -408,8 +483,11 @@ evidence shape:
   must be established independently by the caller.
 - `reported_workload` preserves reported protocol, duration, parallel
   streams, reverse, selected block/payload size, target bitrate per stream,
-  pacing/defaults and socket buffer information where present. Omitted
-  fields are unknown, not zero. The client result separately retains the
+  pacing/defaults, target bytes/blocks, bidirectional mode and socket
+  buffer information where present. `tcp_control_mss_default` is the
+  reported control socket MSS; `tcp_configured_mss` is the native configured
+  MSS, not an observed data-stream MSS or PMTU. Omitted fields are unknown,
+  not zero. Unsupported workload shapes remain unqualified. The client result separately retains the
   requested options. `observed_control_peer` is the native control peer,
   not a data-stream identifier.
 - `streams` contains native local socket numbers and actual observed
@@ -417,7 +495,15 @@ evidence shape:
   Local socket numbers only identify streams **within the same report**.
   `local_aggregate` and optional per-stream `local_metric` contain bytes,
   elapsed seconds and native reported bits/s for the **local traffic role**,
-  plus native start/end offsets when available. Receiver-local goodput is
+  plus native start/end offsets when available. The selected local
+  aggregate and stream metric must carry the native role flag; TCP flags
+  describe the reporting endpoint's role, while UDP sum flags describe
+  sender/receiver. Missing or contradictory flags do not qualify a local
+  metric. Local TCP sender retransmits and UDP receiver packets, signed
+  loss and jitter are retained when present. Negative native loss carries
+  `udp_loss_interpretation: native_signed_anomaly`; no zero is invented.
+  `native_start_unix` is the source report's clock, not a freshness proof.
+  Receiver-local goodput is
   the receiver aggregate, not the sender's estimate. In particular, some
   UDP native receiver reports expose zero or inconsistent per-stream
   byte counts despite a positive aggregate. Receiver per-stream metrics

@@ -31,6 +31,8 @@ const readOperationTimeout = 12 * time.Second
 // Public read models are projections, not serialized desired state.
 // Display names and other user-provided fields can contain secrets.
 type linkSummary struct {
+	ThroughputRevision       string               `json:"throughput_revision,omitempty"`
+	ThroughputInterface      string               `json:"throughput_interface,omitempty"`
 	ID                       domain.LinkID        `json:"id"`
 	Backend                  domain.Backend       `json:"backend"`
 	Encapsulation            domain.Encapsulation `json:"encapsulation"`
@@ -52,6 +54,8 @@ func summarizeLink(link domain.Link) linkSummary {
 
 func summarizeRecord(record state.LinkRecord) linkSummary {
 	s := summarizeLink(record.Desired)
+	s.ThroughputRevision = throughputLinkRevision(record)
+	s.ThroughputInterface, _ = trafficInterface(record)
 	if record.Paused {
 		s.DesiredLifecycle = "paused"
 	}

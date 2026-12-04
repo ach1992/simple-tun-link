@@ -159,6 +159,9 @@ func PreflightLinux(ctx context.Context, link domain.Link, o LinuxProbeOptions) 
 	if err != nil {
 		return MTUConstraints{}, fmt.Errorf("inspect selected Link interface: %w", err)
 	}
+	if err := checkSelectedPrivateLink(ctx, tunnel); err != nil {
+		return MTUConstraints{}, err
+	}
 	if o.ExpectedIfIndex > 0 && tunnel.IfIndex != o.ExpectedIfIndex {
 		return MTUConstraints{}, fmt.Errorf("selected Link interface identity changed during diagnostics")
 	}
@@ -176,6 +179,17 @@ func PreflightLinux(ctx context.Context, link domain.Link, o LinuxProbeOptions) 
 	}
 	if !localAddressPresent {
 		return MTUConstraints{}, fmt.Errorf("selected Link interface does not own the requested local Link Address")
+	}
+	// An explicitly selected attachment must still own the private route
+	// after the backend's own live identity observation.
+	if _, selected := ctx.Value(selectedPrivateLinkKey{}).(PrivateLinkAttachment); selected {
+		privateRoute, err := (linux.RouteResolver{Runner: o.Runner, IPBinary: ip}).ResolveFrom(ctx, link.Addresses.Peer.Addr(), link.Addresses.Local.Addr())
+		if err != nil {
+			return MTUConstraints{}, routePreflightFailure(link, true, err)
+		}
+		if privateRoute.Device != tunnel.IfName || privateRoute.Source != link.Addresses.Local.Addr() || privateRoute.Gateway.IsValid() {
+			return MTUConstraints{}, ErrSelectedPrivateLinkChanged
+		}
 	}
 	mtu := underlay.MTU
 	if route.MTU > 0 && route.MTU < mtu {

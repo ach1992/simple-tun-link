@@ -196,6 +196,12 @@ jobs:
           test "$GITHUB_REPOSITORY" = ach1992/simple-tun-link
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends iproute2 iptables nftables wireguard-tools iputils-ping util-linux kmod
+          # Ubuntu 22.04's iperf3 is below the existing device-binding safety floor.
+          # Qualify the supported distro without starting any hosted-runner daemon.
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            printf '%s\n' 'iperf3 iperf3/start_daemon boolean false' | sudo debconf-set-selections
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iperf3
+          fi
           sudo modprobe wireguard
       - name: Managed two-peer multi-Link QUIC acceptance in hosted-root namespaces
         shell: bash

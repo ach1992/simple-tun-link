@@ -91,7 +91,7 @@ func TestThroughputSequentialDirectionsRetainFirstVerifiedObservation(t *testing
 				}
 			case "peer_failure":
 				if code == 0 || tool.calls != 2 || batch.Status != "partial" || len(batch.Measurements) != 1 ||
-					batch.FailedDirection != "peer_to_local" || batch.Reason != "throughput_server_unavailable" {
+					batch.FailedDirection != "peer_to_local" || batch.Reason != "throughput_native_failed" {
 					t.Fatalf("missing partial failure: %d %+v", code, batch)
 				}
 			case "route_drift":
@@ -132,7 +132,7 @@ func TestThroughputUDPUsesReceiverNotAmbiguousSumAndValidatesRequest(t *testing.
 		strings.Replace(goodUDPMeasurement, `"jitter_ms":3.125`, `"jitter_ms":null`, 1),
 		strings.Replace(goodUDPMeasurement, `"lost_percent":80`, `"lost_percent":101`, 1),
 	} {
-		if _, err := parseThroughputOutput([]byte(raw), o, link.Backend, "peer_to_local"); err == nil {
+		if _, err := parseThroughputOutput([]byte(raw), o, link.Backend, "peer_to_local", link.Addresses.Local.Addr(), link.Addresses.Peer.Addr()); err == nil {
 			t.Fatalf("accepted unverified output: %s", raw)
 		}
 	}

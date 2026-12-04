@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -16,8 +18,16 @@ const defaultCommandTimeout = 10 * time.Second
 // CommandResult keeps stdout and stderr separate so callers can parse expected
 // machine output without turning arbitrary command text into a public error.
 type CommandResult struct {
-	Stdout []byte
-	Stderr []byte
+	Stdout    []byte
+	Stderr    []byte
+	Execution *ProcessExecution
+}
+
+// ProcessExecution is proof about the direct owned child only, not its
+// traffic or arbitrary descendants. A nil pointer means no execution evidence.
+type ProcessExecution struct {
+	Started bool
+	Reaped  bool
 }
 
 // Runner is the narrow process-execution seam used by Linux integration.
@@ -75,6 +85,11 @@ type FileRunner interface {
 // when the caller's context does not expire sooner.
 type ExecRunner struct {
 	Timeout time.Duration
+	// ParentBound requests Linux parent-death signaling for transient
+	// direct native children. Exec credential changes (including privileged
+	// ping builds) can clear it. It is not a descendant or unconditional
+	// lifetime guarantee. Persistent helpers must not opt in.
+	ParentBound bool
 }
 
 // CommandError deliberately omits argv, stdout, and stderr from Error(). Later
@@ -145,7 +160,7 @@ func (r ExecRunner) run(ctx context.Context, name string, files []*os.File, limi
 		return CommandResult{}, fmt.Errorf("command name is required")
 	}
 	if err := ctx.Err(); err != nil {
-		return CommandResult{}, err
+		return CommandResult{Execution: &ProcessExecution{}}, err
 	}
 
 	timeout := r.Timeout
@@ -157,6 +172,13 @@ func (r ExecRunner) run(ctx context.Context, name string, files []*os.File, limi
 
 	cmd := exec.CommandContext(runCtx, name, args...)
 	cmd.ExtraFiles = files
+	if r.ParentBound {
+		// Linux associates Pdeathsig with the creating thread. Keep that
+		// OS thread alive until Wait has reaped the exact child.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	}
 	var stdout, stderr bytes.Buffer
 	var boundedOut, boundedErr *boundedCapture
 	if limits != nil {
@@ -169,18 +191,26 @@ func (r ExecRunner) run(ctx context.Context, name string, files []*os.File, limi
 		cmd.Stderr = &stderr
 	}
 
-	err := cmd.Run()
+	execution := &ProcessExecution{}
+	err := cmd.Start()
+	if err == nil {
+		execution.Started = true
+		err = cmd.Wait()
+		// A nonnil ProcessState after Wait also covers signal termination.
+		execution.Reaped = cmd.ProcessState != nil
+	}
 	if limits != nil {
 		if boundedOut.overflow || boundedErr.overflow {
 			// No partial untrusted bytes escape an overflowing invocation.
-			return CommandResult{}, &CommandError{Command: name, ExitCode: -1, cause: ErrOutputLimit}
+			return CommandResult{Execution: execution}, &CommandError{Command: name, ExitCode: -1, cause: ErrOutputLimit}
 		}
 		stdout = boundedOut.buffer
 		stderr = boundedErr.buffer
 	}
 	result := CommandResult{
-		Stdout: append([]byte(nil), stdout.Bytes()...),
-		Stderr: append([]byte(nil), stderr.Bytes()...),
+		Execution: execution,
+		Stdout:    append([]byte(nil), stdout.Bytes()...),
+		Stderr:    append([]byte(nil), stderr.Bytes()...),
 	}
 	if err == nil {
 		return result, nil

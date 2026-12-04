@@ -26,7 +26,7 @@ func TestThroughputLiveIperfLoopback(t *testing.T) {
 	if os.Getenv("STL_LIVE_IPERF_LOOPBACK") != "1" {
 		t.Skip("explicit loopback iperf3 test not requested")
 	}
-	tool := linux.ExecRunner{Timeout: 10 * time.Second}
+	tool := linux.ExecRunner{Timeout: 10 * time.Second, ParentBound: true}
 	ver, err := tool.RunBounded(context.Background(), linux.CaptureLimits{Stdout: 2048, Stderr: 1024}, "iperf3", "--version")
 	if err != nil || !knownSafeIperf3TCPDeviceBinding(ver.Stdout) {
 		t.Fatalf("compatible real iperf3 required: %v", err)
@@ -78,6 +78,8 @@ func TestThroughputLiveIperfLoopback(t *testing.T) {
 						protocol: protocol, bitrate: &rate}
 					if protocol == "udp" {
 						o.payload = 1200
+					} else {
+						o.tcpBlock = 65536
 					}
 					raw, err := tool.RunBounded(ctx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048}, "iperf3",
 						o.clientArgs("127.0.0.1", "127.0.0.2", "lo", direction)...)
@@ -98,7 +100,7 @@ func TestThroughputLiveIperfLoopback(t *testing.T) {
 
 func verifyNativeEndpointPair(t *testing.T, clientRaw, serverRaw []byte, o throughputOptions, direction, local, peer string) {
 	t.Helper()
-	got, err := parseThroughputOutput(clientRaw, o, domain.BackendGRE, direction)
+	got, err := parseThroughputOutput(clientRaw, o, domain.BackendGRE, direction, netip.MustParseAddr(local), netip.MustParseAddr(peer))
 	if err != nil || got.ReceivedBytes == 0 || got.SentBytes == 0 || got.Direction != direction ||
 		(o.protocol == "udp" && (got.UDPJitterMs == nil || got.UDPLossPct == nil || got.PayloadBytes == nil)) {
 		t.Fatalf("real tool output did not project correctly: %v", err)
@@ -112,7 +114,7 @@ func verifyNativeEndpointPair(t *testing.T, clientRaw, serverRaw []byte, o throu
 		t.Fatalf("independent server projection failed: code=%d error=%v", code, err)
 	}
 	c, s := got.NativeEvidence, peerReport.Evidence
-	if !nativeEvidencePairCorrelates(c, s) || !c.matchesClientEndpoints(netip.MustParseAddr(local), netip.MustParseAddr(peer), o.port) {
+	if !nativeEvidencePairCorrelates(c, s) {
 		t.Fatal("native independent endpoint evidence did not correlate")
 	}
 	var nativeReceiver iperfReport
@@ -128,6 +130,13 @@ func verifyNativeEndpointPair(t *testing.T, clientRaw, serverRaw []byte, o throu
 		receiver.LocalAggregate.Bytes != *r.Bytes || receiver.LocalAggregate.Seconds != *r.Seconds ||
 		receiver.LocalAggregate.BitsPerSecond != *r.Bitrate {
 		t.Fatal("receiver-local bytes/window not sourced from actual receiver")
+	}
+	if !receiver.LocalRoleVerified {
+		t.Fatal("native receiver role not verified")
+	}
+	if o.protocol == "udp" && (receiver.LocalAggregate.Packets == nil || receiver.LocalAggregate.LostPackets == nil || receiver.LocalAggregate.LossPct == nil || receiver.LocalAggregate.JitterMs == nil ||
+		*receiver.LocalAggregate.Packets != *r.Packets || *receiver.LocalAggregate.LostPackets != *r.LostPackets || *receiver.LocalAggregate.LossPct != *r.Loss || *receiver.LocalAggregate.JitterMs != *r.Jitter) {
+		t.Fatal("receiver-local UDP metrics missing or substituted")
 	}
 	// Distinct actual receiver reports must not qualify a different tuple
 	// or a different session even when all requested settings are identical.
@@ -219,7 +228,7 @@ func TestThroughputLiveObservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := parseThroughputOutput(result.Stdout, opts, link.Backend, "local_to_peer")
+	m, err := parseThroughputOutput(result.Stdout, opts, link.Backend, "local_to_peer", link.Addresses.Local.Addr(), link.Addresses.Peer.Addr())
 	if err != nil || m.ReceivedBytes == 0 {
 		t.Fatalf("transfer not verified: %+v %v", m, err)
 	}

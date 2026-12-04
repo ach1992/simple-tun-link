@@ -136,12 +136,16 @@ func inspectQUICQuality(ctx context.Context, link domain.Link, options runtimeOp
 	if err != nil {
 		return linkDiagnostic{}, err
 	}
+	return measureQUICQuality(ctx, link, observed, runner, sampleInner)
+}
+
+func measureQUICQuality(ctx context.Context, link domain.Link, observed QUICLinkDiagnostics, runner linux.Runner, sampleInner bool) (linkDiagnostic, error) {
 	if !observed.QUICHelperActive || !observed.WGIngressGuardActive || !observed.KernelWireGuardPresent {
 		return linkDiagnostic{}, quicHealthError(link, "quic_local_not_ready", "QUIC helper, ingress guard or private WireGuard interface is not ready")
 	}
-	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, observed.Interface, runner, sampleInner)
+	report, err := diagnostics.ObservePrivateLinkQualityAtIndex(ctx, link, observed.Interface, runner, sampleInner, observed.IfIndex)
 	if err != nil {
-		if diagnostics.RoutePreflightError(err) != nil {
+		if diagnostics.RoutePreflightError(err) != nil || diagnostics.PrivateLinkAttachmentChanged(err) {
 			return linkDiagnostic{}, err
 		}
 		return linkDiagnostic{}, quicHealthError(link, "quic_quality_unverified", "private QUIC peer quality observation is unavailable")

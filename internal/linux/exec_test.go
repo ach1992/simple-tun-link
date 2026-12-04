@@ -103,3 +103,21 @@ func TestExecRunnerBoundedCaptureAcceptsExactLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestParentBoundExecRunnerDirectChildEvidence(t *testing.T) {
+	runner := ExecRunner{Timeout: time.Second, ParentBound: true}
+	r, err := runner.Run(context.Background(), "/bin/true")
+	if err != nil || r.Execution == nil || !r.Execution.Started || !r.Execution.Reaped {
+		t.Fatalf("missing direct-child receipt: %+v %v", r.Execution, err)
+	}
+	r, err = runner.Run(context.Background(), "/definitely-no-stl-test-executable")
+	if err == nil || r.Execution == nil || r.Execution.Started || r.Execution.Reaped {
+		t.Fatalf("incorrect start failure receipt: %+v %v", r.Execution, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	r, err = runner.Run(ctx, "/bin/sleep", "5")
+	if !errors.Is(err, context.DeadlineExceeded) || r.Execution == nil || !r.Execution.Started || !r.Execution.Reaped {
+		t.Fatalf("deadline left direct child unverified: %+v %v", r.Execution, err)
+	}
+}

@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -41,7 +43,10 @@ func benchmarkContext(link domain.Link, iperf string, start, end time.Time) *thr
 }
 
 type linkThroughputResult struct {
+	Attempt            *throughputAttempt           `json:"attempt,omitempty"`
 	NativeEvidence     *nativeThroughputEvidence    `json:"native_evidence"`
+	RequestedTCPBlock  *int                         `json:"requested_tcp_block_bytes,omitempty"`
+	TCPBlockBytes      *int                         `json:"tcp_block_bytes,omitempty"`
 	RequestedPayload   *int                         `json:"requested_udp_payload_bytes,omitempty"`
 	Comparison         *throughputComparisonContext `json:"comparison_context,omitempty"`
 	Load               *throughputLoadObservation   `json:"load_observation,omitempty"`
@@ -70,6 +75,7 @@ type linkThroughputResult struct {
 }
 
 type linkThroughputBatch struct {
+	Attempt         *throughputAttempt     `json:"attempt,omitempty"`
 	SchemaVersion   int                    `json:"schema_version"`
 	Operation       string                 `json:"operation"`
 	LinkID          domain.LinkID          `json:"link_id"`
@@ -102,16 +108,21 @@ func finiteNonnegative(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
+var errNativeClientEndpointConflict = errors.New("native client endpoint contradicts selected Link")
+
 // Return only the verified numerical projection, never raw peer metadata or
 // tool errors. Sender/receiver are traffic endpoints, not necessarily the
 // machine running this command.
-func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backend, direction string) (linkThroughputResult, error) {
+func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backend, direction string, local, peer netip.Addr) (linkThroughputResult, error) {
 	if len(raw) == 0 || len(raw) > o.captureLimit() {
 		return linkThroughputResult{}, fmt.Errorf("unverified throughput output length")
 	}
 	var r iperfReport
 	if json.Unmarshal(raw, &r) != nil || r.Error != "" || r.End.Sent == nil || r.End.Received == nil || r.Start.Test == nil {
 		return linkThroughputResult{}, fmt.Errorf("unverified iperf completion")
+	}
+	if r.conflictsWithClientEndpoints(local, peer, o.port) {
+		return linkThroughputResult{}, errNativeClientEndpointConflict
 	}
 	t := r.Start.Test
 	reverse := 0
@@ -120,7 +131,9 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 	}
 	if t.Protocol != strings.ToUpper(o.protocol) || t.Streams != o.parallel || t.Duration != o.seconds ||
 		t.Reverse == nil || *t.Reverse != reverse || (t.Bidir != nil && *t.Bidir != 0) ||
-		(o.bitrate != nil && (t.Bitrate == nil || *t.Bitrate != float64(*o.bitrate))) {
+		(o.bitrate != nil && (t.Bitrate == nil || *t.Bitrate != float64(*o.bitrate))) ||
+		(o.tcpBlock != 0 && t.Blksize != o.tcpBlock) ||
+		(t.Bytes != nil && *t.Bytes != 0) || (t.Blocks != nil && *t.Blocks != 0) {
 		return linkThroughputResult{}, fmt.Errorf("iperf measurement does not match requested test")
 	}
 	for _, item := range []*iperfSummary{r.End.Sent, r.End.Received} {
@@ -157,6 +170,12 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 			q.LostPackets, q.Packets, q.Loss, q.Jitter
 	} else {
 		out.Retransmits = r.End.Sent.Retransmits
+		if o.tcpBlock != 0 {
+			out.RequestedTCPBlock = &o.tcpBlock
+		}
+		if t.Blksize > 0 {
+			out.TCPBlockBytes = &t.Blksize
+		}
 	}
 	return out, nil
 }
