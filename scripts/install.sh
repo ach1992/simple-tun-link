@@ -852,7 +852,10 @@ apt_verify_distro_candidates() {
         [[ ${policy_line#  Candidate: } == "$version" ]] ||
           fail 'APT preferred candidate differs from the consented version'
         candidate=1
-      elif [[ $policy_line =~ ^[[:space:]]+(\*\*\*[[:space:]]+)?([^[:space:]]+)[[:space:]]+-?[0-9]+$ ]]; then
+      # APT may append its informational phased-update percentage to a
+      # version row. Keep the exact selected version and all source/signature
+      # checks; this is not permission to select a different version.
+      elif [[ $policy_line =~ ^[[:space:]]+(\*\*\*[[:space:]]+)?([^[:space:]]+)[[:space:]]+-?[0-9]+([[:space:]]+\(phased[[:space:]]+(100|[0-9]{1,2})%\))?$ ]]; then
         [[ ${BASH_REMATCH[2]} == "$version" ]] && selected=1 || selected=0
       elif [[ $selected == 1 && $policy_line =~ ^[[:space:]]+[0-9]+[[:space:]]+(.+[[:space:]]Packages)$ ]]; then
         source=${BASH_REMATCH[1]}

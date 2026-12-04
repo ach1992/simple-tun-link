@@ -210,7 +210,7 @@ func TestManagedWSSActualTTYMenuStatusAndConnectionResult(t *testing.T) {
 	tty.send("1")
 	tty.expect("WSS helper")
 	tty.expect("WG ingress")
-	tty.expect("Press Enter to continue...")
+	tty.expect("S = sample, Enter = back:")
 	tty.send("")
 	tty.expect("Choose an action: ")
 	tty.send("2")

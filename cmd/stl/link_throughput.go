@@ -433,6 +433,10 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "no complete matching numeric throughput measurement",
 				"Inspect the separately managed peer listener and explicitly retry.")
 		}
+		if !projected.NativeEvidence.matchesClientEndpoints(record.Desired.Addresses.Local.Addr(), record.Desired.Addresses.Peer.Addr(), o.port) {
+			return fail(direction, stlerr.CodeInspect, "throughput_result_unverified", "native data sockets contradict the verified Link endpoints",
+				"Inspect the local tool, route and separately managed peer listener before retrying.")
+		}
 		projected.Comparison = benchmarkContext(record.Desired, iperfVersion, started, ended)
 		if observer != nil {
 			projected.Load = observer.finish(ctx)

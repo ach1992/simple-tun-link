@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strconv"
@@ -15,8 +19,9 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 )
 
-// Opt-in, loopback-only integration of the exact CLI options, real tool
-// output and numeric projection. No installed STL, services or public peers.
+// Opt-in: actual independently executed iperf3 endpoints, with distinct
+// private addresses, exact client arguments and the public server projector.
+// No installed STL, services or public peers.
 func TestThroughputLiveIperfLoopback(t *testing.T) {
 	if os.Getenv("STL_LIVE_IPERF_LOOPBACK") != "1" {
 		t.Skip("explicit loopback iperf3 test not requested")
@@ -28,58 +33,157 @@ func TestThroughputLiveIperfLoopback(t *testing.T) {
 	}
 	for _, protocol := range []string{"tcp", "udp"} {
 		for _, direction := range []string{"local_to_peer", "peer_to_local"} {
-			t.Run(protocol+"/"+direction, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				defer cancel()
-				l, err := net.Listen("tcp4", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				port := l.Addr().(*net.TCPAddr).Port
-				_ = l.Close()
-				server := exec.CommandContext(ctx, "iperf3", "--server", "--bind", "127.0.0.1", "--bind-dev", "lo", "--port", strconv.Itoa(port), "--one-off", "--json")
-				if err := server.Start(); err != nil {
-					t.Fatal(err)
-				}
-				done := make(chan error, 1)
-				go func() { done <- server.Wait() }()
-				defer func() { cancel(); <-done }()
-				for {
-					if ctx.Err() != nil {
-						t.Fatal("loopback listener not ready")
+			for _, parallel := range []int{1, 2} {
+				t.Run(fmt.Sprintf("%s/%s/%d", protocol, direction, parallel), func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					defer cancel()
+					l, err := net.Listen("tcp4", "127.0.0.2:0")
+					if err != nil {
+						t.Fatal(err)
 					}
-					s, err := tool.Run(ctx, "ss", "-Hltn", "sport", "=", ":"+strconv.Itoa(port))
-					// ss includes the device zone on some kernels/iproute2 versions.
-					if err == nil && (strings.Contains(string(s.Stdout), "127.0.0.1:"+strconv.Itoa(port)) ||
-						strings.Contains(string(s.Stdout), "127.0.0.1%lo:"+strconv.Itoa(port))) {
-						break
+					port := l.Addr().(*net.TCPAddr).Port
+					_ = l.Close()
+					var serverRaw bytes.Buffer
+					server := exec.CommandContext(ctx, "iperf3", "--server", "--bind", "127.0.0.2", "--bind-dev", "lo", "--port", strconv.Itoa(port), "--one-off", "--interval", "0", "--json")
+					server.Stdout = &serverRaw
+					if err := server.Start(); err != nil {
+						t.Fatal(err)
 					}
-					select {
-					case <-ctx.Done():
-						t.Fatal("loopback listener not ready")
-					case <-time.After(20 * time.Millisecond):
+					done := make(chan error, 1)
+					go func() { done <- server.Wait() }()
+					waited := false
+					defer func() {
+						cancel()
+						if !waited {
+							<-done
+						}
+					}()
+					for {
+						if ctx.Err() != nil {
+							t.Fatal("loopback listener not ready")
+						}
+						s, err := tool.Run(ctx, "ss", "-Hltn", "sport", "=", ":"+strconv.Itoa(port))
+						if err == nil && (strings.Contains(string(s.Stdout), "127.0.0.2:"+strconv.Itoa(port)) ||
+							strings.Contains(string(s.Stdout), "127.0.0.2%lo:"+strconv.Itoa(port))) {
+							break
+						}
+						select {
+						case <-ctx.Done():
+							t.Fatal("loopback listener not ready")
+						case <-time.After(20 * time.Millisecond):
+						}
 					}
-				}
-				rate := uint64(5000000)
-				o := throughputOptions{id: domain.LinkID("lnk_1234567890abcdef1234567890abcdef"), seconds: 1, port: port, parallel: 2,
-					protocol: protocol, bitrate: &rate}
-				if protocol == "udp" {
-					o.payload = 1200
-				}
-				raw, err := tool.RunBounded(ctx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048}, "iperf3",
-					o.clientArgs("127.0.0.1", "127.0.0.1", "lo", direction)...)
-				if err != nil {
-					t.Fatalf("real iperf3 client: %v", err)
-				}
-				got, err := parseThroughputOutput(raw.Stdout, o, domain.BackendGRE, direction)
-				if err != nil || got.ReceivedBytes == 0 || got.SentBytes == 0 || got.Direction != direction ||
-					(protocol == "udp" && (got.UDPJitterMs == nil || got.UDPLossPct == nil || got.PayloadBytes == nil)) {
-					t.Fatalf("real tool output did not project correctly: %+v err=%v", got, err)
-				}
-				t.Logf("iperf3 real %s %s: receiver %.3f Mbps, %d bytes", protocol, direction, got.ReceivedMbps, got.ReceivedBytes)
-			})
+					rate := uint64(5000000)
+					o := throughputOptions{id: domain.LinkID("lnk_1234567890abcdef1234567890abcdef"), seconds: 1, port: port, parallel: parallel,
+						protocol: protocol, bitrate: &rate}
+					if protocol == "udp" {
+						o.payload = 1200
+					}
+					raw, err := tool.RunBounded(ctx, linux.CaptureLimits{Stdout: o.captureLimit(), Stderr: 2048}, "iperf3",
+						o.clientArgs("127.0.0.1", "127.0.0.2", "lo", direction)...)
+					if err != nil {
+						t.Fatalf("real iperf3 client: %v", err)
+					}
+					serverErr := <-done
+					waited = true
+					if serverErr != nil {
+						t.Fatalf("real iperf3 server: %v", serverErr)
+					}
+					verifyNativeEndpointPair(t, raw.Stdout, serverRaw.Bytes(), o, direction, "127.0.0.1", "127.0.0.2")
+				})
+			}
 		}
 	}
+}
+
+func verifyNativeEndpointPair(t *testing.T, clientRaw, serverRaw []byte, o throughputOptions, direction, local, peer string) {
+	t.Helper()
+	got, err := parseThroughputOutput(clientRaw, o, domain.BackendGRE, direction)
+	if err != nil || got.ReceivedBytes == 0 || got.SentBytes == 0 || got.Direction != direction ||
+		(o.protocol == "udp" && (got.UDPJitterMs == nil || got.UDPLossPct == nil || got.PayloadBytes == nil)) {
+		t.Fatalf("real tool output did not project correctly: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	code := runWithRuntimeInput([]string{"link", "throughput-report", "--stdin", "--json"}, bytes.NewReader(serverRaw), &out, &errOut, nil)
+	var peerReport struct {
+		Evidence *nativeThroughputEvidence `json:"native_evidence"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &peerReport); err != nil || code != 0 || errOut.Len() != 0 {
+		t.Fatalf("independent server projection failed: code=%d error=%v", code, err)
+	}
+	c, s := got.NativeEvidence, peerReport.Evidence
+	if !nativeEvidencePairCorrelates(c, s) || !c.matchesClientEndpoints(netip.MustParseAddr(local), netip.MustParseAddr(peer), o.port) {
+		t.Fatal("native independent endpoint evidence did not correlate")
+	}
+	var nativeReceiver iperfReport
+	receiver, receiverRaw := s, serverRaw
+	if direction == "peer_to_local" {
+		receiver, receiverRaw = c, clientRaw
+	}
+	if err := json.Unmarshal(receiverRaw, &nativeReceiver); err != nil {
+		t.Fatal(err)
+	}
+	r := nativeReceiver.End.Received
+	if receiver.TrafficRole != "receiver" || receiver.LocalAggregate.Bytes == 0 ||
+		receiver.LocalAggregate.Bytes != *r.Bytes || receiver.LocalAggregate.Seconds != *r.Seconds ||
+		receiver.LocalAggregate.BitsPerSecond != *r.Bitrate {
+		t.Fatal("receiver-local bytes/window not sourced from actual receiver")
+	}
+	// Distinct actual receiver reports must not qualify a different tuple
+	// or a different session even when all requested settings are identical.
+	wrong := *s
+	wrong.SessionCookieSHA256 = strings.Repeat("0", 64)
+	if nativeEvidencePairCorrelates(c, &wrong) || nativeEvidencePairCorrelates(c, nil) {
+		t.Fatal("qualified missing or mismatched peer")
+	}
+	wrong = *s
+	wrong.Streams = append([]nativeThroughputStream(nil), s.Streams...)
+	wrong.Streams[0].Remote = netip.AddrPortFrom(wrong.Streams[0].Remote.Addr(), 1)
+	if nativeEvidencePairCorrelates(c, &wrong) {
+		t.Fatal("qualified mismatched tuple")
+	}
+	t.Logf("independent native %s %s streams=%d: receiver=%s bytes=%d seconds=%.6f stream_metrics=%s",
+		o.protocol, direction, o.parallel, receiver.EndpointRole, receiver.LocalAggregate.Bytes, receiver.LocalAggregate.Seconds, receiver.StreamMetricStatus)
+}
+
+// Reuse existing two-namespace transport fixtures. The environment supplies
+// independently captured reports; the native fixture separately checks the
+// requested workload before handing them to this projection check.
+func TestThroughputLiveNativeCaptureFiles(t *testing.T) {
+	clientPath, serverPath := os.Getenv("STL_LIVE_IPERF_CLIENT_REPORT"), os.Getenv("STL_LIVE_IPERF_SERVER_REPORT")
+	if clientPath == "" && serverPath == "" {
+		t.Skip("explicit native report pair not requested")
+	}
+	if clientPath == "" || serverPath == "" {
+		t.Fatal("both independent endpoint reports required")
+	}
+	clientRaw, err := os.ReadFile(clientPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverRaw, err := os.ReadFile(serverPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r iperfReport
+	if err := json.Unmarshal(clientRaw, &r); err != nil || r.Start.Test == nil || r.Start.Connecting == nil || len(r.Start.Connected) == 0 {
+		t.Fatal("incomplete client capture")
+	}
+	n := r.Start.Test
+	direction := "local_to_peer"
+	if n.Reverse != nil && *n.Reverse == 1 {
+		direction = "peer_to_local"
+	}
+	o := throughputOptions{id: domain.LinkID("lnk_1234567890abcdef1234567890abcdef"), protocol: strings.ToLower(n.Protocol),
+		seconds: n.Duration, parallel: n.Streams, port: r.Start.Connecting.Port}
+	if n.Bitrate != nil {
+		bitrate := uint64(*n.Bitrate)
+		o.bitrate = &bitrate
+	}
+	if n.Protocol == "UDP" {
+		o.payload = n.Blksize
+	}
+	verifyNativeEndpointPair(t, clientRaw, serverRaw, o, direction, r.Start.Connected[0].LocalHost, r.Start.Connecting.Host)
 }
 
 // The namespace driver supplies only a fresh private veth pair and an

@@ -41,6 +41,8 @@ func benchmarkContext(link domain.Link, iperf string, start, end time.Time) *thr
 }
 
 type linkThroughputResult struct {
+	NativeEvidence     *nativeThroughputEvidence    `json:"native_evidence"`
+	RequestedPayload   *int                         `json:"requested_udp_payload_bytes,omitempty"`
 	Comparison         *throughputComparisonContext `json:"comparison_context,omitempty"`
 	Load               *throughputLoadObservation   `json:"load_observation,omitempty"`
 	SchemaVersion      int                          `json:"schema_version"`
@@ -82,6 +84,10 @@ type linkThroughputBatch struct {
 }
 
 type iperfSummary struct {
+	Socket      *int     `json:"socket"`
+	Start       *float64 `json:"start"`
+	End         *float64 `json:"end"`
+	Sender      *bool    `json:"sender"`
 	Bytes       *uint64  `json:"bytes"`
 	Bitrate     *float64 `json:"bits_per_second"`
 	Seconds     *float64 `json:"seconds"`
@@ -103,24 +109,7 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 	if len(raw) == 0 || len(raw) > o.captureLimit() {
 		return linkThroughputResult{}, fmt.Errorf("unverified throughput output length")
 	}
-	var r struct {
-		Error string `json:"error"`
-		Start struct {
-			Test *struct {
-				Protocol string   `json:"protocol"`
-				Streams  int      `json:"num_streams"`
-				Duration int      `json:"duration"`
-				Reverse  *int     `json:"reverse"`
-				Bidir    int      `json:"bidir"`
-				Blksize  int      `json:"blksize"`
-				Bitrate  *float64 `json:"target_bitrate"`
-			} `json:"test_start"`
-		} `json:"start"`
-		End struct {
-			Sent     *iperfSummary `json:"sum_sent"`
-			Received *iperfSummary `json:"sum_received"`
-		} `json:"end"`
-	}
+	var r iperfReport
 	if json.Unmarshal(raw, &r) != nil || r.Error != "" || r.End.Sent == nil || r.End.Received == nil || r.Start.Test == nil {
 		return linkThroughputResult{}, fmt.Errorf("unverified iperf completion")
 	}
@@ -130,7 +119,7 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 		reverse = 1
 	}
 	if t.Protocol != strings.ToUpper(o.protocol) || t.Streams != o.parallel || t.Duration != o.seconds ||
-		t.Reverse == nil || *t.Reverse != reverse || t.Bidir != 0 ||
+		t.Reverse == nil || *t.Reverse != reverse || (t.Bidir != nil && *t.Bidir != 0) ||
 		(o.bitrate != nil && (t.Bitrate == nil || *t.Bitrate != float64(*o.bitrate))) {
 		return linkThroughputResult{}, fmt.Errorf("iperf measurement does not match requested test")
 	}
@@ -148,6 +137,7 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 		SentBytes: *r.End.Sent.Bytes, ReceivedBytes: *r.End.Received.Bytes,
 		SentMbps: *r.End.Sent.Bitrate / 1e6, ReceivedMbps: *r.End.Received.Bitrate / 1e6,
 		SenderSeconds: *r.End.Sent.Seconds, ReceiverSeconds: *r.End.Received.Seconds,
+		NativeEvidence: projectNativeThroughput(r, "client", "stl_client_invocation"),
 	}
 	if o.protocol == "udp" {
 		q := r.End.Received
@@ -160,6 +150,9 @@ func parseThroughputOutput(raw []byte, o throughputOptions, backend domain.Backe
 		// Some tool versions report signed loss after reordered packets.
 		// Retain that observation rather than silently replacing it by zero.
 		out.PayloadBytes = &t.Blksize
+		if o.payload != 0 {
+			out.RequestedPayload = &o.payload
+		}
 		out.UDPLostPackets, out.UDPReportedPackets, out.UDPLossPct, out.UDPJitterMs =
 			q.LostPackets, q.Packets, q.Loss, q.Jitter
 	} else {

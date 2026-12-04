@@ -59,6 +59,11 @@ func (r *passiveTrafficRunner) Run(_ context.Context, name string, args ...strin
 			index = 78
 		}
 		n := r.snapshots * 100
+		if r.mode == "repeat" {
+			// Distinct deltas in consecutive windows expose a reused baseline
+			// or stale result, independently of real elapsed-time jitter.
+			n = r.snapshots * r.snapshots * 100
+		}
 		if r.mode == "zero" {
 			n = 100
 		}
@@ -270,7 +275,7 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 		color bool
 	}{{"color", 90, true}, {"narrow_no_color", 45, false}} {
 		t.Run(v.name, func(t *testing.T) {
-			link, opts, r, store := trafficFixture(t, "measured")
+			link, opts, r, store := trafficFixture(t, "repeat")
 			before, err := store.Load(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -296,11 +301,9 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 			tty.send("3")
 			tty.expect("Choose tunnel number:")
 			tty.send("1")
+			tty.expect("Live traffic")
 			tty.expect("Choose an action:")
-			tty.send("1")
-			tty.expect("Sample traffic")
-			tty.expect("Press Enter to continue")
-			tty.send("s")
+			tty.send("15")
 			tty.expect("Sample duration [3s]")
 			tty.send("0s")
 			tty.expect("positive duration")
@@ -309,17 +312,34 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 			tty.expect("AVERAGE TRAFFIC")
 			tty.expect("Receive (RX)")
 			tty.expect("Transmit (TX)")
+			tty.expect("CHANGES DURING SAMPLE")
+			tty.expect("RX 300 / TX 600 bytes")
 			tty.expect("Interface drops")
+			tty.expect("CUMULATIVE COUNTERS")
+			tty.expect("RX 400 / TX 800 bytes")
 			tty.expect("TX queue length")
 			tty.expect("Qdisc drop change")
 			tty.expect("NEXT CHECK")
 			tty.expect("Sample traffic")
-			tty.expect("Press Enter to continue")
+			tty.expect("S = sample, Enter = back:")
+			tty.send("s")
+			tty.expect("Sample duration [3s]")
+			tty.send("20ms")
+			tty.expect("AVERAGE TRAFFIC")
+			tty.expect("Receive (RX)")
+			tty.expect("Transmit (TX)")
+			tty.expect("CHANGES DURING SAMPLE")
+			tty.expect("RX 700 / TX 1400 bytes")
+			tty.expect("CUMULATIVE COUNTERS")
+			tty.expect("RX 1600 / TX 3200 bytes")
+			tty.expect("Sample traffic")
+			tty.expect("S = sample, Enter = back:")
+			// Cancelling a further duration must not read another snapshot.
 			tty.send("s")
 			tty.expect("Sample duration [3s]")
 			tty.send("0")
 			tty.expect("Sample traffic")
-			tty.expect("Press Enter to continue")
+			tty.expect("S = sample, Enter = back:")
 			tty.send("")
 			tty.expect("Choose an action:")
 			tty.send("0")
@@ -333,10 +353,66 @@ func TestTrafficSampleInteractivePTY(t *testing.T) {
 				t.Fatal("NO_COLOR emitted ANSI")
 			}
 			after, err := store.Load(t.Context())
-			if err != nil || !reflect.DeepEqual(before, after) || r.probes != 0 || r.snapshots != 2 || strings.Contains(tty.all, link.DisplayName) {
+			if err != nil || !reflect.DeepEqual(before, after) || r.probes != 0 || strings.Contains(tty.all, link.DisplayName) {
 				t.Fatal("interactive sample mutated State, probed peer, or leaked display name")
 			}
+			if r.snapshots != 4 || r.qdiscs != 4 || strings.Count(tty.all, "AVERAGE TRAFFIC") != 2 {
+				t.Fatalf("expected two complete independent windows and no third sample: snapshots=%d queues=%d results=%d",
+					r.snapshots, r.qdiscs, strings.Count(tty.all, "AVERAGE TRAFFIC"))
+			}
 		})
+	}
+}
+
+func TestTrafficSampleInteractiveCancelPTY(t *testing.T) {
+	_, opts, r, store := trafficFixture(t, "measured")
+	before, err := store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.captured = make(chan struct{}, 1)
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("STL_NO_CLEAR", "1")
+	tty, done := startManageTTY(t, opts, 45)
+	tty.expect("Choose a task:")
+	tty.send("3")
+	tty.expect("Choose tunnel number:")
+	tty.send("1")
+	tty.expect("Choose an action:")
+	tty.send("15")
+	tty.expect("Sample duration [3s]")
+	tty.send("0")
+	tty.expect("Choose an action:")
+	tty.send("15")
+	tty.expect("Sample duration [3s]")
+	tty.send("1h")
+	select {
+	case <-r.captured:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sample did not begin")
+	}
+	// The test attaches a PTY without changing the process's controlling
+	// terminal; deliver the real SIGINT that Ctrl+C generates in an
+	// attached interactive shell, only after NotifyContext is installed.
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	tty.expect("sample_interrupted")
+	tty.expect("S = sample, Enter = back:")
+	tty.send("")
+	tty.expect("Choose an action:")
+	tty.send("0")
+	tty.expect("Choose a task:")
+	tty.send("8")
+	manageTTYDone(t, done, 0)
+	after, err := store.Load(t.Context())
+	if err != nil || !reflect.DeepEqual(before, after) || r.probes != 0 || strings.Contains(tty.all, "AVERAGE TRAFFIC") {
+		t.Fatal("cancelled sample fabricated rates or changed state")
 	}
 }
 
@@ -357,7 +433,7 @@ func TestTrafficSampleInteractiveFailurePTY(t *testing.T) {
 	tty.expect("Choose an action:")
 	tty.send("1")
 	tty.expect("Sample traffic")
-	tty.expect("Press Enter to continue")
+	tty.expect("S = sample, Enter = back:")
 	tty.send("s")
 	tty.expect("Sample duration [3s]")
 	tty.send("12ms")
@@ -365,7 +441,7 @@ func TestTrafficSampleInteractiveFailurePTY(t *testing.T) {
 	tty.expect("sample_interface_unverified")
 	tty.expect("NEXT CHECK")
 	tty.expect("Sample traffic")
-	tty.expect("Press Enter to continue")
+	tty.expect("S = sample, Enter = back:")
 	tty.send("")
 	tty.expect("Choose an action:")
 	tty.send("0")
