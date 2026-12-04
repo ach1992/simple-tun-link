@@ -1111,7 +1111,7 @@ may omit unverified counters rather than reporting false zeros.
 
 ### Passive traffic sample
 
-From a selected tunnel, choose **15 — Live traffic**, or choose
+Since v0.1.39, from a selected tunnel choose **15 — Live traffic**, or choose
 **Local status**, then **S — Sample traffic**. Enter a duration (default `3s`, for example `30s` or `1m`).
 Enter repeats the default at the duration prompt; `0` returns without
 sampling. Ctrl+C cancels an ongoing sample. After a result, sample again
