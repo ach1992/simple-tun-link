@@ -290,6 +290,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 				"Retry after the Link lifecycle stabilizes; no traffic was attempted.")
 		}
 		diagnoseCtx, endDiagnose := context.WithTimeout(ctx, diagnoseOperationTimeout)
+		if expectedAttachment != nil {
+			diagnoseCtx = diagnostics.WithSelectedPrivateLinkAttachment(diagnoseCtx, *expectedAttachment)
+		}
 		attempt.Preflight = "unknown"
 		observed, inspectErr := measureQUICQuality(diagnoseCtx, record.Desired, *preflight, preflightRunner, false)
 		if observed.quality.ProbeCalls > 0 {
@@ -297,6 +300,10 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
+		if errors.Is(inspectErr, diagnostics.ErrSelectedPrivateLinkChanged) {
+			attempt.Preflight = "not_attempted"
+			return failAttempt(stlerr.CodeConflict, "throughput_expected_attachment_changed", "selected private attachment changed before active preflight", "Refresh Link status; no traffic was attempted.")
+		}
 		if inspectErr != nil || diagnoseErr != nil || ctx.Err() != nil {
 			attempt.failure(errors.Join(diagnoseErr, ctx.Err()))
 			return failAttempt(stlerr.CodeInspect,
@@ -317,6 +324,9 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 			endWitness()
 		}
 		diagnoseCtx, endDiagnose := context.WithTimeout(ctx, diagnoseOperationTimeout)
+		if expectedAttachment != nil {
+			diagnoseCtx = diagnostics.WithSelectedPrivateLinkAttachment(diagnoseCtx, *expectedAttachment)
+		}
 		attempt.Preflight = "unknown"
 		observed, inspectErr := inspectLinkDiagnostic(diagnoseCtx, record.Desired, *opts, 0, false)
 		if record.Desired.Backend == domain.BackendWireGuardWSS {
@@ -327,6 +337,10 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 		}
 		diagnoseErr := diagnoseCtx.Err()
 		endDiagnose()
+		if errors.Is(inspectErr, diagnostics.ErrSelectedPrivateLinkChanged) {
+			attempt.Preflight = "not_attempted"
+			return failAttempt(stlerr.CodeConflict, "throughput_expected_attachment_changed", "selected private attachment changed before active preflight", "Refresh Link status; no traffic was attempted.")
+		}
 		if inspectErr != nil || diagnoseErr != nil || ctx.Err() != nil {
 			attempt.failure(errors.Join(diagnoseErr, ctx.Err()))
 			return failAttempt(stlerr.CodeInspect,

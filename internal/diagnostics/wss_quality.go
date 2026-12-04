@@ -24,6 +24,25 @@ type PrivateLinkAttachment struct {
 	MTU       int    `json:"mtu"`
 }
 
+// Selected attachment is request-scoped evidence, not a new diagnostic
+// policy. Only callers that explicitly admitted an exact selection set it.
+// Reuse the passive inventory at the final pre-probe boundary.
+type selectedPrivateLinkKey struct{}
+
+var ErrSelectedPrivateLinkChanged = errors.New("selected private Link attachment changed")
+
+func WithSelectedPrivateLinkAttachment(ctx context.Context, selected PrivateLinkAttachment) context.Context {
+	return context.WithValue(ctx, selectedPrivateLinkKey{}, selected)
+}
+
+func checkSelectedPrivateLink(ctx context.Context, observed linuxProbeInterfaceJSON) error {
+	if selected, ok := ctx.Value(selectedPrivateLinkKey{}).(PrivateLinkAttachment); ok &&
+		(selected.Interface != observed.IfName || selected.IfIndex != observed.IfIndex || selected.MTU != observed.MTU) {
+		return ErrSelectedPrivateLinkChanged
+	}
+	return nil
+}
+
 func ObservePrivateLinkAttachment(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (PrivateLinkAttachment, error) {
 	tunnel, err := verifyPrivateLinkInterface(ctx, link, iface, runner)
 	if err != nil {
@@ -64,6 +83,9 @@ func verifyPrivateLinkInterface(ctx context.Context, link domain.Link, iface str
 	}
 	if route.Device != iface || route.Source != link.Addresses.Local.Addr() || route.Gateway.IsValid() {
 		return tunnel, routePreflightFailure(link, true, errPrivateInterfaceConflict)
+	}
+	if err := checkSelectedPrivateLink(ctx, tunnel); err != nil {
+		return tunnel, err
 	}
 	return tunnel, nil
 }

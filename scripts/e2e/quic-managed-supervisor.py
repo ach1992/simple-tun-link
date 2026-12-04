@@ -10,6 +10,7 @@ Root launch is admitted only for the same-repository GitHub-hosted PR fixture.
 """
 import array
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -800,6 +801,198 @@ def run_lab():
     for subnet in ("10.246.1", "10.246.2", "10.246.3"):
         await_ping("alpha", subnet + ".1", subnet + ".2")
         await_ping("beta", subnet + ".2", subnet + ".1")
+    # Reuse the already-owned private Links and the actual CLI/Engine.
+    # Never start a production listener, or treat an unsupported native
+    # version as successful throughput qualification.
+    capability = cli("alpha", ["throughput-capabilities", "--json"])
+    if capability["tool_status"] != "available":
+        if namespace_mode == "github-hosted-root" and os.uname().machine == "aarch64":
+            reject("required supported native throughput fixture unavailable")
+        print("THROUGHPUT_PRIVATE_LINK_NOT_RUN=" + capability["tool_status"], flush=True)
+    else:
+        if not capability["native_local_role_verification"] or capability["attempt_schema_version"] != 1:
+            reject("native throughput machine contract unavailable")
+
+        def selection(peer, link):
+            status = cli(peer, ["status", link, "--json"])
+            summary = status["link"]
+            iface = summary["throughput_interface"]
+            meta = json.loads(command(peer, ["ip", "-j", "link", "show", "dev", iface]).stdout)[0]
+            if not status["interface_verified"] or not summary["throughput_revision"].startswith("v1:"):
+                reject("private throughput selection unavailable")
+            return summary["throughput_revision"], iface, meta["ifindex"]
+
+        def private_packets(peer, iface):
+            meta = json.loads(command(peer, ["ip", "-s", "-j", "link", "show", "dev", iface]).stdout)[0]
+            stats = meta.get("stats64", meta.get("stats"))
+            return stats["rx"]["packets"], stats["tx"]["packets"]
+
+        def start_native_server(subnet, iface, port):
+            listener = subprocess.Popen(prefix("beta") + [
+                "iperf3", "--server", "--bind", subnet + ".2", "--bind-dev", iface,
+                "--port", str(port), "--one-off", "--interval", "0", "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                for _ in range(100):
+                    if listener.poll() is not None:
+                        reject("owned native listener exited before readiness")
+                    observed = command("beta", ["ss", "-Hltn", "sport", "=", ":" + str(port)]).stdout
+                    if (subnet + ".2:").encode() in observed or (subnet + ".2%" + iface + ":").encode() in observed:
+                        return listener
+                    time.sleep(0.02)
+                reject("owned native listener readiness unavailable")
+            except BaseException:
+                stop_native(listener)
+                raise
+
+        def stop_native(process):
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
+        def request_args(link, revision, index, port, seconds=1):
+            return ["throughput", link, "--confirm", link, "--expected-link", revision,
+                    "--expected-ifindex", str(index), "--seconds", str(seconds),
+                    "--port", str(port), "--bitrate", "5000000"]
+
+        def qualified_pair(client, server, protocol, direction):
+            c, s = client["native_evidence"], server["native_evidence"]
+            if any(e["status"] != "complete" or not e["local_role_verified"] or
+                   not e["local_aggregate"]["bytes"] for e in (c, s)):
+                reject("native local endpoint provenance incomplete")
+            if c["endpoint_role"] != "client" or s["endpoint_role"] != "server" or c["traffic_role"] == s["traffic_role"]:
+                reject("native endpoint role mismatch")
+            if c["session_cookie_sha256"] != s["session_cookie_sha256"]:
+                reject("independent native session mismatch")
+            keys = ("protocol", "reverse", "seconds", "parallel", "block_bytes", "target_bitrate_bps_per_stream")
+            if any(c["reported_workload"].get(k) != s["reported_workload"].get(k) for k in keys):
+                reject("independent native workload mismatch")
+            if {(v["observed_local"], v["observed_remote"]) for v in c["streams"]} != {
+                    (v["observed_remote"], v["observed_local"]) for v in s["streams"]}:
+                reject("independent native sockets mismatch")
+            receiver = s if direction == "send" else c
+            if receiver["traffic_role"] != "receiver":
+                reject("receiver-local role missing")
+            if protocol == "udp" and not all(k in receiver["local_aggregate"] for k in (
+                    "udp_packets", "udp_lost_packets", "udp_loss_pct", "udp_jitter_ms")):
+                reject("receiver-local UDP metrics missing")
+            return receiver["local_aggregate"]["bytes"]
+
+        for label, link, subnet in (("wireguard", native_id, "10.246.3"), ("quic", first_id, "10.246.1")):
+            revision, iface, index = selection("alpha", link)
+            _, peer_iface, _ = selection("beta", link)
+            port = 45201
+            before = private_packets("alpha", iface)
+            stale = cli("alpha", request_args(link, "v1:" + "0" * 64, index, port) + ["--json"], succeeds=False)
+            if (stale["attempt"]["active_preflight"] != "not_attempted" or
+                    stale["attempt"]["payload_client"] != "not_started" or before != private_packets("alpha", iface)):
+                reject("stale selection emitted private traffic")
+            print("THROUGHPUT_STALE_ZERO_PRIVATE_PACKETS=" + label, flush=True)
+            for protocol, direction in (("tcp", "send"), ("udp", "receive")):
+                listener = start_native_server(subnet, peer_iface, port)
+                try:
+                    args = request_args(link, revision, index, port) + [
+                        "--protocol", protocol, "--direction", direction, "--parallel", "2"]
+                    args += ["--tcp-block", "65536"] if protocol == "tcp" else ["--payload", "1200"]
+                    client = cli("alpha", args + ["--json"])
+                    raw, _ = listener.communicate(timeout=15)
+                    if listener.returncode:
+                        reject("independent native listener failed")
+                    # The original server report stays in memory; only the
+                    # existing secret-safe projector can reach fixture logs.
+                    server = cli("beta", ["throughput-report", "--stdin", "--json"], raw)
+                    receipt = client["attempt"]
+                    if (receipt["outcome"] != "completed" or receipt["payload_client"] != "started" or
+                            receipt["owned_child_cleanup"] != "reaped" or receipt["admitted_link_revision"] != revision or
+                            receipt["attachment"]["status"] != "observed_same" or
+                            receipt["attachment"]["before_client"]["ifindex"] != index or
+                            receipt["attachment"]["after_client"]["ifindex"] != index):
+                        reject("exact-Link attempt receipt mismatch")
+                    received = qualified_pair(client, server, protocol, direction)
+                    print("THROUGHPUT_PRIVATE_LINK_PASS=" + label + "/" + protocol + "/" + direction +
+                          " receiver_bytes=" + str(received), flush=True)
+                finally:
+                    stop_native(listener)
+
+        # A listener is deliberately absent, so a real client failure must
+        # not become a complete measurement or a fabricated cleanup receipt.
+        revision, iface, index = selection("alpha", native_id)
+        _, peer_iface, _ = selection("beta", native_id)
+        port = 45202
+        refused = cli("alpha", request_args(native_id, revision, index, port) + ["--json"], succeeds=False)
+        if (refused["attempt"]["payload_client"] != "started" or refused["attempt"]["owned_child_cleanup"] != "reaped" or
+                refused["error"]["reason_code"] != "throughput_server_unavailable"):
+            reject("actual native listener absence misclassified")
+        print("THROUGHPUT_NATIVE_LISTENER_ABSENT=PASS", flush=True)
+
+        # Observe the actual CLI's exact owned iperf3 child and the canonical
+        # lock, not a process-name sweep or a simulated execution receipt.
+        lock_name = hashlib.sha256(("stl-link\0" + native_id).encode()).hexdigest() + ".lock"
+        lock_path = pathlib.Path("/lab/alpha-state/locks") / lock_name
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            listener = start_native_server("10.246.3", peer_iface, port)
+            client = None
+            child_fd = None
+            try:
+                env = os.environ.copy()
+                env.update({"STL_QUIC_LAB_PEER": "alpha", "STL_QUIC_LAB_ARGS": json.dumps(
+                    ["link"] + request_args(native_id, revision, index, port, seconds=20) + ["--json"])})
+                client = subprocess.Popen(["/lab/stl-lab", "-test.run", "^TestQUICManagedLabCLI$"],
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                end = time.monotonic() + 25
+                while time.monotonic() < end and client.poll() is None:
+                    for task in pathlib.Path("/proc", str(client.pid), "task").glob("*/children"):
+                        try:
+                            children = task.read_text().split()
+                        except FileNotFoundError:
+                            continue
+                        for child in children:
+                            try:
+                                argv = pathlib.Path("/proc", child, "cmdline").read_bytes().split(b"\0")
+                                if b"--client" in argv and pathlib.Path(os.readlink("/proc/" + child + "/exe")).name == "iperf3":
+                                    child_fd = os.pidfd_open(int(child), 0)
+                                    break
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                        if child_fd is not None:
+                            break
+                    if child_fd is not None:
+                        established = command("beta", ["ss", "-Htn", "state", "established", "sport", "=", ":" + str(port)]).stdout
+                        if b"10.246.3.1" in established:
+                            break
+                        os.close(child_fd)
+                        child_fd = None
+                    time.sleep(0.02)
+                if child_fd is None:
+                    reject("actual throughput child not witnessed")
+                with lock_path.open("rb") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        reject("canonical Link lease not held during native client")
+                client.send_signal(sig)
+                output, _ = client.communicate(timeout=10)
+                if client.returncode == 0 or not select.select([child_fd], [], [], 5)[0]:
+                    reject("interrupted wrapper or owned native child did not exit")
+                if sig != signal.SIGKILL:
+                    receipt = next((json.loads(line)["attempt"] for line in output.splitlines()
+                                    if line.startswith(b'{"schema_version"') and b'"attempt"' in line), None)
+                    if receipt is None or receipt["outcome"] != "canceled" or receipt["owned_child_cleanup"] != "reaped":
+                        reject("graceful interruption receipt unavailable")
+                with lock_path.open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                print("THROUGHPUT_ACTUAL_PROCESS_AND_LEASE_PASS=" + sig.name, flush=True)
+            finally:
+                if client is not None:
+                    stop_native(client)
+                if child_fd is not None:
+                    os.close(child_fd)
+                stop_native(listener)
+
     echo_workers = []
     for subnet in ("10.246.1", "10.246.2"):
         for peer, suffix in (("alpha", ".1"), ("beta", ".2")):

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -145,7 +146,7 @@ func measureQUICQuality(ctx context.Context, link domain.Link, observed QUICLink
 	}
 	report, err := diagnostics.ObservePrivateLinkQualityAtIndex(ctx, link, observed.Interface, runner, sampleInner, observed.IfIndex)
 	if err != nil {
-		if diagnostics.RoutePreflightError(err) != nil {
+		if diagnostics.RoutePreflightError(err) != nil || errors.Is(err, diagnostics.ErrSelectedPrivateLinkChanged) {
 			return linkDiagnostic{}, err
 		}
 		return linkDiagnostic{}, quicHealthError(link, "quic_quality_unverified", "private QUIC peer quality observation is unavailable")

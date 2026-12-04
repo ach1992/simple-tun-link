@@ -158,3 +158,46 @@ func TestThroughputAttemptEvidence(t *testing.T) {
 		}
 	}
 }
+
+// The first passive selection is current, but the interface changes during
+// the backend's subsequent ownership inspection. No active probe may run.
+type throughputBoundaryDriftRunner struct {
+	*throughputPreflightRunner
+	inventoryReads int
+}
+
+func (r *throughputBoundaryDriftRunner) Run(ctx context.Context, name string, args ...string) (linux.CommandResult, error) {
+	res, err := r.throughputPreflightRunner.Run(ctx, name, args...)
+	if name == "ip" && strings.Join(args, " ") == "-4 -json address show dev "+r.name {
+		r.inventoryReads++
+		if r.inventoryReads > 1 {
+			res.Stdout = []byte(strings.Replace(string(res.Stdout), "\"mtu\":1400", "\"mtu\":1300", 1))
+		}
+	}
+	return res, err
+}
+
+func TestThroughputExpectedAttachmentRecheckedAtProbeBoundary(t *testing.T) {
+	root, link, opts, tool, runner := fixtureThroughput(t)
+	var revision string
+	if err := state.NewFileStore(root).Update(context.Background(), func(s *state.Snapshot) error {
+		r, _ := s.Find(link.ID)
+		r.OwnedResources = []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: runner.name}}
+		s.Upsert(r)
+		revision = throughputLinkRevision(r)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drift := &throughputBoundaryDriftRunner{throughputPreflightRunner: runner}
+	opts.probeRunner = drift
+	id := string(link.ID)
+	code, raw, stderr := callThroughput([]string{"link", "throughput", id, "--confirm", id, "--expected-link", revision, "--expected-ifindex", "77", "--json"}, opts)
+	var r struct {
+		Attempt throughputAttempt `json:"attempt"`
+	}
+	if err := json.Unmarshal([]byte(raw), &r); err != nil || code == 0 || stderr != "" || runner.probes != 0 || tool.calls != 0 ||
+		r.Attempt.Preflight != "not_attempted" || !strings.Contains(raw, "throughput_expected_attachment_changed") {
+		t.Fatalf("changed pre-probe attachment was not rejected: code=%d probes=%d client=%d report=%s", code, runner.probes, tool.calls, raw)
+	}
+}
