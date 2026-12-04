@@ -164,6 +164,9 @@ on the peer's actual private address; then use the confirmed
 Choose TCP/UDP, direction, duration, streams and offered rate as needed. Add `--observe-load` for concurrent private RTT/loss samples and local counter deltas. This generates deliberate test traffic and is not required for normal use.
 Since v0.1.39, the machine-readable output also supports
 [independent endpoint throughput evidence](docs/DIAGNOSTICS.md#independent-endpoint-throughput-evidence).
+Since v0.1.40, machine clients can discover capabilities without traffic,
+select an exact Link revision and obtain versioned attempt and attachment
+evidence. See the [throughput machine contract](docs/DIAGNOSTICS.md#throughput-machine-contract).
 
 **Since v0.1.38:** selected-Link
 [Repair and local MTU edit](docs/CLI.md#repair-and-endpoint-local-mtu-edit),
