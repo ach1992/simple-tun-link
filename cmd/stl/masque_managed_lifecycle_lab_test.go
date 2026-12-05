@@ -49,6 +49,21 @@ func (h *masqueLabInspectionHost) Inspect(ctx context.Context, link domain.Link)
 	return observed, err
 }
 
+// Capture Verify errors before the Engine wraps them in its public,
+// deliberately redacted error. Retain the concrete adapter's capabilities.
+type masqueLabVerificationBackend struct {
+	*masquebackend.Backend
+	lastVerifyError error
+}
+
+func (b *masqueLabVerificationBackend) Verify(ctx context.Context, req backend.Request) (backend.Observation, error) {
+	observed, err := b.Backend.Verify(ctx, req)
+	if err != nil {
+		b.lastVerifyError = err
+	}
+	return observed, err
+}
+
 // This fixture owns a disposable hosted PR runner's veth pair, peer network
 // namespace, synthetic credentials and per-Link systemd transient services.
 // No installed STL binary, restore unit, host route policy or real peer is
@@ -148,6 +163,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	traceBackend := &masqueLabVerificationBackend{Backend: impl}
 	runner := linux.ExecRunner{}
 	gre, err := grebackend.New(grebackend.Options{
 		Runner: runner, Routes: linux.RouteResolver{Runner: runner},
@@ -157,7 +173,7 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: localRoot, backends: []backend.Backend{impl, gre},
+	opts := &runtimeOptions{stateRoot: localRoot, backends: []backend.Backend{traceBackend, gre},
 		masqueRetirementHost: host, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	engine, err := buildRuntimeEngine(*opts)
 	if err != nil {
@@ -723,9 +739,15 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		siblingBefore, siblingSaved := observe(sibling), saved(sibling)
 		run := func(action, confirmation string, peer bool) replacementResponse {
 			t.Helper()
+			traceHost.lastInspectError = nil
+			traceBackend.lastVerifyError = nil
 			r, err := executeReplacementAction(ctx, opts, action, f.link.ID, next, confirmation, false, peer)
 			if err != nil {
-				t.Fatalf("replacement %s (%s/%s): %v", action, f.link.MASQUE.TransportName(), f.link.MASQUE.Role, err)
+				// Same disposable fixture evidence policy as action/queue
+				// checks. No raw credentials, State or command output dump.
+				t.Fatalf("replacement %s (%s/%s): %v; exact backend Inspect error: %v; exact backend Verify error: %v",
+					action, f.link.MASQUE.TransportName(), f.link.MASQUE.Role, err,
+					traceHost.lastInspectError, traceBackend.lastVerifyError)
 			}
 			return r
 		}

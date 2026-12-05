@@ -1377,8 +1377,7 @@ update/uninstall. Multiple unrelated Links still mutate concurrently.
 ## Offline/disposable validation
 
 ~~~sh
-bash scripts/test-install-requirements.sh
-bash scripts/test-install.sh
+bash scripts/test-install.sh  # includes the offline requirements matrix
 ~~~
 
 The nonprivileged test uses disposable prefixes and locally generated fake

@@ -15,11 +15,11 @@ SUITES = frozenset(("cross_backend", "ipsec", "l2tpv3", "managed_wg",
 
 # Local validation and native qualification share the same plan. Unknown
 # inputs are deliberately conservative; skipping a suite is not passing it.
-LOCAL = frozenset(("core", "install", "bootstrap", "mirror", "snapshot",
+LOCAL = frozenset(("core", "install", "requirements", "bootstrap", "mirror", "snapshot",
                    "spoof", "guard", "syntax", "docs", "routing"))
 ALL = SUITES | LOCAL
 # Local executable work uses one definition shared by selection and gate.
-LOCAL_EXEC = frozenset(("core", "install", "bootstrap", "mirror", "snapshot", "guard"))
+LOCAL_EXEC = frozenset(("core", "install", "requirements", "bootstrap", "mirror", "snapshot", "guard"))
 
 
 def local_required(selected, eligible):
@@ -73,6 +73,24 @@ EXACT = {
         "scripts/e2e/quic-managed-wireguard.sh",
         "scripts/e2e/quic-managed-supervisor.py",
     ), ("managed_wg",)),
+    # These are the inputs of the hosted native IPsec service workflow,
+    # not product or cross-backend fixture code.
+    **dict.fromkeys((
+        "scripts/e2e/ipsec-direct-upholder-systemd.sh",
+        "scripts/e2e/ipsec-foreign-process-marker.c",
+        "scripts/e2e/ipsec-manager-preload-marker.c",
+        "scripts/e2e/ipsec-installed-systemd.sh",
+        "scripts/e2e/ipsec-lab-ubuntu-systemd-clean.Dockerfile",
+        "scripts/e2e/ipsec-lab-ubuntu-systemd.Dockerfile",
+        "scripts/e2e/ipsec-managed-existing-denied.exp",
+        "scripts/e2e/ipsec-managed-existing-service.exp",
+        "scripts/e2e/ipsec-managed-prepare-menu.exp",
+        "scripts/e2e/ipsec-managed-prepare-systemd.sh",
+        "scripts/e2e/ipsec-missing-vendor-systemd.sh",
+        "scripts/e2e/ipsec-vici-probe/main.go",
+        "scripts/e2e/ipsec-vici-probe/main_test.go",
+    ), ("ipsec",)),
+    "scripts/e2e/spoof-managed-local-queue.sh": ("spoof",),
     # Both the real package fixture and IPsec service fixture exercise
     # the canonical installer; the latter also drives the actual menu.
     **dict.fromkeys((
@@ -254,7 +272,9 @@ def select(paths, contents=None, semantic=None):
             selected.update(AREAS[directory])
         if path.endswith(".go"):
             selected.add("core")
-            if not path.endswith("_test.go"):
+            # The explicitly routed native VICI probe is a standalone test
+            # tool, never linked into the transferable STL artifact.
+            if not path.endswith("_test.go") and path != "scripts/e2e/ipsec-vici-probe/main.go":
                 selected.add("snapshot")
         if path.startswith("scripts/"):
             selected.add("syntax")
@@ -269,8 +289,10 @@ def select(paths, contents=None, semantic=None):
             selected.add("mirror")
         elif path == "scripts/test-quick-install.sh":
             selected.add("bootstrap")
-        elif path in ("scripts/test-install.sh", "scripts/test-install-requirements.sh"):
+        elif path == "scripts/test-install.sh":
             selected.add("install")
+        elif path == "scripts/test-install-requirements.sh":
+            selected.add("requirements")
     if "managed_wg" in selected:
         selected.add("guard")
     return frozenset(selected)

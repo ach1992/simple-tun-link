@@ -162,7 +162,16 @@ func TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute(t *testing.T) {
 	if err := linux.SetLinkTXQueueByIndex(ctx, iface.Index, initialQueue); err != nil {
 		t.Fatal(err)
 	}
+	ownedProof, reason, err := linux.ObserveProcessExclusiveTUN(os.Getpid(), name, iface.Index)
+	if !ownedProof || reason != "" || err != nil {
+		t.Fatalf("exact native descriptor proof: owned=%t reason=%q err=%v", ownedProof, reason, err)
+	}
+	ownedProof, reason, err = linux.ObserveProcessExclusiveTUN(os.Getpid(), name, 0)
+	if ownedProof || reason != "interface_generation_changed" || err == nil {
+		t.Fatalf("wrong interface generation must be refused: owned=%t reason=%q err=%v", ownedProof, reason, err)
+	}
 	t.Log("SPOOF_EXCLUSIVE_TUN_REAL_QUEUE_ZERO_MANAGED_UNMANAGED=PASS")
+	t.Log("TUN_OWNERSHIP_PREDICATE_DIAGNOSTICS=PASS")
 
 	// The helper's real TUN creation API must reapply a selected local
 	// policy on a recreated device, without altering its MTU or the

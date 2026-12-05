@@ -211,10 +211,33 @@ func (h *Host) observeRuntime(ctx context.Context, link domain.Link) (out masque
 		if out.TXQueueKnown {
 			out.TXQueuePackets = packets
 		}
-		owned, err := linux.ProcessOwnsExclusiveTUN(out.ProcessID, name, index)
-		if err != nil || !alias || !owned || !pin.Alive() {
-			return out, pin, errors.New("MASQUE original TUN/process ownership changed")
+		owned, reason, err := linux.ObserveProcessExclusiveTUN(out.ProcessID, name, index)
+		// Keep the same refusal and short-circuit order. Report the failed
+		// predicate rather than private process paths or raw native output.
+		switch {
+		case err != nil:
+			return out, pin, fmt.Errorf("MASQUE original TUN/process ownership unverified: %s", reason)
+		case !alias:
+			return out, pin, errors.New("MASQUE original TUN/process ownership unverified: interface_alias_changed")
+		case !owned:
+			return out, pin, fmt.Errorf("MASQUE original TUN/process ownership unverified: %s", reason)
+		default:
+			if reason := processLifetimeFailure(pin.Exited()); reason != "" {
+				return out, pin, fmt.Errorf("MASQUE original TUN/process ownership unverified: %s", reason)
+			}
 		}
 	}
 	return out, pin, nil
+}
+
+// Exited reports both a lifetime witness and whether that witness is
+// available. An unsuccessful observation is not proof of process exit.
+func processLifetimeFailure(exited bool, err error) string {
+	if err != nil {
+		return "pinned_process_lifetime_unverified"
+	}
+	if exited {
+		return "pinned_process_exited"
+	}
+	return ""
 }

@@ -35,6 +35,12 @@ class PlanTests(unittest.TestCase):
             (["scripts/e2e/l2tpv3-netns.sh"], {"l2tpv3", "syntax"}),
             (["cmd/stl/menu_presentation.go"], {"core", "snapshot", "package", "ipsec"}),
             (["scripts/test-quick-install.sh"], {"bootstrap", "syntax"}),
+            (["scripts/test-install-requirements.sh"], {"requirements", "syntax"}),
+            (["scripts/test-install.sh", "scripts/test-install-requirements.sh"], {"install", "requirements", "syntax"}),
+            (["scripts/e2e/spoof-managed-local-queue.sh"], {"spoof", "syntax"}),
+            (["scripts/e2e/ipsec-managed-prepare-menu.exp"], {"ipsec", "syntax"}),
+            (["scripts/e2e/ipsec-vici-probe/main.go"], {"core", "ipsec", "syntax"}),
+            (["scripts/e2e/ipsec-vici-probe/main_test.go"], {"core", "ipsec", "syntax"}),
             (["scripts/ci/check_docs.sh"], {"docs", "syntax", "bootstrap"}),
         ]
         for paths, expected in cases:
@@ -130,6 +136,42 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result, {display: "display", "internal/x/ordinary.go": "comment"})
         self.assertEqual(select([display], {display: inputs[display]}, result), {"core"})
         self.assertEqual(select(["cmd/stl/menu_companion.go"], {}, {"cmd/stl/menu_companion.go": "display"}), {"core", "package", "ipsec"})
+
+    @unittest.skipUnless(shutil.which("go"), "preinstalled Go unavailable; planner falls back to pinned validation")
+    def test_example_output_is_executable(self):
+        base = b'package gre\n\nfunc Example() {\n\t// Output:\n\t// before\n}\n'
+        variants = (
+            base.replace(b"before", b"after"),
+            base.replace(b"Output:", b"Unordered output:"),
+            base.replace(b"// Output:\n\t// before", b"// Ordinary explanation"),
+            base.replace(b"\t// before\n", b""),
+        )
+        inputs = {f"internal/backend/gre/example{i}_test.go": (base, new)
+                  for i, new in enumerate(variants)}
+        ordinary = "internal/backend/gre/example_comment_test.go"
+        inputs[ordinary] = (base, base.replace(b"func Example()", b"// Example documents the API.\nfunc Example()"))
+        self.assertEqual(semantics(inputs), {ordinary: "comment"})
+        for path in inputs.keys() - {ordinary}:
+            self.assertEqual(select([path], {path: inputs[path]}, {}), {"core"})
+
+    def test_native_fixture_and_requirements_ownership(self):
+        root = Path(__file__).resolve().parents[2]
+        from plan import EXACT
+        workflow = (root / ".github/workflows/ipsec-provision-e2e.yml").read_text()
+        for path in set(re.findall(r"scripts/e2e/ipsec-[a-z0-9.-]+(?:\.[a-z]+|Dockerfile)", workflow)):
+            if path.endswith("Dockerfile") or path.endswith((".sh", ".c", ".exp")):
+                self.assertEqual(EXACT[path], ("ipsec",), path)
+        self.assertEqual(core_scope(["scripts/e2e/ipsec-vici-probe/main.go"], {}, {"core", "ipsec", "syntax"}),
+                         {"scripts/e2e/ipsec-vici-probe": True})
+        self.assertTrue(local_required({"requirements"}, False))
+        self.assertTrue(local_required({"requirements"}, True))
+        self.assertFalse(local_required({"ipsec"}, True))
+        self.assertFalse(local_required({"spoof"}, False))
+        self.assertTrue(local_required({"spoof"}, True))
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(ci.count("bash scripts/test-install-requirements.sh"), 1)
+        self.assertIn(".requirements && !fromJSON(needs.plan.outputs.selection || '{}').install", ci)
+        self.assertIn('bash "$(dirname "$0")/test-install-requirements.sh"', (root / "scripts/test-install.sh").read_text())
 
     def test_real_git(self):
         prior = os.getcwd()
@@ -281,7 +323,7 @@ class PlanTests(unittest.TestCase):
             result.update({name: {"result": "success" if eligible and flag in selected else "skipped"} for name, flag in NATIVE.items()})
             result["validate"] = {"result": "success" if set(CORE).intersection(selected) or (eligible and "spoof" in selected) else "skipped"}
             return result
-        for selected, eligible in (({"docs"}, True), ({"core", "masque"}, True),
+        for selected, eligible in (({"docs"}, True), ({"requirements"}, True), ({"requirements"}, False), ({"ipsec"}, True), ({"spoof"}, True), ({"spoof"}, False), ({"core", "masque"}, True),
                                    ({"package", "snapshot", "syntax"}, True),
                                    ({"package", "snapshot", "syntax"}, False),
                                    (ALL, True), (ALL, False)):

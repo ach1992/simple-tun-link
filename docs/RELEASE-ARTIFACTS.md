@@ -147,8 +147,7 @@ lifecycle or a foreign VPN service manager.
 The bounded local regression commands are:
 
 ~~~sh
-bash scripts/test-install-requirements.sh
-bash scripts/test-install.sh
+bash scripts/test-install.sh  # includes the offline requirements matrix
 bash scripts/test-quick-install.sh
 ~~~
 
