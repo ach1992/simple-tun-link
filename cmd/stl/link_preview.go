@@ -31,6 +31,7 @@ type ImportPreviewResponse struct {
 	Sensitive            bool                     `json:"sensitive"`
 	ImportConfirmation   string                   `json:"import_confirmation,omitempty"`
 	GRE                  *domain.GREOptions       `json:"gre,omitempty"`
+	IPIP                 *domain.IPIPOptions      `json:"ipip,omitempty"`
 	WireGuard            *domain.WireGuardOptions `json:"wireguard,omitempty"`
 }
 
@@ -76,6 +77,11 @@ func linkPreviewCommand(args []string, input io.Reader, stdout, stderr io.Writer
 	if link.Backend == domain.BackendGRE && link.GRE != (domain.GREOptions{}) {
 		gre := link.GRE
 		response.GRE = &gre
+	}
+	// Pairing v4 carries an explicit, symmetric IPIP FOU/GUE UDP port.
+	// Preserve omission for legacy/default offers; the port is public.
+	if link.Backend == domain.BackendIPIP && link.IPIP.UDPPort != 0 {
+		response.IPIP = &domain.IPIPOptions{UDPPort: link.IPIP.UDPPort}
 	}
 	if link.Backend == domain.BackendWireGuard && link.WireGuard != (domain.WireGuardOptions{}) {
 		wg := link.WireGuard

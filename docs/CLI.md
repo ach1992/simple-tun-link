@@ -932,6 +932,9 @@ configured WireGuard v3 or strict 32-byte PSK IPsec v2 offers, it returns a lowe
 that **same** URL and token, then recipient-oriented inversion and
 a separate authorized Engine operation. Token matching detects a
 different payload; it does **not** authenticate its author.
+The machine preview includes the explicit configured IPIP FOU/GUE UDP
+port in `ipip.udp_port` for pairing v4. Default/Native IPIP offers omit
+the optional field; preview does not assert observed native configuration.
 
 **Wrong-receiver and underlay diagnosis:** Both **interactive and
 confirmed CLI Import** share one bounded, read-only local IPv4 assignment
