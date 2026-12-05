@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"go/ast"
+	"go/doc"
 	"go/format"
 	"go/parser"
 	"go/scanner"
@@ -35,7 +36,7 @@ func humanCopy(text string) bool {
 	return true
 }
 
-func tokens(source string, display bool) ([]lexeme, bool) {
+func tokens(source string, display, testFile bool) ([]lexeme, bool) {
 	set := token.NewFileSet()
 	parsed, err := parser.ParseFile(set, "source.go", source, parser.ParseComments)
 	if err != nil {
@@ -93,6 +94,17 @@ func tokens(source string, display bool) ([]lexeme, bool) {
 		}
 		result = append(result, lexeme{kind, literal})
 	}
+	// Go's Example tests use the final Output comment as executable test
+	// data. Ordinary lexical comment equality alone is insufficient.
+	// Use the same go/doc interpretation as go test, including multiline,
+	// unordered and explicitly empty expectations.
+	if testFile {
+		for _, example := range doc.Examples(parsed) {
+			result = append(result, lexeme{token.COMMENT, "example:" +
+				strconv.Quote(example.Name) + ":" + strconv.Quote(example.Output) + ":" +
+				strconv.FormatBool(example.Unordered) + ":" + strconv.FormatBool(example.EmptyOutput)})
+		}
+	}
 	return result, scan.ErrorCount == 0
 }
 
@@ -119,16 +131,17 @@ func classify(path string, pair [2]string) string {
 	if err != nil || !bytes.Equal(formatted, []byte(pair[1])) {
 		return ""
 	}
-	old, ok1 := tokens(pair[0], false)
-	new, ok2 := tokens(pair[1], false)
+	testFile := strings.HasSuffix(path, "_test.go")
+	old, ok1 := tokens(pair[0], false, testFile)
+	new, ok2 := tokens(pair[1], false, testFile)
 	if ok1 && ok2 && slices.Equal(old, new) {
 		return "comment"
 	}
 	if !strings.HasPrefix(path, "cmd/stl/menu_") || strings.HasSuffix(path, "_test.go") {
 		return ""
 	}
-	old, ok1 = tokens(pair[0], true)
-	new, ok2 = tokens(pair[1], true)
+	old, ok1 = tokens(pair[0], true, false)
+	new, ok2 = tokens(pair[1], true, false)
 	if ok1 && ok2 && slices.Equal(old, new) {
 		return "display"
 	}

@@ -214,13 +214,23 @@ long environment-specific commands or old acceptance reports here:
   [Install](INSTALL.md): installer/offline regressions,
   exact published artifact identity and compatibility/rollback.
 
+The planner distinguishes exact hosted fixture inputs from product code.
+IPsec service fixtures and the standalone VICI probe select their owning
+IPsec checks; the managed Spoof queue fixture selects its native Spoof
+checks. Unknown, shared and mixed inputs retain the conservative rules.
+Go Example output expectations (including multiline, unordered and empty
+output) are executable test data, not ordinary comments.
+
 Representative source scripts include:
 
 ~~~sh
-bash scripts/test-install-requirements.sh
-bash scripts/test-install.sh
+bash scripts/test-install.sh  # includes the offline requirements matrix
 bash scripts/test-quick-install.sh
 ~~~
+
+Run `bash scripts/test-install-requirements.sh` alone for an offline
+package-selection change; the full installer regression already runs
+this matrix once. Neither standalone check needs the product toolchain.
 
 For an independently authorized disposable kernel test, select the
 narrowest relevant runner (such as

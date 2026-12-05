@@ -113,9 +113,10 @@ jobs:
         run: go test -tags stl_e2e_lab ./internal/linux -run TestManagedWGIngressSiblings -count=1
       - name: Offline canonical installer and requirements regression
         if: fromJSON(needs.plan.outputs.selection || '{}').install
-        run: |
-          bash scripts/test-install.sh
-          bash scripts/test-install-requirements.sh
+        run: bash scripts/test-install.sh
+      - name: Offline package requirements regression
+        if: fromJSON(needs.plan.outputs.selection || '{}').requirements && !fromJSON(needs.plan.outputs.selection || '{}').install
+        run: bash scripts/test-install-requirements.sh
       - name: Verified first-hop bootstrap regression
         if: fromJSON(needs.plan.outputs.selection || '{}').bootstrap
         run: bash scripts/test-quick-install.sh
