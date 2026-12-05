@@ -40,6 +40,7 @@ const (
 )
 
 type lifecycleResultResponse struct {
+	ProviderIdentity state.ProviderIdentity   `json:"provider_identity,omitzero"`
 	SchemaVersion    int                      `json:"schema_version"`
 	Operation        string                   `json:"operation"`
 	LinkID           domain.LinkID            `json:"link_id"`
@@ -73,6 +74,10 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 	jsonOutput := slices.Contains(args, "--json")
 	if len(args) == 0 {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_mutation", "missing lifecycle operation")
+	}
+	args, guard, guardErr := parseSavedPrecondition(args)
+	if guardErr != nil {
+		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_mutation", guardErr.Error())
 	}
 	var operation string
 	var desired domain.Link
@@ -133,9 +138,9 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 				return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
 			}
 		}
-		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
+		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice, guard)
 	case "set-tx-queue":
-		return linkTXQueueCommand(args, stdout, stderr, options)
+		return linkTXQueueCommand(args, stdout, stderr, options, guard)
 	case "set-mtu":
 		operation = "link_set_mtu"
 		const usage = "usage: stl link set-mtu <id> <auto|unmanaged|bytes> --confirm <id> [--allow-dependent] [--json]"
@@ -163,7 +168,7 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 				return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
 			}
 		}
-		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
+		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice, guard)
 	case "remove":
 		operation = "link_remove"
 		if !((len(args) == 4 && args[2] == "--confirm") ||
@@ -177,7 +182,7 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 	default:
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_mutation", "unknown lifecycle operation")
 	}
-	return executeLinkMutation(operation, desired, id, jsonOutput, stdout, stderr, options)
+	return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, nil, guard)
 }
 
 func parseSavedMTUPolicy(raw string) (domain.MTUPolicy, error) {
@@ -221,7 +226,7 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 }
 
 func executeLinkMutationWithActivation(operation string, desired domain.Link, id domain.LinkID,
-	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link, credential []byte, activation *app.ActivationRequest) int {
+	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link, credential []byte, activation *app.ActivationRequest, guards ...*app.SavedPrecondition) int {
 	if len(credential) != 0 && (operation != "link_import" || desired.Backend != domain.BackendWireGuard) {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid protected import operation")
 	}
@@ -233,7 +238,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	if options == nil {
 		var err error
 		if savedOperation {
-			options, err = productionSavedRuntimeOptions(id)
+			options, err = productionSavedRuntimeOptions(id, guards...)
 		} else {
 			options, err = productionRuntimeOptions()
 		}
@@ -272,6 +277,16 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, nil, timeoutErr.Error(), preflightEvidence(), nil)
 	}
 	defer cancel()
+	if len(guards) != 0 && guards[0] != nil {
+		p := *guards[0]
+		p.LinkID = id
+		ctx = app.WithSavedPrecondition(ctx, p)
+		if activation != nil && p.ExpectedDependents != nil {
+			choice := *activation
+			choice.ExpectedDependents = p.ExpectedDependents
+			activation = &choice
+		}
+	}
 	// Capture the exact menu-owned receiver offer before the Engine retires
 	// committed Link identity and credentials. This read never blocks the
 	// owner-scoped tunnel Remove; any cleanup problem is reported afterwards.
@@ -359,7 +374,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	}
 	if jsonOutput {
 		resp := lifecycleResultResponse{SchemaVersion: jsonSchemaVersion, Operation: operation,
-			LinkID: id, Changed: result.Changed, Removed: result.Removed}
+			LinkID: id, Changed: result.Changed, Removed: result.Removed, ProviderIdentity: result.ProviderIdentity}
 		if operation == "link_set_mtu" || activation != nil {
 			resp.DesiredChanged = &result.DesiredChanged
 		}
@@ -750,12 +765,27 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Review the reported dependent Links and other consumers. Repeat with --allow-dependent only if disruption is intended."
 
+		case "saved_link_precondition_failed":
+			// An optimistic guard denial is a distinct machine outcome, not
+			// a generic failed operation. Admit only canonical preflight
+			// evidence; never mask a partial effect or forward arbitrary text.
+			if code == stlerr.CodeConflict && domain.LinkID(safe.ObjectID).Validate() == nil &&
+				evidence.Stage == "preflight" && evidence.DesiredState == "no_commit_attempted" &&
+				evidence.Rollback == "not_required" && evidence.CredentialProvision == "" &&
+				!errors.Is(observed, context.Canceled) && !errors.Is(observed, context.DeadlineExceeded) {
+				safe.ReasonCode = "saved_link_precondition_failed"
+				safe.Detail = "Saved Link precondition no longer matches; no host mutation attempted"
+				safe.NextStep = "Read stl link intent " + safe.ObjectID + " --json and reconcile the requested operation before retrying."
+			}
 		case "saved_link_not_committed":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Select an existing Link from stl link list --json. Repair and Edit never create a new saved Link."
 		case "saved_link_preview_changed":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Return to My tunnels and review the latest saved settings before confirming again."
+			if jsonOutput {
+				safe.NextStep = "Read stl link intent " + safe.ObjectID + " --json; review the current saved intent and known_dependent_links, then explicitly reconcile expected values and any disruption consent before retrying."
+			}
 		case "local_mtu_edit_unsupported":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "This backend binds MTU or configuration to its original protected generation. No in-place edit is implemented; preserve the original Link and plan a replacement or an explicit supported transition."
@@ -1151,8 +1181,14 @@ func decodeDesiredLink(reader io.Reader) (domain.Link, error) {
 // Multiple top-level JSON values, arrays and case-variant duplicate fields
 // are rejected; all Link field types are subsequently checked by decoding.
 func ensureUnambiguousJSON(input []byte) error {
+	return validateJSONShape(input, false)
+}
+
+// The versioned routed creator alone accepts string arrays. Older schemas
+// retain their object/primitive shape and strict unknown-field rejection.
+func validateJSONShape(input []byte, stringArrays bool) error {
 	decoder := json.NewDecoder(bytes.NewReader(input))
-	if err := walkJSONValue(decoder, 0); err != nil {
+	if err := walkJSONValue(decoder, 0, stringArrays); err != nil {
 		return err
 	}
 	if _, err := decoder.Token(); err != io.EOF {
@@ -1161,7 +1197,7 @@ func ensureUnambiguousJSON(input []byte) error {
 	return nil
 }
 
-func walkJSONValue(decoder *json.Decoder, depth int) error {
+func walkJSONValue(decoder *json.Decoder, depth int, stringArrays bool) error {
 	if depth > maxLinkJSONNesting {
 		return fmt.Errorf("JSON nesting too deep")
 	}
@@ -1174,6 +1210,19 @@ func walkJSONValue(decoder *json.Decoder, depth int) error {
 	}
 	switch d := token.(type) {
 	case json.Delim:
+		if d == '[' && stringArrays {
+			for decoder.More() {
+				element, err := decoder.Token()
+				if _, ok := element.(string); err != nil || !ok {
+					return fmt.Errorf("string array required")
+				}
+			}
+			end, err := decoder.Token()
+			if err != nil || end != json.Delim(']') {
+				return fmt.Errorf("invalid JSON array end")
+			}
+			return nil
+		}
 		if d != '{' {
 			return fmt.Errorf("JSON objects required")
 		}
@@ -1194,7 +1243,7 @@ func walkJSONValue(decoder *json.Decoder, depth int) error {
 				return fmt.Errorf("duplicate JSON field")
 			}
 			seen[folded] = struct{}{}
-			if err := walkJSONValue(decoder, depth+1); err != nil {
+			if err := walkJSONValue(decoder, depth+1, stringArrays); err != nil {
 				return err
 			}
 		}
@@ -1235,17 +1284,24 @@ func restoreFailureGuidance(kind linux.RestoreFailureKind) string {
 // backend. The initial read selects construction only; the canonical
 // Engine re-loads State under its maintenance and Link locks before
 // any mutation, rejecting concurrent changes instead of adopting them.
-func productionSavedRuntimeOptions(id domain.LinkID) (*runtimeOptions, error) {
-	return savedRuntimeOptionsForState(state.DefaultRoot, id)
+func productionSavedRuntimeOptions(id domain.LinkID, guards ...*app.SavedPrecondition) (*runtimeOptions, error) {
+	return savedRuntimeOptionsForState(state.DefaultRoot, id, guards...)
 }
 
 // This first State read selects only the backend constructor; it is never
 // used as mutation authority and is always refreshed under Engine locks.
-func savedRuntimeOptionsForState(root string, id domain.LinkID) (*runtimeOptions, error) {
+func savedRuntimeOptionsForState(root string, id domain.LinkID, guards ...*app.SavedPrecondition) (*runtimeOptions, error) {
 	if err := id.Validate(); err != nil {
 		return nil, err
 	}
 	kind, err := savedBackendForRuntime(root, id)
+	// A missing record can itself be the stale observation the caller
+	// guarded against. Let the canonical locked Engine classify it; do
+	// not use this initial lookup as the mutation authority. An empty
+	// registry cannot mutate a Link that appears during this interval.
+	if errors.Is(err, state.ErrNotFound) && len(guards) != 0 && guards[0] != nil && !guards[0].Absent {
+		return &runtimeOptions{stateRoot: root}, nil
+	}
 	if err != nil {
 		return nil, err
 	}

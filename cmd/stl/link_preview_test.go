@@ -222,3 +222,51 @@ func TestCLIPreviewIncludesNonsecretFOUSettingsBeforeAnyImport(t *testing.T) {
 		t.Fatalf("human backend-specific preview incomplete: %d %q %q", code, body, stderr)
 	}
 }
+
+// A v4 Quick Link carries the exact explicit IPIP UDP port. The machine
+// preview must expose it before a recipient confirms the same offer.
+func TestCLIPreviewIPIPConfiguredPort(t *testing.T) {
+	for _, encap := range []domain.Encapsulation{domain.EncapNative, domain.EncapFOU, domain.EncapGUE} {
+		for _, port := range []uint16{0, 4500} {
+			if encap == domain.EncapNative && port != 0 {
+				continue
+			}
+			link := fixtureReadLink("lnk_ffffffffffffffffffffffffffffffff",
+				"10.80.80.0/31", "10.80.80.1/31", domain.BackendIPIP)
+			link.Encapsulation = encap
+			link.IPIP.UDPPort = port
+			link.DisplayName = "PREVIEW_MUST_NOT_EXPOSE_NAME"
+			offer, err := pairing.NewQuickOffer(link, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setup, err := offer.EncodeSetupLink()
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, body, stderr := previewCLI([]string{"link", "preview", "--stdin", "--json"}, setup)
+			if code != 0 || stderr != "" || strings.Contains(body, setup) || strings.Contains(body, link.DisplayName) {
+				t.Fatalf("IPIP preview failed or leaked: %s/%d code=%d", encap, port, code)
+			}
+			var got struct {
+				PairingSchemaVersion int                 `json:"pairing_schema_version"`
+				IPIP                 *domain.IPIPOptions `json:"ipip"`
+				ImportConfirmation   string              `json:"import_confirmation"`
+				LocalUnderlay        string              `json:"local_underlay"`
+			}
+			if err := json.Unmarshal([]byte(body), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.ImportConfirmation != setupLinkConfirmation(setup) || got.LocalUnderlay != link.Underlay.Peer.String() {
+				t.Fatal("preview lost exact offer confirmation or receiver orientation")
+			}
+			if port != 0 {
+				if got.PairingSchemaVersion != pairing.IPIPPortSchemaVersion || got.IPIP == nil || got.IPIP.UDPPort != port {
+					t.Fatalf("configured IPIP %s port omitted: %+v", encap, got)
+				}
+			} else if got.PairingSchemaVersion != pairing.SchemaVersion || got.IPIP != nil {
+				t.Fatalf("default IPIP preview changed: %+v", got)
+			}
+		}
+	}
+}

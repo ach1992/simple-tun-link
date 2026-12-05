@@ -417,6 +417,13 @@ binds MTU edits to the exact prior journaled intent. Older valid State
 retains its original helper configuration and argv. The same State writer
 validates immutable participant identities and phase transitions.
 
+State v12 adds committed provider incarnation/revision and explicit native
+WireGuard routed cryptokey intent. Reads do not assign historical identities.
+Canonical Engine publication maintains revision/incarnation across lifecycle
+operations and checks optional caller preconditions inside existing Link and
+resource admission. Public intent is an allowlisted projection, not the
+State serialization; live status still requires native observation.
+
 The replacement Engine reuses maintenance, sorted Link and resource
 locks, the shared reservation scanner, native plans, Pause/Ensure/Remove,
 and existing receipt-bound retirement. The source adapter projects only

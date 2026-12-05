@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/maintenance"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -31,17 +34,18 @@ const readOperationTimeout = 12 * time.Second
 // Public read models are projections, not serialized desired state.
 // Display names and other user-provided fields can contain secrets.
 type linkSummary struct {
-	ThroughputRevision       string               `json:"throughput_revision,omitempty"`
-	ThroughputInterface      string               `json:"throughput_interface,omitempty"`
-	ID                       domain.LinkID        `json:"id"`
-	Backend                  domain.Backend       `json:"backend"`
-	Encapsulation            domain.Encapsulation `json:"encapsulation"`
-	LocalAddress             string               `json:"local_address"`
-	PeerAddress              string               `json:"peer_address"`
-	Disposition              string               `json:"disposition,omitempty"`
-	SupersededBy             domain.LinkID        `json:"superseded_by,omitempty"`
-	DesiredLifecycle         string               `json:"desired_lifecycle"`
-	LocalActivationSupported bool                 `json:"local_activation_supported"`
+	ProviderIdentity         state.ProviderIdentity `json:"provider_identity,omitzero"`
+	ThroughputRevision       string                 `json:"throughput_revision,omitempty"`
+	ThroughputInterface      string                 `json:"throughput_interface,omitempty"`
+	ID                       domain.LinkID          `json:"id"`
+	Backend                  domain.Backend         `json:"backend"`
+	Encapsulation            domain.Encapsulation   `json:"encapsulation"`
+	LocalAddress             string                 `json:"local_address"`
+	PeerAddress              string                 `json:"peer_address"`
+	Disposition              string                 `json:"disposition,omitempty"`
+	SupersededBy             domain.LinkID          `json:"superseded_by,omitempty"`
+	DesiredLifecycle         string                 `json:"desired_lifecycle"`
+	LocalActivationSupported bool                   `json:"local_activation_supported"`
 }
 
 func summarizeLink(link domain.Link) linkSummary {
@@ -54,6 +58,7 @@ func summarizeLink(link domain.Link) linkSummary {
 
 func summarizeRecord(record state.LinkRecord) linkSummary {
 	s := summarizeLink(record.Desired)
+	s.ProviderIdentity = record.ProviderIdentity
 	s.ThroughputRevision = throughputLinkRevision(record)
 	s.ThroughputInterface, _ = trafficInterface(record)
 	if record.Paused {
@@ -82,23 +87,24 @@ type linkListResponse struct {
 // InterfaceVerified is true only after a live identity/counter check.
 // It does not assert Link Address reachability or firewall effectiveness.
 type linkStatusResponse struct {
-	Error             *stlerr.Error                 `json:"error,omitempty"`
-	SchemaVersion     int                           `json:"schema_version"`
-	Link              linkSummary                   `json:"link"`
-	InterfaceVerified bool                          `json:"interface_verified"`
-	Connectivity      string                        `json:"connectivity"`
-	LocalActivation   *backend.LocalActivation      `json:"local_activation,omitempty"`
-	GREState          *grebackend.DiagnosticState   `json:"gre_state,omitempty"`
-	IPIPState         *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
-	L2TPv3State       *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
-	TXQueue           *diagnostics.TXQueueStatus    `json:"tx_queue,omitempty"`
-	MASQUEMTU         *masqueMTUStatus              `json:"masque_mtu,omitempty"`
-	MASQUEState       *masqueLinkStatus             `json:"masque_state,omitempty"`
-	SpoofState        *spoofLinkStatus              `json:"spoof_state,omitempty"`
-	WireGuardState    *wgbackend.DiagnosticState    `json:"wireguard_state,omitempty"`
-	WSSState          *WSSLinkDiagnostics           `json:"wss_state,omitempty"`
-	QUICState         *QUICLinkDiagnostics          `json:"quic_state,omitempty"`
-	IPsecState        *ipsecbackend.DiagnosticState `json:"ipsec_state,omitempty"`
+	SavedObservationConsistency string                        `json:"saved_observation_consistency,omitempty"`
+	Error                       *stlerr.Error                 `json:"error,omitempty"`
+	SchemaVersion               int                           `json:"schema_version"`
+	Link                        linkSummary                   `json:"link"`
+	InterfaceVerified           bool                          `json:"interface_verified"`
+	Connectivity                string                        `json:"connectivity"`
+	LocalActivation             *backend.LocalActivation      `json:"local_activation,omitempty"`
+	GREState                    *grebackend.DiagnosticState   `json:"gre_state,omitempty"`
+	IPIPState                   *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
+	L2TPv3State                 *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
+	TXQueue                     *diagnostics.TXQueueStatus    `json:"tx_queue,omitempty"`
+	MASQUEMTU                   *masqueMTUStatus              `json:"masque_mtu,omitempty"`
+	MASQUEState                 *masqueLinkStatus             `json:"masque_state,omitempty"`
+	SpoofState                  *spoofLinkStatus              `json:"spoof_state,omitempty"`
+	WireGuardState              *wgbackend.DiagnosticState    `json:"wireguard_state,omitempty"`
+	WSSState                    *WSSLinkDiagnostics           `json:"wss_state,omitempty"`
+	QUICState                   *QUICLinkDiagnostics          `json:"quic_state,omitempty"`
+	IPsecState                  *ipsecbackend.DiagnosticState `json:"ipsec_state,omitempty"`
 }
 
 // The startup MTU belongs to the helper/buffer generation, not the peer.
@@ -147,12 +153,13 @@ type masqueLinkStatus struct {
 // Spoof local readiness is strictly separate from authenticated bilateral
 // underlay liveness and verified private application traffic.
 type spoofLinkStatus struct {
-	UnitOwned      bool                    `json:"unit_owned"`
-	UnitActive     bool                    `json:"unit_active"`
-	InterfaceOwned bool                    `json:"interface_owned"`
-	PrivateRoute   bool                    `json:"private_route"`
-	RuntimeReady   bool                    `json:"runtime_ready"`
-	Runtime        spoofhost.RuntimeStatus `json:"runtime"`
+	HelperExecutableGeneration string                  `json:"helper_executable_generation,omitempty"`
+	UnitOwned                  bool                    `json:"unit_owned"`
+	UnitActive                 bool                    `json:"unit_active"`
+	InterfaceOwned             bool                    `json:"interface_owned"`
+	PrivateRoute               bool                    `json:"private_route"`
+	RuntimeReady               bool                    `json:"runtime_ready"`
+	Runtime                    spoofhost.RuntimeStatus `json:"runtime"`
 }
 
 type linkReadErrorResponse struct {
@@ -205,7 +212,22 @@ func writeReadFailure(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.
 	}
 }
 
-func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) int {
+func sameSelectedQUICRecovery(before, after state.Snapshot, id domain.LinkID) bool {
+	oldOp, oldPending := before.FindQUICCrashOperation(id)
+	newOp, newPending := after.FindQUICCrashOperation(id)
+	oldRemoval, oldRemoved := before.FindRemovalReceipt(id)
+	newRemoval, newRemoved := after.FindRemovalReceipt(id)
+	oldAbandon, oldAbandoned := before.FindQUICAbandonmentReceipt(id)
+	newAbandon, newAbandoned := after.FindQUICAbandonmentReceipt(id)
+	oldReplacement, oldReplacing := before.FindReplacement(id)
+	newReplacement, newReplacing := after.FindReplacement(id)
+	return oldPending == newPending && reflect.DeepEqual(oldOp, newOp) &&
+		oldRemoved == newRemoved && reflect.DeepEqual(oldRemoval, newRemoval) &&
+		oldAbandoned == newAbandoned && reflect.DeepEqual(oldAbandon, newAbandon) &&
+		oldReplacing == newReplacing && reflect.DeepEqual(oldReplacement, newReplacement)
+}
+
+func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) (code int) {
 	isStatus := args[0] == "status"
 	if isStatus && slices.Contains(args, "--sample") {
 		return linkTrafficCommand(args, stdout, stderr, options)
@@ -275,6 +297,78 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	record, ok := snapshot.Find(id)
 	if !ok {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_status", "Link ID is not present in local desired state")
+	}
+	// Native/status observers reuse the canonical maintenance and Link
+	// lease; do not hold it across the QUIC Engine's non-reentrant inspector.
+	// No additional native query, global Link serialization or peer probe.
+	leased := false
+	if jsonOutput && record.Desired.Backend != domain.BackendWireGuardQUIC {
+		if root == state.DefaultRoot {
+			release, err := maintenance.NewInstalledGate().Acquire(ctx)
+			if err != nil {
+				return readCommandError(stdout, stderr, true, stlerr.CodeState, "link_status", "local maintenance observation gate unavailable")
+			}
+			defer release()
+		}
+		release, err := state.NewLockManager(root).Acquire(ctx, []domain.ResourceClaim{app.LinkLockClaim(id)})
+		if err != nil {
+			return readCommandError(stdout, stderr, true, stlerr.CodeConflict, "link_status", "canonical Link observation lease unavailable")
+		}
+		defer release()
+		fresh, err := state.NewFileStore(root).Load(ctx)
+		if err != nil {
+			return readCommandError(stdout, stderr, true, stlerr.CodeState, "link_status", "cannot refresh saved intent under observation lease")
+		}
+		current, present := fresh.Find(id)
+		if !present || current.Desired.Backend != record.Desired.Backend {
+			return readCommandError(stdout, stderr, true, stlerr.CodeConflict, "link_status", "selected Link changed before observation")
+		}
+		snapshot, record, leased = fresh, current, true
+	}
+	if jsonOutput {
+		originalWriter := stdout
+		var captured bytes.Buffer
+		stdout = &captured
+		defer func() {
+			var response linkStatusResponse
+			if json.Unmarshal(captured.Bytes(), &response) != nil || response.Link.ID != id {
+				if _, err := originalWriter.Write(captured.Bytes()); err != nil {
+					code = 1
+				}
+				return
+			}
+			response.SavedObservationConsistency = "unknown"
+			if leased {
+				response.SavedObservationConsistency = "canonical_link_lease"
+				if json.NewEncoder(originalWriter).Encode(response) != nil {
+					code = 1
+				}
+				return
+			}
+			// QUIC's existing inspector has its own canonical lease. Retain
+			// exact selected record/recovery evidence across the outer read.
+			latest, loadErr := state.NewFileStore(root).Load(ctx)
+			if loadErr != nil {
+				denied := stlerr.New(stlerr.CodeState, "link_status", string(id), string(record.Desired.Backend), "cannot revalidate saved Link after observation; no attachment is asserted")
+				denied.ReasonCode = "saved_link_observation_unverified"
+				code = readCommandPublicError(originalWriter, stderr, true, denied)
+				return
+			}
+			after, exists := latest.Find(id)
+			if !exists || !reflect.DeepEqual(after, record) ||
+				!sameSelectedQUICRecovery(snapshot, latest, id) {
+				denied := stlerr.New(stlerr.CodeConflict, "link_status", string(id), string(record.Desired.Backend), "saved Link changed during observation; no attachment is asserted")
+				denied.ReasonCode = "saved_link_observation_changed"
+				code = readCommandPublicError(originalWriter, stderr, true, denied)
+				return
+			}
+			if record.ProviderIdentity != (state.ProviderIdentity{}) {
+				response.SavedObservationConsistency = "same_saved_record_at_boundaries"
+			}
+			if json.NewEncoder(originalWriter).Encode(response) != nil {
+				code = 1
+			}
+		}()
 	}
 	if record.WSSSupersededBy != "" {
 		blocked := stlerr.New(stlerr.CodeConflict, "link_status", string(id), "wireguard-wss",
@@ -386,7 +480,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if runtime.State == "CONNECTED" && runtime.Authenticated && runtime.BilateralConfirmed {
 			connectivity = "authenticated_bilateral"
 		}
-		projection := spoofLinkStatus{UnitOwned: host.UnitOwned,
+		projection := spoofLinkStatus{HelperExecutableGeneration: host.HelperExecutableGeneration, UnitOwned: host.UnitOwned,
 			UnitActive: host.UnitActive, InterfaceOwned: host.InterfaceOwned,
 			PrivateRoute: host.PeerRoute, RuntimeReady: host.RuntimeReady,
 			Runtime: runtime}

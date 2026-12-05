@@ -8,12 +8,16 @@ import (
 )
 
 type capabilityRunner struct {
-	fail   map[string]bool
-	output map[string][]byte
+	fail     map[string]bool
+	output   map[string][]byte
+	commands *[]string
 }
 
 func (r capabilityRunner) Run(_ context.Context, name string, args ...string) (CommandResult, error) {
 	key := strings.Join(append([]string{name}, args...), " ")
+	if r.commands != nil {
+		*r.commands = append(*r.commands, key)
+	}
 	if r.fail[key] {
 		return CommandResult{}, errors.New("private diagnostic that must not be exposed")
 	}
@@ -28,8 +32,8 @@ func (r capabilityRunner) Run(_ context.Context, name string, args ...string) (C
 
 func TestCapabilityProbeDegradesPerBackend(t *testing.T) {
 	runner := capabilityRunner{fail: map[string]bool{
-		"ip fou show":      true,
-		"wg show all dump": true,
+		"ip fou show":        true,
+		"wg show interfaces": true,
 	}}
 	report, err := (CapabilityProbe{Runner: runner}).Probe(context.Background())
 	if err != nil {
@@ -131,5 +135,27 @@ func TestIPIPCapabilityRequiresTrustworthyInventoryNotJustExitZero(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// Discovery needs kernel/tool visibility, not private-key or PSK inventory.
+func TestCapabilityProbeWireGuardAvoidsSecretBearingDump(t *testing.T) {
+	var commands []string
+	runner := capabilityRunner{commands: &commands}
+	report, err := (CapabilityProbe{Runner: runner}).Probe(context.Background())
+	if err != nil || !report[CapabilityWireGuard].Available {
+		t.Fatalf("WireGuard visibility probe failed: %v", err)
+	}
+	var wgCalls int
+	for _, cmd := range commands {
+		if strings.HasPrefix(cmd, "wg ") {
+			wgCalls++
+			if cmd != "wg show interfaces" {
+				t.Fatal("WireGuard capability probe requested more than interface visibility")
+			}
+		}
+	}
+	if wgCalls != 1 {
+		t.Fatalf("expected one WG visibility query, got %d", wgCalls)
 	}
 }

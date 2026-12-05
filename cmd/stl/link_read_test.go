@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ach1992/simple-tun-link/internal/app"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
@@ -52,15 +55,19 @@ func readCLI(t *testing.T, root string, backends []backend.Backend, args ...stri
 
 type readTestBackend struct {
 	backend.Backend
-	state grebackend.DiagnosticState
-	err   error
-	calls int
+	state   grebackend.DiagnosticState
+	err     error
+	calls   int
+	observe func(context.Context, domain.Link)
 }
 
 func (*readTestBackend) Kind() domain.Backend { return domain.BackendGRE }
 
-func (b *readTestBackend) DiagnosticState(_ context.Context, link domain.Link) (grebackend.DiagnosticState, error) {
+func (b *readTestBackend) DiagnosticState(ctx context.Context, link domain.Link) (grebackend.DiagnosticState, error) {
 	b.calls++
+	if b.observe != nil {
+		b.observe(ctx, link)
+	}
 	if b.err != nil {
 		return grebackend.DiagnosticState{}, b.err
 	}
@@ -347,4 +354,83 @@ func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) 
 			})
 		}
 	}
+}
+
+func TestProviderIntentAndCapabilitiesAreReadOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "absent")
+	id := "lnk_11111111111111111111111111111111"
+	code, out, stderr := readCLI(t, root, nil, "link", "intent", id, "--json")
+	var absent linkIntentResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &absent) != nil || absent.SavedState != "absent" || absent.Link != nil {
+		t.Fatalf("unexpected absent intent: code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	code, out, stderr = readCLI(t, root, nil, "link", "capabilities", "--json")
+	var caps struct {
+		SchemaVersion int            `json:"schema_version"`
+		Modes         []providerMode `json:"modes"`
+	}
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &caps) != nil || caps.SchemaVersion != 1 {
+		t.Fatalf("unexpected capabilities: code=%d stderr=%s", code, stderr)
+	}
+	nativeWG, spoof := false, false
+	for _, m := range caps.Modes {
+		if m.LocalPrerequisites != "not_checked" || m.RoutedPeerPrefixes != (m.Backend == domain.BackendWireGuard) {
+			t.Fatalf("incorrect static capability: %+v", m)
+		}
+		nativeWG = nativeWG || m.Backend == domain.BackendWireGuard
+		spoof = spoof || m.Backend == domain.BackendSpoof
+	}
+	if !nativeWG || !spoof {
+		t.Fatal("missing provider modes")
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only discovery created State: %v", err)
+	}
+	link := fixtureReadLink(id, "10.80.20.0/31", "10.80.20.1/31", domain.BackendGRE)
+	storeReadLinks(t, root, link)
+	code, out, stderr = readCLI(t, root, nil, "link", "intent", id, "--json")
+	var saved linkIntentResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &saved) != nil || saved.SavedState != "committed" ||
+		saved.Link == nil || saved.Link.UnderlayLocal != link.Underlay.Local || saved.Link.GRE == nil ||
+		strings.Contains(out, "DO_NOT_EXPOSE_OR_LOG") {
+		t.Fatalf("unexpected committed intent: code=%d stderr=%s", code, stderr)
+	}
+}
+
+// The selected observation excludes only mutations of that Link, not all
+// provider operations. It must leave the lease released on return.
+func TestProviderStatusHoldsSelectedLinkLeaseOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	link := fixtureReadLink("lnk_33333333333333333333333333333333", "10.80.40.0/31", "10.80.40.1/31", domain.BackendGRE)
+	sibling := domain.LinkID("lnk_44444444444444444444444444444444")
+	storeReadLinks(t, root, link)
+	name, _ := grebackend.InterfaceName(link.ID)
+	locks := state.NewLockManager(root)
+	inspector := &readTestBackend{state: grebackend.DiagnosticState{Interface: name, IfIndex: 77, Encapsulation: domain.EncapNative}}
+	inspector.observe = func(ctx context.Context, _ domain.Link) {
+		wait, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		release, err := locks.Acquire(wait, []domain.ResourceClaim{app.LinkLockClaim(link.ID)})
+		if err == nil {
+			release()
+			t.Fatal("selected Link observation lacked canonical lease")
+		}
+		other, err := locks.Acquire(ctx, []domain.ResourceClaim{app.LinkLockClaim(sibling)})
+		if err != nil {
+			t.Fatal("independent Link serialized", err)
+		}
+		other()
+	}
+	code, out, stderr := readCLI(t, root, []backend.Backend{inspector}, "link", "status", string(link.ID), "--json")
+	var result linkStatusResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &result) != nil || result.SavedObservationConsistency != "canonical_link_lease" || !result.InterfaceVerified {
+		t.Fatalf("unexpected leased status: %d %s %s", code, out, stderr)
+	}
+	wait, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, err := locks.Acquire(wait, []domain.ResourceClaim{app.LinkLockClaim(link.ID)})
+	if err != nil {
+		t.Fatal("leaked observation lease", err)
+	}
+	release()
 }

@@ -92,6 +92,10 @@ func (e *Engine) SupersedeWSSOriginal(ctx context.Context, oldID, replacementID 
 			return fmt.Errorf("replacement acquired an unresolved WSS journal before supersession")
 		}
 		current.WSSSupersededBy = replacementID
+		current, identityErr := current.WithProviderIdentity(old, false)
+		if identityErr != nil {
+			return identityErr
+		}
 		s.Upsert(current)
 		return nil
 	})

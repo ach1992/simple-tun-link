@@ -210,7 +210,7 @@ func txQueueImpactText(p txQueuePreview) string {
 	}
 }
 
-func linkTXQueueCommand(args []string, out, errOut io.Writer, options *runtimeOptions) int {
+func linkTXQueueCommand(args []string, out, errOut io.Writer, options *runtimeOptions, guards ...*app.SavedPrecondition) int {
 	jsonOutput := slices.Contains(args, "--json")
 	fail := func(detail string) int {
 		return readCommandError(out, errOut, jsonOutput, stlerr.CodeInvalid, "link_set_tx_queue", detail)
@@ -225,6 +225,9 @@ func linkTXQueueCommand(args []string, out, errOut io.Writer, options *runtimeOp
 		return fail("Choose a saved Link ID and unmanaged or a valid non-negative packet count.")
 	}
 	if args[3] == "--preview" {
+		if len(guards) != 0 && guards[0] != nil {
+			return fail("saved-intent preconditions apply only to mutations")
+		}
 		if len(args) != 4 && !(len(args) == 5 && args[4] == "--json") {
 			return fail(usage)
 		}
@@ -259,7 +262,7 @@ func linkTXQueueCommand(args []string, out, errOut io.Writer, options *runtimeOp
 			return fail(usage)
 		}
 	}
-	return executeLinkMutationWithActivation("link_set_tx_queue", domain.Link{TXQueue: policy}, id, jsonOutput, out, errOut, options, nil, nil, &choice)
+	return executeLinkMutationWithActivation("link_set_tx_queue", domain.Link{TXQueue: policy}, id, jsonOutput, out, errOut, options, nil, nil, &choice, guards...)
 }
 
 func menuSavedTXQueue(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, options *runtimeOptions, selected state.LinkRecord) int {

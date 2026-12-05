@@ -101,12 +101,25 @@ declared public key; a recomputed checksum cannot bypass that
 identity requirement. Two distinct canonical public keys and
 explicit configured ports are required for new operational offers.
 
+Native WireGuard creator request v3 optionally carries
+`wireguard_routing` with `local_routed_prefixes` and
+`peer_routed_prefixes`, arrays of canonical IPv4 network CIDRs.
+Nonempty sets require Quick Link v5 (`stl://5.`); empty routing preserves
+the v3 offer. Import swaps endpoint attribution. Each endpoint retains its
+original peer Link Address /32 and explicitly adds the peer's declared
+prefixes to native AllowedIPs. The same set controls native cryptokey
+destination selection and authenticated peer source admission. STL does not
+add policy routes or a default route, allocate logical addresses, or
+implicitly authorize additional prefixes. Earlier request and offer schemas
+remain frozen; WSS/QUIC retain their default native peer /32 policy.
+
 | Offer | Decode/preview | Confirmed import |
 | --- | --- | --- |
 | GRE/IPIP v2 with valid options | Yes | Yes, after token and identity checks |
 | IPIP FOU/GUE v4 with explicit receive port | Yes | Yes, after token and exact port/identity checks |
 | GRE/IPIP v1 with supported Native options | Yes | Only supported validated configurations |
 | WireGuard v3, public config + matching receiver secret | Yes | Yes, through protected credential provision |
+| Native WireGuard v5, explicit routed prefixes + matching receiver secret | Yes | Yes, through the same protected credential provision |
 | Legacy credential-only WireGuard v1/v2 | Yes, redacted | **No**; missing operational public peer config |
 | IPsec v2 with nonzero exactly 32-byte PSK | Yes | Only with fresh native-exclusive admission |
 | IPsec v1 or v2 with unsupported PSK size | Yes where structurally valid | **No**; never silently rekey |

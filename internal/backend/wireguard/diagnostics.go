@@ -3,6 +3,7 @@ package wireguard
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -12,14 +13,17 @@ import (
 // DiagnosticState contains only public WireGuard identity, handshake age input,
 // and byte counters. Neither private keys nor preshared keys are inspected.
 type DiagnosticState struct {
-	Interface           string `json:"interface"`
-	IfIndex             int    `json:"ifindex"`
-	LocalPublicKey      string `json:"local_public_key"`
-	PeerPublicKey       string `json:"peer_public_key"`
-	ListenPort          uint16 `json:"listen_port"`
-	LatestHandshakeUnix int64  `json:"latest_handshake_unix"`
-	RXBytes             uint64 `json:"rx_bytes"`
-	TXBytes             uint64 `json:"tx_bytes"`
+	AllowedIPs             []string `json:"allowed_ips,omitempty"`
+	ObservedPeerEndpoint   string   `json:"observed_peer_endpoint,omitempty"`
+	ObservedLocalKeepalive *uint16  `json:"observed_local_keepalive,omitempty"`
+	Interface              string   `json:"interface"`
+	IfIndex                int      `json:"ifindex"`
+	LocalPublicKey         string   `json:"local_public_key"`
+	PeerPublicKey          string   `json:"peer_public_key"`
+	ListenPort             uint16   `json:"listen_port"`
+	LatestHandshakeUnix    int64    `json:"latest_handshake_unix"`
+	RXBytes                uint64   `json:"rx_bytes"`
+	TXBytes                uint64   `json:"tx_bytes"`
 }
 
 // DiagnosticState is read-only. An observed interface must match its exact
@@ -77,7 +81,14 @@ func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (Diagno
 	if err != nil {
 		return DiagnosticState{}, fmt.Errorf("invalid WireGuard transmitted byte count")
 	}
+	endpoint := ""
+	if addr, err := netip.ParseAddrPort(target.Endpoint); err == nil {
+		endpoint = addr.String() // roaming observation, not saved underlay
+	}
+	allowed := strings.Split(target.AllowedIPs, ",")
+	keepalive := target.Keepalive
 	return DiagnosticState{Interface: name, IfIndex: target.IfIndex,
+		AllowedIPs: allowed, ObservedPeerEndpoint: endpoint, ObservedLocalKeepalive: &keepalive,
 		LocalPublicKey: link.WireGuard.LocalPublicKey, PeerPublicKey: link.WireGuard.PeerPublicKey,
 		ListenPort: target.ListenPort, LatestHandshakeUnix: latest, RXBytes: rx, TXBytes: tx}, nil
 }

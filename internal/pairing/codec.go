@@ -91,7 +91,7 @@ func DecodeSetupLink(input string) (Offer, error) {
 	if err != nil {
 		return invalid("invalid setup-link scheme/version", err)
 	}
-	if envelopeVersion != legacySchemaVersion && envelopeVersion != SchemaVersion && envelopeVersion != WireGuardSchemaVersion && envelopeVersion != IPIPPortSchemaVersion {
+	if envelopeVersion != legacySchemaVersion && envelopeVersion != SchemaVersion && !IsConfiguredWireGuardSchema(envelopeVersion) && envelopeVersion != IPIPPortSchemaVersion {
 		return Offer{}, stlerr.New(stlerr.CodeUnsupported, "pairing_decode", "", "", "unsupported pairing schema version")
 	}
 	body := input[len(prefix):]
@@ -196,6 +196,8 @@ func setupPrefixForVersion(version int) (string, error) {
 		return wireGuardSetupPrefix, nil
 	case IPIPPortSchemaVersion:
 		return "stl://4.", nil
+	case RoutedWireGuardSchemaVersion:
+		return "stl://5.", nil
 	default:
 		return "", fmt.Errorf("unsupported pairing schema version %d", version)
 	}
@@ -309,15 +311,16 @@ var wireAllowedFields = map[string]map[string]string{
 		"recipient_secret": "credential",
 	},
 	"link": {
-		"id":            "string",
-		"display_name":  "string",
-		"underlay":      "underlay",
-		"addresses":     "addresses",
-		"backend":       "string",
-		"encapsulation": "string",
-		"gre":           "gre",
-		"wireguard":     "wireguard",
-		"ipip":          "ipip",
+		"id":                "string",
+		"display_name":      "string",
+		"underlay":          "underlay",
+		"addresses":         "addresses",
+		"backend":           "string",
+		"encapsulation":     "string",
+		"gre":               "gre",
+		"wireguard":         "wireguard",
+		"wireguard_routing": "wireguard_routing",
+		"ipip":              "ipip",
 	},
 	"underlay": {
 		"local": "string",
@@ -338,6 +341,10 @@ var wireAllowedFields = map[string]map[string]string{
 		"peer_port":        "number",
 		"local_keepalive":  "number",
 		"peer_keepalive":   "number",
+	},
+	"wireguard_routing": {
+		"local_routed_prefixes": "prefix_array",
+		"peer_routed_prefixes":  "prefix_array",
 	},
 	"ipip": {"udp_port": "number"},
 	"gre": {
@@ -382,6 +389,9 @@ func validateWireValue(dec *json.Decoder, expected string, depth int, schemaVers
 				if schemaVersion <= SchemaVersion && name == "wireguard" {
 					ok = false
 				}
+				if schemaVersion != RoutedWireGuardSchemaVersion && name == "wireguard_routing" {
+					ok = false
+				}
 				if schemaVersion < IPIPPortSchemaVersion && name == "ipip" {
 					ok = false
 				}
@@ -400,6 +410,21 @@ func validateWireValue(dec *json.Decoder, expected string, depth int, schemaVers
 		closing, err := dec.Token()
 		if err != nil || closing != json.Delim('}') {
 			return fmt.Errorf("unclosed JSON object")
+		}
+		return nil
+	}
+	if expected == "prefix_array" {
+		if token != json.Delim('[') {
+			return fmt.Errorf("expected routed prefix array")
+		}
+		for dec.More() {
+			if err := validateWireValue(dec, "string", depth+1, schemaVersion); err != nil {
+				return err
+			}
+		}
+		closing, err := dec.Token()
+		if err != nil || closing != json.Delim(']') {
+			return fmt.Errorf("unclosed prefix array")
 		}
 		return nil
 	}

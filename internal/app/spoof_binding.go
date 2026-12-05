@@ -52,7 +52,12 @@ func (e *Engine) BindAuthenticatedSpoofPeer(ctx context.Context, authenticated *
 			}
 			return nil
 		}
+		prior := record
 		record.Desired.Spoof.PeerPublicKey = public
+		record, err = record.WithProviderIdentity(prior, false)
+		if err != nil {
+			return err
+		}
 		snapshot.Upsert(record)
 		changed = true
 		return nil

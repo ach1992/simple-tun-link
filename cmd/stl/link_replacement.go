@@ -15,7 +15,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
-const replacementUsage = "stl link replace (preview|stage) <old-id> (--stdin|--setup-stdin) [--confirm TOKEN] [--allow-dependent] [--json]\n  stl link replace (status|peer-setup) <old-id> [--json]\n  stl link replace (cutover|continue|verify|commit|rollback) <old-id> --confirm TOKEN [--peer-confirmed] [--json]"
+const replacementUsage = "stl link replace (preview|stage) <old-id> (--stdin|--setup-stdin) [--confirm TOKEN] [--allow-dependent] [--json]\n  stl link replace (status|peer-setup) <old-id> [--json]\n  stl link replace (cutover|continue|verify|commit|rollback) <old-id> --confirm TOKEN [--expected-phase PHASE] [--peer-confirmed] [--json]"
 
 type replacementResponse struct {
 	SchemaVersion      int                    `json:"schema_version"`
@@ -24,6 +24,7 @@ type replacementResponse struct {
 	Successor          linkSummary            `json:"successor"`
 	OriginalUnderlay   domain.Underlay        `json:"original_underlay"`
 	SuccessorUnderlay  domain.Underlay        `json:"successor_underlay"`
+	SuccessorIPIP      *savedIPIPIntent       `json:"successor_ipip,omitempty"`
 	SuccessorGRE       *domain.GREOptions     `json:"successor_gre,omitempty"`
 	OriginalMTU        domain.MTUPolicy       `json:"original_mtu"`
 	SuccessorMTU       domain.MTUPolicy       `json:"successor_mtu"`
@@ -57,6 +58,9 @@ func replacementProjection(operation string, original state.LinkRecord, successo
 	if successor.Backend == domain.BackendGRE {
 		gre := successor.GRE
 		r.SuccessorGRE = &gre
+	}
+	if successor.Backend == domain.BackendIPIP {
+		r.SuccessorIPIP = projectIPIP(successor)
 	}
 	// No live status inferred from prospective desired settings.
 	r.Successor.DesiredLifecycle = "proposed"
@@ -228,6 +232,7 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 		return invalid()
 	}
 	var confirmation string
+	var expected state.ReplacementPhase
 	var desiredInput, setupInput, allow, peer bool
 	seen := map[string]bool{}
 	for i := 2; i < len(args); i++ {
@@ -246,6 +251,17 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 		case "--peer-confirmed":
 			peer = true
 		case "--json":
+		case "--expected-phase":
+			i++
+			if i >= len(args) {
+				return invalid()
+			}
+			expected = state.ReplacementPhase(args[i])
+			switch expected {
+			case state.ReplacementStaged, state.ReplacementSwitching, state.ReplacementTrial, state.ReplacementCommitting, state.ReplacementRollingBack:
+			default:
+				return invalid()
+			}
 		case "--confirm":
 			i++
 			if i >= len(args) || args[i] == "" {
@@ -258,11 +274,11 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 	}
 	switch action {
 	case "preview", "stage":
-		if input == nil || desiredInput == setupInput || peer || (action == "stage") != (confirmation != "") || (action == "preview" && allow) {
+		if expected != "" || input == nil || desiredInput == setupInput || peer || (action == "stage") != (confirmation != "") || (action == "preview" && allow) {
 			return invalid()
 		}
 	case "status", "peer-setup":
-		if desiredInput || setupInput || allow || peer || confirmation != "" {
+		if expected != "" || desiredInput || setupInput || allow || peer || confirmation != "" {
 			return invalid()
 		}
 	case "cutover", "continue", "verify", "commit", "rollback":
@@ -304,9 +320,16 @@ func linkReplacementCommand(args []string, input io.Reader, out, errOut io.Write
 	ctx, cancel := signalOperationContext(budget)
 	defer cancel()
 	if action == "continue" && app.IsReplacementTerminalRecovery(confirmation) {
+		if expected != "" {
+			return invalid()
+		} // terminal receipt has its own exact confirmation, not a live phase
 		return recoverReplacementTerminal(ctx, options, out, errOut, jsonOutput, id, confirmation)
 	}
-	return runReplacementAction(ctx, options, out, errOut, jsonOutput, action, id, successor, confirmation, allow, peer)
+	r, err := executeReplacementActionAtPhase(ctx, options, action, id, successor, confirmation, allow, peer, expected)
+	if err != nil {
+		return replacementFailure(out, errOut, jsonOutput, action, id, err)
+	}
+	return printReplacement(out, errOut, jsonOutput, r)
 }
 
 func noReplacementOriginal(id domain.LinkID) error {

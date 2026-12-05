@@ -83,8 +83,12 @@ func TestSpoofPeerFirstEnrollmentIsEngineOwnedAndImmutable(t *testing.T) {
 			ListenPort: 22501, PeerPort: 22502, LocalPublicKey: base64.RawURLEncoding.EncodeToString(aPub[:]),
 			MaterialSHA256: strings.Repeat("a", 64)},
 	}
+	original, err := (state.LinkRecord{Desired: link}).WithProviderIdentity(state.LinkRecord{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	err = store.Update(context.Background(), func(s *state.Snapshot) error {
-		s.Upsert(state.LinkRecord{Desired: link})
+		s.Upsert(original)
 		return nil
 	})
 	if err != nil {
@@ -106,6 +110,21 @@ func TestSpoofPeerFirstEnrollmentIsEngineOwnedAndImmutable(t *testing.T) {
 	committed, _ := saved.Find(id)
 	if committed.Desired.Spoof.PeerPublicKey != base64.RawURLEncoding.EncodeToString(bPub[:]) {
 		t.Fatal("creator did not durably pin B identity")
+	}
+	if committed.ProviderIdentity.Incarnation != original.ProviderIdentity.Incarnation || committed.ProviderIdentity.Revision == original.ProviderIdentity.Revision {
+		t.Fatal("first authenticated binding failed to advance saved intent revision")
+	}
+	fresh := spoofBindingSession(t, id, aPriv, bPriv, aPub)
+	if changed, err := engine.BindAuthenticatedSpoofPeer(context.Background(), fresh); err != nil || changed {
+		t.Fatalf("fresh authenticated session failed to confirm pinned identity: %t %v", changed, err)
+	}
+	again, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, ok := again.Find(id)
+	if !ok || after.ProviderIdentity != committed.ProviderIdentity {
+		t.Fatal("idempotent reconnect changed provider identity")
 	}
 	otherPriv, _, err := spoof.GenerateIdentity()
 	if err != nil {

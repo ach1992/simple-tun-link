@@ -114,6 +114,10 @@ func TestWSSSupersessionPersistsAcrossFreshEngineAndNewKernelWithoutOldRestore(t
 		t.Fatal("supersession deleted original")
 	}
 	original.WSSSupersededBy = replacement.ID
+	if retained.ProviderIdentity.Incarnation != original.ProviderIdentity.Incarnation || retained.ProviderIdentity.Revision == original.ProviderIdentity.Revision {
+		t.Fatal("supersession did not retain incarnation and advance revision")
+	}
+	original.ProviderIdentity.Revision = retained.ProviderIdentity.Revision
 	if !reflect.DeepEqual(retained, original) || len(quarantined.WSSCrashOperations) != 0 ||
 		len(quarantined.RemovalReceipts) != 0 {
 		t.Fatal("supersession changed original owner, journal, claims, files or receipt")
@@ -361,6 +365,10 @@ func TestWSSSupersessionRetryConfirmsPostRenameDurability(t *testing.T) {
 	original.WSSSupersededBy = next.ID
 	observed := mustLoadCrashSnapshot(t, realStore)
 	retained, ok := observed.Find(old.ID)
+	if retained.ProviderIdentity.Incarnation != original.ProviderIdentity.Incarnation || retained.ProviderIdentity.Revision == original.ProviderIdentity.Revision {
+		t.Fatal("supersession did not retain incarnation and advance revision")
+	}
+	original.ProviderIdentity.Revision = retained.ProviderIdentity.Revision
 	if !ok || !reflect.DeepEqual(retained, original) ||
 		len(observed.WSSCrashOperations) != 0 || len(observed.RemovalReceipts) != 0 {
 		t.Fatal("durability retry changed original owner, journal or credentials")

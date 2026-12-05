@@ -1170,8 +1170,10 @@ infer contracts for other unverified release tags.
 
 ### Current State compatibility and rollback
 
-Since Stable **v0.1.38**, STL writes **State v11** on successful State mutation and reads
-valid historical State v1–v10. State v8 added local pause intent, v9 local TX
+Stable **v0.1.38** introduced State v11. The provider-contract implementation
+writes **State v12** on successful State mutation and reads valid historical
+State v1–v11. State v12 records committed provider identity/revision and
+optional native WireGuard routed cryptokey policy. State v8 added local pause intent, v9 local TX
 Queue policy, v10 staged replacement journals, and v11 separates original
 MASQUE material MTU from endpoint-local helper startup MTU and binds tuning
 edits to exact prior intent. Legacy State cannot grant authority through
@@ -1181,7 +1183,24 @@ protected material.
 
 **Do not treat installer binary rollback as State rollback.** Once v0.1.38
 or a later v11 writer has written State v11, a pre-v11 reader (including
-v0.1.37) cannot manage it.
+v0.1.37) cannot manage it. Likewise, a v11 executable cannot manage State
+v12 after publication. A long-running older helper must not be assumed to
+be compatible with newer State. In particular, Spoof's authenticated peer
+binding and startup queue policy access saved State; qualify the installed
+helper generation and scoped recovery/restart before declaring a mixed
+runtime upgrade accepted. Do not bypass the existing executable-identity
+maintenance gate or restart unrelated Links. For a planned Spoof upgrade,
+inspect `stl link status <link-id> --json` after the canonical installation.
+A verified owned active unit with `spoof_state.helper_executable_generation`
+equal to `stale` may still carry an established session, but must not be
+assumed able to complete new enrollment. Coordinate the selected Link's
+brief interruption before restarting its exact verified systemd unit
+(`simple-tun-link-spoof-<link-id>.service`) using the installed executable.
+Verify current executable generation, original committed intent and local
+runtime/queue/MTU, then separately verify peer connectivity and application
+traffic. Unknown ownership or generation requires investigation, not an
+unconditional restart. Do not interpret a local helper refresh as WAN
+qualification. No automatic fleet-wide restart is implied.
 On a failed new-version rollout, prefer a verified
 **schema-compatible roll-forward** after reconciling installer transaction journals,
 installed executable identity, protected State and systemd/Link ownership. An

@@ -96,7 +96,9 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 			t.Fatalf("saved IPsec MTU edit failed: code=%d", code)
 		}
 		link.MTU = domain.MTUPolicy{Mode: domain.MTUManual, Bytes: mtu}
-		record.Desired = link
+		next := record
+		next.Desired = link
+		record = expectProviderPublication(t, record, next, result.ProviderIdentity)
 		want.Upsert(record)
 		assertState()
 		device(mtu)
@@ -156,7 +158,9 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 			t.Fatalf("IPsec queue edit failed code=%d response=%s", code, data)
 		}
 		link.TXQueue = p
-		record.Desired = link
+		next := record
+		next.Desired = link
+		record = expectProviderPublication(t, record, next, result.ProviderIdentity)
 		want.Upsert(record)
 		assertState()
 		got, err := linux.ReadLinkTXQueueByIndex(ctx, index)
@@ -247,7 +251,9 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 			result.LocalActivation == nil || result.LocalActivation.State != wanted {
 			t.Fatalf("IPsec reconstruction activation failed: action=%s code=%d", verb, code)
 		}
-		record.Paused = paused
+		next := record
+		next.Paused = paused
+		record = expectProviderPublication(t, record, next, result.ProviderIdentity)
 		want.Upsert(record)
 		assertState()
 	}
@@ -329,7 +335,9 @@ func testIPsecSavedMTULifecycle(ctx context.Context, t *testing.T, opts *runtime
 				current.Paused || hasJournal || iface.Flags&net.FlagUp == 0 || !reflect.DeepEqual(effects, []bool{true}) {
 				t.Fatal("visible State publication was rolled back or reported as prior State")
 			}
-			record.Paused = false
+			next := record
+			next.Paused = false
+			record = expectProviderPublication(t, record, next, current.ProviderIdentity)
 			want.Upsert(record)
 			assertState()
 			continue

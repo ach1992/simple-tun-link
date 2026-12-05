@@ -351,7 +351,7 @@ stl link preview --stdin [--json]
 stl link import --stdin --confirm <preview-token> [--json]
 stl link export <link-id> [--json]
 
-stl link create-wireguard --stdin --output <private-file> [--json]
+stl link create-wireguard --stdin --output <private-file> [--expected-absent] [--json]
 stl link create-ipsec --stdin --output <private-file> [--json]
 stl link resume-wireguard --stdin --confirm <setup-digest> [--json]
 stl link recover-handoff --source <private-temp> --output <private-file> --confirm <link-id> [--json]
@@ -932,6 +932,9 @@ configured WireGuard v3 or strict 32-byte PSK IPsec v2 offers, it returns a lowe
 that **same** URL and token, then recipient-oriented inversion and
 a separate authorized Engine operation. Token matching detects a
 different payload; it does **not** authenticate its author.
+The machine preview includes the explicit configured IPIP FOU/GUE UDP
+port in `ipip.udp_port` for pairing v4. Default/Native IPIP offers omit
+the optional field; preview does not assert observed native configuration.
 
 **Wrong-receiver and underlay diagnosis:** Both **interactive and
 confirmed CLI Import** share one bounded, read-only local IPv4 assignment
@@ -2108,3 +2111,95 @@ No private-path probe or configuration change is made.
 Use `stl link diagnose LINK_ID --json` separately to measure peer reachability.
 History may be absent or unavailable, and an earlier authenticated session is
 not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
+
+
+### Versioned external provider contract
+
+The read-only commands `stl link capabilities --json` and
+`stl link intent <id> --json` expose schema version 1. Static capability
+discovery does not probe the host; add `--local` for advisory local
+prerequisite observations (native advisory probe only, not full runtime admission). A listed mode is implemented, not a claim of
+installed readiness or peer reachability; an unlisted mode is not advertised.
+Managed-carrier Ensure requires the existing protected material and original
+generation admission. Spoof retains its own protected setup/import lifecycle.
+
+Intent reads one committed snapshot without native inspection or State
+publication. `saved_state` is committed, pending or absent in local State,
+not proof of a live or absent interface. Pending-operation and removal-receipt
+kinds describe saved evidence, not permission to replay or retire. Public
+mode fields describe configured values; an IPIP planned port is calculated,
+not observed. No raw State, credentials, handoff, material digest or private
+path is returned. Use status for observed attachment, and existing throughput
+capability/selection/receipt contracts for data-plane qualification.
+
+`provider_identity.incarnation` and `provider_identity.revision` are opaque
+nonsecret committed-record tokens; neither is an authentication credential
+nor a kernel birth identity. Legacy records can lack them until verified
+publication. A successful no-op does not rotate an established identity;
+saved changes advance revision, and remove/recreate gets a new incarnation.
+JSON status reports `saved_observation_consistency` as
+`canonical_link_lease` when the selected Link is inspected under its
+canonical lock; QUIC instead uses its own inspector lease and reports
+`same_saved_record_at_boundaries` when the identified record and recovery
+evidence match before and after the outer observation. A changed or
+unreadable record returns a typed error; historical unknown identity is
+not retroactively certified. Neither result proves continuous native
+attachment or bilateral reachability. Spoof status additionally reports
+`spoof_state.helper_executable_generation` (current, stale or unknown)
+independently of local runtime readiness and peer authentication.
+
+Optional `--expected-revision <r1:...>` and
+`--expected-incarnation <i1:...>` guard ensure, repair, remove, pause, resume,
+restart, set-mtu and set-tx-queue against changed committed intent.
+`ensure --expected-absent` and `create-wireguard --expected-absent` check
+for absent committed or retained identity before publication. For guarded
+WireGuard creation, provide the selected Link ID in the request to bind
+the condition to the intended identity.
+For pause, restart, set-mtu and set-tx-queue, an optional
+`--expected-dependents none` or comma-separated exact Link IDs pins the known
+dependency preview. Existing explicit confirmation and ownership requirements
+still apply. Omission preserves ordinary standalone operation.
+
+Both stale-request outcomes are conflicts; inspect `error.reason_code`
+and `error.evidence` rather than treating the guidance text as a protocol:
+
+- Revision, incarnation or absence mismatch:
+  `saved_link_precondition_failed` (stage `preflight`).
+- Changed expected dependent set: `saved_link_preview_changed`
+  (stage `plan` after read-only backend planning). The failure includes
+  the latest known dependent IDs in `known_dependent_links` when nonempty.
+
+Both return `host_mutation: not_attempted`,
+`desired_state: no_commit_attempted`, `rollback: not_required` with
+no partial result. The existing top-level v1 outcome/reconciliation
+fields are unchanged. Refresh with `stl link intent "$ID" --json`;
+check the current saved identity and the top-level
+`known_dependent_links` array (empty when none). Reconcile the requested
+action and any disruption consent before retrying with the refreshed
+expected revision/incarnation or exact dependent set. Do not use
+`--allow-dependent` to bypass a changed expected set, and do not assume
+the read snapshot remains current at mutation time.
+
+For example, a controller can select a committed Link with
+`stl link intent "$ID" --json`, keep its exact opaque tokens, then request:
+
+```sh
+stl link repair "$ID" --confirm "$ID" --expected-incarnation "$INCARNATION" --expected-revision "$REVISION" --json
+```
+
+Use the current intent and existing protected Resume/Import commands
+after an interrupted creation; do not regenerate a key or assume absence
+from a failed status observation. Check pending operations and receipt
+kinds separately from live attachment. The external caller owns logical
+addresses, routes and policy routing. Independently routed GRE/WG paths
+also require compatible local reverse-path filtering and firewall policy
+on the selected ingress interfaces; STL does not alter this policy for
+native WG or GRE. Linux strict reverse-path filtering can reject a valid
+asymmetric ingress, so qualify the selected FIB and filtering together.
+
+Replacement advance operations (cutover, continue, verify, commit, rollback)
+also accept optional `--expected-phase <phase>` in addition to the existing
+exact confirmation. The Engine checks the phase inside participant locks.
+A terminal receipt recovery uses its separate exact confirmation instead
+of a live phase. Replacement preview includes the successor's configured
+and planned IPIP receive port where applicable.

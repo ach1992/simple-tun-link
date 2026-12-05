@@ -79,7 +79,9 @@ func (p CapabilityProbe) Probe(ctx context.Context) (CapabilityReport, error) {
 		fouModule = p.commandAvailable(ctx, "modinfo", "-F", "filename", "fou")
 	}
 	wireguardKernel := p.commandAvailable(ctx, ip, "-json", "-details", "link", "show", "type", "wireguard")
-	wireguardTool := p.commandAvailable(ctx, wg, "show", "all", "dump")
+	// Same nonsecret visibility query as the selected WireGuard backend.
+	// dump reads private keys and peer PSKs that discovery does not need.
+	wireguardTool := p.commandAvailable(ctx, wg, "show", "interfaces")
 	xfrm := p.commandAvailable(ctx, ip, "-json", "-details", "link", "show", "type", "xfrm")
 	// Global --help does not connect to VICI: tool presence, not readiness.
 	strongSwan := p.commandAvailable(ctx, swanctl, "--help")

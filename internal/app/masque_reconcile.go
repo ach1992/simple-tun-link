@@ -115,6 +115,10 @@ func (e *Engine) ReconcileMASQUE(ctx context.Context, id domain.LinkID) (result 
 			result.Recovery = "paused_after_verified_absence"
 			stored.Paused = true
 			stored.MASQUELastEffectNonce = pending.Nonce
+			stored, identityErr := stored.WithProviderIdentity(previousRecord, false)
+			if identityErr != nil {
+				return identityErr
+			}
 			snapshot.Upsert(stored)
 		case pending.Operation == "remove" && pending.HadCommittedLink:
 			if !snapshot.Delete(id) {

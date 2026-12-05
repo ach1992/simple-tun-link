@@ -301,15 +301,9 @@ func (b *Backend) inspectPublicWG(ctx context.Context, o *observedLink) error {
 		}
 		return nil
 	}
-	o.AllowedIPs, err = parsePeerAttribute(allowed, o.Peers[0])
+	o.AllowedIPs, err = parsePeerAllowedIPs(allowed, o.Peers[0])
 	if err != nil {
 		return err
-	}
-	// wg(8) spells an unconfigured peer property "(none)". This is
-	// different from a foreign value and must be normalized to absence
-	// before verifying a legitimately interrupted partial wg set.
-	if o.AllowedIPs == "(none)" {
-		o.AllowedIPs = ""
 	}
 	keep, err := parsePeerAttribute(keepalive, o.Peers[0])
 	if err != nil {

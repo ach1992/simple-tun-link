@@ -495,15 +495,16 @@ type Link struct {
 	Encapsulation Encapsulation `json:"encapsulation"`
 	// GRE is meaningful only when Backend == BackendGRE. omitzero keeps the
 	// backend-neutral JSON compact while preserving Link comparability.
-	GRE       GREOptions       `json:"gre,omitzero"`
-	IPIP      IPIPOptions      `json:"ipip,omitzero"`
-	WireGuard WireGuardOptions `json:"wireguard,omitzero"`
-	MTU       MTUPolicy        `json:"mtu,omitzero"`
-	TXQueue   TXQueuePolicy    `json:"tx_queue,omitzero"`
-	WSS       WSSOptions       `json:"wss,omitzero"`
-	QUIC      QUICOptions      `json:"quic,omitzero"`
-	MASQUE    MASQUEOptions    `json:"masque,omitzero"`
-	Spoof     SpoofOptions     `json:"spoof,omitzero"`
+	GRE              GREOptions       `json:"gre,omitzero"`
+	IPIP             IPIPOptions      `json:"ipip,omitzero"`
+	WireGuard        WireGuardOptions `json:"wireguard,omitzero"`
+	WireGuardRouting WireGuardRouting `json:"wireguard_routing,omitzero"`
+	MTU              MTUPolicy        `json:"mtu,omitzero"`
+	TXQueue          TXQueuePolicy    `json:"tx_queue,omitzero"`
+	WSS              WSSOptions       `json:"wss,omitzero"`
+	QUIC             QUICOptions      `json:"quic,omitzero"`
+	MASQUE           MASQUEOptions    `json:"masque,omitzero"`
+	Spoof            SpoofOptions     `json:"spoof,omitzero"`
 }
 
 // ResourceClaim is a secret-free identity for a collision-sensitive host
@@ -571,6 +572,9 @@ func (l Link) Validate() error {
 	}
 	if l.Backend != BackendIPIP && l.IPIP != (IPIPOptions{}) {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "IPIP options require the IPIP backend")
+	}
+	if l.WireGuardRouting != (WireGuardRouting{}) && l.Backend != BackendWireGuard {
+		return stlerr.New(stlerr.CodeUnsupported, "validate_link", string(l.ID), string(l.Backend), "routed prefix policy is implemented for native WireGuard only")
 	}
 	if l.Backend != BackendWireGuard && l.Backend != BackendWireGuardWSS && l.Backend != BackendWireGuardQUIC && l.WireGuard != (WireGuardOptions{}) {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), string(l.Backend), "WireGuard options are only valid for the WireGuard backend")

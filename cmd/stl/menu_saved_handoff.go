@@ -346,7 +346,7 @@ func validatedSavedProtectedMenuOffer(options *runtimeOptions, selected domain.L
 		return "", fmt.Errorf("saved receiver handoff does not match the current Link")
 	}
 	preview := offer.Preview()
-	if selected.Backend == domain.BackendWireGuard && (preview.SchemaVersion != pairing.WireGuardSchemaVersion || offer.CredentialKind() != pairing.CredentialWireGuardPrivateKey) ||
+	if selected.Backend == domain.BackendWireGuard && (!pairing.IsConfiguredWireGuardSchema(preview.SchemaVersion) || offer.CredentialKind() != pairing.CredentialWireGuardPrivateKey) ||
 		selected.Backend == domain.BackendIPsec && (preview.SchemaVersion != pairing.SchemaVersion || offer.CredentialKind() != pairing.CredentialIPsecPSK) {
 		return "", fmt.Errorf("saved receiver handoff has an unsupported credential kind")
 	}
