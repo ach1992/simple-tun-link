@@ -1170,7 +1170,7 @@ infer contracts for other unverified release tags.
 
 ### Current State compatibility and rollback
 
-Stable **v0.1.38** introduced State v11. The provider-contract implementation
+Stable **v0.1.38** introduced State v11. Stable **v0.1.41**
 writes **State v12** on successful State mutation and reads valid historical
 State v1–v11. State v12 records committed provider identity/revision and
 optional native WireGuard routed cryptokey policy. State v8 added local pause intent, v9 local TX

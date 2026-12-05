@@ -168,6 +168,12 @@ Since v0.1.40, machine clients can discover capabilities without traffic,
 select an exact Link revision and obtain versioned attempt and attachment
 evidence. See the [throughput machine contract](docs/DIAGNOSTICS.md#throughput-machine-contract).
 
+**Since v0.1.41:** external software can read versioned saved Link intent and
+capabilities, use optional exact lifecycle preconditions, and configure explicit
+routed IPv4 prefixes for native WireGuard. See the
+[provider contract](docs/CLI.md#versioned-external-provider-contract) and
+[State compatibility](docs/INSTALL.md#current-state-compatibility-and-rollback).
+
 **Since v0.1.38:** selected-Link
 [Repair and local MTU edit](docs/CLI.md#repair-and-endpoint-local-mtu-edit),
 [Pause, Resume and Restart](docs/CLI.md#pause-resume-and-restart-local-activation)
