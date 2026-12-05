@@ -83,6 +83,12 @@ func qualifyNativeTXQueue(t *testing.T, root string, id domain.LinkID, impl back
 		}
 		return out.Bytes()
 	}
+	expected := prior
+	// Use an independent snapshot so the original comparison is not aliased.
+	expectedState, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	edit := func(raw string, want uint32, managed bool) lifecycleResultResponse {
 		t.Helper()
 		var r lifecycleResultResponse
@@ -90,6 +96,14 @@ func qualifyNativeTXQueue(t *testing.T, root string, id domain.LinkID, impl back
 			r.TXQueuePolicy == nil || *r.TXQueuePolicy != (domain.TXQueuePolicy{Managed: managed, Packets: want}) ||
 			r.LocalActivation == nil || *r.LocalActivation != target {
 			t.Fatalf("wrong queue edit result: %+v %v", r, err)
+		}
+		next := expected
+		next.Desired.TXQueue = domain.TXQueuePolicy{Managed: managed, Packets: want}
+		expected = expectProviderPublication(t, expected, next, r.ProviderIdentity)
+		expectedState.Upsert(expected)
+		got, err := store.Load(ctx)
+		if err != nil || !reflect.DeepEqual(expectedState, got) {
+			t.Fatalf("queue edit changed other saved state or journal: %v", err)
 		}
 		return r
 	}
@@ -128,8 +142,15 @@ func qualifyNativeTXQueue(t *testing.T, root string, id domain.LinkID, impl back
 		check(p.Packets, p)
 	}
 	after, err := store.Load(ctx)
-	if err != nil || !reflect.DeepEqual(before.Links, after.Links) {
-		t.Fatalf("queue qualification changed original/sibling saved intent: %v", err)
+	if err != nil || expected.ProviderIdentity.Revision == prior.ProviderIdentity.Revision {
+		t.Fatalf("queue qualification did not retain a new revision after A-B-A: %v", err)
+	}
+	// The selected record may change only its revision across this full
+	// restored-policy cycle. All siblings and recovery metadata remain exact.
+	prior.ProviderIdentity = expected.ProviderIdentity
+	before.Upsert(prior)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("queue qualification changed original/sibling saved intent beyond the expected selected revision")
 	}
 	t.Logf("NATIVE_LOCAL_TX_QUEUE_REAL_CLI=PASS backend=%s encap=%s lifecycle=%s", impl.Kind(), prior.Desired.Encapsulation, target.State)
 	// On the active invocation, also qualify a retained but externally

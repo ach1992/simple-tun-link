@@ -131,7 +131,9 @@ func testIPsecSavedActivation(ctx context.Context, t *testing.T, opts *runtimeOp
 			if !wantChanged && len(writes) != 0 {
 				t.Fatal("idempotent activation issued an unnecessary kernel write")
 			}
-			record.Paused = expectedPaused
+			next := record
+			next.Paused = expectedPaused
+			record = expectProviderPublication(t, record, next, result.ProviderIdentity)
 			want.Upsert(record)
 		}
 	case "paused-status":
