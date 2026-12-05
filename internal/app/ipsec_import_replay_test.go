@@ -79,7 +79,7 @@ func TestIPsecCommittedImportReplay(t *testing.T) {
 				}
 				return nil
 			}
-			before, err := store.Load(ctx)
+			legacy, err := store.Load(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,6 +88,19 @@ func TestIPsecCommittedImportReplay(t *testing.T) {
 				if err != nil || result.LinkID != desired.ID || result.Changed {
 					t.Fatalf("exact committed replay: %+v %v", result, err)
 				}
+			}
+			before, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, _ = before.Find(desired.ID)
+			if rec.ProviderIdentity == (state.ProviderIdentity{}) {
+				t.Fatal("verified committed replay did not establish identity")
+			}
+			original, _ := legacy.Find(desired.ID)
+			original.ProviderIdentity = rec.ProviderIdentity
+			if !reflect.DeepEqual(original, rec) {
+				t.Fatal("replay changed committed intent or claims")
 			}
 			if admitted != 2 || b.applyCount != 0 {
 				t.Fatal("replay skipped admission or applied host changes")
@@ -121,7 +134,12 @@ func TestIPsecCommittedImportReplay(t *testing.T) {
 			if err := keys.RequireExistingExact(desired.ID, key); err != nil {
 				t.Fatal("original PSK changed")
 			}
+			prior := rec
 			rec.Paused = true
+			rec, err = rec.WithProviderIdentity(prior, false)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := store.Update(ctx, func(s *state.Snapshot) error { s.Upsert(rec); return nil }); err != nil {
 				t.Fatal(err)
 			}

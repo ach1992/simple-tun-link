@@ -304,7 +304,7 @@ func consumeManagedQUIC(s *state.Snapshot, expected state.QUICCrashOperation) er
 }
 
 func sameQUICRecord(a, b state.LinkRecord) bool {
-	return a.Desired == b.Desired && a.Paused == b.Paused && a.QUICGeneration == b.QUICGeneration && slices.Equal(a.OwnedResources, b.OwnedResources)
+	return a.ProviderIdentity == b.ProviderIdentity && a.Desired == b.Desired && a.Paused == b.Paused && a.QUICGeneration == b.QUICGeneration && slices.Equal(a.OwnedResources, b.OwnedResources)
 }
 
 func quicPublished(s state.Snapshot, req backend.Request, resources []domain.ResourceClaim, generation state.QUICGeneration, prior state.LinkRecord, termination string) bool {

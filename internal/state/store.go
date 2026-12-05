@@ -19,18 +19,19 @@ import (
 )
 
 const (
-	SchemaVersion                   = 11
-	preMASQUEMTUTuningSchemaVersion = 10
-	preReplacementSchemaVersion     = 9
-	preTXQueueSchemaVersion         = 8
-	preLocalActivationSchemaVersion = 7
-	preMASQUESchemaVersion          = 6
-	preQUICObfuscationSchemaVersion = 5
-	preQUICSchemaVersion            = 4
-	preWSSSchemaVersion             = 3
-	legacySchemaVersion             = 1
-	preMTUSchemaVersion             = 2
-	DefaultRoot                     = "/var/lib/simple-tun-link"
+	SchemaVersion                    = 12
+	preProviderContractSchemaVersion = 11
+	preMASQUEMTUTuningSchemaVersion  = 10
+	preReplacementSchemaVersion      = 9
+	preTXQueueSchemaVersion          = 8
+	preLocalActivationSchemaVersion  = 7
+	preMASQUESchemaVersion           = 6
+	preQUICObfuscationSchemaVersion  = 5
+	preQUICSchemaVersion             = 4
+	preWSSSchemaVersion              = 3
+	legacySchemaVersion              = 1
+	preMTUSchemaVersion              = 2
+	DefaultRoot                      = "/var/lib/simple-tun-link"
 )
 
 var ErrNotFound = errors.New("link state not found")
@@ -46,6 +47,7 @@ func (e *PublicationError) Error() string {
 func (e *PublicationError) Unwrap() error { return e.Cause }
 
 type LinkRecord struct {
+	ProviderIdentity      ProviderIdentity       `json:"provider_identity,omitzero"`
 	Paused                bool                   `json:"paused,omitempty"`
 	QUICGeneration        QUICGeneration         `json:"quic_generation,omitzero"`
 	MASQUELastEffectNonce string                 `json:"masque_last_effect_nonce,omitempty"`
@@ -310,6 +312,9 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) er
 	if err := validateSnapshot(snapshot); err != nil {
 		return err
 	}
+	if err := validateProviderTransition(previousOwners, snapshot); err != nil {
+		return err
+	}
 	if err := validateReplacementTransition(previousOwners, previousReplacements, snapshot); err != nil {
 		return err
 	}
@@ -390,6 +395,15 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("decode state: multiple JSON values")
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
+	}
+	if snapshot.SchemaVersion <= preProviderContractSchemaVersion {
+		var document any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			return Snapshot{}, err
+		}
+		if containsStateField(document, "provider_identity", "wireguard_routing") {
+			return Snapshot{}, fmt.Errorf("pre-provider State cannot carry routed or committed identity authority")
+		}
 	}
 	if snapshot.SchemaVersion <= preMASQUEMTUTuningSchemaVersion {
 		var document any
@@ -539,7 +553,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
+	case preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:
@@ -645,6 +659,9 @@ func validateSnapshot(snapshot Snapshot) error {
 	}
 	seen := make(map[domain.LinkID]struct{}, len(snapshot.Links))
 	for _, record := range snapshot.Links {
+		if err := record.ProviderIdentity.Validate(); err != nil {
+			return err
+		}
 		if err := record.Desired.Validate(); err != nil {
 			return fmt.Errorf("invalid desired Link %q: %w", record.Desired.ID, err)
 		}

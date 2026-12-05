@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"os"
 	"strconv"
 
@@ -340,7 +339,7 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		args = append(args, "endpoint", ep)
 	}
 	args = append(args,
-		"allowed-ips", netip.PrefixFrom(link.Addresses.Peer.Addr(), 32).String(),
+		"allowed-ips", link.WireGuardPeerAllowedIPs().WireGuardArgument(),
 		"persistent-keepalive", strconv.Itoa(int(link.WireGuard.LocalKeepalive)))
 	progress.ConfigAttempted = true
 	if _, err := b.runner.RunWithFiles(ctx, b.wgBinary, []*os.File{file}, args...); err != nil {

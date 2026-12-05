@@ -2111,3 +2111,43 @@ No private-path probe or configuration change is made.
 Use `stl link diagnose LINK_ID --json` separately to measure peer reachability.
 History may be absent or unavailable, and an earlier authenticated session is
 not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
+
+
+### Versioned external provider contract
+
+The read-only commands `stl link capabilities --json` and
+`stl link intent <id> --json` expose schema version 1. Static capability
+discovery does not probe the host; add `--local` for advisory local
+prerequisite observations. A listed mode is implemented, not a claim of
+installed readiness or peer reachability; an unlisted mode is not advertised.
+Managed-carrier Ensure requires the existing protected material and original
+generation admission. Spoof retains its own protected setup/import lifecycle.
+
+Intent reads one committed snapshot without native inspection or State
+publication. `saved_state` is committed, pending or absent in local State,
+not proof of a live or absent interface. Pending-operation and removal-receipt
+kinds describe saved evidence, not permission to replay or retire. Public
+mode fields describe configured values; an IPIP planned port is calculated,
+not observed. No raw State, credentials, handoff, material digest or private
+path is returned. Use status for observed attachment, and existing throughput
+capability/selection/receipt contracts for data-plane qualification.
+
+`provider_identity.incarnation` and `provider_identity.revision` are opaque
+nonsecret committed-record tokens; neither is an authentication credential
+nor a kernel birth identity. Legacy records can lack them until verified
+publication. A successful no-op does not rotate an established identity;
+saved changes advance revision, and remove/recreate gets a new incarnation.
+JSON status reports `saved_observation_consistency` as
+`same_saved_record_at_boundaries` when the identified saved record matches
+before and after the observation, otherwise unknown or a conflict. This is
+not continuous native attachment or bilateral reachability proof.
+
+Optional `--expected-revision <r1:...>` and
+`--expected-incarnation <i1:...>` guard ensure, repair, remove, pause, resume,
+restart, set-mtu and set-tx-queue against changed committed intent.
+`ensure --expected-absent` checks for absent committed or retained identity.
+For pause, restart, set-mtu and set-tx-queue, an optional
+`--expected-dependents none` or comma-separated exact Link IDs pins the known
+dependency preview. Existing explicit confirmation and ownership requirements
+still apply. Omission preserves ordinary standalone operation; a stale
+precondition returns a conflict without the requested host mutation.

@@ -188,7 +188,7 @@ func linkRecoverHandoffCommand(args []string, out, errOut io.Writer, opts *runti
 		digest := setupLinkConfirmation(raw)
 		switch link.Backend {
 		case domain.BackendWireGuard:
-			if offer.Preview().SchemaVersion != pairing.WireGuardSchemaVersion ||
+			if !pairing.IsConfiguredWireGuardSchema(offer.Preview().SchemaVersion) ||
 				offer.CredentialKind() != pairing.CredentialWireGuardPrivateKey {
 				return stlerr.New(stlerr.CodeUnsupported, op, string(id), "", "unsupported WireGuard recovery schema")
 			}

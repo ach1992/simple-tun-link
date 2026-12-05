@@ -154,8 +154,13 @@ func TestMenuDependentActivationConfirmationPTY(t *testing.T) {
 			store := state.NewFileStore(opts.stateRoot)
 			if err := store.Update(context.Background(), func(s *state.Snapshot) error {
 				record, _ := s.Find(child.ID)
+				prior := record
 				record.Desired = child
-				s.Upsert(record)
+				updated, err := record.WithProviderIdentity(prior, false)
+				if err != nil {
+					return err
+				}
+				s.Upsert(updated)
 				return nil
 			}); err != nil {
 				t.Fatal(err)

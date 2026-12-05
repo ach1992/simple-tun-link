@@ -340,6 +340,10 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			menuField(out, "Local tunnel IP", preview.LocalAddress)
 			menuField(out, "Remote endpoint", preview.PeerUnderlay)
 			menuField(out, "Remote tunnel IP", preview.PeerAddress)
+			if preview.WireGuardRouting != nil {
+				menuField(out, "Local routed prefixes", fmt.Sprint(preview.WireGuardRouting.Local.Values()))
+				menuField(out, "Peer routed prefixes", fmt.Sprint(preview.WireGuardRouting.Peer.Values()))
+			}
 			if preview.HasCredential || preview.Sensitive {
 				menuNotice(out, "WARNING", "SENSITIVE receiver credential present but HIDDEN. Share only privately.")
 			} else if preview.GRE != nil {

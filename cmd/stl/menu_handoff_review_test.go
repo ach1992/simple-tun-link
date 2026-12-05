@@ -843,6 +843,7 @@ func TestMASQUELocalTuningPreservesOriginalHandoff(t *testing.T) {
 		if !ok {
 			return errors.New("missing original Link")
 		}
+		prior := record
 		record.Desired.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
 		edited, err := record.Desired.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1400})
 		if err != nil {
@@ -850,6 +851,10 @@ func TestMASQUELocalTuningPreservesOriginalHandoff(t *testing.T) {
 		}
 		record.Desired = edited
 		selected = record.Desired
+		record, err = record.WithProviderIdentity(prior, false)
+		if err != nil {
+			return err
+		}
 		s.Upsert(record)
 		return nil
 	}); err != nil {

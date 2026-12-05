@@ -77,9 +77,10 @@ type Engine struct {
 }
 
 type Result struct {
-	LinkID  domain.LinkID
-	Changed bool
-	Removed bool
+	ProviderIdentity state.ProviderIdentity
+	LinkID           domain.LinkID
+	Changed          bool
+	Removed          bool
 	// DesiredChanged is set by saved-Link edits; it distinguishes an intent change
 	// from a host-resource change (for example MTU opt-out).
 	DesiredChanged  bool
@@ -372,6 +373,9 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "remove", string(id), "", "cannot load local state", err)
 	}
+	if err := checkSavedPrecondition(ctx, snapshot, id, "remove"); err != nil {
+		return Result{}, err
+	}
 	return e.removeLocked(ctx, id, expected, reconcileIPsec, snapshot)
 }
 
@@ -551,6 +555,9 @@ func (e *Engine) executeEnsure(ctx context.Context, desired domain.Link, rejectR
 	snapshot, err := e.store.Load(ctx)
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "ensure", string(desired.ID), string(desired.Backend), "cannot load local state", err)
+	}
+	if err := checkSavedPrecondition(ctx, snapshot, desired.ID, "ensure"); err != nil {
+		return Result{}, err
 	}
 	return e.executeEnsureLocked(ctx, desired, snapshot, rejectReconfiguration, provision, admission)
 }
@@ -1990,6 +1997,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	evidence.Stage = "state_commit"
 	evidence.DesiredState = "commit_attempted"
 	remaining := -1
+	var publishedIdentity state.ProviderIdentity
+	var identityPrepared bool
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
 		if tuningEdit && link.Backend.UsesKernelTXQueue() && !stateMatchesPrior(*snapshot, link.ID, postPreparePrior) {
 			return fmt.Errorf("saved tuning intent changed before publication")
@@ -2018,7 +2027,12 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if preparedMASQUE.Nonce != "" {
 				paused.MASQUELastEffectNonce = preparedMASQUE.Nonce
 			}
-			snapshot.Upsert(paused)
+			next, identityErr := paused.WithProviderIdentity(prior, false)
+			if identityErr != nil {
+				return identityErr
+			}
+			publishedIdentity, identityPrepared = next.ProviderIdentity, true
+			snapshot.Upsert(next)
 		case backend.OperationEnsure:
 			if requiresIPsecDevice {
 				device, exists := snapshot.FindIPsecXFRMOperation(link.ID)
@@ -2116,10 +2130,15 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if preparedMASQUE.Nonce != "" && request.Operation == backend.OperationEnsure {
 				masqueNonce = preparedMASQUE.Nonce
 			}
-			snapshot.Upsert(state.LinkRecord{Desired: publicationRequest.Link, OwnedResources: resources, MASQUELastEffectNonce: masqueNonce, QUICGeneration: quicGeneration,
+			next, identityErr := (state.LinkRecord{Desired: publicationRequest.Link, OwnedResources: resources, MASQUELastEffectNonce: masqueNonce, QUICGeneration: quicGeneration,
 				WSSFiles: wssFiles, WSSOrigin: originalNonce,
 				WSSKernelBootID: birthBoot, WSSKernelBootSource: birthSource,
-				WSSColdBootRestore: restoreProof})
+				WSSColdBootRestore: restoreProof}).WithProviderIdentity(prior, true)
+			if identityErr != nil {
+				return identityErr
+			}
+			publishedIdentity, identityPrepared = next.ProviderIdentity, true
+			snapshot.Upsert(next)
 		case backend.OperationRemove:
 			if _, operational := impl.(*ipsec.OperationalBackend); operational && link.Backend == domain.BackendIPsec {
 				journal, present := snapshot.FindIPsecRemoveOperation(link.ID)
@@ -2233,7 +2252,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			publishedOrigin = preparedWSS.Nonce
 		}
 		published := loadErr == nil && stateMatchesOperation(visible, publicationRequest, resources, publicationFiles,
-			publishedOrigin, trustedWSSBoot, newWSSOriginal, manualWSSRestore, prior, wssOriginalTermination)
+			publishedOrigin, trustedWSSBoot, newWSSOriginal, manualWSSRestore, prior, wssOriginalTermination, publishedIdentity)
 		if link.Backend == domain.BackendWireGuardQUIC {
 			published = loadErr == nil && quicPublished(visible, publicationRequest, resources, quicGeneration, prior, quicOriginalTermination)
 		}
@@ -2262,6 +2281,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if link.Backend == domain.BackendMASQUE {
 			published = loadErr == nil && masquePublished(visible, publicationRequest, prior, resources, preparedMASQUE)
 			oldState = oldState && masqueJournalMatches(visible, link.ID, preparedMASQUE)
+		}
+		if request.Operation != backend.OperationRemove {
+			committed, present := visible.Find(link.ID)
+			published = published && identityPrepared && present && committed.ProviderIdentity == publishedIdentity
 		}
 		var publicationErr *state.PublicationError
 		indeterminate := errors.As(commitErr, &publicationErr)
@@ -2322,6 +2345,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 
 	return Result{
 		LinkID:                link.ID,
+		ProviderIdentity:      publishedIdentity,
 		Changed:               changed,
 		Removed:               request.Operation == backend.OperationRemove,
 		LocalActivation:       localActivation,
@@ -2488,10 +2512,11 @@ func restoreLockClaim() domain.ResourceClaim {
 // visible; equality covers both requested intent and all owned resource claims.
 func stateMatchesOperation(snapshot state.Snapshot, request backend.Request,
 	resources []domain.ResourceClaim, originalFiles state.WSSFileIdentity, originalNonce, verifiedBoot string,
-	newOriginal, manualRestore bool, prior state.LinkRecord, terminationProof string) bool {
+	newOriginal, manualRestore bool, prior state.LinkRecord, terminationProof string, identity state.ProviderIdentity) bool {
 	record, exists := snapshot.Find(request.Link.ID)
 	if request.Operation == backend.OperationPause {
 		paused := prior
+		paused.ProviderIdentity = identity
 		paused.Paused = true
 		if request.EditTXQueue || request.EditMTU {
 			paused.Desired = request.Link
@@ -2535,7 +2560,7 @@ func stateMatchesPrior(snapshot state.Snapshot, id domain.LinkID, prior state.Li
 	if prior.Desired.ID == "" {
 		return !exists
 	}
-	return exists && record.Paused == prior.Paused && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
+	return exists && record.ProviderIdentity == prior.ProviderIdentity && record.Paused == prior.Paused && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
 		record.MASQUELastEffectNonce == prior.MASQUELastEffectNonce &&
 		record.WSSFiles == prior.WSSFiles && record.WSSOrigin == prior.WSSOrigin &&
 		record.WSSKernelBootID == prior.WSSKernelBootID &&

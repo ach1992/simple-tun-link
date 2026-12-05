@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"time"
 
@@ -31,17 +33,18 @@ const readOperationTimeout = 12 * time.Second
 // Public read models are projections, not serialized desired state.
 // Display names and other user-provided fields can contain secrets.
 type linkSummary struct {
-	ThroughputRevision       string               `json:"throughput_revision,omitempty"`
-	ThroughputInterface      string               `json:"throughput_interface,omitempty"`
-	ID                       domain.LinkID        `json:"id"`
-	Backend                  domain.Backend       `json:"backend"`
-	Encapsulation            domain.Encapsulation `json:"encapsulation"`
-	LocalAddress             string               `json:"local_address"`
-	PeerAddress              string               `json:"peer_address"`
-	Disposition              string               `json:"disposition,omitempty"`
-	SupersededBy             domain.LinkID        `json:"superseded_by,omitempty"`
-	DesiredLifecycle         string               `json:"desired_lifecycle"`
-	LocalActivationSupported bool                 `json:"local_activation_supported"`
+	ProviderIdentity         state.ProviderIdentity `json:"provider_identity,omitzero"`
+	ThroughputRevision       string                 `json:"throughput_revision,omitempty"`
+	ThroughputInterface      string                 `json:"throughput_interface,omitempty"`
+	ID                       domain.LinkID          `json:"id"`
+	Backend                  domain.Backend         `json:"backend"`
+	Encapsulation            domain.Encapsulation   `json:"encapsulation"`
+	LocalAddress             string                 `json:"local_address"`
+	PeerAddress              string                 `json:"peer_address"`
+	Disposition              string                 `json:"disposition,omitempty"`
+	SupersededBy             domain.LinkID          `json:"superseded_by,omitempty"`
+	DesiredLifecycle         string                 `json:"desired_lifecycle"`
+	LocalActivationSupported bool                   `json:"local_activation_supported"`
 }
 
 func summarizeLink(link domain.Link) linkSummary {
@@ -54,6 +57,7 @@ func summarizeLink(link domain.Link) linkSummary {
 
 func summarizeRecord(record state.LinkRecord) linkSummary {
 	s := summarizeLink(record.Desired)
+	s.ProviderIdentity = record.ProviderIdentity
 	s.ThroughputRevision = throughputLinkRevision(record)
 	s.ThroughputInterface, _ = trafficInterface(record)
 	if record.Paused {
@@ -82,23 +86,24 @@ type linkListResponse struct {
 // InterfaceVerified is true only after a live identity/counter check.
 // It does not assert Link Address reachability or firewall effectiveness.
 type linkStatusResponse struct {
-	Error             *stlerr.Error                 `json:"error,omitempty"`
-	SchemaVersion     int                           `json:"schema_version"`
-	Link              linkSummary                   `json:"link"`
-	InterfaceVerified bool                          `json:"interface_verified"`
-	Connectivity      string                        `json:"connectivity"`
-	LocalActivation   *backend.LocalActivation      `json:"local_activation,omitempty"`
-	GREState          *grebackend.DiagnosticState   `json:"gre_state,omitempty"`
-	IPIPState         *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
-	L2TPv3State       *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
-	TXQueue           *diagnostics.TXQueueStatus    `json:"tx_queue,omitempty"`
-	MASQUEMTU         *masqueMTUStatus              `json:"masque_mtu,omitempty"`
-	MASQUEState       *masqueLinkStatus             `json:"masque_state,omitempty"`
-	SpoofState        *spoofLinkStatus              `json:"spoof_state,omitempty"`
-	WireGuardState    *wgbackend.DiagnosticState    `json:"wireguard_state,omitempty"`
-	WSSState          *WSSLinkDiagnostics           `json:"wss_state,omitempty"`
-	QUICState         *QUICLinkDiagnostics          `json:"quic_state,omitempty"`
-	IPsecState        *ipsecbackend.DiagnosticState `json:"ipsec_state,omitempty"`
+	SavedObservationConsistency string                        `json:"saved_observation_consistency,omitempty"`
+	Error                       *stlerr.Error                 `json:"error,omitempty"`
+	SchemaVersion               int                           `json:"schema_version"`
+	Link                        linkSummary                   `json:"link"`
+	InterfaceVerified           bool                          `json:"interface_verified"`
+	Connectivity                string                        `json:"connectivity"`
+	LocalActivation             *backend.LocalActivation      `json:"local_activation,omitempty"`
+	GREState                    *grebackend.DiagnosticState   `json:"gre_state,omitempty"`
+	IPIPState                   *ipipbackend.DiagnosticState  `json:"ipip_state,omitempty"`
+	L2TPv3State                 *l2tpbackend.DiagnosticState  `json:"l2tpv3_state,omitempty"`
+	TXQueue                     *diagnostics.TXQueueStatus    `json:"tx_queue,omitempty"`
+	MASQUEMTU                   *masqueMTUStatus              `json:"masque_mtu,omitempty"`
+	MASQUEState                 *masqueLinkStatus             `json:"masque_state,omitempty"`
+	SpoofState                  *spoofLinkStatus              `json:"spoof_state,omitempty"`
+	WireGuardState              *wgbackend.DiagnosticState    `json:"wireguard_state,omitempty"`
+	WSSState                    *WSSLinkDiagnostics           `json:"wss_state,omitempty"`
+	QUICState                   *QUICLinkDiagnostics          `json:"quic_state,omitempty"`
+	IPsecState                  *ipsecbackend.DiagnosticState `json:"ipsec_state,omitempty"`
 }
 
 // The startup MTU belongs to the helper/buffer generation, not the peer.
@@ -205,7 +210,7 @@ func writeReadFailure(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.
 	}
 }
 
-func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) int {
+func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) (code int) {
 	isStatus := args[0] == "status"
 	if isStatus && slices.Contains(args, "--sample") {
 		return linkTrafficCommand(args, stdout, stderr, options)
@@ -275,6 +280,42 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	record, ok := snapshot.Find(id)
 	if !ok {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_status", "Link ID is not present in local desired state")
+	}
+	// Preserve the established status paths and the QUIC observer's own
+	// non-reentrant Engine lease. Bind JSON observations to the selected
+	// committed record by exact before/after State revalidation. This is a
+	// boundary witness, not continuous native lifetime or peer proof.
+	if jsonOutput {
+		originalWriter := stdout
+		var captured bytes.Buffer
+		stdout = &captured
+		defer func() {
+			var response linkStatusResponse
+			if json.Unmarshal(captured.Bytes(), &response) != nil || response.Link.ID != id {
+				if _, err := originalWriter.Write(captured.Bytes()); err != nil {
+					code = 1
+				}
+				return
+			}
+			response.SavedObservationConsistency = "unknown"
+			latest, loadErr := state.NewFileStore(root).Load(ctx)
+			if loadErr == nil {
+				after, exists := latest.Find(id)
+				if !exists || !reflect.DeepEqual(after, record) ||
+					!reflect.DeepEqual(selectedIntent(snapshot, id), selectedIntent(latest, id)) {
+					denied := stlerr.New(stlerr.CodeConflict, "link_status", string(id), string(record.Desired.Backend), "saved Link changed during observation; no attachment is asserted")
+					denied.ReasonCode = "saved_link_observation_changed"
+					code = readCommandPublicError(originalWriter, stderr, true, denied)
+					return
+				}
+				if record.ProviderIdentity != (state.ProviderIdentity{}) {
+					response.SavedObservationConsistency = "same_saved_record_at_boundaries"
+				}
+			}
+			if json.NewEncoder(originalWriter).Encode(response) != nil {
+				code = 1
+			}
+		}()
 	}
 	if record.WSSSupersededBy != "" {
 		blocked := stlerr.New(stlerr.CodeConflict, "link_status", string(id), "wireguard-wss",

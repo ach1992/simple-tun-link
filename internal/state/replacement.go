@@ -133,7 +133,7 @@ func validateReplacements(s Snapshot) error {
 	for _, op := range s.Replacements {
 		oldID, nextID := op.Original.Desired.ID, op.Successor.ID
 		digest, err := hex.DecodeString(op.Confirmation)
-		if op.Original.Desired.Validate() != nil || op.Successor.Validate() != nil || oldID == nextID ||
+		if op.Original.Desired.Validate() != nil || op.Original.ProviderIdentity.Validate() != nil || op.Successor.Validate() != nil || oldID == nextID ||
 			err != nil || len(digest) != 32 || hex.EncodeToString(digest) != op.Confirmation ||
 			!validReplacementClaims(op.Original.OwnedResources) || !validReplacementClaims(op.SuccessorClaims) ||
 			!validReplacementClaims(op.ReleasedAddresses) || participants[oldID] || participants[nextID] {

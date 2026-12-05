@@ -176,6 +176,28 @@ func parsePeerAttribute(raw []byte, peer string) (string, error) {
 	return parts[1], nil
 }
 
+// Native wg show allowed-ips reports a peer key followed by space-separated
+// CIDRs. Parse only the selected peer, and compare the canonical set rather
+// than the kernel's enumeration order. No secret-bearing dump is needed.
+func parsePeerAllowedIPs(raw []byte, peer string) (string, error) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return "", nil
+	}
+	fields := strings.Fields(text)
+	if strings.Contains(text, "\n") || len(fields) < 2 || fields[0] != peer {
+		return "", fmt.Errorf("WireGuard AllowedIPs peer identity mismatch")
+	}
+	if len(fields) == 2 && fields[1] == "(none)" {
+		return "", nil
+	}
+	set, err := domain.NewIPv4PrefixSet(fields[1:])
+	if err != nil {
+		return "", fmt.Errorf("invalid WireGuard AllowedIPs observation")
+	}
+	return set.WireGuardArgument(), nil
+}
+
 func (o observedLink) matches(link domain.Link, name string) bool {
 	return o.Up && o.matchesOwnedConfig(link, name)
 }
@@ -198,7 +220,7 @@ func (o observedLink) matchesOwnedConfig(link domain.Link, name string) bool {
 func (o observedLink) configuredFor(link domain.Link) bool {
 	return o.PublicKey == link.WireGuard.LocalPublicKey && o.ListenPort == link.WireGuard.ListenPort &&
 		len(o.Peers) == 1 && o.Peers[0] == link.WireGuard.PeerPublicKey &&
-		o.AllowedIPs == netip.PrefixFrom(link.Addresses.Peer.Addr(), 32).String() &&
+		o.AllowedIPs == link.WireGuardPeerAllowedIPs().WireGuardArgument() &&
 		o.Keepalive == link.WireGuard.LocalKeepalive
 	// Endpoint is intentionally dynamic: authenticated WireGuard roaming can
 	// update the observed peer endpoint after initial configuration.

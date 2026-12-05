@@ -296,8 +296,13 @@ func TestMenuManagePTYChangedDesiredStateRejectsStalePreview(t *testing.T) {
 		if !ok {
 			t.Fatal("missing fixture Link")
 		}
+		prior := record
 		record.Desired.DisplayName = "NEW-PRIVATE-DESIRED-NAME"
-		s.Upsert(record)
+		updated, err := record.WithProviderIdentity(prior, false)
+		if err != nil {
+			return err
+		}
+		s.Upsert(updated)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

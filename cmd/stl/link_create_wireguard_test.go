@@ -162,7 +162,12 @@ func TestWireGuardCreatorRejectsReservedProviderResourcesBeforeStaging(t *testin
 					s.Links = nil
 					s.PendingSenders = []state.PendingSender{{Link: record.Desired, HandoffSHA256: strings.Repeat("a", 64)}}
 				} else {
+					prior := record
 					record.OwnedResources = claims
+					record, err = record.WithProviderIdentity(prior, false)
+					if err != nil {
+						return err
+					}
 					s.Upsert(record)
 				}
 				return nil
@@ -327,5 +332,87 @@ func TestPausedWireGuardSenderRetryIsExplicitlyDenied(t *testing.T) {
 	record, ok := snapshot.Find(link.ID)
 	if err != nil || !ok || !record.Paused {
 		t.Fatal("lost saved paused intent")
+	}
+}
+
+func TestRoutedWireGuardCreatorPairingResumeAndIntent(t *testing.T) {
+	root, parent, fake, opts := newCreatorTest(t)
+	link, _ := makeLifecycleDesired(t, "8", "10.70.18.0/31")
+	var req wireGuardSenderRequestV1
+	if err := json.Unmarshal([]byte(creatorRequest(t, link)), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.SchemaVersion = 3
+	local, err := domain.NewIPv4PrefixSet([]string{"198.18.0.1/32", "198.18.0.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := domain.NewIPv4PrefixSet([]string{"198.18.1.2/32", "198.18.1.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := wireGuardSenderRequestV3{wireGuardSenderRequestV2: wireGuardSenderRequestV2{wireGuardSenderRequestV1: req}, Routing: domain.WireGuardRouting{Local: local, Peer: peer}}
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"1", "2"} {
+		legacy := strings.Replace(string(raw), "\"schema_version\":3", "\"schema_version\":"+version, 1)
+		if _, err := decodeWireGuardSenderRequest(strings.NewReader(legacy)); err == nil {
+			t.Fatal("older schema silently acquired routed policy")
+		}
+	}
+	path := filepath.Join(parent, "routed.stl")
+	code, out, stderr := creatorRun([]string{"link", "create-wireguard", "--stdin", "--output", path, "--json"}, string(raw), opts)
+	if code != 0 || stderr != "" {
+		t.Fatalf("routed creator failed: %d %s", code, out)
+	}
+	var result wireGuardSenderResult
+	if json.Unmarshal([]byte(out), &result) != nil || result.PairingSchemaVersion != 5 {
+		t.Fatal("routed creator did not issue v5")
+	}
+	handoff, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := strings.TrimSpace(string(handoff))
+	offer, err := pairing.DecodeSetupLink(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offer.ClearRecipientCredential()
+	if offer.Link().WireGuardRouting != request.Routing ||
+		offer.ReceiverLink().WireGuardRouting != (domain.WireGuardRouting{Local: peer, Peer: local}) {
+		t.Fatal("routed pairing inversion failed")
+	}
+	code, preview, stderr := creatorRun([]string{"link", "preview", "--stdin", "--json"}, encoded, opts)
+	var p ImportPreviewResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(preview), &p) != nil ||
+		p.WireGuardRouting == nil || *p.WireGuardRouting != offer.ReceiverLink().WireGuardRouting || p.ImportConfirmation == "" {
+		t.Fatal("routed preview did not authorize exact inverted intent")
+	}
+	code, out, stderr = creatorRun([]string{"link", "resume-wireguard", "--stdin", "--confirm", setupLinkConfirmation(encoded), "--json"}, encoded, opts)
+	if code != 0 || stderr != "" || len(fake.applies) != 1 {
+		t.Fatal("exact routed resume was not idempotent")
+	}
+	code, out, stderr = readCLI(t, root, nil, "link", "intent", string(link.ID), "--json")
+	var saved linkIntentResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &saved) != nil || saved.Link == nil ||
+		saved.Link.WireGuard == nil || !reflect.DeepEqual(saved.Link.WireGuard.LocalRoutedPrefixes, local.Values()) ||
+		!reflect.DeepEqual(saved.Link.WireGuard.ExpectedAllowedIPs, offer.Link().WireGuardPeerAllowedIPs().Values()) {
+		t.Fatal("saved-only routed intent differs from admitted policy")
+	}
+	for _, s := range []string{out, preview} {
+		if strings.Contains(s, string(offer.RecipientCredential())) || strings.Contains(s, encoded) || strings.Contains(s, `"private_key":`) {
+			t.Fatal("ordinary public projection leaked protected material")
+		}
+	}
+	// Exercise the real protected receiver import assembly with an independent
+	// State and key store. No production interfaces are used in this test.
+	_, _, receiver, recvOpts := newCreatorTest(t)
+	recvOpts.probeRunner = &greReceiverProbe{inventory: greReceiverInventory("eth0", offer.ReceiverLink().Underlay.Local.String())}
+	code, _, stderr = creatorRun([]string{"link", "import", "--stdin", "--confirm", p.ImportConfirmation, "--json"}, encoded, recvOpts)
+	if code != 0 || stderr != "" || len(receiver.applies) != 1 {
+		t.Fatal("routed protected receiver import failed")
 	}
 }

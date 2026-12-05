@@ -40,6 +40,7 @@ const (
 )
 
 type lifecycleResultResponse struct {
+	ProviderIdentity state.ProviderIdentity   `json:"provider_identity,omitzero"`
 	SchemaVersion    int                      `json:"schema_version"`
 	Operation        string                   `json:"operation"`
 	LinkID           domain.LinkID            `json:"link_id"`
@@ -73,6 +74,10 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 	jsonOutput := slices.Contains(args, "--json")
 	if len(args) == 0 {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_mutation", "missing lifecycle operation")
+	}
+	args, guard, guardErr := parseSavedPrecondition(args)
+	if guardErr != nil {
+		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_mutation", guardErr.Error())
 	}
 	var operation string
 	var desired domain.Link
@@ -133,9 +138,9 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 				return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
 			}
 		}
-		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
+		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice, guard)
 	case "set-tx-queue":
-		return linkTXQueueCommand(args, stdout, stderr, options)
+		return linkTXQueueCommand(args, stdout, stderr, options, guard)
 	case "set-mtu":
 		operation = "link_set_mtu"
 		const usage = "usage: stl link set-mtu <id> <auto|unmanaged|bytes> --confirm <id> [--allow-dependent] [--json]"
@@ -163,7 +168,7 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 				return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, usage)
 			}
 		}
-		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice)
+		return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, &choice, guard)
 	case "remove":
 		operation = "link_remove"
 		if !((len(args) == 4 && args[2] == "--confirm") ||
@@ -177,7 +182,7 @@ func linkLifecycleCommand(args []string, input io.Reader, stdout, stderr io.Writ
 	default:
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_mutation", "unknown lifecycle operation")
 	}
-	return executeLinkMutation(operation, desired, id, jsonOutput, stdout, stderr, options)
+	return executeLinkMutationWithActivation(operation, desired, id, jsonOutput, stdout, stderr, options, nil, nil, nil, guard)
 }
 
 func parseSavedMTUPolicy(raw string) (domain.MTUPolicy, error) {
@@ -221,7 +226,7 @@ func executeLinkMutationControlled(operation string, desired domain.Link, id dom
 }
 
 func executeLinkMutationWithActivation(operation string, desired domain.Link, id domain.LinkID,
-	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link, credential []byte, activation *app.ActivationRequest) int {
+	jsonOutput bool, stdout, stderr io.Writer, options *runtimeOptions, expected *domain.Link, credential []byte, activation *app.ActivationRequest, guards ...*app.SavedPrecondition) int {
 	if len(credential) != 0 && (operation != "link_import" || desired.Backend != domain.BackendWireGuard) {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, "invalid protected import operation")
 	}
@@ -272,6 +277,16 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 		return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeInvalid, operation, nil, timeoutErr.Error(), preflightEvidence(), nil)
 	}
 	defer cancel()
+	if len(guards) != 0 && guards[0] != nil {
+		p := *guards[0]
+		p.LinkID = id
+		ctx = app.WithSavedPrecondition(ctx, p)
+		if activation != nil && p.ExpectedDependents != nil {
+			choice := *activation
+			choice.ExpectedDependents = p.ExpectedDependents
+			activation = &choice
+		}
+	}
 	// Capture the exact menu-owned receiver offer before the Engine retires
 	// committed Link identity and credentials. This read never blocks the
 	// owner-scoped tunnel Remove; any cleanup problem is reported afterwards.
@@ -359,7 +374,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	}
 	if jsonOutput {
 		resp := lifecycleResultResponse{SchemaVersion: jsonSchemaVersion, Operation: operation,
-			LinkID: id, Changed: result.Changed, Removed: result.Removed}
+			LinkID: id, Changed: result.Changed, Removed: result.Removed, ProviderIdentity: result.ProviderIdentity}
 		if operation == "link_set_mtu" || activation != nil {
 			resp.DesiredChanged = &result.DesiredChanged
 		}
@@ -1151,8 +1166,14 @@ func decodeDesiredLink(reader io.Reader) (domain.Link, error) {
 // Multiple top-level JSON values, arrays and case-variant duplicate fields
 // are rejected; all Link field types are subsequently checked by decoding.
 func ensureUnambiguousJSON(input []byte) error {
+	return validateJSONShape(input, false)
+}
+
+// The versioned routed creator alone accepts string arrays. Older schemas
+// retain their object/primitive shape and strict unknown-field rejection.
+func validateJSONShape(input []byte, stringArrays bool) error {
 	decoder := json.NewDecoder(bytes.NewReader(input))
-	if err := walkJSONValue(decoder, 0); err != nil {
+	if err := walkJSONValue(decoder, 0, stringArrays); err != nil {
 		return err
 	}
 	if _, err := decoder.Token(); err != io.EOF {
@@ -1161,7 +1182,7 @@ func ensureUnambiguousJSON(input []byte) error {
 	return nil
 }
 
-func walkJSONValue(decoder *json.Decoder, depth int) error {
+func walkJSONValue(decoder *json.Decoder, depth int, stringArrays bool) error {
 	if depth > maxLinkJSONNesting {
 		return fmt.Errorf("JSON nesting too deep")
 	}
@@ -1174,6 +1195,19 @@ func walkJSONValue(decoder *json.Decoder, depth int) error {
 	}
 	switch d := token.(type) {
 	case json.Delim:
+		if d == '[' && stringArrays {
+			for decoder.More() {
+				element, err := decoder.Token()
+				if _, ok := element.(string); err != nil || !ok {
+					return fmt.Errorf("string array required")
+				}
+			}
+			end, err := decoder.Token()
+			if err != nil || end != json.Delim(']') {
+				return fmt.Errorf("invalid JSON array end")
+			}
+			return nil
+		}
 		if d != '{' {
 			return fmt.Errorf("JSON objects required")
 		}
@@ -1194,7 +1228,7 @@ func walkJSONValue(decoder *json.Decoder, depth int) error {
 				return fmt.Errorf("duplicate JSON field")
 			}
 			seen[folded] = struct{}{}
-			if err := walkJSONValue(decoder, depth+1); err != nil {
+			if err := walkJSONValue(decoder, depth+1, stringArrays); err != nil {
 				return err
 			}
 		}

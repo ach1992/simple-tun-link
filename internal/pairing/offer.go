@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	SchemaVersion          = 2 // existing GRE/IPIP/IPsec and legacy WireGuard pairing
-	WireGuardSchemaVersion = 3 // new public peer configuration and credential identity binding
-	IPIPPortSchemaVersion  = 4 // explicit IPIP FOU/GUE UDP port
-	legacySchemaVersion    = 1
+	SchemaVersion                = 2 // existing GRE/IPIP/IPsec and legacy WireGuard pairing
+	WireGuardSchemaVersion       = 3 // new public peer configuration and credential identity binding
+	RoutedWireGuardSchemaVersion = 5 // explicit native WireGuard routed prefixes
+	IPIPPortSchemaVersion        = 4 // explicit IPIP FOU/GUE UDP port
+	legacySchemaVersion          = 1
 
 	// MaxPayloadBytes bounds both untrusted decoded JSON and deliberate export.
 	MaxPayloadBytes = 16 * 1024
@@ -32,6 +33,10 @@ const (
 	MaxLinkBytes = 24 * 1024
 	maxPSKBytes  = 4096
 )
+
+func IsConfiguredWireGuardSchema(version int) bool {
+	return version == WireGuardSchemaVersion || version == RoutedWireGuardSchemaVersion
+}
 
 type ExchangeMode string
 
@@ -77,6 +82,9 @@ func NewQuickOffer(link domain.Link, credential []byte) (Offer, error) {
 	version := SchemaVersion
 	if link.Backend == domain.BackendWireGuard {
 		version = WireGuardSchemaVersion
+		if link.WireGuardRouting != (domain.WireGuardRouting{}) {
+			version = RoutedWireGuardSchemaVersion
+		}
 	} else if link.Backend == domain.BackendIPIP && link.IPIP.UDPPort != 0 {
 		version = IPIPPortSchemaVersion
 	}
@@ -94,11 +102,14 @@ func NewQuickOffer(link domain.Link, credential []byte) (Offer, error) {
 
 func (o Offer) validate() error {
 	version := o.effectiveSchemaVersion()
-	if version != legacySchemaVersion && version != SchemaVersion && version != WireGuardSchemaVersion && version != IPIPPortSchemaVersion {
+	if version != legacySchemaVersion && version != SchemaVersion && !IsConfiguredWireGuardSchema(version) && version != IPIPPortSchemaVersion {
 		return fmt.Errorf("unsupported pairing schema version")
 	}
-	if version == WireGuardSchemaVersion && o.link.Backend != domain.BackendWireGuard {
+	if IsConfiguredWireGuardSchema(version) && o.link.Backend != domain.BackendWireGuard {
 		return fmt.Errorf("pairing schema v3 is reserved for configured WireGuard")
+	}
+	if (version == RoutedWireGuardSchemaVersion) != (o.link.WireGuardRouting != (domain.WireGuardRouting{})) {
+		return fmt.Errorf("routed WireGuard policy requires pairing schema v5")
 	}
 	if version == IPIPPortSchemaVersion && (o.link.Backend != domain.BackendIPIP ||
 		o.link.IPIP.UDPPort == 0 || o.link.Encapsulation == domain.EncapNative) {
@@ -160,7 +171,7 @@ func (o Offer) validate() error {
 		// Earlier credential-only v1/v2 offers remain decodable and
 		// previewable, but cannot be imported as configured WireGuard links.
 		// Schema v3 binds the public config to the recipient private key.
-		if version == WireGuardSchemaVersion {
+		if IsConfiguredWireGuardSchema(version) {
 			if o.link.WireGuard == (domain.WireGuardOptions{}) ||
 				o.link.WireGuard.ListenPort == 0 || o.link.WireGuard.PeerPort == 0 {
 				return fmt.Errorf("WireGuard Quick Link requires both peer keys and listen ports")
@@ -270,6 +281,7 @@ func Invert(link domain.Link) domain.Link {
 		link.WireGuard.PeerPort, link.WireGuard.ListenPort
 	inverted.WireGuard.LocalKeepalive, inverted.WireGuard.PeerKeepalive =
 		link.WireGuard.PeerKeepalive, link.WireGuard.LocalKeepalive
+	inverted.WireGuardRouting.Local, inverted.WireGuardRouting.Peer = link.WireGuardRouting.Peer, link.WireGuardRouting.Local
 	return inverted
 }
 

@@ -33,6 +33,7 @@ type ImportPreviewResponse struct {
 	GRE                  *domain.GREOptions       `json:"gre,omitempty"`
 	IPIP                 *domain.IPIPOptions      `json:"ipip,omitempty"`
 	WireGuard            *domain.WireGuardOptions `json:"wireguard,omitempty"`
+	WireGuardRouting     *domain.WireGuardRouting `json:"wireguard_routing,omitempty"`
 }
 
 func linkPreviewCommand(args []string, input io.Reader, stdout, stderr io.Writer) int {
@@ -86,6 +87,10 @@ func linkPreviewCommand(args []string, input io.Reader, stdout, stderr io.Writer
 	if link.Backend == domain.BackendWireGuard && link.WireGuard != (domain.WireGuardOptions{}) {
 		wg := link.WireGuard
 		response.WireGuard = &wg // public identities and ports only
+		if link.WireGuardRouting != (domain.WireGuardRouting{}) {
+			routing := link.WireGuardRouting
+			response.WireGuardRouting = &routing
+		}
 	}
 	if importableOffer(preview) || importableIPsecOffer(offer) {
 		response.ImportConfirmation = setupLinkConfirmation(encoded)
@@ -110,6 +115,9 @@ func linkPreviewCommand(args []string, input io.Reader, stdout, stderr io.Writer
 		w := response.WireGuard
 		fmt.Fprintf(stdout, "WireGuard public configuration: local_key=%s peer_key=%s listen_port=%d peer_port=%d local_keepalive=%d peer_keepalive=%d\n",
 			w.LocalPublicKey, w.PeerPublicKey, w.ListenPort, w.PeerPort, w.LocalKeepalive, w.PeerKeepalive)
+	}
+	if response.WireGuardRouting != nil {
+		fmt.Fprintf(stdout, "Receiver additional routed prefixes: local=%v peer=%v\n", response.WireGuardRouting.Local.Values(), response.WireGuardRouting.Peer.Values())
 	}
 	if response.HasCredential {
 		fmt.Fprintf(stdout, "Recipient credential %s: PRESENT / REDACTED (SENSITIVE)\n", response.CredentialKind)

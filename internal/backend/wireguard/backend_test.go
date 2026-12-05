@@ -147,7 +147,7 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 				if allowed == "" {
 					allowed = "(none)"
 				}
-				value = f.target.Peers[0] + "\t" + allowed
+				value = f.target.Peers[0] + "\t" + strings.ReplaceAll(allowed, ",", " ")
 			}
 		case "endpoints":
 			if len(f.target.Peers) == 1 {
@@ -883,5 +883,30 @@ func TestWireGuardRemoveRouteDriftRejectsAlteredOwnedFirewall(t *testing.T) {
 	snapshot, err := store.Load(context.Background())
 	if err != nil || len(snapshot.Links) != 1 {
 		t.Fatal("failed Remove changed committed state", err)
+	}
+}
+
+func TestWireGuardRoutedAllowedIPsCanonicalReadback(t *testing.T) {
+	_, l, _, _, _ := fixture(t)
+	local, err := domain.NewIPv4PrefixSet([]string{"198.51.100.1/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := domain.NewIPv4PrefixSet([]string{"203.0.113.2/32", "198.51.100.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.WireGuardRouting = domain.WireGuardRouting{Local: local, Peer: peer}
+	allowed := l.WireGuardPeerAllowedIPs()
+	v := allowed.Values()
+	for i, j := 0, len(v)-1; i < j; i, j = i+1, j-1 {
+		v[i], v[j] = v[j], v[i]
+	}
+	got, err := parsePeerAllowedIPs([]byte(l.WireGuard.PeerPublicKey+"\t"+strings.Join(v, " ")+"\n"), l.WireGuard.PeerPublicKey)
+	if err != nil || got != allowed.WireGuardArgument() {
+		t.Fatal("native multi-prefix observation mismatch")
+	}
+	if _, err := parsePeerAllowedIPs([]byte("wrong-peer\t"+strings.Join(v, " ")), l.WireGuard.PeerPublicKey); err == nil {
+		t.Fatal("foreign peer accepted")
 	}
 }

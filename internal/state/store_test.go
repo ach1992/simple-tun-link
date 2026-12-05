@@ -285,3 +285,56 @@ func TestFileStoreWriterProducedStateBeyondFormerSizeCeiling(t *testing.T) {
 		t.Fatal("unrelated Link changed")
 	}
 }
+
+func TestProviderStateV11ReadIsUnchangedAndNewFieldsRequireV12(t *testing.T) {
+	ctx := context.Background()
+	l := testLink(t, "lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "10.80.20.0/31", "10.80.20.1/31")
+	root := t.TempDir()
+	path := filepath.Join(root, "state.json")
+	raw, err := json.Marshal(map[string]any{"schema_version": 11, "links": []any{map[string]any{"desired": l}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewFileStore(root).Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := s.Find(l.ID)
+	if !ok || r.Desired != l || r.ProviderIdentity != (ProviderIdentity{}) || s.SchemaVersion != SchemaVersion {
+		t.Fatal("legacy record acquired authority or lost intent")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(raw) {
+		t.Fatal("read rewrote legacy State", err)
+	}
+	r, err = r.WithProviderIdentity(r, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []int{11, SchemaVersion} {
+		payload, err := json.Marshal(map[string]any{"schema_version": version, "links": []LinkRecord{r}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewFileStore(root).Load(ctx)
+		if version == 11 {
+			if err == nil {
+				t.Fatal("v11 accepted v12 identity")
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			reloaded, ok := got.Find(l.ID)
+			if !ok || reloaded.ProviderIdentity != r.ProviderIdentity {
+				t.Fatal("v12 lost identity")
+			}
+		}
+	}
+}

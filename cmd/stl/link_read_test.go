@@ -348,3 +348,44 @@ func TestNativeActiveIntentStatusFailurePreservesLocalObservation(t *testing.T) 
 		}
 	}
 }
+
+func TestProviderIntentAndCapabilitiesAreReadOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "absent")
+	id := "lnk_11111111111111111111111111111111"
+	code, out, stderr := readCLI(t, root, nil, "link", "intent", id, "--json")
+	var absent linkIntentResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &absent) != nil || absent.SavedState != "absent" || absent.Link != nil {
+		t.Fatalf("unexpected absent intent: code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	code, out, stderr = readCLI(t, root, nil, "link", "capabilities", "--json")
+	var caps struct {
+		SchemaVersion int            `json:"schema_version"`
+		Modes         []providerMode `json:"modes"`
+	}
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &caps) != nil || caps.SchemaVersion != 1 {
+		t.Fatalf("unexpected capabilities: code=%d stderr=%s", code, stderr)
+	}
+	nativeWG, spoof := false, false
+	for _, m := range caps.Modes {
+		if m.LocalPrerequisites != "not_checked" || m.RoutedPeerPrefixes != (m.Backend == domain.BackendWireGuard) {
+			t.Fatalf("incorrect static capability: %+v", m)
+		}
+		nativeWG = nativeWG || m.Backend == domain.BackendWireGuard
+		spoof = spoof || m.Backend == domain.BackendSpoof
+	}
+	if !nativeWG || !spoof {
+		t.Fatal("missing provider modes")
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only discovery created State: %v", err)
+	}
+	link := fixtureReadLink(id, "10.80.20.0/31", "10.80.20.1/31", domain.BackendGRE)
+	storeReadLinks(t, root, link)
+	code, out, stderr = readCLI(t, root, nil, "link", "intent", id, "--json")
+	var saved linkIntentResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &saved) != nil || saved.SavedState != "committed" ||
+		saved.Link == nil || saved.Link.UnderlayLocal != link.Underlay.Local || saved.Link.GRE == nil ||
+		strings.Contains(out, "DO_NOT_EXPOSE_OR_LOG") {
+		t.Fatalf("unexpected committed intent: code=%d stderr=%s", code, stderr)
+	}
+}

@@ -123,6 +123,9 @@ func (e *Engine) withSavedLink(ctx context.Context, id domain.LinkID, operation 
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, operation, string(id), "", "cannot load local state", err)
 	}
+	if err := checkSavedPrecondition(ctx, snapshot, id, operation); err != nil {
+		return Result{}, err
+	}
 	record, exists := snapshot.Find(id)
 	if !exists {
 		denied := stlerr.New(stlerr.CodeConflict, operation, string(id), "", "Link is not committed; no new Link will be created")

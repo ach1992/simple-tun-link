@@ -32,7 +32,7 @@ func importablePlaintextOffer(preview pairing.Preview) bool {
 // WireGuard config; older v1/v2 credential-only offers remain preview-only.
 func importableWireGuardOffer(preview pairing.Preview) bool {
 	link := preview.Link
-	return preview.SchemaVersion == pairing.WireGuardSchemaVersion &&
+	return pairing.IsConfiguredWireGuardSchema(preview.SchemaVersion) &&
 		preview.Mode == pairing.ModeQuick && preview.HasCredential && preview.Sensitive &&
 		preview.Credential == pairing.CredentialWireGuardPrivateKey &&
 		link.Backend == domain.BackendWireGuard && link.Encapsulation == domain.EncapUDP &&
