@@ -351,7 +351,7 @@ stl link preview --stdin [--json]
 stl link import --stdin --confirm <preview-token> [--json]
 stl link export <link-id> [--json]
 
-stl link create-wireguard --stdin --output <private-file> [--json]
+stl link create-wireguard --stdin --output <private-file> [--expected-absent] [--json]
 stl link create-ipsec --stdin --output <private-file> [--json]
 stl link resume-wireguard --stdin --confirm <setup-digest> [--json]
 stl link recover-handoff --source <private-temp> --output <private-file> --confirm <link-id> [--json]
@@ -2151,7 +2151,10 @@ independently of local runtime readiness and peer authentication.
 Optional `--expected-revision <r1:...>` and
 `--expected-incarnation <i1:...>` guard ensure, repair, remove, pause, resume,
 restart, set-mtu and set-tx-queue against changed committed intent.
-`ensure --expected-absent` checks for absent committed or retained identity.
+`ensure --expected-absent` and `create-wireguard --expected-absent` check
+for absent committed or retained identity before publication. For guarded
+WireGuard creation, provide the selected Link ID in the request to bind
+the condition to the intended identity.
 For pause, restart, set-mtu and set-tx-queue, an optional
 `--expected-dependents none` or comma-separated exact Link IDs pins the known
 dependency preview. Existing explicit confirmation and ownership requirements

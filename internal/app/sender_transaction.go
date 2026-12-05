@@ -58,6 +58,13 @@ func (e *Engine) CreateWireGuardSender(ctx context.Context, desired domain.Link,
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "create_wireguard", string(desired.ID), "", "cannot load saved Link identities", err)
 	}
+	// Optional provider absence check, before protected material or
+	// pending intent is published. Legacy Create retains its own rules.
+	if err := checkSavedPrecondition(ctx, snapshot, desired.ID, "create_wireguard"); err != nil {
+		return Result{}, stlerr.WithEvidence(err, stlerr.OperationEvidence{
+			Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required",
+		})
+	}
 	if _, committed := snapshot.Find(desired.ID); committed {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "create_wireguard", string(desired.ID), "", "Link ID already committed; sender Create cannot replace its identity")
 	}

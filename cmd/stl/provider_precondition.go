@@ -69,7 +69,8 @@ func parseSavedPrecondition(args []string) ([]string, *app.SavedPrecondition, er
 	if len(seen) == 0 {
 		return args, nil, nil
 	}
-	if !guard.Validate() || (guard.Absent && args[0] != "ensure") {
+	if !guard.Validate() || (guard.Absent && args[0] != "ensure" && args[0] != "create-wireguard") ||
+		(args[0] == "create-wireguard" && !guard.Absent) {
 		return nil, nil, fmt.Errorf("invalid saved-intent precondition")
 	}
 	return clean, &guard, nil

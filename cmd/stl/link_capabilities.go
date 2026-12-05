@@ -159,7 +159,7 @@ func linkCapabilitiesCommand(args []string, out, errOut io.Writer, options *runt
 		ExpectedDependentOperations []string       `json:"expected_dependent_operations"`
 		ThroughputDiscoveryCommand  string         `json:"throughput_discovery_command"`
 		Modes                       []providerMode `json:"modes"`
-	}{1, 1, jsonSchemaVersion, []string{"ensure", "repair", "remove", "pause", "resume", "restart", "set-mtu", "set-tx-queue"}, []string{"ensure"}, true, []string{"pause", "restart", "set-mtu", "set-tx-queue"}, "stl link throughput-capabilities --json", modes}
+	}{1, 1, jsonSchemaVersion, []string{"ensure", "repair", "remove", "pause", "resume", "restart", "set-mtu", "set-tx-queue"}, []string{"ensure", "create-wireguard"}, true, []string{"pause", "restart", "set-mtu", "set-tx-queue"}, "stl link throughput-capabilities --json", modes}
 	if json.NewEncoder(out).Encode(response) != nil {
 		return 1
 	}

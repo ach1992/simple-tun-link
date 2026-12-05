@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/pairing"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 func TestSenderSameIDCommittedRejectedBeforeSecondHandoffOrRekey(t *testing.T) {
@@ -311,6 +314,70 @@ func TestWireGuardSenderIPsecRetirementRejectsBeforeKeyOrPending(t *testing.T) {
 			if err != nil || len(snap.Links) != 0 || len(snap.PendingSenders) != 0 ||
 				len(snap.IPsecRemovalReceipts) != 1 || snap.IPsecRemovalReceipts[0].Retired != retired {
 				t.Fatal("refused sender changed canonical IPsec retirement proof", err)
+			}
+		})
+	}
+}
+
+// The optional absence guard is enforced by the protected sender
+// transaction, not by an unlocked CLI read or a global ID ban.
+func TestProviderGuardProtectedSenderAbsence(t *testing.T) {
+	for _, mode := range []string{"committed", "pending", "receipt"} {
+		t.Run(mode, func(t *testing.T) {
+			root, parent, fake, opts := newCreatorTest(t)
+			link, _ := makeLifecycleDesired(t, "7", "10.70.66.0/31")
+			input := creatorRequest(t, link)
+			store := state.NewFileStore(root)
+			if mode == "receipt" {
+				digest := sha256.Sum256([]byte("test-only-ipsec-retirement-identity"))
+				if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+					s.IPsecRemovalReceipts = append(s.IPsecRemovalReceipts, state.IPsecRemovalReceipt{
+						LinkID: link.ID, PSKSHA256: hex.EncodeToString(digest[:]), Retired: true,
+					})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				fake.failApply = mode == "pending"
+				code, out, stderr := creatorRun([]string{"link", "create-wireguard", "--stdin", "--output", filepath.Join(parent, "first.stl"), "--expected-absent", "--json"}, input, opts)
+				if stderr != "" || (code == 0) != (mode == "committed") {
+					t.Fatal("guarded first create failed contract", out, stderr)
+				}
+				fake.failApply = false
+			}
+			before, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys, err := wireguard.NewKeyStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			public, keyErr := keys.LocalPublicIdentity(link.ID)
+			if (mode == "receipt") != (keyErr != nil) {
+				t.Fatal("unexpected fixture key state")
+			}
+			count := len(fake.applies)
+			called := false
+			opts.writeHandoff = func(string, []byte) error { called = true; return errors.New("unexpected handoff writer") }
+			second := filepath.Join(parent, "second.stl")
+			code, out, stderr := creatorRun([]string{"link", "create-wireguard", "--stdin", "--output", second, "--expected-absent", "--json"}, input, opts)
+			var failure lifecycleFailureResponse
+			if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &failure) != nil || failure.Error == nil ||
+				failure.Error.Code != stlerr.CodeConflict || failure.Error.ReasonCode != "saved_link_precondition_failed" ||
+				failure.Error.ObjectID != string(link.ID) || failure.Error.Evidence == nil ||
+				*failure.Error.Evidence != *preflightEvidence() || failure.PartialResult != nil || called || strings.Contains(out, "stl://") {
+				t.Fatal("guarded Create was not rejected before effects", code, out, stderr)
+			}
+			after, err := store.Load(context.Background())
+			afterPublic, afterKeyErr := keys.LocalPublicIdentity(link.ID)
+			if err != nil || !reflect.DeepEqual(before, after) || len(fake.applies) != count ||
+				afterPublic != public || (afterKeyErr != nil) != (keyErr != nil) {
+				t.Fatal("guarded Create altered reservation or key")
+			}
+			if _, err := os.Lstat(second); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("guarded Create published handoff")
 			}
 		})
 	}

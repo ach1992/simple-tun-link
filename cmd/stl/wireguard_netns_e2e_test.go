@@ -178,7 +178,11 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		response := call([]string{"link", "create-wireguard", "--stdin", "--output", handoff, "--json"}, publicRequest)
+		createArgs := []string{"link", "create-wireguard", "--stdin", "--output", handoff, "--json"}
+		if routed {
+			createArgs = append(createArgs, "--expected-absent")
+		}
+		response := call(createArgs, publicRequest)
 		if response["link_id"] != string(testID) || response["sensitive"] != true || response["changed"] != true || response["handoff_file"] != handoff {
 			t.Fatal("real sender did not create a protected identity-bound Quick Link")
 		}

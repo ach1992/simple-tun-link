@@ -238,7 +238,7 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	if options == nil {
 		var err error
 		if savedOperation {
-			options, err = productionSavedRuntimeOptions(id)
+			options, err = productionSavedRuntimeOptions(id, guards...)
 		} else {
 			options, err = productionRuntimeOptions()
 		}
@@ -1281,17 +1281,24 @@ func restoreFailureGuidance(kind linux.RestoreFailureKind) string {
 // backend. The initial read selects construction only; the canonical
 // Engine re-loads State under its maintenance and Link locks before
 // any mutation, rejecting concurrent changes instead of adopting them.
-func productionSavedRuntimeOptions(id domain.LinkID) (*runtimeOptions, error) {
-	return savedRuntimeOptionsForState(state.DefaultRoot, id)
+func productionSavedRuntimeOptions(id domain.LinkID, guards ...*app.SavedPrecondition) (*runtimeOptions, error) {
+	return savedRuntimeOptionsForState(state.DefaultRoot, id, guards...)
 }
 
 // This first State read selects only the backend constructor; it is never
 // used as mutation authority and is always refreshed under Engine locks.
-func savedRuntimeOptionsForState(root string, id domain.LinkID) (*runtimeOptions, error) {
+func savedRuntimeOptionsForState(root string, id domain.LinkID, guards ...*app.SavedPrecondition) (*runtimeOptions, error) {
 	if err := id.Validate(); err != nil {
 		return nil, err
 	}
 	kind, err := savedBackendForRuntime(root, id)
+	// A missing record can itself be the stale observation the caller
+	// guarded against. Let the canonical locked Engine classify it; do
+	// not use this initial lookup as the mutation authority. An empty
+	// registry cannot mutate a Link that appears during this interval.
+	if errors.Is(err, state.ErrNotFound) && len(guards) != 0 && guards[0] != nil && !guards[0].Absent {
+		return &runtimeOptions{stateRoot: root}, nil
+	}
 	if err != nil {
 		return nil, err
 	}

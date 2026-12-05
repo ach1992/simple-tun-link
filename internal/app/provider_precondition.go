@@ -37,7 +37,8 @@ func checkSavedPrecondition(ctx context.Context, s state.Snapshot, id domain.Lin
 	if !ok {
 		return nil
 	}
-	if p.LinkID != id || !p.Validate() || (p.Absent && operation != "ensure") {
+	if p.LinkID != id || !p.Validate() || (p.Absent && operation != "ensure" && operation != "create_wireguard") ||
+		(operation == "create_wireguard" && !p.Absent) {
 		return stlerr.New(stlerr.CodeInvalid, operation, string(id), "", "invalid saved-intent precondition")
 	}
 	record, exists := s.Find(id)

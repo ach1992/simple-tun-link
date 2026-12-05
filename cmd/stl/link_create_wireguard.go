@@ -139,10 +139,14 @@ func wireGuardCreationError(out, errOut io.Writer, isJSON bool, code stlerr.Code
 // the separate resume-wireguard path, not silently generate replacement keys.
 func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.Writer, opts *runtimeOptions) int {
 	isJSON := slices.Contains(args, "--json")
+	args, guard, guardErr := parseSavedPrecondition(args)
+	if guardErr != nil {
+		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "link_create_wireguard", "invalid sender precondition")
+	}
 	if !((len(args) == 4 || (len(args) == 5 && args[4] == "--json")) &&
 		args[0] == "create-wireguard" && args[1] == "--stdin" && args[2] == "--output") {
 		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "link_create_wireguard",
-			"usage: stl link create-wireguard --stdin --output <absolute-private-file> [--json]")
+			"usage: stl link create-wireguard --stdin --output <absolute-private-file> [--expected-absent] [--json]")
 	}
 	output := args[3]
 	request, err := decodeWireGuardSenderRequest(input)
@@ -221,6 +225,10 @@ func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 		return wireGuardCreationError(out, errOut, isJSON, stlerr.CodeInvalid, id, timeoutErr.Error())
 	}
 	defer cancel()
+	if guard != nil {
+		guard.LinkID = id
+		timed = app.WithSavedPrecondition(timed, *guard)
+	}
 	// The Engine owns staging and publication ordering under the SAME
 	// maintenance + Link lock as normal Ensure/Remove/recipient Import.
 	write := writeSensitiveHandoff
@@ -231,6 +239,11 @@ func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 		setupLinkConfirmation(block), keys, func() error {
 			return write(output, []byte(block+"\n"))
 		})
+	if err != nil && stlerr.CodeOf(err) == stlerr.CodeConflict &&
+		stlerr.Public(err).ReasonCode == "saved_link_precondition_failed" {
+		return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeConflict, "link_create_wireguard", nil,
+			"Saved Link precondition no longer matches; reconcile before creating", stlerr.EvidenceOf(err), err)
+	}
 	if err != nil && stlerr.CodeOf(err) == stlerr.CodeConflict &&
 		stlerr.Public(err).ReasonCode == "sender_resource_conflict_before_staging" {
 		// The Engine attests that no local key, pending State or private offer

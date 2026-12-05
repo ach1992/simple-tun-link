@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -92,5 +95,79 @@ func TestProviderGuardCLIExactNoEffect(t *testing.T) {
 		failure.Error.ReasonCode != "saved_link_preview_changed" || !reflect.DeepEqual(failure.DependentLinks, []domain.LinkID{child.ID}) ||
 		failure.Error.Evidence == nil || failure.Error.Evidence.HostMutation != "not_attempted" || len(b.applies) != applies {
 		t.Fatalf("changed dependent set did not reject before effect: %d %s %s", code, out, stderr)
+	}
+}
+
+// A missing saved record during runtime selection must reach the same
+// locked provider guard as an existing record. No backend is authorized
+// by the initial absent lookup, even if a concurrent Link later appears.
+func TestProviderGuardMissingSavedRuntime(t *testing.T) {
+	root := t.TempDir()
+	b := newLifecycleFake()
+	link, raw := makeLifecycleDesired(t, "d", "10.71.20.0/31")
+	code, out, stderr := runLifecycleTest(t, root, b, []string{"link", "ensure", "--stdin", "--json"}, raw)
+	var original lifecycleResultResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &original) != nil {
+		t.Fatal("cannot create test Link")
+	}
+	id := string(link.ID)
+	code, out, stderr = runLifecycleTest(t, root, b, []string{"link", "remove", id, "--confirm", id, "--json"}, "")
+	if code != 0 || stderr != "" {
+		t.Fatal("cannot remove test Link", out, stderr)
+	}
+	guard := &app.SavedPrecondition{LinkID: link.ID, Incarnation: original.ProviderIdentity.Incarnation, Revision: original.ProviderIdentity.Revision}
+	if _, err := savedRuntimeOptionsForState(root, link.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatal("ordinary missing runtime behavior changed", err)
+	}
+	opts, err := savedRuntimeOptionsForState(root, link.ID, guard)
+	if err != nil || len(opts.backends) != 0 {
+		t.Fatal("guarded missing runtime selected a mutation backend", err)
+	}
+	store := state.NewFileStore(root)
+	before, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"repair", "remove", "pause", "resume", "restart", "set-mtu", "set-tx-queue"} {
+		args := []string{op, id}
+		switch op {
+		case "set-mtu":
+			args = append(args, "1300")
+		case "set-tx-queue":
+			args = append(args, "257")
+		}
+		args = append(args, "--confirm", id, "--expected-revision", guard.Revision, "--expected-incarnation", guard.Incarnation, "--json")
+		var stdout, stderr bytes.Buffer
+		code := linkLifecycleCommand(args, strings.NewReader(""), &stdout, &stderr, opts)
+		var failure lifecycleFailureResponse
+		if code != 1 || stderr.Len() != 0 || json.Unmarshal(stdout.Bytes(), &failure) != nil || failure.Error == nil ||
+			failure.Error.ReasonCode != "saved_link_precondition_failed" || failure.Error.ObjectID != id ||
+			failure.Error.Evidence == nil || *failure.Error.Evidence != *preflightEvidence() || failure.PartialResult != nil {
+			t.Fatalf("%s missing record guard lost: %d %s %s", op, code, stdout.String(), stderr.String())
+		}
+	}
+	after, err := store.Load(context.Background())
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatal("missing record guard changed State")
+	}
+	// Re-create after the first absence observation. The stale runtime
+	// carries no backend; canonical state still rejects the old identity.
+	code, out, stderr = runLifecycleTest(t, root, b, []string{"link", "ensure", "--stdin", "--json"}, raw)
+	if code != 0 || stderr != "" {
+		t.Fatal("cannot recreate fixture", out, stderr)
+	}
+	before, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderrBuffer bytes.Buffer
+	code = linkLifecycleCommand([]string{"remove", id, "--confirm", id, "--expected-incarnation", guard.Incarnation, "--json"}, nil, &stdout, &stderrBuffer, opts)
+	var failure lifecycleFailureResponse
+	if code != 1 || json.Unmarshal(stdout.Bytes(), &failure) != nil || failure.Error == nil || failure.Error.ReasonCode != "saved_link_precondition_failed" {
+		t.Fatal("missing runtime race did not recheck identity", stdout.String())
+	}
+	after, err = store.Load(context.Background())
+	if err != nil || !reflect.DeepEqual(before, after) || !b.present[link.ID] {
+		t.Fatal("recreated Link changed")
 	}
 }
