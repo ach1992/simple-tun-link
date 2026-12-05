@@ -80,12 +80,22 @@ func ObserveProcessExclusiveTUN(pid int, name string, index int) (bool, string, 
 	if flags&unix.IFF_TUN == 0 || flags&unix.IFF_TAP != 0 || flags&(unix.IFF_PERSIST|unix.IFF_MULTI_QUEUE) != 0 {
 		return false, "tun_flags_incompatible", nil
 	}
-	iface, err := net.InterfaceByName(name)
-	if err != nil || iface.Index != index {
-		return false, "interface_generation_changed", errors.New("TUN generation changed during observation")
+	if reason, err := verifyTUNInterfaceGeneration(name, index); err != nil {
+		return false, reason, err
 	}
 	if found == 0 {
 		return false, "matching_descriptor_absent", nil
 	}
 	return true, "", nil
+}
+
+func verifyTUNInterfaceGeneration(name string, index int) (string, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return "interface_lookup_unavailable", errors.New("TUN interface generation unverified during observation")
+	}
+	if iface.Index != index {
+		return "interface_generation_changed", errors.New("TUN generation changed during observation")
+	}
+	return "", nil
 }

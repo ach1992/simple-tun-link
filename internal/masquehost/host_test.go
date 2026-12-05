@@ -1,6 +1,7 @@
 package masquehost
 
 import (
+	"errors"
 	"maps"
 	"strings"
 	"testing"
@@ -81,5 +82,26 @@ func TestMASQUEUnitExactCommandAndVacancy(t *testing.T) {
 	delete(vac, "MainPID")
 	if _, _, _, err := h.verifyUnitProperties(link, vac); err == nil {
 		t.Fatal("incomplete vacancy accepted")
+	}
+}
+
+func TestPinnedProcessLifetimeEvidence(t *testing.T) {
+	unavailable := errors.New("lifetime observation unavailable")
+	for _, tc := range []struct {
+		name   string
+		exited bool
+		err    error
+		reason string
+	}{
+		{"alive", false, nil, ""},
+		{"exited", true, nil, "pinned_process_exited"},
+		{"unavailable", false, unavailable, "pinned_process_lifetime_unverified"},
+		{"inconclusive exit", true, unavailable, "pinned_process_lifetime_unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if reason := processLifetimeFailure(tc.exited, tc.err); reason != tc.reason {
+				t.Fatalf("lifetime evidence: want %q, got %q", tc.reason, reason)
+			}
+		})
 	}
 }
