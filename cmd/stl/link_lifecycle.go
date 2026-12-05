@@ -783,6 +783,9 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 		case "saved_link_preview_changed":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Return to My tunnels and review the latest saved settings before confirming again."
+			if jsonOutput {
+				safe.NextStep = "Read stl link intent " + safe.ObjectID + " --json; review the current saved intent and known_dependent_links, then explicitly reconcile expected values and any disruption consent before retrying."
+			}
 		case "local_mtu_edit_unsupported":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "This backend binds MTU or configuration to its original protected generation. No in-place edit is implemented; preserve the original Link and plan a replacement or an explicit supported transition."

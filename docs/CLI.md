@@ -2158,12 +2158,27 @@ the condition to the intended identity.
 For pause, restart, set-mtu and set-tx-queue, an optional
 `--expected-dependents none` or comma-separated exact Link IDs pins the known
 dependency preview. Existing explicit confirmation and ownership requirements
-still apply. Omission preserves ordinary standalone operation; a stale
-precondition mismatch returns `saved_link_precondition_failed` with
-preflight evidence (`host_mutation: not_attempted`,
-`desired_state: no_commit_attempted`, `rollback: not_required`).
-Refresh `link intent` and explicitly reconcile before retrying; the
-existing top-level v1 outcome/reconciliation fields are unchanged.
+still apply. Omission preserves ordinary standalone operation.
+
+Both stale-request outcomes are conflicts; inspect `error.reason_code`
+and `error.evidence` rather than treating the guidance text as a protocol:
+
+- Revision, incarnation or absence mismatch:
+  `saved_link_precondition_failed` (stage `preflight`).
+- Changed expected dependent set: `saved_link_preview_changed`
+  (stage `plan` after read-only backend planning). The failure includes
+  the latest known dependent IDs in `known_dependent_links` when nonempty.
+
+Both return `host_mutation: not_attempted`,
+`desired_state: no_commit_attempted`, `rollback: not_required` with
+no partial result. The existing top-level v1 outcome/reconciliation
+fields are unchanged. Refresh with `stl link intent "$ID" --json`;
+check the current saved identity and the top-level
+`known_dependent_links` array (empty when none). Reconcile the requested
+action and any disruption consent before retrying with the refreshed
+expected revision/incarnation or exact dependent set. Do not use
+`--allow-dependent` to bypass a changed expected set, and do not assume
+the read snapshot remains current at mutation time.
 
 For example, a controller can select a committed Link with
 `stl link intent "$ID" --json`, keep its exact opaque tokens, then request:

@@ -87,14 +87,44 @@ func TestProviderGuardCLIExactNoEffect(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	before, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	applies = len(b.applies)
-	code, out, stderr := runLifecycleTest(t, root, b, []string{"link", "pause", id, "--confirm", id,
-		"--expected-dependents", "none", "--allow-dependent", "--json"}, "")
+	args := []string{"link", "pause", id, "--confirm", id, "--expected-dependents", "none", "--allow-dependent"}
+	code, out, stderr := runLifecycleTest(t, root, b, append(args, "--json"), "")
 	var failure lifecycleFailureResponse
+	evidence := *preflightEvidence()
+	// The dependent-set guard runs after read-only backend planning,
+	// unlike the earlier committed identity precondition.
+	evidence.Stage = "plan"
 	if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &failure) != nil || failure.Error == nil ||
+		failure.Error.Code != stlerr.CodeConflict || failure.Error.ObjectID != id ||
 		failure.Error.ReasonCode != "saved_link_preview_changed" || !reflect.DeepEqual(failure.DependentLinks, []domain.LinkID{child.ID}) ||
-		failure.Error.Evidence == nil || failure.Error.Evidence.HostMutation != "not_attempted" || len(b.applies) != applies {
+		failure.Error.Evidence == nil || *failure.Error.Evidence != evidence || failure.PartialResult != nil ||
+		len(b.applies) != applies {
 		t.Fatalf("changed dependent set did not reject before effect: %d %s %s", code, out, stderr)
+	}
+	if !strings.Contains(failure.Error.NextStep, "stl link intent "+id+" --json") ||
+		!strings.Contains(failure.Error.NextStep, "known_dependent_links") ||
+		strings.Contains(failure.Error.NextStep, "My tunnels") {
+		t.Fatalf("changed dependent set requires interactive navigation: %s", failure.Error.NextStep)
+	}
+	code, out, stderr = runLifecycleTest(t, root, b, []string{"link", "intent", id, "--json"}, "")
+	var intent linkIntentResponse
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &intent) != nil || intent.Link == nil ||
+		intent.Link.ProviderIdentity != resumed.ProviderIdentity ||
+		!reflect.DeepEqual(intent.KnownDependents, failure.DependentLinks) {
+		t.Fatalf("machine recovery could not refresh exact saved identity and dependents: %d %s %s", code, out, stderr)
+	}
+	code, out, stderr = runLifecycleTest(t, root, b, args, "")
+	if code != 1 || out != "" || !strings.Contains(stderr, "Return to My tunnels and review the latest saved settings before confirming again.") {
+		t.Fatalf("existing human preview guidance changed: %d %s %s", code, out, stderr)
+	}
+	after, err = store.Load(context.Background())
+	if err != nil || !reflect.DeepEqual(before, after) || len(b.applies) != applies || b.down[link.ID] || !b.present[sibling.ID] {
+		t.Fatal("changed dependent set or read-only recovery altered State or host")
 	}
 }
 
