@@ -2115,8 +2115,9 @@ not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
 ### Versioned external provider contract
 
-The read-only commands `stl link capabilities --json` and
-`stl link intent <id> --json` expose schema version 1. Static capability
+Since Stable **v0.1.41**, the read-only commands
+`stl link capabilities --json` and `stl link intent <id> --json` expose
+schema version 1. Static capability
 discovery does not probe the host; add `--local` for advisory local
 prerequisite observations (native advisory probe only, not full runtime admission). A listed mode is implemented, not a claim of
 installed readiness or peer reachability; an unlisted mode is not advertised.

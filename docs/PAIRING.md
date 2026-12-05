@@ -48,10 +48,10 @@ The 8 raw packet formats, including experimental protocol 58 and
 L2TPv3-style/115, and both independently chosen outgoing directions
 were validated as an STL-managed authenticated TUN with private
 bidirectional ICMP in two task-owned isolated Debian containers.
-This does not prove their external provider/WAN reachability,
-interoperability with full L2TP/GRE/IPIP peers or stable release
-readiness. Independent review and required CI/release gates remain
-outstanding. See [the runbook](SPOOF-CARRIER.md) and
+This historical isolated qualification does not prove external provider/WAN
+reachability or interoperability with full L2TP/GRE/IPIP peers. The Spoof
+backend is published since Stable v0.1.34; outstanding physical acceptance
+remains tracked separately. See [the runbook](SPOOF-CARRIER.md) and
 [Issue #262](https://github.com/ach1992/simple-tun-link/issues/262).
 
 ## Why a versioned Quick Link?
@@ -101,7 +101,7 @@ declared public key; a recomputed checksum cannot bypass that
 identity requirement. Two distinct canonical public keys and
 explicit configured ports are required for new operational offers.
 
-Native WireGuard creator request v3 optionally carries
+Since Stable **v0.1.41**, native WireGuard creator request v3 optionally carries
 `wireguard_routing` with `local_routed_prefixes` and
 `peer_routed_prefixes`, arrays of canonical IPv4 network CIDRs.
 Nonempty sets require Quick Link v5 (`stl://5.`); empty routing preserves
