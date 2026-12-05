@@ -16,6 +16,8 @@ import (
 )
 
 type HostObservation struct {
+	HelperExecutableGeneration string // current, stale, or unknown; never peer connectivity
+
 	UnitExists, UnitOwned, UnitActive                        bool
 	InterfaceExists, InterfaceOwned, AddressReady, PeerRoute bool
 	RuntimeReady                                             bool // local managed helper + TUN only; never remote connectivity

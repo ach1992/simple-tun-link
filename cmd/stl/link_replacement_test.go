@@ -91,7 +91,11 @@ func TestReplacementCLIStagePairCutoverAndFinalize(t *testing.T) {
 			if status.SetupLink != "" || status.Phase != state.ReplacementStaged {
 				t.Fatal("unexpected status")
 			}
-			r = run("", true, "cutover", id, "--confirm", p.Confirmation)
+			run("", false, "cutover", id, "--confirm", p.Confirmation, "--expected-phase", "trial")
+			if !f.host.observed.RuntimeReady || f.retirement.calls != 0 {
+				t.Fatal("stale phase changed original")
+			}
+			r = run("", true, "cutover", id, "--confirm", p.Confirmation, "--expected-phase", "staged")
 			if r.Phase != state.ReplacementTrial || !r.LocalVerified || r.PeerConnectivity != "not_measured" || f.host.observed.RuntimeReady {
 				t.Fatal("inaccurate cutover")
 			}
@@ -99,7 +103,8 @@ func TestReplacementCLIStagePairCutoverAndFinalize(t *testing.T) {
 				t.Fatal("original offer lost before commit", err)
 			}
 			run("", false, "commit", id, "--confirm", p.Confirmation)
-			run("", true, "verify", id, "--confirm", p.Confirmation)
+			run("", false, "rollback", id, "--confirm", p.Confirmation, "--expected-phase", "staged")
+			run("", true, "verify", id, "--confirm", p.Confirmation, "--expected-phase", "trial")
 			if commit {
 				f.retirement.fail = errors.New("injected retirement failure")
 				run("", false, "commit", id, "--confirm", p.Confirmation, "--peer-confirmed")

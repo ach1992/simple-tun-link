@@ -23,6 +23,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/maintenance"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -152,12 +153,13 @@ type masqueLinkStatus struct {
 // Spoof local readiness is strictly separate from authenticated bilateral
 // underlay liveness and verified private application traffic.
 type spoofLinkStatus struct {
-	UnitOwned      bool                    `json:"unit_owned"`
-	UnitActive     bool                    `json:"unit_active"`
-	InterfaceOwned bool                    `json:"interface_owned"`
-	PrivateRoute   bool                    `json:"private_route"`
-	RuntimeReady   bool                    `json:"runtime_ready"`
-	Runtime        spoofhost.RuntimeStatus `json:"runtime"`
+	HelperExecutableGeneration string                  `json:"helper_executable_generation,omitempty"`
+	UnitOwned                  bool                    `json:"unit_owned"`
+	UnitActive                 bool                    `json:"unit_active"`
+	InterfaceOwned             bool                    `json:"interface_owned"`
+	PrivateRoute               bool                    `json:"private_route"`
+	RuntimeReady               bool                    `json:"runtime_ready"`
+	Runtime                    spoofhost.RuntimeStatus `json:"runtime"`
 }
 
 type linkReadErrorResponse struct {
@@ -208,6 +210,21 @@ func writeReadFailure(stdout, stderr io.Writer, jsonOutput bool, public *stlerr.
 	default:
 		return 1
 	}
+}
+
+func sameSelectedQUICRecovery(before, after state.Snapshot, id domain.LinkID) bool {
+	oldOp, oldPending := before.FindQUICCrashOperation(id)
+	newOp, newPending := after.FindQUICCrashOperation(id)
+	oldRemoval, oldRemoved := before.FindRemovalReceipt(id)
+	newRemoval, newRemoved := after.FindRemovalReceipt(id)
+	oldAbandon, oldAbandoned := before.FindQUICAbandonmentReceipt(id)
+	newAbandon, newAbandoned := after.FindQUICAbandonmentReceipt(id)
+	oldReplacement, oldReplacing := before.FindReplacement(id)
+	newReplacement, newReplacing := after.FindReplacement(id)
+	return oldPending == newPending && reflect.DeepEqual(oldOp, newOp) &&
+		oldRemoved == newRemoved && reflect.DeepEqual(oldRemoval, newRemoval) &&
+		oldAbandoned == newAbandoned && reflect.DeepEqual(oldAbandon, newAbandon) &&
+		oldReplacing == newReplacing && reflect.DeepEqual(oldReplacement, newReplacement)
 }
 
 func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) (code int) {
@@ -281,10 +298,33 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	if !ok {
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInvalid, "link_status", "Link ID is not present in local desired state")
 	}
-	// Preserve the established status paths and the QUIC observer's own
-	// non-reentrant Engine lease. Bind JSON observations to the selected
-	// committed record by exact before/after State revalidation. This is a
-	// boundary witness, not continuous native lifetime or peer proof.
+	// Native/status observers reuse the canonical maintenance and Link
+	// lease; do not hold it across the QUIC Engine's non-reentrant inspector.
+	// No additional native query, global Link serialization or peer probe.
+	leased := false
+	if jsonOutput && record.Desired.Backend != domain.BackendWireGuardQUIC {
+		if root == state.DefaultRoot {
+			release, err := maintenance.NewInstalledGate().Acquire(ctx)
+			if err != nil {
+				return readCommandError(stdout, stderr, true, stlerr.CodeState, "link_status", "local maintenance observation gate unavailable")
+			}
+			defer release()
+		}
+		release, err := state.NewLockManager(root).Acquire(ctx, []domain.ResourceClaim{app.LinkLockClaim(id)})
+		if err != nil {
+			return readCommandError(stdout, stderr, true, stlerr.CodeConflict, "link_status", "canonical Link observation lease unavailable")
+		}
+		defer release()
+		fresh, err := state.NewFileStore(root).Load(ctx)
+		if err != nil {
+			return readCommandError(stdout, stderr, true, stlerr.CodeState, "link_status", "cannot refresh saved intent under observation lease")
+		}
+		current, present := fresh.Find(id)
+		if !present || current.Desired.Backend != record.Desired.Backend {
+			return readCommandError(stdout, stderr, true, stlerr.CodeConflict, "link_status", "selected Link changed before observation")
+		}
+		snapshot, record, leased = fresh, current, true
+	}
 	if jsonOutput {
 		originalWriter := stdout
 		var captured bytes.Buffer
@@ -298,19 +338,32 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				return
 			}
 			response.SavedObservationConsistency = "unknown"
+			if leased {
+				response.SavedObservationConsistency = "canonical_link_lease"
+				if json.NewEncoder(originalWriter).Encode(response) != nil {
+					code = 1
+				}
+				return
+			}
+			// QUIC's existing inspector has its own canonical lease. Retain
+			// exact selected record/recovery evidence across the outer read.
 			latest, loadErr := state.NewFileStore(root).Load(ctx)
-			if loadErr == nil {
-				after, exists := latest.Find(id)
-				if !exists || !reflect.DeepEqual(after, record) ||
-					!reflect.DeepEqual(selectedIntent(snapshot, id), selectedIntent(latest, id)) {
-					denied := stlerr.New(stlerr.CodeConflict, "link_status", string(id), string(record.Desired.Backend), "saved Link changed during observation; no attachment is asserted")
-					denied.ReasonCode = "saved_link_observation_changed"
-					code = readCommandPublicError(originalWriter, stderr, true, denied)
-					return
-				}
-				if record.ProviderIdentity != (state.ProviderIdentity{}) {
-					response.SavedObservationConsistency = "same_saved_record_at_boundaries"
-				}
+			if loadErr != nil {
+				denied := stlerr.New(stlerr.CodeState, "link_status", string(id), string(record.Desired.Backend), "cannot revalidate saved Link after observation; no attachment is asserted")
+				denied.ReasonCode = "saved_link_observation_unverified"
+				code = readCommandPublicError(originalWriter, stderr, true, denied)
+				return
+			}
+			after, exists := latest.Find(id)
+			if !exists || !reflect.DeepEqual(after, record) ||
+				!sameSelectedQUICRecovery(snapshot, latest, id) {
+				denied := stlerr.New(stlerr.CodeConflict, "link_status", string(id), string(record.Desired.Backend), "saved Link changed during observation; no attachment is asserted")
+				denied.ReasonCode = "saved_link_observation_changed"
+				code = readCommandPublicError(originalWriter, stderr, true, denied)
+				return
+			}
+			if record.ProviderIdentity != (state.ProviderIdentity{}) {
+				response.SavedObservationConsistency = "same_saved_record_at_boundaries"
 			}
 			if json.NewEncoder(originalWriter).Encode(response) != nil {
 				code = 1
@@ -427,7 +480,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if runtime.State == "CONNECTED" && runtime.Authenticated && runtime.BilateralConfirmed {
 			connectivity = "authenticated_bilateral"
 		}
-		projection := spoofLinkStatus{UnitOwned: host.UnitOwned,
+		projection := spoofLinkStatus{HelperExecutableGeneration: host.HelperExecutableGeneration, UnitOwned: host.UnitOwned,
 			UnitActive: host.UnitActive, InterfaceOwned: host.InterfaceOwned,
 			PrivateRoute: host.PeerRoute, RuntimeReady: host.RuntimeReady,
 			Runtime: runtime}

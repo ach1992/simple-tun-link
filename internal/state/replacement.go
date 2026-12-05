@@ -101,7 +101,8 @@ func (s Snapshot) RetainedIdentity(id domain.LinkID) bool {
 }
 
 func (op ReplacementOperation) MatchesOriginal(rec LinkRecord) bool {
-	return rec.Desired == op.Original.Desired && slices.Equal(rec.OwnedResources, op.Original.OwnedResources)
+	return rec.Desired == op.Original.Desired && slices.Equal(rec.OwnedResources, op.Original.OwnedResources) &&
+		(op.Original.ProviderIdentity.Incarnation == "" || rec.ProviderIdentity.Incarnation == op.Original.ProviderIdentity.Incarnation)
 }
 
 func (op ReplacementOperation) MatchesSuccessor(rec LinkRecord) bool {

@@ -5,12 +5,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,7 +65,7 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 		event.PullRequest.Head.Repo.FullName != event.Repository.FullName || event.PullRequest.Base.Repo.FullName != event.Repository.FullName {
 		t.Fatal("requires actual same-repository PR event")
 	}
-	executable := filepath.Join(root, "stl")
+	executable := filepath.Join(root, "bin", "stl")
 	if err := linux.VerifyTrustedSTLExecutable(executable); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +100,7 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 		}
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 165*time.Second)
 	defer cancel()
 	id, err := domain.NewLinkID()
 	if err != nil {
@@ -191,61 +187,152 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 		}
 		return h
 	}
-	create := func(n int, mtu domain.MTUPolicy) domain.Link {
-		t.Helper()
-		id, err := domain.NewLinkID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var private, bootstrap [32]byte
-		if _, err := rand.Read(private[:]); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := rand.Read(bootstrap[:]); err != nil {
-			t.Fatal(err)
-		}
-		material, err := spoofhost.NewMaterial(id, "creator", private, bootstrap)
-		if err != nil {
-			t.Fatal(err)
-		}
-		digest, err := material.Digest()
-		if err != nil {
-			t.Fatal(err)
-		}
-		pub, err := material.PublicKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		l := domain.Link{ID: id, Backend: domain.BackendSpoof, Encapsulation: domain.EncapUDP,
-			Underlay:  domain.Underlay{Local: netip.MustParseAddr("198.51.100.21"), Peer: netip.MustParseAddr("198.51.100.22")},
-			Addresses: domain.LinkAddresses{Local: netip.MustParsePrefix(fmt.Sprintf("10.245.%d.1/32", 220+n)), Peer: netip.MustParsePrefix(fmt.Sprintf("10.245.%d.2/32", 220+n))},
-			Spoof: domain.SpoofOptions{Role: "creator", OuterProtocol: "udp", SourceFile: source, ListenPort: uint16(48200 + n), PeerPort: uint16(48300 + n),
-				LocalPublicKey: base64.RawURLEncoding.EncodeToString(pub[:]), MaterialSHA256: digest, PrivateMTU: mtu}}
-		if err := l.Validate(); err != nil {
-			t.Fatal(err)
-		}
+	seedA, err := domain.NewLinkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedB, err := domain.NewLinkID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := exec.CommandContext(ctx, filepath.Join(root, "stl-legacy.test"), "-test.run", "^TestSpoofLegacyProviderSeedLab$", "-test.v")
+	seed.Env = append(os.Environ(), "STL_SPOOF_LEGACY_SEED=1", "STL_SPOOF_SEED_A="+string(seedA), "STL_SPOOF_SEED_B="+string(seedB))
+	if output, err := seed.CombinedOutput(); err != nil {
+		t.Fatalf("historical Engine seed failed: %v: %s", err, output)
+	} else {
+		t.Log(string(output))
+	}
+	a, b := record(seedA).Desired, record(seedB).Desired
+	for _, l := range []domain.Link{a, b} {
 		t.Cleanup(func() {
-			// Stop only this proven original if a later assertion failed.
 			c, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
 			if _, err := host.Stop(c, l); err != nil {
 				t.Errorf("fixture helper cleanup: %v", err)
 			}
 		})
-		_, err = engine.EnsureWithSpoofProvision(ctx, l, func() error {
-			got, err := spoofhost.StageMaterial(state.DefaultRoot, material)
-			if err != nil || got != digest {
-				return fmt.Errorf("fixture original material staging failed: %w", err)
-			}
-			return spoofhost.StageConfig(state.DefaultRoot, l)
-		})
-		if err != nil {
-			t.Fatalf("real original provision: %v", err)
-		}
-		return l
 	}
-	a := create(1, domain.MTUPolicy{Mode: domain.MTUAuto})
-	b := create(2, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1320})
+	legacyConfigs := map[domain.LinkID][]byte{}
+	for _, l := range []domain.Link{a, b} {
+		path, err := spoofhost.ConfigPath(state.DefaultRoot, l.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyConfigs[l.ID] = raw
+	}
+	oldA, oldB := observe(a), observe(b)
+	if oldA.HelperExecutableGeneration != "current" || oldB.HelperExecutableGeneration != "current" {
+		t.Fatal("legacy helpers did not start the original executable")
+	}
+	legacyRaw, err := os.ReadFile(filepath.Join(state.DefaultRoot, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var header struct {
+		Version int `json:"schema_version"`
+	}
+	if json.Unmarshal(legacyRaw, &header) != nil || header.Version != 11 || record(a.ID).ProviderIdentity != (state.ProviderIdentity{}) {
+		t.Fatal("historical Engine did not publish actual v11 State")
+	}
+	// Exact atomic replacement of this fixture-owned executable, no service
+	// restart implied by installation. Both old processes remain local.
+	if err := os.Rename(filepath.Join(root, "stl.next"), executable); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []domain.Link{a, b} {
+		h := observe(l)
+		if h.HelperExecutableGeneration != "stale" {
+			t.Fatal("old live executable not identified")
+		}
+	}
+	unchanged, err := os.ReadFile(filepath.Join(state.DefaultRoot, "state.json"))
+	if err != nil || !bytes.Equal(legacyRaw, unchanged) {
+		t.Fatal("binary replacement/read rewrote legacy State")
+	}
+	// Upgrade/recover one verified original at a time. The sibling is not
+	// restarted, removed, re-paired or otherwise changed by this operation.
+	refresh := func(l domain.Link, old spoofbackend.HostObservation) spoofbackend.HostObservation {
+		t.Helper()
+		result, err := engine.Repair(ctx, l.ID, nil)
+		if err != nil || result.ProviderIdentity == (state.ProviderIdentity{}) {
+			t.Fatalf("legacy committed identity qualification: %v", err)
+		}
+		h := observe(l)
+		if h.HelperPID != old.HelperPID || h.InterfaceIndex != old.InterfaceIndex || h.HelperExecutableGeneration != "stale" {
+			t.Fatal("Repair silently restarted legacy helper")
+		}
+		if output, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "--system", "restart", spoofhost.UnitName(l.ID), "--no-pager").CombinedOutput(); err != nil {
+			t.Fatalf("scoped helper refresh: %v: %s", err, output)
+		}
+		for i := 0; i < 100; i++ {
+			now, err := host.Inspect(ctx, l)
+			if err == nil && now.RuntimeReady && now.HelperExecutableGeneration == "current" && now.HelperPID != old.HelperPID {
+				if now.InterfaceIndex == old.InterfaceIndex {
+					t.Fatal("expected new selected TUN generation")
+				}
+				return now
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		t.Fatal("scoped helper refresh did not become ready")
+		return spoofbackend.HostObservation{}
+	}
+	newA := refresh(a, oldA)
+	oldBStill := observe(b)
+	if oldBStill.HelperPID != oldB.HelperPID || oldBStill.InterfaceIndex != oldB.InterfaceIndex || oldBStill.HelperExecutableGeneration != "stale" {
+		t.Fatal("selected upgrade affected legacy sibling")
+	}
+	if got, err := linux.ReadLinkTXQueueByIndex(ctx, newA.InterfaceIndex); err != nil || got != 257 {
+		t.Fatalf("new helper did not restore legacy managed queue: %d %v", got, err)
+	}
+	// The v11 binary must reject actual candidate-produced v12 State.
+	currentRaw, err := os.ReadFile(filepath.Join(state.DefaultRoot, "state.json"))
+	if err != nil || json.Unmarshal(currentRaw, &header) != nil || header.Version != 12 {
+		t.Fatal("verified publication did not cross State v12 boundary")
+	}
+	if err := exec.CommandContext(ctx, filepath.Join(root, "stl.v11"), "link", "list", "--json").Run(); err == nil {
+		t.Fatal("historical reader accepted actual v12 State")
+	}
+	unchanged, err = os.ReadFile(filepath.Join(state.DefaultRoot, "state.json"))
+	if err != nil || !bytes.Equal(currentRaw, unchanged) {
+		t.Fatal("old reader rewrote new State")
+	}
+	refresh(b, oldB)
+	for _, l := range []domain.Link{a, b} {
+		if record(l.ID).Desired != l {
+			t.Fatal("legacy desired intent changed during executable refresh")
+		}
+		path, err := spoofhost.ConfigPath(state.DefaultRoot, l.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(raw, legacyConfigs[l.ID]) {
+			t.Fatal("legacy protected config changed during refresh")
+		}
+	}
+
+	// Return A to the old default unmanaged startup behavior for the
+	// original queue fixture; all later policy tests retain their meaning.
+	if _, err := engine.SetTXQueue(ctx, a.ID, domain.TXQueuePolicy{}, app.ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Stop(ctx, record(a.ID).Desired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Start(ctx, record(a.ID).Desired); err != nil {
+		t.Fatal(err)
+	}
+	a, b = record(a.ID).Desired, record(b.ID).Desired
+	t.Log("SPOOF_V11_TO_V12_SCOPED_HELPER_REFRESH_AND_QUEUE=PASS")
 	orig, sibling := observe(a), observe(b)
 	bSaved := record(b.ID)
 	mtu := func(h spoofbackend.HostObservation) int {

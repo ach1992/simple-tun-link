@@ -23,6 +23,7 @@ type linkIntentResponse struct {
 	RetainedIdentity  bool             `json:"retained_identity"`
 	PendingOperations []string         `json:"pending_operations"`
 	RemovalReceipts   []string         `json:"removal_receipts"`
+	RecoveryReceipts  []string         `json:"recovery_receipts"`
 	Link              *savedLinkIntent `json:"link,omitempty"`
 }
 
@@ -56,6 +57,11 @@ type savedIPIPIntent struct {
 	PlannedUDPPort    uint16 `json:"planned_udp_port"`
 }
 
+func projectIPIP(l domain.Link) *savedIPIPIntent {
+	port, _ := ipipbackend.UDPPort(l) // validated intent; not a live port observation
+	return &savedIPIPIntent{l.IPIP.UDPPort, port}
+}
+
 type savedWGIntent struct {
 	LocalPublicKey      string   `json:"local_public_key"`
 	PeerPublicKey       string   `json:"peer_public_key"`
@@ -80,8 +86,7 @@ func projectSavedLink(r state.LinkRecord) savedLinkIntent {
 	case domain.BackendGRE:
 		out.GRE = projectGRE(l.GRE)
 	case domain.BackendIPIP:
-		port, _ := ipipbackend.UDPPort(l) // validated State; not a live port observation
-		out.IPIP = &savedIPIPIntent{l.IPIP.UDPPort, port}
+		out.IPIP = projectIPIP(l)
 	case domain.BackendWireGuard, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC:
 		out.WireGuard = &savedWGIntent{
 			LocalPublicKey: l.WireGuard.LocalPublicKey, PeerPublicKey: l.WireGuard.PeerPublicKey,
@@ -109,7 +114,7 @@ func projectSavedLink(r state.LinkRecord) savedLinkIntent {
 
 func selectedIntent(s state.Snapshot, id domain.LinkID) linkIntentResponse {
 	out := linkIntentResponse{SchemaVersion: 1, LinkID: id, SavedState: "absent",
-		RetainedIdentity: s.RetainedIdentity(id), KnownDependents: []domain.LinkID{}, PendingOperations: []string{}, RemovalReceipts: []string{}}
+		RetainedIdentity: s.RetainedIdentity(id), KnownDependents: []domain.LinkID{}, PendingOperations: []string{}, RemovalReceipts: []string{}, RecoveryReceipts: []string{}}
 	if r, ok := s.Find(id); ok {
 		out.SavedState = "committed"
 		l := projectSavedLink(r)
@@ -146,8 +151,9 @@ func selectedIntent(s state.Snapshot, id domain.LinkID) linkIntentResponse {
 	pending("quic_recovery", ok)
 	_, ok = s.FindMASQUEOperation(id)
 	pending("masque_recovery", ok)
-	_, ok = s.FindRemovalReceipt(id)
-	receipt("wireguard", ok)
+	if r, found := s.FindRemovalReceipt(id); found {
+		receipt(string(r.Backend), true)
+	}
 	_, ok = s.FindIPsecRemovalReceipt(id)
 	receipt("ipsec", ok)
 	_, ok = s.FindQUICAbandonmentReceipt(id)
@@ -156,6 +162,9 @@ func selectedIntent(s state.Snapshot, id domain.LinkID) linkIntentResponse {
 	receipt("masque", ok)
 	_, ok = s.FindSpoofRemovalReceipt(id)
 	receipt("spoof", ok)
+	if _, found := s.FindMASQUERecoveryReceipt(id); found {
+		out.RecoveryReceipts = append(out.RecoveryReceipts, "masque_recovery")
+	}
 	if out.Link == nil && len(out.PendingOperations) != 0 {
 		out.SavedState = "pending"
 	}

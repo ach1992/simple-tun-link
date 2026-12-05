@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
+	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
@@ -55,7 +56,14 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		!allowedFixture || (filepath.Base(root) != "a" && filepath.Base(root) != "b") {
 		t.Fatal("refusing non-disposable credential root")
 	}
-	const testID = domain.LinkID("lnk_88888888888888888888888888888888")
+	testID := domain.LinkID("lnk_88888888888888888888888888888888")
+	routed := os.Getenv("STL_WG_ROUTED_E2E") == "1"
+	if routed {
+		if crossMode {
+			t.Fatal("routed fixture belongs to independent WG namespaces")
+		}
+		testID = domain.LinkID("lnk_99999999999999999999999999999999")
+	}
 	runner := linux.ExecRunner{}
 	locks := state.NewLockManager(root)
 	keys, err := wgbackend.NewKeyStore(root)
@@ -99,8 +107,19 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{backendWG}, probeRunner: runner, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
+	gre, err := grebackend.New(grebackend.Options{
+		Runner: runner, Routes: linux.RouteResolver{Runner: runner},
+		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
+		Collisions: linux.CollisionInspector{Snapshotter: linux.HostSnapshotter{Runner: runner}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{backendWG, gre}, probeRunner: runner, mtuManager: managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}}
 	handoff := filepath.Join(filepath.Dir(root), "a", "receiver.stl")
+	if routed {
+		handoff = filepath.Join(filepath.Dir(root), "a", "routed-receiver.stl")
+	}
 	call := func(args []string, input []byte) map[string]any {
 		t.Helper()
 		var out, errOut bytes.Buffer
@@ -135,7 +154,27 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 			Underlay:   desiredUnderlayV1{Local: mustWGAddr(t, "192.0.2.10"), Peer: mustWGAddr(t, "192.0.2.11")},
 			Addresses:  desiredLinkAddressesV1{Local: mustWGPrefix(t, "10.83.10.0/31"), Peer: mustWGPrefix(t, "10.83.10.1/31")},
 			ListenPort: 51871, PeerPort: 51872, LocalKeepalive: 25, PeerKeepalive: 25}
-		publicRequest, err := json.Marshal(request)
+		var publicRequest []byte
+		var err error
+		if routed {
+			request.SchemaVersion = 3
+			request.Addresses = desiredLinkAddressesV1{Local: mustWGPrefix(t, "10.83.11.0/31"), Peer: mustWGPrefix(t, "10.83.11.1/31")}
+			request.ListenPort, request.PeerPort = 51873, 51874
+			local, err := domain.NewIPv4PrefixSet([]string{"198.18.31.1/32", "198.18.32.1/32"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer, err := domain.NewIPv4PrefixSet([]string{"198.18.31.2/32", "198.18.32.2/32"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			publicRequest, err = json.Marshal(wireGuardSenderRequestV3{wireGuardSenderRequestV2: wireGuardSenderRequestV2{wireGuardSenderRequestV1: request}, Routing: domain.WireGuardRouting{Local: local, Peer: peer}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			publicRequest, err = json.Marshal(request)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +193,11 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		raw := readHandoff()
 		pre := call([]string{"link", "preview", "--stdin", "--json"}, raw)
 		digest, ok := pre["import_confirmation"].(string)
-		if !ok || len(digest) != 64 || pre["sensitive"] != true || pre["pairing_schema_version"] != float64(3) {
+		wantSchema := float64(3)
+		if routed {
+			wantSchema = 5
+		}
+		if !ok || len(digest) != 64 || pre["sensitive"] != true || pre["pairing_schema_version"] != wantSchema {
 			t.Fatal("receiver cannot review bound v3 Quick Link")
 		}
 		resp := call([]string{"link", "import", "--stdin", "--confirm", digest, "--json"}, raw)
@@ -171,6 +214,56 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		if resp["changed"] != false {
 			t.Fatal("verified sender retry should be idempotent")
 		}
+	case "routed-gre-create", "routed-gre-remove":
+		if !routed {
+			t.Fatal("requires routed fixture")
+		}
+		id := domain.LinkID("lnk_77777777777777777777777777777777")
+		if action == "routed-gre-remove" {
+			call([]string{"link", "remove", string(id), "--confirm", string(id), "--json"}, nil)
+			break
+		}
+		local, peer := "192.0.2.10", "192.0.2.11"
+		localIP, peerIP := "10.83.12.0/31", "10.83.12.1/31"
+		if filepath.Base(root) == "b" {
+			local, peer = peer, local
+			localIP, peerIP = peerIP, localIP
+		}
+		req := desiredLinkRequestV1{SchemaVersion: 1, Link: desiredLinkV1{ID: id,
+			Underlay:  desiredUnderlayV1{Local: mustWGAddr(t, local), Peer: mustWGAddr(t, peer)},
+			Addresses: desiredLinkAddressesV1{Local: mustWGPrefix(t, localIP), Peer: mustWGPrefix(t, peerIP)},
+			Backend:   domain.BackendGRE, Encapsulation: domain.EncapNative, GRE: desiredGREOptionsV1{KeyEnabled: true, Key: 7171}}}
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		call([]string{"link", "ensure", "--stdin", "--expected-absent", "--json"}, raw)
+	case "routed-guard":
+		if !routed {
+			t.Fatal("requires routed fixture")
+		}
+		before := call([]string{"link", "intent", string(testID), "--json"}, nil)
+		saved := before["link"].(map[string]any)
+		identity := saved["provider_identity"].(map[string]any)
+		revision, incarnation := identity["revision"].(string), identity["incarnation"].(string)
+		call([]string{"link", "pause", string(testID), "--confirm", string(testID), "--expected-revision", revision, "--expected-incarnation", incarnation, "--json"}, nil)
+		var out, errs bytes.Buffer
+		rc := runWithRuntimeInput([]string{"link", "remove", string(testID), "--confirm", string(testID), "--expected-revision", revision, "--expected-incarnation", incarnation, "--json"}, bytes.NewReader(nil), &out, &errs, opts)
+		var failure lifecycleFailureResponse
+		if rc == 0 || json.Unmarshal(out.Bytes(), &failure) != nil || failure.Error == nil || failure.Error.ReasonCode != "saved_link_precondition_failed" || failure.Error.Evidence == nil || failure.Error.Evidence.HostMutation != "not_attempted" {
+			t.Fatal("stale guarded native Remove did not fail before effect")
+		}
+		call([]string{"link", "resume", string(testID), "--confirm", string(testID), "--expected-incarnation", incarnation, "--json"}, nil)
+		after := call([]string{"link", "intent", string(testID), "--json"}, nil)
+		got := after["link"].(map[string]any)["provider_identity"].(map[string]any)
+		if got["incarnation"] != incarnation || got["revision"] == revision {
+			t.Fatal("native pause/resume lost incarnation or reused revision")
+		}
+	case "routed-repair":
+		if !routed {
+			t.Fatal("requires routed fixture")
+		}
+		call([]string{"link", "repair", string(testID), "--confirm", string(testID), "--json"}, nil)
 	case "pause", "pause-again", "activate-resume", "restart":
 		op := action
 		if action == "pause-again" {

@@ -202,6 +202,9 @@ func (h *Host) Inspect(ctx context.Context, link domain.Link) (spoofbackend.Host
 	if err != nil {
 		return out, err
 	}
+	if out.UnitOwned && out.UnitActive && out.HelperPID > 1 {
+		out.HelperExecutableGeneration = helperExecutableGeneration(h.executable, out.HelperPID)
+	}
 	out.InterfaceExists, out.InterfaceOwned, out.AddressReady, out.PeerRoute, out.InterfaceIndex, err = h.inspectTUN(ctx, link)
 	if err != nil {
 		return out, err
@@ -215,6 +218,25 @@ func (h *Host) Inspect(ctx context.Context, link domain.Link) (spoofbackend.Host
 	}
 	return out, nil
 }
+
+// The unit's original argv and TUN ownership are verified independently.
+// An executable replacement does not make that old process a foreign unit,
+// nor prove that it can commit a new authenticated peer session.
+func helperExecutableGeneration(executable string, pid int) string {
+	installed, err := os.Lstat(executable)
+	if err != nil || !installed.Mode().IsRegular() {
+		return "unknown"
+	}
+	running, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return "unknown"
+	}
+	if os.SameFile(installed, running) {
+		return "current"
+	}
+	return "stale"
+}
+
 func (h *Host) verifyMaterialConfig(link domain.Link) error {
 	material, _, err := ReadMaterial(h.root, link.ID, link.Spoof.MaterialSHA256)
 	if err != nil {

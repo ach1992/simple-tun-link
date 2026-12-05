@@ -2118,7 +2118,7 @@ not proof of current traffic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 The read-only commands `stl link capabilities --json` and
 `stl link intent <id> --json` expose schema version 1. Static capability
 discovery does not probe the host; add `--local` for advisory local
-prerequisite observations. A listed mode is implemented, not a claim of
+prerequisite observations (native advisory probe only, not full runtime admission). A listed mode is implemented, not a claim of
 installed readiness or peer reachability; an unlisted mode is not advertised.
 Managed-carrier Ensure requires the existing protected material and original
 generation admission. Spoof retains its own protected setup/import lifecycle.
@@ -2138,9 +2138,15 @@ nor a kernel birth identity. Legacy records can lack them until verified
 publication. A successful no-op does not rotate an established identity;
 saved changes advance revision, and remove/recreate gets a new incarnation.
 JSON status reports `saved_observation_consistency` as
-`same_saved_record_at_boundaries` when the identified saved record matches
-before and after the observation, otherwise unknown or a conflict. This is
-not continuous native attachment or bilateral reachability proof.
+`canonical_link_lease` when the selected Link is inspected under its
+canonical lock; QUIC instead uses its own inspector lease and reports
+`same_saved_record_at_boundaries` when the identified record and recovery
+evidence match before and after the outer observation. A changed or
+unreadable record returns a typed error; historical unknown identity is
+not retroactively certified. Neither result proves continuous native
+attachment or bilateral reachability. Spoof status additionally reports
+`spoof_state.helper_executable_generation` (current, stale or unknown)
+independently of local runtime readiness and peer authentication.
 
 Optional `--expected-revision <r1:...>` and
 `--expected-incarnation <i1:...>` guard ensure, repair, remove, pause, resume,
@@ -2151,3 +2157,9 @@ For pause, restart, set-mtu and set-tx-queue, an optional
 dependency preview. Existing explicit confirmation and ownership requirements
 still apply. Omission preserves ordinary standalone operation; a stale
 precondition returns a conflict without the requested host mutation.
+Replacement advance operations (cutover, continue, verify, commit, rollback)
+also accept optional `--expected-phase <phase>` in addition to the existing
+exact confirmation. The Engine checks the phase inside participant locks.
+A terminal receipt recovery uses its separate exact confirmation instead
+of a live phase. Replacement preview includes the successor's configured
+and planned IPIP receive port where applicable.

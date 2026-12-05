@@ -14,6 +14,7 @@ import (
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/pairing"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -57,14 +58,15 @@ func (r wireGuardSenderRequestV3) link(id domain.LinkID, local, peer string) dom
 }
 
 type wireGuardSenderResult struct {
-	SchemaVersion        int                  `json:"schema_version"`
-	Operation            string               `json:"operation"`
-	LinkID               domain.LinkID        `json:"link_id"`
-	PairingSchemaVersion int                  `json:"pairing_schema_version"`
-	Mode                 pairing.ExchangeMode `json:"mode"`
-	Sensitive            bool                 `json:"sensitive"`
-	HandoffFile          string               `json:"handoff_file"`
-	Changed              bool                 `json:"changed"`
+	ProviderIdentity     state.ProviderIdentity `json:"provider_identity,omitzero"`
+	SchemaVersion        int                    `json:"schema_version"`
+	Operation            string                 `json:"operation"`
+	LinkID               domain.LinkID          `json:"link_id"`
+	PairingSchemaVersion int                    `json:"pairing_schema_version"`
+	Mode                 pairing.ExchangeMode   `json:"mode"`
+	Sensitive            bool                   `json:"sensitive"`
+	HandoffFile          string                 `json:"handoff_file"`
+	Changed              bool                   `json:"changed"`
 }
 
 func decodeWireGuardSenderRequest(in io.Reader) (wireGuardSenderRequestV3, error) {
@@ -248,7 +250,7 @@ func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 	}
 	if isJSON {
 		if err = json.NewEncoder(out).Encode(wireGuardSenderResult{SchemaVersion: jsonSchemaVersion, Operation: "link_create_wireguard", LinkID: id,
-			PairingSchemaVersion: offer.Preview().SchemaVersion, Mode: pairing.ModeQuick, Sensitive: true, HandoffFile: output, Changed: result.Changed}); err != nil {
+			ProviderIdentity: result.ProviderIdentity, PairingSchemaVersion: offer.Preview().SchemaVersion, Mode: pairing.ModeQuick, Sensitive: true, HandoffFile: output, Changed: result.Changed}); err != nil {
 			fmt.Fprintln(errOut, "WireGuard Link may be active but result could not be written; inspect saved state and private handoff")
 			return 1
 		}
@@ -260,7 +262,7 @@ func linkCreateWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 	return 0
 }
 
-// Replay an explicitly confirmed *sender-oriented* v3 handoff without
+// Replay an explicitly confirmed *sender-oriented* v3/v5 handoff without
 // generating a new keypair or reprovisioning an existing credential. This
 // makes a failure after protected handoff publication recoverable, while
 // canonical Engine rejects same-ID desired-state reconfiguration.
@@ -279,7 +281,7 @@ func linkResumeWireGuardCommand(args []string, input io.Reader, out, errOut io.W
 	if err != nil || subtle.ConstantTimeCompare([]byte(setupLinkConfirmation(raw)), []byte(args[3])) != 1 || !pairing.IsConfiguredWireGuardSchema(offer.Preview().SchemaVersion) || offer.Link().Backend != domain.BackendWireGuard ||
 		offer.CredentialKind() != pairing.CredentialWireGuardPrivateKey || !offer.IsSensitive() ||
 		offer.Link().WireGuard.ListenPort == 0 || offer.Link().WireGuard.PeerPort == 0 {
-		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "link_resume_wireguard", "handoff identity, confirmation, or WireGuard v3 data is invalid")
+		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "link_resume_wireguard", "handoff identity, confirmation, or WireGuard v3/v5 data is invalid")
 	}
 	defer offer.ClearRecipientCredential()
 	link := offer.Link()
@@ -325,7 +327,7 @@ func executeSenderResume(link domain.Link, digest string, isJSON bool, out, errO
 	return 0
 }
 func encodeSenderResume(out, errOut io.Writer, result app.Result) int {
-	if err := json.NewEncoder(out).Encode(lifecycleResultResponse{SchemaVersion: jsonSchemaVersion, Operation: "link_resume_wireguard", LinkID: result.LinkID, Changed: result.Changed}); err != nil {
+	if err := json.NewEncoder(out).Encode(lifecycleResultResponse{SchemaVersion: jsonSchemaVersion, Operation: "link_resume_wireguard", LinkID: result.LinkID, Changed: result.Changed, ProviderIdentity: result.ProviderIdentity}); err != nil {
 		fmt.Fprintln(errOut, "sender resumed but result could not be written")
 		return 1
 	}

@@ -28,6 +28,7 @@ type providerMode struct {
 	LocalMTUEdit        bool                 `json:"local_mtu_edit"`
 	LocalTXQueueEdit    bool                 `json:"local_tx_queue_edit"`
 	LocalPrerequisites  string               `json:"local_prerequisites"`
+	PrerequisiteScope   string               `json:"prerequisite_scope,omitempty"`
 	PrerequisiteReason  string               `json:"prerequisite_reason,omitempty"`
 }
 
@@ -49,6 +50,9 @@ func providerModes() []providerMode {
 		m.CreateSchemas = m.EnsureSchemas
 		m.PairingFormat = "quick_link"
 		m.PairingSchemas = []int{1, 2}
+		if m.Backend == domain.BackendGRE && m.Encapsulation != domain.EncapNative {
+			m.PairingSchemas = []int{2}
+		}
 		if m.Backend == domain.BackendIPIP && m.Encapsulation != domain.EncapNative {
 			m.EnsureSchemas = append(m.EnsureSchemas, 7)
 			m.CreateSchemas = m.EnsureSchemas
@@ -135,6 +139,7 @@ func linkCapabilitiesCommand(args []string, out, errOut io.Writer, options *runt
 				m.PrerequisiteReason = "selected_runtime_prerequisites_not_observed"
 				continue
 			}
+			m.PrerequisiteScope = "advisory_native_probe_only"
 			if status, ok := report[capability]; ok {
 				if status.Available {
 					m.LocalPrerequisites = "observed_available"
@@ -150,10 +155,11 @@ func linkCapabilitiesCommand(args []string, out, errOut io.Writer, options *runt
 		ResponseSchemaVersion       int            `json:"response_schema_version"`
 		ConditionalOperations       []string       `json:"conditional_operations"`
 		ExpectedAbsentOperations    []string       `json:"expected_absent_operations"`
+		ReplacementExpectedPhase    bool           `json:"replacement_expected_phase"`
 		ExpectedDependentOperations []string       `json:"expected_dependent_operations"`
 		ThroughputDiscoveryCommand  string         `json:"throughput_discovery_command"`
 		Modes                       []providerMode `json:"modes"`
-	}{1, 1, jsonSchemaVersion, []string{"ensure", "repair", "remove", "pause", "resume", "restart", "set-mtu", "set-tx-queue"}, []string{"ensure"}, []string{"pause", "restart", "set-mtu", "set-tx-queue"}, "stl link throughput-capabilities --json", modes}
+	}{1, 1, jsonSchemaVersion, []string{"ensure", "repair", "remove", "pause", "resume", "restart", "set-mtu", "set-tx-queue"}, []string{"ensure"}, true, []string{"pause", "restart", "set-mtu", "set-tx-queue"}, "stl link throughput-capabilities --json", modes}
 	if json.NewEncoder(out).Encode(response) != nil {
 		return 1
 	}
