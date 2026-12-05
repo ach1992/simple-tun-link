@@ -765,6 +765,18 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Review the reported dependent Links and other consumers. Repeat with --allow-dependent only if disruption is intended."
 
+		case "saved_link_precondition_failed":
+			// An optimistic guard denial is a distinct machine outcome, not
+			// a generic failed operation. Admit only canonical preflight
+			// evidence; never mask a partial effect or forward arbitrary text.
+			if code == stlerr.CodeConflict && domain.LinkID(safe.ObjectID).Validate() == nil &&
+				evidence.Stage == "preflight" && evidence.DesiredState == "no_commit_attempted" &&
+				evidence.Rollback == "not_required" && evidence.CredentialProvision == "" &&
+				!errors.Is(observed, context.Canceled) && !errors.Is(observed, context.DeadlineExceeded) {
+				safe.ReasonCode = "saved_link_precondition_failed"
+				safe.Detail = "Saved Link precondition no longer matches; no host mutation attempted"
+				safe.NextStep = "Read stl link intent " + safe.ObjectID + " --json and reconcile the requested operation before retrying."
+			}
 		case "saved_link_not_committed":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Select an existing Link from stl link list --json. Repair and Edit never create a new saved Link."

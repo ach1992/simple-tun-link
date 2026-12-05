@@ -247,23 +247,84 @@ func TestWireGuardNetnsE2E(t *testing.T) {
 		identity := saved["provider_identity"].(map[string]any)
 		revision, incarnation := identity["revision"].(string), identity["incarnation"].(string)
 		call([]string{"link", "pause", string(testID), "--confirm", string(testID), "--expected-revision", revision, "--expected-incarnation", incarnation, "--json"}, nil)
+		store := state.NewFileStore(root)
+		paused, err := store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, exists := paused.Find(testID)
+		if !exists || !original.Paused || original.ProviderIdentity.Incarnation != incarnation ||
+			original.ProviderIdentity.Revision == revision {
+			t.Fatal("pause failed saved identity transition")
+		}
+		prior, err := backendWG.ObserveLocalActivation(t.Context(), original.Desired, original.OwnedResources)
+		if err != nil || prior.State != "down" || prior.IfIndex <= 0 {
+			t.Fatal("native paused target was not verified")
+		}
+		publicKey, err := keys.LocalPublicIdentity(testID)
+		if err != nil || publicKey != original.Desired.WireGuard.LocalPublicKey {
+			t.Fatal("original key not verified")
+		}
 		var out, errs bytes.Buffer
 		rc := runWithRuntimeInput([]string{"link", "remove", string(testID), "--confirm", string(testID), "--expected-revision", revision, "--expected-incarnation", incarnation, "--json"}, bytes.NewReader(nil), &out, &errs, opts)
 		var failure lifecycleFailureResponse
-		if rc == 0 || json.Unmarshal(out.Bytes(), &failure) != nil || failure.Error == nil || failure.Error.ReasonCode != "saved_link_precondition_failed" || failure.Error.Evidence == nil || failure.Error.Evidence.HostMutation != "not_attempted" {
-			t.Fatal("stale guarded native Remove did not fail before effect")
+		if rc != 1 || errs.Len() != 0 || json.Unmarshal(out.Bytes(), &failure) != nil || failure.Error == nil ||
+			failure.Error.Code != stlerr.CodeConflict || failure.Error.ReasonCode != "saved_link_precondition_failed" ||
+			failure.Error.Evidence == nil || *failure.Error.Evidence != *preflightEvidence() || failure.PartialResult != nil {
+			reason := "missing"
+			if failure.Error != nil {
+				reason = failure.Error.ReasonCode
+			}
+			t.Fatalf("stale guarded native Remove failed contract: rc=%d reason=%s", rc, reason)
+		}
+		unchanged, err := store.Load(t.Context())
+		if err != nil || !reflect.DeepEqual(paused, unchanged) {
+			t.Fatal("stale Remove changed saved state")
+		}
+		observed, err := backendWG.ObserveLocalActivation(t.Context(), original.Desired, original.OwnedResources)
+		if err != nil || observed != prior {
+			t.Fatal("stale Remove changed selected kernel attachment")
+		}
+		if key, err := keys.LocalPublicIdentity(testID); err != nil || key != publicKey {
+			t.Fatal("stale Remove changed protected key")
 		}
 		call([]string{"link", "resume", string(testID), "--confirm", string(testID), "--expected-incarnation", incarnation, "--json"}, nil)
 		after := call([]string{"link", "intent", string(testID), "--json"}, nil)
 		got := after["link"].(map[string]any)["provider_identity"].(map[string]any)
-		if got["incarnation"] != incarnation || got["revision"] == revision {
+		if got["incarnation"] != incarnation || got["revision"] == revision || got["revision"] == original.ProviderIdentity.Revision {
 			t.Fatal("native pause/resume lost incarnation or reused revision")
 		}
 	case "routed-repair":
 		if !routed {
 			t.Fatal("requires routed fixture")
 		}
-		call([]string{"link", "repair", string(testID), "--confirm", string(testID), "--json"}, nil)
+		store := state.NewFileStore(root)
+		prior, err := store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, exists := prior.Find(testID)
+		if !exists || original.Paused {
+			t.Fatal("expected committed active routed Link")
+		}
+		absent, err := backendWG.ObserveLocalActivation(t.Context(), original.Desired, original.OwnedResources)
+		if err != nil || absent.State != "absent" {
+			t.Fatal("fixture did not remove selected interface")
+		}
+		call([]string{"link", "repair", string(testID), "--confirm", string(testID),
+			"--expected-incarnation", original.ProviderIdentity.Incarnation,
+			"--expected-revision", original.ProviderIdentity.Revision, "--json"}, nil)
+		after, err := store.Load(t.Context())
+		if err != nil || !reflect.DeepEqual(prior, after) {
+			t.Fatal("native drift repair changed saved intent, identity or sibling")
+		}
+		repaired, err := backendWG.ObserveLocalActivation(t.Context(), original.Desired, original.OwnedResources)
+		if err != nil || repaired.State != "up" || repaired.IfIndex <= 0 {
+			t.Fatal("selected repair did not restore verified local interface")
+		}
+		if key, err := keys.LocalPublicIdentity(testID); err != nil || key != original.Desired.WireGuard.LocalPublicKey {
+			t.Fatal("native repair changed protected key")
+		}
 	case "pause", "pause-again", "activate-resume", "restart":
 		op := action
 		if action == "pause-again" {

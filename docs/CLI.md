@@ -2156,7 +2156,29 @@ For pause, restart, set-mtu and set-tx-queue, an optional
 `--expected-dependents none` or comma-separated exact Link IDs pins the known
 dependency preview. Existing explicit confirmation and ownership requirements
 still apply. Omission preserves ordinary standalone operation; a stale
-precondition returns a conflict without the requested host mutation.
+precondition mismatch returns `saved_link_precondition_failed` with
+preflight evidence (`host_mutation: not_attempted`,
+`desired_state: no_commit_attempted`, `rollback: not_required`).
+Refresh `link intent` and explicitly reconcile before retrying; the
+existing top-level v1 outcome/reconciliation fields are unchanged.
+
+For example, a controller can select a committed Link with
+`stl link intent "$ID" --json`, keep its exact opaque tokens, then request:
+
+```sh
+stl link repair "$ID" --confirm "$ID" --expected-incarnation "$INCARNATION" --expected-revision "$REVISION" --json
+```
+
+Use the current intent and existing protected Resume/Import commands
+after an interrupted creation; do not regenerate a key or assume absence
+from a failed status observation. Check pending operations and receipt
+kinds separately from live attachment. The external caller owns logical
+addresses, routes and policy routing. Independently routed GRE/WG paths
+also require compatible local reverse-path filtering and firewall policy
+on the selected ingress interfaces; STL does not alter this policy for
+native WG or GRE. Linux strict reverse-path filtering can reject a valid
+asymmetric ingress, so qualify the selected FIB and filtering together.
+
 Replacement advance operations (cutover, continue, verify, commit, rollback)
 also accept optional `--expected-phase <phase>` in addition to the existing
 exact confirmation. The Engine checks the phase inside participant locks.

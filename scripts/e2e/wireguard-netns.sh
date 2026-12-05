@@ -156,17 +156,32 @@ run_side a routed-gre-create 1
 run_side b routed-gre-create 1
 wg_iface=stlwg9999999999
 gre_iface=stl777777777777
+# Linux uses max(conf.all, conf.<ingress>). Strict mode (1) is
+# incompatible with asymmetric FIB choices; disabled (0) or loose (2)
+# is sufficient. Observe first: a read-only /proc/sys in a disconnected
+# guest must not be written when the existing policy already suffices.
+# Only the two newly created fixture interfaces can be adjusted, never
+# the host or other Links; loose mode retains source-route validation.
+qualify_asymmetric_ingress() {
+  local ns="$1" dev="$2" all per effective
+  all="$(ip netns exec "$ns" sysctl -n net.ipv4.conf.all.rp_filter)"
+  per="$(ip netns exec "$ns" sysctl -n "net.ipv4.conf.$dev.rp_filter")"
+  [[ "$all" =~ ^[012]$ && "$per" =~ ^[012]$ ]] || return 1
+  effective=$((all > per ? all : per))
+  if (( effective == 1 )); then
+    ip netns exec "$ns" sysctl -q -w "net.ipv4.conf.$dev.rp_filter=2"
+    per="$(ip netns exec "$ns" sysctl -n "net.ipv4.conf.$dev.rp_filter")"
+    [[ "$per" == 2 ]] || return 1
+  fi
+  printf 'ROUTED_FIXTURE_RPF ns=%s dev=%s all=%s interface=%s\n' "$ns" "$dev" "$all" "$per"
+}
 for ns in "$ns_a" "$ns_b"; do
   # These are consumer-owned logical addresses and routes, not STL effects.
   # No private-prefix route may be manufactured during STL create/import.
   [[ -z "$(ip -n "$ns" route show exact 198.18.31.1/32)" &&
      -z "$(ip -n "$ns" route show exact 198.18.31.2/32)" ]]
-  # Explicit fixture-local asymmetric routing policy; never set host sysctl.
-  # Linux strict reverse-path filtering would otherwise reject a valid
-  # asymmetric ingress. No STL-wide or automatic policy changes are implied.
-  ip netns exec "$ns" sysctl -q -w net.ipv4.conf.all.rp_filter=0
   for dev in "$wg_iface" "$gre_iface"; do
-    ip netns exec "$ns" sysctl -q -w "net.ipv4.conf.$dev.rp_filter=0"
+    qualify_asymmetric_ingress "$ns" "$dev"
   done
 done
 ip -n "$ns_a" addr add 198.18.31.1/32 dev lo
@@ -302,7 +317,7 @@ run_side a routed-guard 1
 # effects. Consumer reinstalls its route because it owns that policy.
 ip -n "$ns_a" link delete "$wg_iface"
 run_side a routed-repair 1
-ip netns exec "$ns_a" sysctl -q -w "net.ipv4.conf.$wg_iface.rp_filter=0"
+qualify_asymmetric_ingress "$ns_a" "$wg_iface"
 route_pair "$wg_iface" "$wg_iface"
 exchange_both "$wg_iface" "$wg_iface"
 echo 'ROUTED_WG_GUARD_AND_SCOPED_REPAIR=PASS'
