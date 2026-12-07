@@ -177,6 +177,14 @@ func linkThroughputWithContext(parent context.Context, args []string, out, errOu
 	var preflightRecord state.LinkRecord
 	if preliminary, loadErr := store.Load(ctx); loadErr == nil {
 		if candidate, present := preliminary.Find(id); present && !candidate.Paused && candidate.Desired.Backend == domain.BackendWireGuardQUIC {
+			// Reject an already stale revision before the relatively costly
+			// passive managed-runtime observation. This is only an early
+			// negative admission; the later locked revision check remains
+			// authoritative for any request that may actually send traffic.
+			if o.expectedRevision != "" && o.expectedRevision != throughputLinkRevision(candidate) {
+				return failAttempt(stlerr.CodeConflict,
+					"throughput_expected_link_changed", "selected Link no longer matches the expected revision", "Refresh link status/list and explicitly retry; no traffic was attempted.")
+			}
 			if opts == nil {
 				initialized, initErr := assembleRuntimeOptionsForBackend(root, candidate.Desired.Backend)
 				if initErr != nil {

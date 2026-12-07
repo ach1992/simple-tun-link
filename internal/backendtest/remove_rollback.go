@@ -3,6 +3,7 @@ package backendtest
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -24,17 +25,28 @@ type RemoveRollbackFixture struct {
 	AssertRestored func(*testing.T)
 }
 
-// PrePublicationFailureStore rejects publication before writing, for fault injection in tests.
+// PrePublicationFailureStore rejects the desired Link commit before writing.
+// Recovery journal preparation, dispatch markers and rollback settlement must
+// still publish normally so tests exercise the intended post-effect boundary.
 type PrePublicationFailureStore struct {
 	state.Store
 	Reject bool
 }
 
 func (s *PrePublicationFailureStore) Update(ctx context.Context, update func(*state.Snapshot) error) error {
-	if s.Reject {
-		return errors.New("injected pre-publication State commit failure")
-	}
-	return s.Store.Update(ctx, update)
+	return s.Store.Update(ctx, func(snapshot *state.Snapshot) error {
+		before := slices.Clone(snapshot.Links)
+		for i := range before {
+			before[i].OwnedResources = slices.Clone(before[i].OwnedResources)
+		}
+		if err := update(snapshot); err != nil {
+			return err
+		}
+		if s.Reject && !reflect.DeepEqual(before, snapshot.Links) {
+			return errors.New("injected pre-publication State commit failure")
+		}
+		return nil
+	})
 }
 
 type removeVerifyFault struct {

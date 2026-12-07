@@ -188,3 +188,16 @@ func TestNativeFirewallOwnedReadbackRejectsInexactOrForgedRules(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateInputInventoryRejectsFalseVacancy(t *testing.T) {
+	for _, raw := range []string{"", "-A INPUT -j ACCEPT\n", "-P FORWARD ACCEPT\n", "-P INPUT ACCEPT\n-P INPUT DROP\n", "-P INPUT ACCEPT\n-A FORWARD -j ACCEPT\n"} {
+		if ValidateInputInventory(raw) == nil {
+			t.Fatalf("accepted incomplete or inconsistent INPUT inventory %q", raw)
+		}
+	}
+	for _, raw := range []string{"-P INPUT ACCEPT\n", "-P INPUT DROP\n-A INPUT -m comment --comment \"other owner\" -j ACCEPT\n"} {
+		if err := ValidateInputInventory(raw); err != nil {
+			t.Fatalf("valid INPUT inventory rejected: %v", err)
+		}
+	}
+}

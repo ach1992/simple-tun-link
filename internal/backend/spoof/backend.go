@@ -17,6 +17,7 @@ import (
 
 type HostObservation struct {
 	HelperExecutableGeneration string // current, stale, or unknown; never peer connectivity
+	HelperInvocationID         string // current systemd invocation, not durable ownership
 
 	UnitExists, UnitOwned, UnitActive                        bool
 	InterfaceExists, InterfaceOwned, AddressReady, PeerRoute bool

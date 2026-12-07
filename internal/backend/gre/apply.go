@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	st "github.com/ach1992/simple-tun-link/internal/state"
 )
 
 func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
@@ -34,6 +36,7 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 type creationProgress struct {
 	IfIndex          int
 	Created          bool
+	CreateAttempted  bool
 	OwnershipMarked  bool
 	AddressAttempted bool
 	AddressAssigned  bool
@@ -44,6 +47,7 @@ type creationProgress struct {
 func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observation, p plan) (core.Rollback, error) {
 	progress := creationProgress{}
 	fouCreated := false
+	fouAmbiguous := false
 	var firewallUndo func(context.Context) error
 	var activationUndo core.Rollback
 	rollback := func(undoCtx context.Context) error {
@@ -54,12 +58,18 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 		if firewallUndo != nil {
 			errs = append(errs, firewallUndo(undoCtx))
 		}
-		if progress.Created {
+		if progress.CreateAttempted {
 			errs = append(errs, b.rollbackCreatedInterface(undoCtx, req.Link, p.name, progress))
 		}
 		if fouCreated {
 			_, err := b.deleteFOU(undoCtx, p.fouMapping)
-			errs = append(errs, err)
+			// A delete ACK error can follow successful removal. Establish
+			// vacancy rather than either falsely claiming cleanup or retrying.
+			if vacancyErr := b.verifyFOUVacancy(undoCtx, p.fouMapping); vacancyErr != nil {
+				errs = append(errs, errors.Join(err, vacancyErr))
+			}
+		} else if fouAmbiguous {
+			errs = append(errs, b.verifyFOUVacancy(undoCtx, p.fouMapping))
 		}
 		return errors.Join(errs...)
 	}
@@ -79,6 +89,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 	if p.fouChange {
 		changed, err := b.addFOU(ctx, p.fouMapping)
 		fouCreated = changed
+		fouAmbiguous = errors.Is(err, core.ErrIndeterminateHostEffect)
 		if err != nil {
 			return rollback, err
 		}
@@ -111,8 +122,8 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 }
 
 func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
-	firewallRemoved := false
-	interfaceRemoved := false
+	var firewallUndo func(context.Context) error
+	deleteAttempted := false
 	fouRemoved := false
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
@@ -120,26 +131,21 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 			_, err := b.addFOU(undoCtx, p.fouMapping)
 			errs = append(errs, err)
 		}
-		if interfaceRemoved {
-			// Reconstruct the observed administrative state, not the active
-			// Ensure default. Paused/down Links must never briefly carry traffic
-			// during compensation, including when reconstruction fails.
-			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name, original.Target.Up)
-			errs = append(errs, err)
+		if deleteAttempted {
+			errs = append(errs, b.restoreNativeAfterRemove(undoCtx, req, p, original.Target))
 		}
-		if firewallRemoved {
-			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
-			errs = append(errs, err)
+		if firewallUndo != nil {
+			errs = append(errs, firewallUndo(undoCtx))
 		}
 		return errors.Join(errs...)
 	}
 
 	if p.firewallChange {
-		removed, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
+		cb, _, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
 		if err != nil {
 			return rollback, err
 		}
-		firewallRemoved = removed
+		firewallUndo = cb
 	}
 	if p.interfaceChange {
 		fresh, err := b.Inspect(ctx, req.Link)
@@ -150,10 +156,10 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		if state.IfIndex != original.Target.IfIndex || !state.matchesOwnedConfig(req.Link, p.name) || state.Up != original.Target.Up {
 			return rollback, fmt.Errorf("GRE interface identity changed before removal")
 		}
+		deleteAttempted = true
 		if err := b.deleteLink(ctx, state.IfIndex); err != nil {
 			return rollback, fmt.Errorf("delete owned GRE interface: %w", err)
 		}
-		interfaceRemoved = true
 	}
 	if p.fouChange {
 		target := p.fouMapping
@@ -175,14 +181,51 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 	return rollback, nil
 }
 
+// A failed delete ACK can mean that the committed interface was deleted.
+// Restore only if the original generation survived intact or its full local
+// identity is vacant. If reconstruction itself fails, compensate its own
+// acknowledged partial creation without adopting another actor's resources.
+func (b *Backend) restoreNativeAfterRemove(ctx context.Context, req core.Request, p plan, original observedLink) error {
+	fresh, err := b.Inspect(ctx, req.Link)
+	if err != nil {
+		return errors.Join(err, core.ErrIndeterminateHostEffect)
+	}
+	current := fresh.(observation).Target
+	if current.Exists {
+		if current.IfIndex == original.IfIndex && current.Up == original.Up && current.matchesOwnedConfig(req.Link, p.name) {
+			return nil
+		}
+		return fmt.Errorf("original GRE generation changed during Remove: %w", core.ErrIndeterminateHostEffect)
+	}
+	if err := b.verifyRollbackVacancy(ctx, req.Link, p.name, original.IfIndex); err != nil {
+		return err
+	}
+	progress, err := b.createOwnedInterface(ctx, req.Link, p.name, original.Up)
+	if err != nil {
+		if progress.CreateAttempted {
+			err = errors.Join(err, b.rollbackCreatedInterface(ctx, req.Link, p.name, progress))
+		}
+		return fmt.Errorf("restore GRE interface after Remove: %w", err)
+	}
+	return nil
+}
+
 func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string, up bool) (creationProgress, error) {
 	progress := creationProgress{}
 	args := []string{"link", "add", name}
 	args = append(args, greTypeArgs(link)...)
-	if _, err := b.runner.Run(ctx, b.ipBinary, args...); err != nil {
-		return progress, fmt.Errorf("create GRE interface: %w", err)
+	progress.CreateAttempted = true
+	_, createErr := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, args...)
+	if createErr != nil && !st.LocalEffectAcknowledged(createErr) {
+		return progress, fmt.Errorf("create GRE interface: %w", createErr)
 	}
 	progress.Created = true
+	captureCtx := ctx
+	if createErr != nil {
+		var cancel context.CancelFunc
+		captureCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+	}
 
 	// The successful exclusive name add proves that this operation created an
 	// interface at that instant. From here onward we capture and use its kernel
@@ -190,22 +233,30 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	// before every later mutation and any destructive rollback.
 	index, err := b.lookupIndex(name)
 	if err != nil || index <= 0 {
-		return progress, fmt.Errorf("resolve created GRE interface identity: %w", err)
+		return progress, errors.Join(createErr, fmt.Errorf("resolve created GRE interface identity: %w", err))
 	}
 	progress.IfIndex = index
-	state, err := b.verifyCreatedInterface(ctx, link, name, index, "")
+	state, err := b.verifyCreatedInterface(captureCtx, link, name, index, "")
 	if err != nil {
-		return progress, err
+		return progress, errors.Join(createErr, err)
 	}
 	if !rollbackStateMatchesCreationProgress(state, link, name, progress) {
-		return progress, fmt.Errorf("created GRE interface gained unexpected state before ownership marking; preserving current host state")
+		return progress, errors.Join(createErr, fmt.Errorf("created GRE interface gained unexpected state before ownership marking; preserving current host state"))
 	}
 
+	// Stop forward application when the receipt was not durably published.
+	// The existing rollback now has the actual acknowledged generation.
+	if createErr != nil {
+		return progress, createErr
+	}
 	owner, err := linux.OwnerTag(link.ID)
 	if err != nil {
 		return progress, err
 	}
 	if err := b.setAlias(ctx, index, owner); err != nil {
+		if st.LocalEffectAcknowledged(err) {
+			progress.OwnershipMarked = true
+		}
 		return progress, fmt.Errorf("mark GRE interface ownership: %w", err)
 	}
 	progress.OwnershipMarked = true
@@ -219,6 +270,9 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 
 	progress.AddressAttempted = true
 	if err := b.addAddress(ctx, index, link.Addresses.Local); err != nil {
+		if st.LocalEffectAcknowledged(err) {
+			progress.AddressAssigned = true
+		}
 		return progress, fmt.Errorf("assign GRE Link Address: %w", err)
 	}
 	progress.AddressAssigned = true
@@ -233,6 +287,9 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	if up {
 		progress.UpAttempted = true
 		if err := b.setUp(ctx, index); err != nil {
+			if st.LocalEffectAcknowledged(err) {
+				progress.UpConfirmed = true
+			}
 			return progress, fmt.Errorf("activate GRE interface: %w", err)
 		}
 		progress.UpConfirmed = true
@@ -322,30 +379,25 @@ func (b *Backend) rollbackCreatedInterface(ctx context.Context, link domain.Link
 	obs := fresh.(observation)
 	state := obs.Target
 	if !state.Exists {
-		for _, candidate := range obs.Links {
-			if candidate.IfIndex == progress.IfIndex {
-				return fmt.Errorf("created GRE ifindex now identifies different state; preserving current host state")
-			}
-		}
-		return nil
+		return b.verifyRollbackVacancy(ctx, link, name, progress.IfIndex)
 	}
 	if !rollbackStateMatchesCreationProgress(state, link, name, progress) {
 		return fmt.Errorf("created GRE interface state changed before rollback; preserving current host state")
 	}
-	if err := b.deleteLink(ctx, progress.IfIndex); err != nil {
-		return fmt.Errorf("delete created GRE interface during rollback: %w", err)
+	deleteErr := b.deleteLink(ctx, progress.IfIndex)
+	if err := b.verifyRollbackVacancy(ctx, link, name, progress.IfIndex); err != nil {
+		return errors.Join(deleteErr, err)
 	}
 	return nil
 }
 
 func (b *Backend) preserveUnindexedCreatedInterface(ctx context.Context, link domain.Link, name string) error {
-	fresh, err := b.Inspect(ctx, link)
-	if err != nil {
-		return fmt.Errorf("inspect unindexed GRE interface for rollback: %w", err)
+	return b.verifyRollbackVacancy(ctx, link, name, 0)
+}
+
+func (b *Backend) verifyRollbackVacancy(ctx context.Context, link domain.Link, name string, index int) error {
+	if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, link.ID, index); err != nil {
+		return fmt.Errorf("created GRE generation not vacant; preserving current host state: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
-	state := fresh.(observation).Target
-	if !state.Exists {
-		return nil
-	}
-	return fmt.Errorf("created GRE interface identity was never captured; preserving current host state for explicit reconciliation")
+	return nil
 }

@@ -2127,7 +2127,10 @@ generation admission. Spoof retains its own protected setup/import lifecycle.
 Intent reads one committed snapshot without native inspection or State
 publication. `saved_state` is committed, pending or absent in local State,
 not proof of a live or absent interface. Pending-operation and removal-receipt
-kinds describe saved evidence, not permission to replay or retire. Public
+kinds describe saved evidence, not permission to replay or retire.
+`local_host_recovery` identifies an outstanding native/Spoof host
+transaction (see [Operator recovery](OPERATOR-RECOVERY.md#interrupted-native-and-spoof-host-transactions)).
+Public
 mode fields describe configured values; an IPIP planned port is calculated,
 not observed. No raw State, credentials, handoff, material digest or private
 path is returned. Use status for observed attachment, and existing throughput

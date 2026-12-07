@@ -903,11 +903,21 @@ def run_lab():
             port = 45201
             before = private_packets("alpha", iface)
             stale = cli("alpha", request_args(link, old_revision, old_index, port) + ["--json"], succeeds=False)
+            after = private_packets("alpha", iface)
             if (stale["error"]["reason_code"] != "throughput_expected_link_changed" or
                     stale["attempt"]["expected_link_revision"] != old_revision or
                     stale["attempt"]["active_preflight"] != "not_attempted" or
-                    stale["attempt"]["payload_client"] != "not_started" or before != private_packets("alpha", iface)):
-                reject("previously valid stale selection emitted private traffic")
+                    stale["attempt"]["payload_client"] != "not_started" or before != after):
+                # Keep every admission predicate and the zero-packet assertion.
+                # Distinguish a wrong error/stage from actual counter movement.
+                reject("stale selection proof failed: " + json.dumps({
+                    "backend": label,
+                    "reason": stale["error"]["reason_code"],
+                    "expected_revision_matches": stale["attempt"]["expected_link_revision"] == old_revision,
+                    "active_preflight": stale["attempt"]["active_preflight"],
+                    "payload_client": stale["attempt"]["payload_client"],
+                    "rx_delta": after[0] - before[0],
+                    "tx_delta": after[1] - before[1]}))
             print("THROUGHPUT_SAME_ID_ENGINE_STALE_ZERO_PRIVATE_PACKETS=" + label +
                   " revision_changed=true id_retained=true ifindex_retained=true rx_delta=0 tx_delta=0", flush=True)
             for protocol, direction in (("tcp", "send"), ("udp", "receive")):

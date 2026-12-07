@@ -240,6 +240,9 @@ func (e *Engine) stageIPsecLocked(ctx context.Context, desired domain.Link, secr
 	if err != nil {
 		return stlerr.New(stlerr.CodeState, "ipsec_stage", string(desired.ID), "ipsec", "cannot verify canonical state")
 	}
+	if err := LocalHostRecoveryRequired(snapshot, desired.ID, "ipsec_stage"); err != nil {
+		return err
+	}
 	if _, exists := snapshot.Find(desired.ID); exists {
 		return stlerr.New(stlerr.CodeConflict, "ipsec_stage", string(desired.ID), "ipsec", "Link identity already committed")
 	}

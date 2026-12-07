@@ -35,6 +35,8 @@ func testLink() domain.Link {
 
 type fakeRunner struct {
 	failFOUDeleteAfterEffect bool
+	failCreateBefore         string
+	failCreateAfter          string
 	link                     domain.Link
 	name                     string
 	state                    observedLink
@@ -47,7 +49,19 @@ type fakeRunner struct {
 func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
 	r.commands = append(r.commands, strings.Join(append([]string{name}, args...), " "))
 	joined := strings.Join(args, " ")
+	if r.failCreateBefore != "" && strings.HasPrefix(joined, r.failCreateBefore) {
+		return linux.CommandResult{}, errors.New("injected pre-effect creation failure")
+	}
 	switch {
+	case joined == "-json link show":
+		rows := make([]linkJSON, 0, 1+len(r.extra))
+		for _, state := range append([]observedLink{r.state}, r.extra...) {
+			if state.Exists {
+				rows = append(rows, rowFromState(state))
+			}
+		}
+		raw, _ := json.Marshal(rows)
+		return linux.CommandResult{Stdout: raw}, nil
 	// Fixture-backed exact host assignment: success-path route hints are
 	// independently verified just like production underlay admission.
 	case joined == "-json address show":
@@ -101,6 +115,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 			Exists: true, IfIndex: 77, Name: r.name, Local: r.link.Underlay.Local, Peer: r.link.Underlay.Peer,
 			Encapsulation: r.link.Encapsulation, UDPPort: port,
 		}
+		if r.failCreateAfter == "link add " {
+			return linux.CommandResult{}, errors.New("injected post-effect interface creation failure")
+		}
 		return linux.CommandResult{}, nil
 	case strings.HasPrefix(joined, "fou add port "):
 		mapping, _ := desiredFOUMapping(r.link, linux.Route{Peer: r.link.Underlay.Peer, Source: r.link.Underlay.Local, Device: "eth0"})
@@ -110,6 +127,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 			}
 		}
 		r.mappings = append(r.mappings, mapping)
+		if r.failCreateAfter == "fou add " {
+			return linux.CommandResult{}, errors.New("injected post-effect FOU creation failure")
+		}
 		return linux.CommandResult{}, nil
 	case strings.HasPrefix(joined, "fou del port "):
 		port, _ := UDPPort(r.link)
@@ -159,6 +179,10 @@ func (f *fakeFirewall) HasInbound(_ context.Context, _ domain.LinkID, rule linux
 func (f *fakeFirewall) HasOwnedInbound(context.Context, domain.LinkID, bool) (bool, error) {
 	return f.present, nil
 }
+func (f *fakeFirewall) ObserveOwnedInbound(ctx context.Context, id domain.LinkID, ipv6 bool) (linux.InboundFirewallObservation, error) {
+	rule, present, err := f.FindOwnedInbound(ctx, id, ipv6)
+	return linux.InboundFirewallObservation{Rule: rule, Present: present}, err
+}
 func (f *fakeFirewall) FindOwnedInbound(_ context.Context, _ domain.LinkID, _ bool) (linux.InboundFirewallRule, bool, error) {
 	if !f.present {
 		return linux.InboundFirewallRule{}, false, nil
@@ -181,10 +205,16 @@ func (f *fakeFirewall) EnsureInboundLocked(_ context.Context, _ domain.LinkID, r
 	f.present = true
 	return func(context.Context) error { f.present = was; return nil }, !was, nil
 }
-func (f *fakeFirewall) RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (bool, error) {
+func (f *fakeFirewall) RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (func(context.Context) error, bool, error) {
 	was := f.present
 	f.present = false
-	return was, nil
+	return func(context.Context) error {
+		if f.failEnsure {
+			return errors.New("firewall restore failed")
+		}
+		f.present = was
+		return nil
+	}, was, nil
 }
 
 type fakeCollisions struct{ items []linux.ObservedResource }

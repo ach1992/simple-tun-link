@@ -41,10 +41,11 @@ const usage = "simple-tun-link (stl)\n\nUsage:\n  stl help\n  stl menu\n  stl up
 const jsonSchemaVersion = 1
 
 type runtimeOptions struct {
-	stateRoot   string
-	stateStore  state.Store // test-only publication failure injection
-	backends    []backend.Backend
-	probeRunner linux.Runner
+	stateRoot           string
+	stateStore          state.Store // test-only publication failure injection
+	localEffectTracking bool        // canonical assembly only
+	backends            []backend.Backend
+	probeRunner         linux.Runner
 	// Test-only owner-scoped WSS host observation seam. Nil uses real nft,
 	// systemd and kernel WireGuard readback after exact saved-State admission.
 	wssObserver func(context.Context, string, linux.BoundedRunner, domain.Link) (WSSLinkDiagnostics, error)
@@ -373,7 +374,7 @@ func assembleRuntimeBackendOptions(stateRoot string, selectedBackends ...domain.
 	wants := func(kind domain.Backend) bool {
 		return len(selectedBackends) == 0 || slices.Contains(selectedBackends, "") || slices.Contains(selectedBackends, kind)
 	}
-	options := &runtimeOptions{stateRoot: stateRoot}
+	options := &runtimeOptions{stateRoot: stateRoot, localEffectTracking: true}
 	runner := linux.ExecRunner{}
 	options.mtuManager = managedmtu.HostMTUManager{Runner: runner, SetByIndex: linux.SetLinkMTUByIndex}
 	locks := state.NewLockManager(options.stateRoot)
@@ -578,6 +579,9 @@ func buildRuntimeEngine(options runtimeOptions) (*app.Engine, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if options.localEffectTracking {
+		engine.EnableLocalEffectTracking()
 	}
 	engine.SetMTUManager(options.mtuManager)
 	engine.SetQueueIO(kernelQueueIO())

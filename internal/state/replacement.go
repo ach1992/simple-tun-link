@@ -67,6 +67,13 @@ func (s *Snapshot) DeleteReplacement(original domain.LinkID) bool {
 // journal. It describes other durable identity reservations, not a new
 // policy for ordinary Ensure's existing credential reuse rules.
 func (s Snapshot) RetainedIdentity(id domain.LinkID) bool {
+	if _, ok := s.FindLocalHostOperation(id); ok {
+		return true
+	}
+	return s.retainedIdentityExceptLocal(id)
+}
+
+func (s Snapshot) retainedIdentityExceptLocal(id domain.LinkID) bool {
 	if _, ok := s.FindPendingSender(id); ok {
 		return true
 	}
@@ -159,7 +166,7 @@ func validateReplacements(s Snapshot) error {
 		if successorPresent && (!op.MatchesSuccessor(next) || originalPresent && !old.Paused) {
 			return fmt.Errorf("replacement successor differs or original not paused")
 		}
-		if s.RetainedIdentity(nextID) {
+		if s.retainedIdentityExceptLocal(nextID) {
 			return fmt.Errorf("replacement successor has unrelated retained identity")
 		}
 		switch op.Phase {

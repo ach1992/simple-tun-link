@@ -10,6 +10,7 @@ import (
 
 	spoofcarrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 )
 
 // needsIngressException is deliberately a *conservative* check of rules
@@ -17,10 +18,13 @@ import (
 // the relevant path is already accepted. It never guesses that a foreign
 // jump chain, stateful extension, or provider ACL is itself a known block.
 func needsIngressException(snapshot string, link domain.Link, route managedIngress) (bool, error) {
+	if err := linux.ValidateInputInventory(snapshot); err != nil {
+		return false, err
+	}
 	policy := ""
 	uncertain := false
 	for _, line := range strings.Split(snapshot, "\n") {
-		fields := strings.Fields(line)
+		fields, _ := linux.InputInventoryFields(line)
 		if len(fields) >= 3 && fields[0] == "-P" && fields[1] == "INPUT" {
 			policy = fields[2]
 			continue
@@ -30,7 +34,7 @@ func needsIngressException(snapshot string, link domain.Link, route managedIngre
 		}
 		// Link-owned rules are not evidence the underlying firewall would
 		// have denied the traffic without STL's permission.
-		if strings.Contains(line, "stl:spoof:"+string(link.ID)+":") {
+		if strings.HasPrefix(linux.InputComment(fields), "stl:spoof:"+string(link.ID)+":") {
 			continue
 		}
 		verdict, relevant, exact := inputRuleVerdict(fields, route, link)

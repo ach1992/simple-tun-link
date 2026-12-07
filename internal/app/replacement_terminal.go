@@ -61,7 +61,8 @@ func terminalReplacementState(s state.Snapshot, original, successor domain.LinkI
 	// Cancelling a staged reservation is State-only even if the original
 	// has its own unresolved restore effect. Preserve that independent
 	// journal rather than imposing a new activation prerequisite.
-	if (pendingOriginal && phase != state.ReplacementStaged) || s.RetainedIdentity(successor) {
+	_, localPending := s.FindLocalHostOperation(original)
+	if ((pendingOriginal || localPending) && phase != state.ReplacementStaged) || s.RetainedIdentity(successor) {
 		return t, replacementBusy(original)
 	}
 	switch phase {

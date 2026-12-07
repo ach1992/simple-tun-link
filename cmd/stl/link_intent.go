@@ -149,6 +149,8 @@ func selectedIntent(s state.Snapshot, id domain.LinkID) linkIntentResponse {
 	pending("wss_recovery", ok)
 	_, ok = s.FindQUICCrashOperation(id)
 	pending("quic_recovery", ok)
+	_, ok = s.FindLocalHostOperation(id)
+	pending("local_host_recovery", ok)
 	_, ok = s.FindMASQUEOperation(id)
 	pending("masque_recovery", ok)
 	if r, found := s.FindRemovalReceipt(id); found {

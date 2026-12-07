@@ -65,8 +65,12 @@ type Engine struct {
 	restoreModules                func(context.Context, domain.Link) error
 	// Trusted current kernel lifetime source. Tests in package app can
 	// inject deterministic boot transitions; production has no override.
-	kernelBootID  func() (string, error)
-	wssRetirement interface {
+	kernelBootID    func() (string, error)
+	localHostBootID func() (string, error)
+	// Set only by the canonical native/Spoof runtime assembly. Injected
+	// adapters are not presumed to implement the dispatch protocol.
+	localEffectTracking bool
+	wssRetirement       interface {
 		RetireAfterRemove(context.Context, domain.Link, state.WSSFileIdentity) error
 		CaptureIdentity(context.Context, domain.Link) (state.WSSFileIdentity, error)
 		VerifyAbsent(context.Context, domain.Link) error
@@ -97,7 +101,7 @@ func New(backends *backend.Registry, store state.Store, locks Locker) (*Engine, 
 		return nil, fmt.Errorf("backends, store, and locks are required")
 	}
 	e := &Engine{backends: backends, store: store, locks: locks,
-		kernelBootID: hostidentity.CurrentKernelBootID}
+		kernelBootID: hostidentity.CurrentKernelBootID, localHostBootID: currentLocalHostBootID}
 	if impl, exists := backends.Get(domain.BackendIPsec); exists {
 		// An operational IPsec backend can be used only inside this Engine's
 		// canonical mutation/journal authority, not by a parallel CLI writer.
@@ -381,6 +385,12 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 
 // Shared canonical Remove once the caller holds the maintenance/Link locks.
 func (e *Engine) removeLocked(ctx context.Context, id domain.LinkID, expected *domain.Link, reconcileIPsec bool, snapshot state.Snapshot) (Result, error) {
+	var reconcileErr error
+	snapshot, reconcileErr = e.reconcileLocalHostLocked(ctx, snapshot, id)
+	if reconcileErr != nil {
+		return Result{}, reconcileErr
+	}
+
 	if _, pending := snapshot.FindMASQUEOperation(id); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "masque",
 			"unresolved MASQUE pre-effect operation requires original-resource reconciliation")
@@ -571,6 +581,12 @@ func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, s
 
 func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
 	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission, activation backend.Request) (Result, error) {
+	var reconcileErr error
+	snapshot, reconcileErr = e.reconcileLocalHostLocked(ctx, snapshot, desired.ID)
+	if reconcileErr != nil {
+		return Result{}, reconcileErr
+	}
+
 	if _, _, err := replacementAdmission(ctx, snapshot, desired, backend.OperationEnsure); err != nil {
 		return Result{}, err
 	}
@@ -862,6 +878,16 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, stlerr.New(stlerr.CodeUnsupported, string(request.Operation), string(link.ID), string(link.Backend), "backend is not registered")
 	}
 
+	if _, supported := impl.(backend.LocalRecoveryObserver); supported && state.SupportsLocalHostRecovery(link.Backend) {
+		current, loadErr := e.store.Load(ctx)
+		if loadErr != nil {
+			return Result{}, contextualize(loadErr, stlerr.CodeState, string(request.Operation), link, "cannot load local recovery reservation")
+		}
+		if _, reconcileErr := e.reconcileLocalHostLocked(ctx, current, link.ID); reconcileErr != nil {
+			return Result{}, reconcileErr
+		}
+	}
+
 	inspectLink := link
 	if tuningEdit && link.Backend == domain.BackendMASQUE {
 		inspectLink = prior.Desired
@@ -937,6 +963,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		blocked := stlerr.New(stlerr.CodeConflict, "ensure", string(link.ID),
 			"wireguard-wss", "superseded WSS original cannot be restored or re-ensured")
 		blocked.ReasonCode = "wss_original_superseded"
+		return Result{}, blocked
+	}
+	if blocked := LocalHostRecoveryRequired(fresh, link.ID, string(request.Operation)); blocked != nil {
 		return Result{}, blocked
 	}
 	if _, pending := fresh.FindMASQUEOperation(link.ID); pending {
@@ -1548,12 +1577,70 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				string(request.Operation), link, "MASQUE durable pre-effect journal unavailable")
 		}
 	}
+	var preparedLocal state.LocalHostOperation
+	if observer, ok := impl.(backend.LocalRecoveryObserver); ok && state.SupportsLocalHostRecovery(link.Backend) {
+		potentialMTU := (request.Operation == backend.OperationEnsure || mtuEdit) && (publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual)
+		potentialQueue := link.Backend.UsesKernelTXQueue() && publicationRequest.Link.TXQueue.Managed && (queueEdit || request.Operation == backend.OperationEnsure)
+		potentialPersistence := request.Operation == backend.OperationEnsure && e.restorePersistence != nil
+		freshOwner := prior.Desired.ID != link.ID
+		if changed || potentialMTU || potentialQueue || freshOwner || potentialPersistence {
+			evidence.Stage = "local_prepare"
+			baseline, readErr := observer.ObserveLocalRecovery(ctx, link)
+			if readErr != nil {
+				return Result{}, contextualize(readErr, stlerr.CodeInspect, string(request.Operation), link, "cannot capture original local effects before transaction")
+			}
+			if freshOwner && !baseline.Vacant {
+				return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "uncommitted local effects are not adoptable; verify original vacancy")
+			}
+			if changed || potentialMTU || potentialQueue || potentialPersistence {
+				defer func() {
+					if p := recover(); p != nil {
+						panic(p)
+					}
+					if err == nil || preparedLocal.Nonce == "" {
+						return
+					}
+					failureEvidence := evidence
+					if actual := stlerr.EvidenceOf(err); actual != nil {
+						failureEvidence = *actual
+					}
+					err = e.settleLocalHostFailure(ctx, preparedLocal, observer, link, baseline, err, failureEvidence)
+				}()
+				var prepareErr error
+				preparedLocal, prepareErr = e.prepareLocalHostOperation(ctx, publicationRequest, prior, resources, baseline)
+				if prepareErr != nil {
+					return Result{}, contextualize(prepareErr, stlerr.CodeState, string(request.Operation), link, "cannot durably prepare local host effects")
+				}
+				preparedLocal, prepareErr = e.markLocalHostIssuing(ctx, preparedLocal)
+				if prepareErr != nil {
+					return Result{}, contextualize(prepareErr, stlerr.CodeState, string(request.Operation), link, "cannot durably mark local host dispatch")
+				}
+				if preparedLocal.EffectProtocol != "" {
+					ctx = e.withLocalEffects(ctx, &preparedLocal)
+				}
+			}
+		}
+	}
 	var undo backend.Rollback
 	if changed {
 		evidence.Stage = "apply"
 		evidence.HostMutation = "attempted"
 		evidence.Rollback = "unavailable"
-		undo, err = impl.Apply(ctx, request, observed, plan)
+		if preparedLocal.EffectProtocol == state.LocalSpoofEffectsV1 {
+			err = runLocalEffectAction(ctx, "spoof_runtime", func(effectCtx context.Context) error {
+				var applyErr error
+				undo, applyErr = impl.Apply(effectCtx, request, observed, plan)
+				return applyErr
+			})
+			if undo != nil {
+				originalUndo := undo
+				undo = func(c context.Context) error {
+					return runLocalEffectAction(c, "spoof_runtime", originalUndo)
+				}
+			}
+		} else {
+			undo, err = impl.Apply(ctx, request, observed, plan)
+		}
 		if undo != nil && nativeRemoveTuningRestore != nil {
 			backendUndo := undo
 			undo = func(undoCtx context.Context) error {
@@ -1982,14 +2069,71 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		defer persistenceRelease()
 
 		if request.Operation == backend.OperationEnsure {
-			// Host restore-unit publication may have been attempted even if
-			// no backend Apply was needed.
-			evidence.HostMutation = "attempted"
+			// The canonical persistence manager owns the actual dispatch
+			// boundary: read-only admission or a no-op must not fabricate
+			// a possibly dispatched persistence mutation.
 			var ensureErr error
-			persistenceUndo, _, ensureErr = e.restorePersistence.EnsureRestore(ctx, e.restoreExecutable)
+			var persistenceChanged bool
+			persistenceUndo, persistenceChanged, ensureErr = e.restorePersistence.EnsureRestore(ctx, e.restoreExecutable)
+			if preparedLocal.EffectProtocol == "" || persistenceChanged || preparedLocal.PersistenceUncertain {
+				evidence.HostMutation = "attempted"
+			}
+			if persistenceUndo != nil && persistenceChanged {
+				originalUndo := persistenceUndo
+				persistenceUndo = func(c context.Context) error {
+					return runLocalEffectAction(c, "restore_persistence_undo", originalUndo)
+				}
+			}
 			if ensureErr != nil {
-				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
-					stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr))
+				original := stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr)
+				// The persistence action can succeed independently of its
+				// durable receipt. Its exact callback is still authorized
+				// under the already-held persistence lock. Run BOTH
+				// compensations, even if the first one fails.
+				if persistenceUndo != nil {
+					backendUndo := undo
+					undo = func(c context.Context) error {
+						unitErr := persistenceUndo(c)
+						var hostErr error
+						if backendUndo != nil {
+							hostErr = backendUndo(c)
+						}
+						return errors.Join(unitErr, hostErr)
+					}
+				} else if preparedLocal.Nonce != "" && preparedLocal.PersistenceUncertain {
+					// A failed manager action may have changed persistent
+					// resources even without a callback. Keep the reservation
+					// unless the exact pre-effect unit is independently
+					// observed and the verification itself durably settles.
+					original = stlerr.Wrap(stlerr.CodeRollback, "ensure", string(link.ID), string(link.Backend),
+						"restore persistence outcome remains unverified", ensureErr)
+					if observer, ok := e.restorePersistence.(interface {
+						ObserveRestorePersistence(context.Context) (string, error)
+					}); ok && preparedLocal.PersistenceBefore != "unknown" {
+						rollbackBase := undo
+						undo = func(c context.Context) error {
+							var hostErr error
+							if rollbackBase != nil {
+								hostErr = rollbackBase(c)
+							}
+							proofErr := runLocalEffectAction(c, "restore_persistence_undo", func(readCtx context.Context) error {
+								digest, err := observer.ObserveRestorePersistence(readCtx)
+								if err != nil {
+									return err
+								}
+								if digest != preparedLocal.PersistenceBefore {
+									return fmt.Errorf("original restore unit state differs")
+								}
+								return nil
+							})
+							return errors.Join(hostErr, proofErr)
+						}
+						// The explicit proof callback now decides whether
+						// this failure is fully compensated or incomplete.
+						original = stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr)
+					}
+				}
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, original)
 			}
 		}
 	}
@@ -2000,6 +2144,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	var publishedIdentity state.ProviderIdentity
 	var identityPrepared bool
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
+		if preparedLocal.Nonce != "" && (!localHostJournalMatches(*snapshot, preparedLocal) || !stateMatchesPrior(*snapshot, link.ID, prior)) {
+			return fmt.Errorf("local host recovery journal or original owner changed before State publication")
+		}
 		if tuningEdit && link.Backend.UsesKernelTXQueue() && !stateMatchesPrior(*snapshot, link.ID, postPreparePrior) {
 			return fmt.Errorf("saved tuning intent changed before publication")
 		}
@@ -2229,6 +2376,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if err := consumeManagedQUIC(snapshot, preparedQUIC); err != nil {
 			return err
 		}
+		if preparedLocal.Nonce != "" && !snapshot.DeleteLocalHostOperation(link.ID) {
+			return fmt.Errorf("local host recovery journal cannot be consumed atomically")
+		}
 		// Pending pre-effect journals still need the host restore entry point
 		// even after the last ordinary Link is durably removed.
 		remaining = outstandingRestoreObligations(*snapshot)
@@ -2257,6 +2407,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			published = loadErr == nil && quicPublished(visible, publicationRequest, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
+		if preparedLocal.Nonce != "" && loadErr == nil {
+			_, pending := visible.FindLocalHostOperation(link.ID)
+			published = published && !pending
+			oldState = oldState && localHostJournalMatches(visible, preparedLocal)
+		}
 		if link.Backend == domain.BackendWireGuardQUIC && loadErr == nil {
 			op, exists := visible.FindQUICCrashOperation(link.ID)
 			oldState = oldState && (exists == (preparedQUIC.Managed != nil)) && (!exists || sameQUICOperation(op, preparedQUIC))
@@ -2366,6 +2521,8 @@ func (e *Engine) rollbackFailureAtStage(ctx context.Context, request backend.Req
 		rollback := "unavailable"
 		if mutation == "not_attempted" {
 			rollback = "not_required"
+		} else if stlerr.CodeOf(original) == stlerr.CodeRollback {
+			rollback = "incomplete"
 		}
 		return stlerr.WithEvidence(original, stlerr.OperationEvidence{
 			Stage: stage, HostMutation: mutation, DesiredState: "no_commit_attempted", Rollback: rollback,
@@ -2383,6 +2540,9 @@ func (e *Engine) rollbackWithContextAtStage(ctx context.Context, request backend
 	undo backend.Rollback, stage, mutation string, original error) error {
 	evidence := stlerr.OperationEvidence{Stage: stage, HostMutation: mutation,
 		DesiredState: "no_commit_attempted", Rollback: "unavailable"}
+	if stlerr.CodeOf(original) == stlerr.CodeRollback {
+		evidence.Rollback = "incomplete"
+	}
 	if undo == nil {
 		return stlerr.WithEvidence(original, evidence)
 	}
@@ -2396,8 +2556,11 @@ func (e *Engine) rollbackWithContextAtStage(ctx context.Context, request backend
 		}
 		return stlerr.WithEvidence(failure, evidence)
 	}
-	// Callback success is not a second independent kernel/state verification.
-	evidence.Rollback = "completed_unverified"
+	// Callback success is not a second independent kernel/state verification,
+	// nor does it clear an independent failed compensation reported by Apply.
+	if evidence.Rollback != "incomplete" {
+		evidence.Rollback = "completed_unverified"
+	}
 	return stlerr.WithEvidence(original, evidence)
 }
 

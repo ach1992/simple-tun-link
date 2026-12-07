@@ -58,6 +58,9 @@ func (e *Engine) CreateWireGuardSender(ctx context.Context, desired domain.Link,
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, "create_wireguard", string(desired.ID), "", "cannot load saved Link identities", err)
 	}
+	if err := LocalHostRecoveryRequired(snapshot, desired.ID, "create_wireguard"); err != nil {
+		return Result{}, err
+	}
 	// Optional provider absence check, before protected material or
 	// pending intent is published. Legacy Create retains its own rules.
 	if err := checkSavedPrecondition(ctx, snapshot, desired.ID, "create_wireguard"); err != nil {

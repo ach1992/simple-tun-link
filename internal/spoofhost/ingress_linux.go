@@ -12,12 +12,15 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	spoofcarrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // managedIngress is an operator-opt-in, Link-owned INPUT allow; default firewall
@@ -115,18 +118,7 @@ func (r managedIngress) args(link domain.Link) ([]string, string, error) {
 	args = append(args, "-m", "comment", "--comment", marker, "-j", "ACCEPT")
 	return args, marker, nil
 }
-func readOwnedMarkerCount(output, marker string) int {
-	count := 0
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] == "--comment" && strings.Trim(fields[i+1], "\"'") == marker {
-				count++
-			}
-		}
-	}
-	return count
-}
+func readOwnedMarkerCount(output, marker string) int { return linux.InputMarkerCount(output, marker) }
 
 // PreflightIngressPrerequisites is read-only. It runs before writing a
 // confidential Setup Code so unavailable firewall backends do not create
@@ -181,30 +173,45 @@ func runIngress(ctx context.Context, args ...string) (string, error) {
 	}
 	return string(bytes), nil
 }
+
+type ingressRunner func(context.Context, ...string) (string, error)
+
 func checkIngress(ctx context.Context, link domain.Link, r managedIngress) (bool, error) {
+	return checkIngressWith(ctx, runIngress, link, r)
+}
+
+func checkIngressWith(ctx context.Context, run ingressRunner, link domain.Link, r managedIngress) (bool, error) {
+	present, _, err := inspectIngressRule(ctx, run, link, r)
+	return present, err
+}
+
+func inspectIngressRule(ctx context.Context, run ingressRunner, link domain.Link, r managedIngress) (bool, string, error) {
 	args, marker, err := r.args(link)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	_, checkErr := runIngress(ctx, append([]string{"-C", "INPUT"}, args...)...)
-	listing, inspectErr := runIngress(ctx, "-S", "INPUT")
+	_, checkErr := run(ctx, append([]string{"-C", "INPUT"}, args...)...)
+	listing, inspectErr := run(ctx, "-S", "INPUT")
 	if inspectErr != nil {
-		return false, fmt.Errorf("inspect exact Spoof INPUT firewall: %w", inspectErr)
+		return false, "", fmt.Errorf("inspect exact Spoof INPUT firewall: %w", inspectErr)
+	}
+	if err := linux.ValidateInputInventory(listing); err != nil {
+		return false, "", err
 	}
 	count := readOwnedMarkerCount(listing, marker)
 	if count > 1 {
-		return false, fmt.Errorf("multiple rules with exact Spoof Link firewall ownership marker %s", marker)
+		return false, "", fmt.Errorf("multiple rules with exact Spoof Link firewall ownership marker %s", marker)
 	}
 	if checkErr == nil {
 		if count != 1 {
-			return false, fmt.Errorf("Spoof firewall check succeeded but exact ownership marker absent %s", marker)
+			return false, "", fmt.Errorf("Spoof firewall check succeeded but exact ownership marker absent %s", marker)
 		}
-		return true, nil
+		return true, listing, nil
 	}
 	if count != 0 {
-		return false, fmt.Errorf("Spoof firewall ownership marker exists but exact rule could not be verified: %s: %w", marker, checkErr)
+		return false, "", fmt.Errorf("Spoof firewall ownership marker exists but exact rule could not be verified: %s: %w", marker, checkErr)
 	}
-	return false, nil
+	return false, listing, nil
 }
 func inspectIngress(ctx context.Context, link domain.Link) (exists, ready bool, err error) {
 	rules, err := ingressRules(link)
@@ -245,6 +252,19 @@ func validateIngressDevice(link domain.Link) error {
 	}
 	return validateReceiveBindings(link)
 }
+
+// ingressChange records the observed pre-effect state of every rule we
+// attempt to change, including an operation that returns an ambiguous ACK.
+// The same transaction compensates both additions and removals.
+type ingressChange struct {
+	rule         managedIngress
+	prior        bool
+	priorListing string
+}
+
+// Capture the position of a removed original relative to the INPUT policy
+// and all other rules. Never promote a previously blocked exception to rule
+// one merely because compensation had to recreate it.
 func ensureIngress(ctx context.Context, link domain.Link) (func(context.Context) error, error) {
 	rules, err := ingressRules(link)
 	if err != nil {
@@ -253,122 +273,121 @@ func ensureIngress(ctx context.Context, link domain.Link) (func(context.Context)
 	if len(rules) == 0 {
 		return func(context.Context) error { return nil }, nil
 	}
-	if err = validateIngressDevice(link); err != nil {
+	if err := validateIngressDevice(link); err != nil {
 		return nil, err
 	}
 	snapshot, err := runIngress(ctx, "-S", "INPUT")
 	if err != nil {
 		return nil, fmt.Errorf("inspect INPUT policy before deciding Spoof rule changes: %w", err)
 	}
-	var created []managedIngress
-	undo := func(c context.Context) error {
-		var problems []error
-		for i := len(created) - 1; i >= 0; i-- {
-			if e := removeIngressRule(c, link, created[i]); e != nil {
-				problems = append(problems, e)
-			}
-		}
-		return errors.Join(problems...)
+	return applyIngressChanges(ctx, runIngress, link, rules, func(r managedIngress) (bool, error) {
+		return needsIngressException(snapshot, link, r)
+	})
+}
+
+func removeIngress(ctx context.Context, link domain.Link) (func(context.Context) error, error) {
+	rules, err := ingressRules(link)
+	if err != nil {
+		return nil, err
 	}
-	for _, r := range rules {
-		required, e := needsIngressException(snapshot, link, r)
-		if e != nil {
-			return nil, errors.Join(e, undo(context.WithoutCancel(ctx)))
-		}
-		present, e := checkIngress(ctx, link, r)
-		if e != nil {
-			return nil, errors.Join(e, undo(context.WithoutCancel(ctx)))
-		}
-		if !required {
-			// A permissive host must not accumulate unnecessary Link
-			// exceptions. Reconcile only rules attributed to this Link.
-			if present {
-				if e = removeIngressRule(ctx, link, r); e != nil {
-					return nil, errors.Join(e, undo(context.WithoutCancel(ctx)))
+	return applyIngressChanges(ctx, runIngress, link, rules, func(managedIngress) (bool, error) { return false, nil })
+}
+
+// applyIngressChanges runs under the caller's canonical Link/resource lock.
+// A failed command is not proof of absence or presence; remember its prior
+// exact rule before dispatch and independently read it back during undo.
+func applyIngressChanges(ctx context.Context, run ingressRunner, link domain.Link, rules []managedIngress, wanted func(managedIngress) (bool, error)) (func(context.Context) error, error) {
+	var changes []ingressChange
+	undo := func(c context.Context) error {
+		var failures []error
+		for i := len(changes) - 1; i >= 0; i-- {
+			change := changes[i]
+			current, listing, err := inspectIngressRule(c, run, link, change.rule)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			position := 1
+			if change.prior {
+				_, marker, markerErr := change.rule.args(link)
+				if markerErr != nil {
+					failures = append(failures, markerErr)
+					continue
+				}
+				originalPosition, originalOthers := linux.InputRulePosition(change.priorListing, marker)
+				currentPosition, currentOthers := linux.InputRulePosition(listing, marker)
+				if originalPosition == 0 || !slices.Equal(originalOthers, currentOthers) ||
+					(current && originalPosition != currentPosition) {
+					failures = append(failures, errors.New("original INPUT rule ordering cannot be verified; preserve current rules"))
+					continue
+				}
+				position = originalPosition
+			}
+			if current == change.prior {
+				continue
+			}
+			if err = writeIngressPresence(c, run, link, change.rule, change.prior, true, position); err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if change.prior {
+				_, verifiedListing, verifyErr := inspectIngressRule(c, run, link, change.rule)
+				if verifyErr != nil || strings.TrimSpace(verifiedListing) != strings.TrimSpace(change.priorListing) {
+					failures = append(failures, errors.Join(verifyErr, errors.New("original INPUT rule ordering was not restored")))
 				}
 			}
+		}
+		return errors.Join(failures...)
+	}
+	fail := func(original error) (func(context.Context) error, error) {
+		// Reuse the Engine's bounded independent cleanup semantics even
+		// when an internal adapter must compensate before returning Apply.
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := undo(c); err != nil {
+			return nil, stlerr.Wrap(stlerr.CodeRollback, "spoof_ingress", string(link.ID), "spoof", "managed Spoof ingress rollback incomplete", errors.Join(original, err))
+		}
+		return nil, original
+	}
+	for _, r := range rules {
+		required, err := wanted(r)
+		if err != nil {
+			return fail(err)
+		}
+		present, listing, err := inspectIngressRule(ctx, run, link, r)
+		if err != nil {
+			return fail(err)
+		}
+		if present == required {
 			continue
 		}
-		if present {
-			continue
-		}
-		args, _, e := r.args(link)
-		if e != nil {
-			return nil, errors.Join(e, undo(context.WithoutCancel(ctx)))
-		}
-		// Prepend *only* this specific Link's permitted listener tuple before
-		// pre-existing DROP rules. Strictly opt-in and fully reversible.
-		if _, e = runIngress(ctx, append([]string{"-I", "INPUT", "1"}, args...)...); e != nil {
-			// Ambiguous add: verify whether exact rule now exists before undo.
-			if installed, checkErr := checkIngress(context.WithoutCancel(ctx), link, r); checkErr == nil && installed {
-				created = append(created, r)
-			}
-			return nil, errors.Join(fmt.Errorf("apply managed Spoof INPUT rule: %w", e), undo(context.WithoutCancel(ctx)))
-		}
-		created = append(created, r)
-		if installed, e := checkIngress(ctx, link, r); e != nil || !installed {
-			return nil, errors.Join(fmt.Errorf("verify managed Spoof INPUT rule: installed=%v: %w", installed, e), undo(context.WithoutCancel(ctx)))
+		changes = append(changes, ingressChange{rule: r, prior: present, priorListing: listing})
+		if err := writeIngressPresence(ctx, run, link, r, required, false, 1); err != nil {
+			return fail(err)
 		}
 	}
 	return undo, nil
 }
-func removeIngressRule(ctx context.Context, link domain.Link, r managedIngress) error {
-	installed, err := checkIngress(ctx, link, r)
-	if err != nil {
-		return err
-	}
-	if !installed {
-		return nil
-	}
+
+// Only exact Link-owned INPUT rules are mutated. Rollback tolerates a lost
+// ACK only if independent readback proves the requested compensation. Apply
+// itself still reports a command failure, so it never publishes a false success.
+func writeIngressPresence(ctx context.Context, run ingressRunner, link domain.Link, r managedIngress, present, compensating bool, position int) error {
 	args, _, err := r.args(link)
 	if err != nil {
 		return err
 	}
-	if _, err = runIngress(ctx, append([]string{"-D", "INPUT"}, args...)...); err != nil {
-		return err
+	prefix := []string{"-D", "INPUT"}
+	if present {
+		prefix = []string{"-I", "INPUT", strconv.Itoa(position)}
 	}
-	if still, verifyErr := checkIngress(ctx, link, r); verifyErr != nil || still {
-		return fmt.Errorf("remove exact Spoof firewall ownership unverified: present=%t err=%v", still, verifyErr)
+	_, commandErr := run(ctx, append(prefix, args...)...)
+	if commandErr != nil && !compensating {
+		return commandErr
 	}
-	return nil
-}
-func removeIngress(ctx context.Context, link domain.Link) error {
-	rules, err := ingressRules(link)
-	if err != nil {
-		return err
+	actual, readErr := checkIngressWith(ctx, run, link, r)
+	if readErr == nil && actual == present {
+		return nil
 	}
-	var removed []managedIngress
-	for _, r := range rules {
-		exists, e := checkIngress(ctx, link, r)
-		if e != nil {
-			return errors.Join(e, restoreIngress(ctx, link, removed))
-		}
-		if !exists {
-			continue
-		}
-		if e = removeIngressRule(ctx, link, r); e != nil {
-			return errors.Join(e, restoreIngress(ctx, link, removed))
-		}
-		removed = append(removed, r)
-	}
-	return nil
-}
-func restoreIngress(ctx context.Context, link domain.Link, prior []managedIngress) error {
-	var failures []error
-	for _, r := range prior {
-		present, err := checkIngress(context.WithoutCancel(ctx), link, r)
-		if err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		if present {
-			continue
-		}
-		args, _, _ := r.args(link)
-		_, err = runIngress(context.WithoutCancel(ctx), append([]string{"-I", "INPUT", "1"}, args...)...)
-		if err != nil {
-			failures = append(failures, err)
-		}
-	}
-	return errors.Join(failures...)
+	return errors.Join(commandErr, readErr, fmt.Errorf("exact Spoof INPUT rule presence not verified: wanted=%t", present))
 }
