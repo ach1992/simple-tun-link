@@ -42,7 +42,7 @@ expect {
   timeout { puts stderr "IPSEC_EXISTING_MENU=VENDOR_STOP_NOT_ATTESTED"; exit 25 }
 }
 expect {
-  -re {Selected prerequisites verified; continuing the same tunnel Create} {
+  -re {Selected prerequisites verified; continuing the selected Link operation \(Link confirmation is separate\)\.} {
     puts "IPSEC_REAL_EXISTING_VENDOR_PRIVATE_ADMISSION=PASS"
   }
   timeout { puts stderr "IPSEC_EXISTING_MENU=PRIVATE_SERVICE_NOT_READY"; exit 26 }
