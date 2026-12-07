@@ -33,7 +33,7 @@ func TestHelperStartCompensationGeneration(t *testing.T) {
 	}{
 		{"acknowledged", true, created, false, 1, false},
 		{"replacement", true, created, true, 0, true},
-		{"failed-before-effect", false, empty, false, 0, false},
+		{"failed-before-effect-unconfirmed", false, empty, false, 0, true},
 		{"lost-start-ack", false, created, false, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,17 +51,19 @@ func TestHelperStartCompensationGeneration(t *testing.T) {
 				stop: func(context.Context, domain.Link) error {
 					stops++
 					current = empty
-					return errors.New("stop ACK lost after verified deletion")
+					return nil
 				},
 			}
 			undo, err := h.startOwned(context.Background(), domain.Link{}, empty)
-			if (err == nil) != tc.ack || undo == nil {
+			if (err == nil) != tc.ack || (undo != nil) != tc.ack {
 				t.Fatalf("start=%v undo present=%v", err, undo != nil)
 			}
 			if tc.replace {
 				current.HelperInvocationID = "replacement"
 			}
-			err = undo(context.Background())
+			if undo != nil {
+				err = undo(context.Background())
+			}
 			if stops != tc.wantStops || (err != nil) != tc.wantIncomplete {
 				t.Fatalf("stops=%d error=%v", stops, err)
 			}
@@ -84,8 +86,8 @@ func TestHelperStopCompensationOnlyRestoresProvenVacancy(t *testing.T) {
 		wantIncomplete          bool
 	}{
 		{"success-compensation", original, original, empty, true, 1, 1, false},
-		{"lost-stop-ack-after-effect", original, original, empty, false, 1, 1, false},
-		{"failed-before-effect", original, original, original, false, 0, 1, false},
+		{"lost-stop-ack-after-effect", original, original, empty, false, 0, 1, true},
+		{"failed-before-effect-unconfirmed", original, original, original, false, 0, 1, true},
 		{"replacement-after-stop", original, original, replacement, false, 0, 1, true},
 		{"replacement-before-dispatch", original, replacement, replacement, false, 0, 0, true},
 		{"inactive-definition-not-restarted", spoofbackend.HostObservation{UnitExists: true, UnitOwned: true}, spoofbackend.HostObservation{UnitExists: true, UnitOwned: true}, empty, false, 0, 1, true},

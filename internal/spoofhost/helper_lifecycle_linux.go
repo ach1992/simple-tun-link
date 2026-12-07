@@ -38,7 +38,7 @@ func helperUncertain(link domain.Link, detail string, cause error) error {
 	return stlerr.Wrap(stlerr.CodeRollback, "spoof_runtime", string(link.ID), "spoof", detail, errors.Join(cause, core.ErrIndeterminateHostEffect))
 }
 
-// waitVacant always inspects after dispatch, including an error ACK. A
+// waitVacant verifies absence after a completed systemd job. A
 // replacement or orphan is never a reason to issue another stop.
 func (h helperLifecycle) waitVacant(ctx context.Context, link domain.Link) (spoofbackend.HostObservation, error) {
 	for i := 0; i < 40; i++ {
@@ -88,20 +88,22 @@ func (h helperLifecycle) startOwned(ctx context.Context, link domain.Link, befor
 			(started.InterfaceExists && (!now.InterfaceExists || now.InterfaceIndex != started.InterfaceIndex)) {
 			return helperUncertain(link, "started helper/TUN generation uncertain", nil)
 		}
-		stopErr := h.stop(c, link)
+		if err := h.stop(c, link); err != nil {
+			return helperUncertain(link, "started helper stop job outcome uncertain", err)
+		}
 		_, err = h.waitVacant(c, link)
 		if err != nil {
-			return helperUncertain(link, "started helper rollback did not prove vacancy", errors.Join(stopErr, err))
+			return helperUncertain(link, "started helper rollback did not prove vacancy", err)
 		}
 		if before.UnitExists {
 			return helperUncertain(link, "prior inactive helper definition was not restored", nil)
 		}
 		return nil
 	}
-	// Even an error ACK may follow successful systemd dispatch. The callback
-	// will reobserve with the Engine's cancellation-detached cleanup context.
+	// A failed command can leave a queued systemd job. A momentary vacant
+	// or unchanged observation is not a completed-job acknowledgement.
 	if err := h.start(ctx, link, before.UnitExists); err != nil {
-		return undo, err
+		return nil, helperUncertain(link, "Spoof start job outcome uncertain", err)
 	}
 	for i := 0; i < 50; i++ {
 		now, err := h.observe(ctx, link)
@@ -134,8 +136,8 @@ func (h helperLifecycle) stopOwned(ctx context.Context, link domain.Link, before
 	if !helperOwned(before) {
 		return nil, errors.New("original helper/TUN ownership unverified")
 	}
-	// A failed stop may have removed the original unit. Recovery compares
-	// against the prior exact observed generation, not just the unit name.
+	// Compensate a completed stop only. Recovery compares against the
+	// prior exact observed generation, not just the unit name.
 	undo := func(c context.Context) error {
 		now, err := h.observe(c, link)
 		if err != nil {
@@ -164,7 +166,7 @@ func (h helperLifecycle) stopOwned(ctx context.Context, link domain.Link, before
 		return nil, helperUncertain(link, "original helper changed before stop dispatch", err)
 	}
 	if err := h.stop(ctx, link); err != nil {
-		return undo, err
+		return nil, helperUncertain(link, "Spoof stop job outcome uncertain", err)
 	}
 	if _, err := h.waitVacant(ctx, link); err != nil {
 		return undo, fmt.Errorf("Spoof stop vacancy unverified: %w", err)
