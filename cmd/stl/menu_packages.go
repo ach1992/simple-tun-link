@@ -18,6 +18,7 @@ import (
 
 	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"golang.org/x/sys/unix"
 )
 
 //go:embed canonical-installer.sh
@@ -32,6 +33,8 @@ func selectedPackageBackends(selected tunnelOption) string {
 		return "native"
 	case domain.BackendWireGuard:
 		return "native,wireguard"
+	case domain.BackendWireGuardWSS:
+		return "native,wss"
 	case domain.BackendWireGuardQUIC:
 		return "native,quic"
 	case domain.BackendIPsec:
@@ -41,6 +44,37 @@ func selectedPackageBackends(selected tunnelOption) string {
 	default:
 		return ""
 	}
+}
+
+// Both inventory and execution use the same exact backend/mode selection.
+// The installer independently observes the running kernel and resolves the
+// distro provider; neither the menu nor caller supplies a package name.
+func selectedPackageArgs(action string, selected tunnelOption) []string {
+	args := []string{action, "--backends", selectedPackageBackends(selected)}
+	modules := plainRequiredModules(selected)
+	switch selected.backend {
+	case domain.BackendWireGuard, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC:
+		modules = []string{"wireguard"}
+	}
+	if len(modules) != 0 {
+		args = append(args, "--kernel-modules", strings.Join(modules, ","))
+	}
+	return args
+}
+
+func selectedRunningKernelPackage(selected tunnelOption, distribution string) string {
+	if distribution != "ubuntu" || len(selectedPackageArgs("requirements", selected)) == 3 {
+		return ""
+	}
+	var kernel unix.Utsname
+	if unix.Uname(&kernel) != nil {
+		return ""
+	}
+	release := unix.ByteSliceToString(kernel.Release[:])
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9.+-]*$`).MatchString(release) {
+		return ""
+	}
+	return "linux-modules-extra-" + release
 }
 
 type selectedPackagePreview struct {
@@ -100,6 +134,9 @@ func packageInventoryFailure(stderr string, ctxErr error) error {
 	case aptReason == "apt_index_unverified":
 		issue.reason = "apt_index_unverified"
 		issue.next = "Inspect signed APT repositories, available indexes and apt-cache policy (read-only); no preparation was started."
+	case strings.HasPrefix(message, "installed running-kernel module provider "):
+		issue.reason = "kernel_module_provider_incomplete"
+		issue.next = "Inspect uname -r, /boot/config for the running kernel, modinfo and the exact installed module provider package. Repair package integrity explicitly; no automatic reinstall or kernel upgrade."
 	case strings.HasPrefix(message, "installed selected prerequisite ") && strings.Contains(message, " is unusable;"):
 		issue.reason = "installed_prerequisite_unusable"
 		issue.next = "A selected dependency is installed but its command could not pass a read-only availability check. Inspect the installed tool's normal --version / -V interface and root-controlled executable location; repair it explicitly if broken. STL will not reinstall or upgrade it automatically."
@@ -214,7 +251,7 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 	}
 	defer func() { _ = stdout.Close(); _ = os.Remove(stdout.Name()) }()
 	diagnostics := &packagePreviewDiagnostics{terminal: terminal}
-	runErr := runner(ctx, stdout, diagnostics, "requirements", "--backends", choice)
+	runErr := runner(ctx, stdout, diagnostics, selectedPackageArgs("requirements", selected)...)
 	if runErr != nil {
 		return selectedPackagePreview{}, packageInventoryFailure(string(diagnostics.tail), ctx.Err())
 	}
@@ -222,6 +259,7 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 		return selectedPackagePreview{}, unavailablePackageInventory()
 	}
 	var plan selectedPackagePreview
+	var distribution string
 	seen := map[string]bool{}
 	reader := bufio.NewReader(stdout)
 	for {
@@ -248,6 +286,8 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 			return selectedPackagePreview{}, invalidPackageInventory()
 		}
 		switch key {
+		case "distribution":
+			distribution = value
 		case "packages":
 			plan.packages = value
 		case "missing_packages":
@@ -269,6 +309,9 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 	allowed := map[string]bool{"iproute2": true, "iptables": true, "kmod": true,
 		"wireguard-tools": true, "nftables": true, "charon-systemd": true,
 		"strongswan-swanctl": true, "libstrongswan-standard-plugins": true}
+	if name := selectedRunningKernelPackage(selected, distribution); name != "" {
+		allowed[name] = true
+	}
 	for _, name := range strings.Fields(plan.packages) {
 		if !allowed[name] {
 			return selectedPackagePreview{}, invalidPackageInventory()
@@ -469,9 +512,8 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		if len(refreshed.aptInstall) > 16*1024 {
 			planFlag, planValue = "--expected-apt-plan-sha256", refreshed.aptDigest
 		}
-		if err := ops.install(prepCtx, childStdout, childStderr, "prepare",
-			"--backends", selectedPackageBackends(selected), "--expected-missing", refreshed.missing,
-			planFlag, planValue); err != nil {
+		args := append(selectedPackageArgs("prepare", selected), "--expected-missing", refreshed.missing, planFlag, planValue)
+		if err := ops.install(prepCtx, childStdout, childStderr, args...); err != nil {
 			childOutput.failure(out, "prepare", err, prepCtx)
 			menuNotice(out, "FAILED", "Package preparation incomplete or denied. APT/vendor changes may persist after an attempted transaction; inspect and reconcile before retry.")
 			menuField(out, "NEXT ACTION", "Inspect dpkg --audit and current APT processes (read-only). Reconcile any partial transaction before a NEW PREPARE; never retry blindly.")
@@ -534,7 +576,7 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 			*original = *options
 		}
 	}
-	menuNotice(out, "OK", "Selected prerequisites verified; continuing the same tunnel Create (Link confirmation is separate).")
+	menuNotice(out, "OK", "Selected prerequisites verified; continuing the selected Link operation (Link confirmation is separate).")
 	return menuPackagePreparation{canContinue: true, approvedSelectedPlan: true, selected: selected}
 }
 

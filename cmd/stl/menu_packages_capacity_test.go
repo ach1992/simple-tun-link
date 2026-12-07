@@ -38,7 +38,7 @@ func TestLongAPTPlanApprovalUsesExactSHAWithoutTruncation(t *testing.T) {
 		canPrepare: func(io.Reader, io.Writer) bool { return true },
 		install: func(_ context.Context, _, _ io.Writer, args ...string) error {
 			installs++
-			expected := []string{"prepare", "--backends", "native", "--expected-missing", "iproute2",
+			expected := []string{"prepare", "--backends", "native", "--kernel-modules", "ip_gre", "--expected-missing", "iproute2",
 				"--expected-apt-plan-sha256", sha}
 			if !slices.Equal(args, expected) {
 				t.Fatalf("large plan was truncated or unauthorized: %q", args)

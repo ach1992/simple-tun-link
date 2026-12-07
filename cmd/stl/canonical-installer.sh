@@ -13,18 +13,20 @@ Usage:
   install.sh update --version vX.Y.Z [--prefix /usr/local]
   install.sh install|update --bundle /path/to/release-bundle [--prefix /usr/local]
   install.sh install --auto-stable --bundle /path/to/verified-local-bundle [--prefix /usr/local]
-  install.sh install|update --version vX.Y.Z [--backends native,wireguard,quic,ipsec,masque]
+  install.sh install|update --version vX.Y.Z [--backends native,wireguard,wss,quic,ipsec,masque]
   install.sh install|update --bundle /path/to/release-bundle [--prefix /usr/local] [--backends all]
-  install.sh requirements [--backends native,wireguard,quic,ipsec,masque] [--os-release-file /path/to/read-only-fixture]
-  install.sh prepare --backends native|wireguard|quic|ipsec|masque|all [--expected-missing '...'] [--expected-apt-plan '...' | --expected-apt-plan-sha256 SHA256]
+  install.sh requirements [--backends native,wireguard,wss,quic,ipsec,masque] [--os-release-file /path/to/read-only-fixture]
+  install.sh prepare --backends native|wireguard|wss|quic|ipsec|masque|all [--expected-missing '...'] [--expected-apt-plan '...' | --expected-apt-plan-sha256 SHA256]
   install.sh uninstall [--prefix /usr/local] [--retire-owned-restore]
 
-The default backend selection is native (GRE/IPIP). Add wireguard, quic,
+The default backend selection is native (GRE/IPIP). Add wireguard, wss, quic,
 ipsec or masque explicitly to prepare only the selected dependencies.
 MASQUE needs iproute2, without an external helper package. "all" selects all.
 IPsec on a verified clean systemd host may be prepared after a fresh, exact
 package/dependency PREPARE consent. Distribution hooks can temporarily
 start/enable a newly introduced strongSwan vendor service.
+The internal --kernel-modules option is used for selected running-kernel
+requirements and exact-plan PREPARE (no kernel upgrade or module insertion).
 The prepare action installs only missing selected packages on an existing,
 installer-owned /usr/local/bin/stl, without replacing STL or modifying Links.
 Only the proven transaction-created vendor strongSwan service may be stopped
@@ -528,6 +530,8 @@ auto_stable=0
 retire_owned_restore=0
 backends=native
 backends_supplied=0
+selected_kernel_modules=
+kernel_modules_supplied=0
 os_release_fixture=
 expected_missing=
 expected_missing_supplied=0
@@ -549,6 +553,7 @@ while [[ $# -gt 0 ]]; do
     --retire-owned-restore) [[ $retire_owned_restore == 0 ]] || usage; retire_owned_restore=1; shift ;;
     --prefix) [[ $# -ge 2 ]] || usage; prefix=$2; shift 2 ;;
     --backends) [[ $# -ge 2 && $backends_supplied == 0 ]] || usage; backends=$2; backends_supplied=1; shift 2 ;;
+    --kernel-modules) [[ $# -ge 2 && $kernel_modules_supplied == 0 ]] || usage; selected_kernel_modules=$2; kernel_modules_supplied=1; shift 2 ;;
     --os-release-file) [[ $# -ge 2 && -z $os_release_fixture ]] || usage; os_release_fixture=$2; shift 2 ;;
     --expected-missing) [[ $# -ge 2 && $expected_missing_supplied == 0 ]] || usage; expected_missing=$2; expected_missing_supplied=1; shift 2 ;;
     --expected-apt-plan) [[ $# -ge 2 && $expected_apt_plan_supplied == 0 ]] || usage; expected_apt_plan=$2; expected_apt_plan_supplied=1; shift 2 ;;
@@ -588,6 +593,7 @@ if [[ -n $release_base ]]; then
 fi
 [[ $retire_owned_restore == 0 || $action == uninstall ]] || usage
 [[ $action == requirements || -z $os_release_fixture ]] || usage
+[[ $kernel_modules_supplied == 0 || $action == requirements || $action == prepare ]] || usage
 [[ $action == prepare || ( $expected_missing_supplied == 0 && $expected_apt_plan_supplied == 0 && $expected_apt_plan_sha256_supplied == 0 ) ]] || usage
 [[ $expected_apt_plan_supplied == 0 || $expected_apt_plan_sha256_supplied == 0 ]] || usage
 [[ $action != prepare || $prefix == /usr/local ]] || fail 'package preparation is allowed only for the installer-owned /usr/local installation'
@@ -637,6 +643,7 @@ select_packages() {
   local -a requested=()
   want_native=0
   want_wg=0
+  want_wss=0
   want_quic=0
   want_ipsec=0
   want_masque=0
@@ -649,6 +656,7 @@ select_packages() {
     case "$item" in
       native) [[ $want_native == 0 ]] || usage; want_native=1 ;;
       wireguard) [[ $want_wg == 0 ]] || usage; want_wg=1 ;;
+      wss) [[ $want_wss == 0 ]] || usage; want_wss=1 ;;
       quic) [[ $want_quic == 0 ]] || usage; want_quic=1 ;;
       ipsec) [[ $want_ipsec == 0 ]] || usage; want_ipsec=1 ;;
       masque) [[ $want_masque == 0 ]] || usage; want_masque=1 ;;
@@ -656,6 +664,7 @@ select_packages() {
         [[ ${#requested[@]} == 1 ]] || usage
         want_native=1
         want_wg=1
+        want_wss=1
         want_quic=1
         want_ipsec=1
         want_masque=1
@@ -668,15 +677,126 @@ select_packages() {
   # /dev/net/tun are checked at runtime; replacing init is not an APT fix.
   # Other backends retain their existing native networking/module baseline.
   packages=(iproute2)
-  if [[ $want_native == 1 || $want_wg == 1 || $want_quic == 1 || $want_ipsec == 1 ]]; then
+  if [[ $want_native == 1 || $want_wg == 1 || $want_wss == 1 || $want_quic == 1 || $want_ipsec == 1 ]]; then
     packages+=(iptables kmod)
   fi
-  [[ $want_quic == 0 ]] || want_wg=1
+  [[ $want_wss == 0 && $want_quic == 0 ]] || want_wg=1
   [[ $want_wg == 0 ]] || packages+=(wireguard-tools)
-  [[ $want_quic == 0 ]] || packages+=(nftables)
+  [[ $want_wss == 0 && $want_quic == 0 ]] || packages+=(nftables)
   # The standard plugin bundle supplies common cryptographic backends such
   # as OpenSSL/GCM; --no-install-recommends would omit it otherwise.
   [[ $want_ipsec == 0 ]] || packages+=(charon-systemd strongswan-swanctl libstrongswan-standard-plugins)
+}
+
+# Resolve only the module set selected by the caller's backend/mode.
+# Package selection is distinct from loading modules and runtime readiness.
+# Ubuntu splits some configured modules into a running-kernel extra package.
+# No package name is taken from user input or inferred for other distros.
+validate_selected_kernel_modules() {
+  [[ $kernel_modules_supplied == 1 ]] || return 0
+  case "$selected_kernel_modules" in
+    ip_gre|ip_gre,fou|ipip|ipip,fou|l2tp_ip,l2tp_eth)
+      [[ $want_native == 1 ]] || usage ;;
+    wireguard)
+      [[ $want_wg == 1 ]] || usage ;;
+    *) usage ;;
+  esac
+  [[ $action != prepare || ( $expected_missing_supplied == 1 &&
+    ( $expected_apt_plan_supplied == 1 || $expected_apt_plan_sha256_supplied == 1 ) ) ]] ||
+    fail 'kernel package preparation requires explicit exact-plan PREPARE consent'
+}
+
+selected_module_config() {
+  case "$1" in
+    ip_gre) printf CONFIG_NET_IPGRE ;;
+    ipip) printf CONFIG_NET_IPIP ;;
+    fou) printf CONFIG_NET_FOU ;;
+    l2tp_ip) printf CONFIG_L2TP_IP ;;
+    l2tp_eth) printf CONFIG_L2TP_ETH ;;
+    wireguard) printf CONFIG_WIREGUARD ;;
+    *) return 1 ;;
+  esac
+}
+
+# A failing modinfo alone is ambiguous (permissions, incomplete indexes,
+# incompatible kernel, etc.). Only a readable exact-kernel configuration
+# indicating a modular feature AND confirmed absence from the module tree
+# justify asking the canonical signed resolver for an extra-package plan.
+ubuntu_kernel_extra_needed() {
+  local kernel=$1 module=$2 config=$3 module_root=$4 sys_root=$5 symbol matches filename resolved
+  [[ -d $sys_root && -r $sys_root && -x $sys_root &&
+     ! -e $sys_root/$module && -r $config &&
+     -d $module_root && -r $module_root && -x $module_root ]] || return 1
+  symbol=$(selected_module_config "$module") || return 1
+  grep -Fxq "$symbol=m" "$config" || return 1
+  # modinfo can be unavailable on a minimal host. Positive metadata alone
+  # is insufficient, and a readable tree is required independently.
+  # Existing files/symlinks must be investigated rather than reinstalled.
+  if filename=$(modinfo -k "$kernel" -n "$module" 2>/dev/null); then
+    [[ $filename != '(builtin)' ]] || return 1
+    [[ $filename == /* ]] || return 1
+    resolved=$(realpath -m -- "$filename") || return 1
+    [[ $resolved == "$module_root/"* ]] || return 1
+    [[ ! -e $resolved ]] || return 1
+  fi
+  matches=$(find "$module_root" \( \
+    -name "$module.ko" -o -name "$module.ko.*" -o \
+    -name "${module//_/-}.ko" -o -name "${module//_/-}.ko.*" \
+    \) -print -quit 2>/dev/null) || return 1
+  [[ -z $matches ]]
+}
+
+# The live caller supplies only trusted OS paths; separating the inventory
+# seam also permits deterministic tests without touching host module trees.
+select_kernel_extra_package_for() {
+  local kernel=$1 config=$2 module_root=$3 sys_root=$4 module candidate
+  local -a selected_modules=()
+  IFS=',' read -ra selected_modules <<< "$selected_kernel_modules"
+  candidate="linux-modules-extra-$kernel"
+  for module in "${selected_modules[@]}"; do
+    if ubuntu_kernel_extra_needed "$kernel" "$module" "$config" "$module_root" "$sys_root"; then
+      if package_installed "$candidate"; then
+        fail "installed running-kernel module provider $candidate is missing selected module $module; inspect the module tree and package integrity before retrying"
+      fi
+      packages+=("$candidate")
+      return 0
+    fi
+  done
+}
+
+select_kernel_extra_package() {
+  [[ $kernel_modules_supplied == 1 && $os_id == ubuntu ]] || return 0
+  local kernel module_root
+  kernel=$(uname -r) || return 0
+  [[ $kernel =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || return 0
+  module_root=$(realpath -e -- "/lib/modules/$kernel") || return 0
+  select_kernel_extra_package_for "$kernel" "/boot/config-$kernel" "$module_root" /sys/module
+}
+
+# Check the selected running-kernel artifacts after installing its provider.
+# A package status or a filename alone does not establish runtime readiness.
+# Kernel capability/load checks still run in the calling STL operation.
+verify_kernel_extra_modules_for() {
+  local kernel=$1 config=$2 module_root=$3 sys_root=$4 module symbol filename resolved
+  local -a selected_modules=()
+  IFS=',' read -ra selected_modules <<< "$selected_kernel_modules"
+  for module in "${selected_modules[@]}"; do
+    symbol=$(selected_module_config "$module") || return 1
+    grep -Fxq "$symbol=m" "$config" || continue
+    [[ -d $sys_root/$module ]] && continue
+    filename=$(modinfo -k "$kernel" -n "$module" 2>/dev/null) || return 1
+    [[ $filename == /* ]] || return 1
+    resolved=$(realpath -e -- "$filename") || return 1
+    [[ $resolved == "$module_root/"* && -f $resolved && -r $resolved ]] || return 1
+  done
+}
+
+verify_kernel_extra_modules() {
+  local kernel module_root
+  kernel=$(uname -r) || return 1
+  module_root=$(realpath -e -- "/lib/modules/$kernel") || return 1
+  [[ -r /boot/config-$kernel && -d /sys/module ]] || return 1
+  verify_kernel_extra_modules_for "$kernel" "/boot/config-$kernel" "$module_root" /sys/module
 }
 
 package_installed() {
@@ -737,6 +857,9 @@ prerequisite_satisfied() {
     # service and cryptographic plugin admission remains separately verified.
     charon-systemd|strongswan-swanctl|libstrongswan-standard-plugins)
       package_installed "$pkg" ;;
+    linux-modules-extra-*)
+      [[ $os_id == ubuntu && $kernel_modules_supplied == 1 && $pkg == "linux-modules-extra-$(uname -r)" ]] &&
+        package_installed "$pkg" ;;
     *) return 1 ;;
   esac
 }
@@ -1497,6 +1620,7 @@ ipsec_report_interrupted_apt() {
 ensure_packages() {
   local pkg missing_ipsec=0 before_plan
   local -a missing=()
+  select_kernel_extra_package
   for pkg in "${packages[@]}"; do
     prerequisite_satisfied "$pkg" && continue
     if package_installed "$pkg"; then
@@ -1586,6 +1710,12 @@ ensure_packages() {
   fi
   for pkg in "${packages[@]}"; do
     prerequisite_satisfied "$pkg" || fail "selected prerequisite is still unusable after APT: $pkg; repair the actual tool or package before continuing"
+    if [[ $pkg == linux-modules-extra-* ]]; then
+      # Re-evaluate the actual selected module artifacts. A successful APT
+      # exit is not proof that the running kernel's selected modules exist.
+      verify_kernel_extra_modules ||
+        fail "installed running-kernel module provider $pkg did not supply verified selected module artifacts; inspect kernel configuration, modinfo and package integrity"
+    fi
   done
   if [[ $missing_ipsec == 1 ]]; then
     ipsec_normalize_new_vendor
@@ -1593,8 +1723,10 @@ ensure_packages() {
 }
 
 select_packages
+validate_selected_kernel_modules
 if [[ $action == requirements ]]; then
   validate_os "${os_release_fixture:-/etc/os-release}"
+  if [[ -z $os_release_fixture ]]; then select_kernel_extra_package; fi
   printf 'distribution=%s\nversion=%s\nselected_backends=%s\npackages=%s\n'     "$os_id" "$os_version" "$backends" "${packages[*]}"
   # Optional live-host, read-only observation for the binary-embedded menu
   # preparer. A caller-supplied OS fixture must not be mixed with host dpkg.
@@ -1777,7 +1909,7 @@ fi
 # Runtime OS/package effects are not part of STL's binary rollback transaction.
 if [[ $action == prepare ]]; then
   if [[ $expected_missing_supplied == 1 ]]; then
-    expected_missing_pattern='^([a-z0-9-]+( [a-z0-9-]+)*)?$'
+    expected_missing_pattern='^([a-z0-9][a-z0-9.+-]*( [a-z0-9][a-z0-9.+-]*)*)?$'
     [[ $expected_missing =~ $expected_missing_pattern ]] || fail 'untrusted expected missing package set'
   fi
   if [[ $expected_apt_plan_supplied == 1 ]]; then

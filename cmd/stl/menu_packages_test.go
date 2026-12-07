@@ -60,6 +60,8 @@ func TestSelectedPackagePlanIsTypedAndReadOnly(t *testing.T) {
 		{tunnelOption{backend: domain.BackendGRE, mode: domain.EncapFOU}, "native"},
 		{tunnelOption{backend: domain.BackendIPIP, mode: domain.EncapNative}, "native"},
 		{tunnelOption{backend: domain.BackendWireGuard, mode: domain.EncapUDP}, "native,wireguard"},
+		{tunnelOption{backend: domain.BackendWireGuardWSS, mode: domain.EncapUDP}, "native,wss"},
+		{tunnelOption{backend: domain.BackendWireGuardQUIC, mode: domain.EncapUDP}, "native,quic"},
 		{tunnelOption{backend: domain.BackendIPsec, mode: domain.EncapESP}, "native,ipsec"},
 		{tunnelOption{backend: domain.BackendMASQUE, mode: domain.EncapTLS}, "masque"},
 	} {
@@ -665,5 +667,43 @@ func TestMASQUEMissingPackageCannotSkipPreparation(t *testing.T) {
 	if got.canContinue || !strings.Contains(out.String(), "iproute2") ||
 		!strings.Contains(out.String(), "sudo stl menu") {
 		t.Fatalf("missing MASQUE prerequisite was not explained: %+v, %s", got, out.String())
+	}
+}
+
+func TestSelectedKernelProviderPlanContract(t *testing.T) {
+	selected := tunnelOption{backend: domain.BackendL2TPv3, mode: domain.EncapNative}
+	provider := selectedRunningKernelPackage(selected, "ubuntu")
+	if provider == "" {
+		t.Skip("host kernel release has no Ubuntu package-compatible spelling")
+	}
+	for _, tc := range []struct {
+		name, distro, packageName string
+		selected                  tunnelOption
+		ok                        bool
+	}{
+		{"exact selected running kernel", "ubuntu", provider, selected, true},
+		{"different kernel", "ubuntu", provider + "-other", selected, false},
+		{"other distro", "debian", provider, selected, false},
+		{"unrelated backend", "ubuntu", provider, tunnelOption{backend: domain.BackendMASQUE, mode: domain.EncapTLS}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := tc.packageName + "=6.8.0-117.117 wireless-regdb=1.0"
+			runner := func(_ context.Context, out, _ io.Writer, args ...string) error {
+				if tc.selected == selected && !slices.Equal(args, []string{"requirements", "--backends", "native", "--kernel-modules", "l2tp_ip,l2tp_eth"}) {
+					t.Fatalf("wrong selected kernel modules: %v", args)
+				}
+				_, err := fmt.Fprintf(out, "distribution=%s\nversion=24.04\nselected_backends=%s\npackages=iproute2 %s\nmissing_packages=%s\napt_install=%s\napt_install_sha256=%x\n",
+					tc.distro, selectedPackageBackends(tc.selected), tc.packageName, tc.packageName, plan, sha256.Sum256([]byte(plan)))
+				return err
+			}
+			got, err := readSelectedPackagePreviewWithRunner(context.Background(), tc.selected, runner)
+			if tc.ok {
+				if err != nil || got.missing != provider || got.aptInstall != plan {
+					t.Fatalf("selected provider rejected: %+v %v", got, err)
+				}
+			} else if err == nil {
+				t.Fatalf("unselected provider admitted: %+v", got)
+			}
+		})
 	}
 }

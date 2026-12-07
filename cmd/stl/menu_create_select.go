@@ -430,8 +430,8 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			return menuCreateQUIC(input, reader, out, errOut, options)
 		}
 		if value == "6" {
-			// Same kernel WireGuard packages, separately admitted optional WSS.
-			picked := basicTunnelOptions["2"]
+			// WSS uses WireGuard plus the nftables ingress guard.
+			picked := tunnelOption{backend: domain.BackendWireGuardWSS, mode: domain.EncapUDP}
 			prep := menuPrepareSelectedPackages(input, reader, out, errOut, picked, options)
 			if !prep.canContinue {
 				report = menuCapabilitySnapshot(options)
@@ -460,22 +460,14 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				continue
 			}
 		}
-		packagePrep := menuPrepareSelectedPackages(input, reader, out, errOut, picked, options)
-		if !packagePrep.canContinue {
+		ready, refreshed := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, report)
+		if !ready {
 			report = menuCapabilitySnapshot(options)
 			menuAcknowledge(input, reader, out)
 			continue
 		}
-		if picked.backend == domain.BackendGRE || picked.backend == domain.BackendIPIP || picked.backend == domain.BackendL2TPv3 {
-			ready, refreshed := menuPrepareSelectedModules(input, reader, out, options, picked, report, packagePrep)
-			if !ready {
-				report = menuCapabilitySnapshot(options)
-				menuAcknowledge(input, reader, out)
-				continue
-			}
-			if refreshed != nil {
-				report = refreshed
-			}
+		if refreshed != nil {
+			report = refreshed
 		}
 		menuScreen(out, "New tunnel / setup")
 		switch picked.backend {

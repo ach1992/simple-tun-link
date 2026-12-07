@@ -144,7 +144,12 @@ encapsulations/IPsec remain discoverable.
   encapsulation/ports, endpoint-local MTU and effects. Selected missing
   trusted prerequisites can be prepared through one scoped, freshly
   confirmed `PREPARE` plan; actual Create/Import still needs a separate
-  `YES`. A real existing official `strongswan.service` may be
+  `YES`. The installed root-terminal Quick Link import reuses the same
+  selected preparation after receiver validation, and repeats the redacted
+  Link review before YES. Active saved plain-tunnel Repair likewise reuses
+  PREPARE before its separate REPAIR confirmation; paused Links and MTU-only
+  edits do not trigger that preparation. A real existing official
+  `strongswan.service` may be
   stopped/disabled only through the **separate** exact
   `STOP strongswan.service` prompt, warning about immediate VPN
   disruption and independently verified ownership. Foreign or unknown

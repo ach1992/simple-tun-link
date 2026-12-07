@@ -206,7 +206,9 @@ grep -Fxq -- "version=$version" "$stage/bundle/BUILD-MANIFEST.txt" &&
 # bundle checks and rollback. No out-of-lock probe of the existing record,
 # and no silent replacement of a different installed Stable.
 core_backends=native,wireguard
+[[ $enable_wss == 0 ]] || core_backends=native,wss
 [[ $enable_quic == 0 ]] || core_backends=native,quic
+if [[ $enable_wss == 1 && $enable_quic == 1 ]]; then core_backends=native,wss,quic; fi
 operation=install
 [[ $explicit_update == 0 ]] || operation=update
 bash "$stage/bundle/install.sh" "$operation" --bundle "$stage/bundle" \

@@ -24,6 +24,16 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 		fmt.Fprintln(errOut, "Repair and Edit require an interactive terminal; use stl link repair or stl link set-mtu with --confirm for automation. No changes made.")
 		return 2
 	}
+	// A repair of an active committed plain tunnel can need the same
+	// module/package preparation as Create, e.g. after a kernel update.
+	// Keep paused Links, MTU-only edits, and unsupported preparations on
+	// their existing Engine path; do not provision unrelated services.
+	picked := tunnelOption{backend: selected.Backend, mode: selected.Encapsulation}
+	if !editMTU && !record.Paused && len(plainRequiredModules(picked)) != 0 && menuCanUpdateNow(input, out) {
+		if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options)); !ready {
+			return 4
+		}
+	}
 	title, operation, confirmation := "Repair tunnel / preview", "link_repair", "REPAIR"
 	if editMTU {
 		title, operation, confirmation = "Edit MTU / preview", "link_set_mtu", "APPLY"
@@ -92,7 +102,7 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 	fmt.Fprintf(out, "To confirm, type %s (Enter cancels): ", menuActionToken(out, confirmation))
 	answer, err := readMenuAnswer(reader)
 	if errors.Is(err, io.EOF) || err == nil && answer != confirmation {
-		menuNotice(out, "INFO", "Operation cancelled. No changes made.")
+		menuNotice(out, "INFO", "Operation cancelled. No Link changes made; separately approved prerequisite changes may remain.")
 		return 0
 	}
 	if err != nil {

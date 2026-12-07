@@ -20,7 +20,8 @@ Runtime preflight is authoritative for actual backend capability on a host.
   extended-security archives where applicable.
 - Selected prerequisite planning: native GRE/IPIP/L2TPv3 installs/verifies
   iproute2, iptables and kmod (module introspection and explicit on-demand
-  module loading). Optional WireGuard selects wireguard-tools; optional
+  module loading). Optional WireGuard selects wireguard-tools; WSS and QUIC
+  also select nftables for the scoped ingress guard; optional
   IPsec selects charon-systemd, strongswan-swanctl and
   libstrongswan-standard-plugins (OpenSSL/GCM) explicitly to avoid
   surprising an existing strongSwan daemon. Only missing packages are requested from the distro's configured,
@@ -60,6 +61,12 @@ operator explicitly approves selected kernel-module preparation. A
 successful local interface and peer ping on a given test host do not
 guarantee that a provider transports **IP protocol 115** in the wild.
 Unlike IPsec and WireGuard, this method has no authentication/encryption.
+
+Ubuntu minimal kernels can omit configured L2TPv3 modules. The selected
+package inventory can resolve a matching signed running-kernel provider
+before module loading; see [installation and runtime ownership](INSTALL.md#installation-and-runtime-ownership).
+A package or module artifact alone does not prove local kernel operation.
+A different installed kernel must be assessed separately before boot.
 
 ### WireGuard
 

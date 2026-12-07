@@ -14,32 +14,12 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/maintenance"
 )
 
-// The menu may only prepare explicitly selected, already-published GRE/IPIP
+// The menu may only prepare explicitly selected, already-published plain-tunnel
 // kernel drivers. It must never use arbitrary user-provided module names.
 // Loading a module is a host-wide side effect, but does not install packages,
 // create a tunnel, change State, edit systemd, or establish host support.
 func plainRequiredModules(selected tunnelOption) []string {
-	switch selected.backend {
-	case domain.BackendL2TPv3:
-		if selected.mode == domain.EncapNative {
-			return []string{"l2tp_ip", "l2tp_eth"}
-		}
-	case domain.BackendGRE:
-		switch selected.mode {
-		case domain.EncapNative:
-			return []string{"ip_gre"}
-		case domain.EncapFOU, domain.EncapGUE:
-			return []string{"ip_gre", "fou"}
-		}
-	case domain.BackendIPIP:
-		switch selected.mode {
-		case domain.EncapNative:
-			return []string{"ipip"}
-		case domain.EncapFOU, domain.EncapGUE:
-			return []string{"ipip", "fou"}
-		}
-	}
-	return nil
+	return linux.CommittedLinkKernelModules(domain.Link{Backend: selected.backend, Encapsulation: selected.mode})
 }
 
 // A failed capability query never justifies speculative modprobe. Examine
@@ -96,6 +76,22 @@ func plainModuleCandidates(selected tunnelOption, report linux.CapabilityReport,
 		return nil, "Failed host inspection cannot safely be repaired by module loading"
 	}
 	return missing, ""
+}
+
+// Guided operations share the selected package and native module preparation
+// sequence. The final Link operation still has its own confirmation and
+// authoritative Engine admission. No global backend preparation is needed.
+func menuPrepareSelectedTunnel(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
+	options *runtimeOptions, selected tunnelOption, report linux.CapabilityReport,
+) (bool, linux.CapabilityReport) {
+	prep := menuPrepareSelectedPackages(input, reader, out, errOut, selected, options)
+	if !prep.canContinue {
+		return false, report
+	}
+	if len(plainRequiredModules(selected)) != 0 {
+		return menuPrepareSelectedModules(input, reader, out, options, selected, report, prep)
+	}
+	return true, report
 }
 
 // Consent is consumed once for the whole selected plan. A successful
