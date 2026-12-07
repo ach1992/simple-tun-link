@@ -23,8 +23,9 @@ type Firewall interface {
 	HasInbound(context.Context, domain.LinkID, linux.InboundFirewallRule) (bool, error)
 	HasOwnedInbound(context.Context, domain.LinkID, bool) (bool, error)
 	FindOwnedInbound(context.Context, domain.LinkID, bool) (linux.InboundFirewallRule, bool, error)
+	ObserveOwnedInbound(context.Context, domain.LinkID, bool) (linux.InboundFirewallObservation, error)
 	EnsureInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (func(context.Context) error, bool, error)
-	RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (bool, error)
+	RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (func(context.Context) error, bool, error)
 }
 type CollisionInspector interface {
 	Inspect(context.Context, []domain.ResourceClaim) ([]linux.ObservedResource, error)

@@ -90,6 +90,11 @@ func visitResourceConflicts(snapshot state.Snapshot, id domain.LinkID, wanted []
 			return err
 		}
 	}
+	for _, pending := range snapshot.LocalHostOperations {
+		if err := compare(pending.Intent.ID, pending.Resources, pendingReservation, "cannot compare local host recovery reservations", "resource reserved by unresolved local host transaction"); err != nil {
+			return err
+		}
+	}
 	for _, pending := range snapshot.MASQUEOperations {
 		if err := compare(pending.Intent.ID, pending.Resources, pendingReservation, "cannot compare MASQUE pre-effect reservations", "resource reserved by unresolved MASQUE operation"); err != nil {
 			return err

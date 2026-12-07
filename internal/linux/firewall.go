@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 const firewallWaitSeconds = "5"
@@ -134,13 +137,14 @@ func (f IPTablesFirewall) HasOwnedInbound(ctx context.Context, id domain.LinkID,
 	if err != nil {
 		return false, fmt.Errorf("list INPUT firewall rules: %w", err)
 	}
+	if err := ValidateInputInventory(string(result.Stdout)); err != nil {
+		return false, err
+	}
 	prefix := "stl:" + string(id) + ":"
 	for _, line := range strings.Split(string(result.Stdout), "\n") {
-		fields := strings.Fields(line)
-		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] == "--comment" && strings.HasPrefix(strings.Trim(fields[i+1], "\"'"), prefix) {
-				return true, nil
-			}
+		fields, _ := InputInventoryFields(line)
+		if strings.HasPrefix(InputComment(fields), prefix) {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -198,13 +202,17 @@ func (f IPTablesFirewall) EnsureInboundLocked(ctx context.Context, id domain.Lin
 	}
 
 	if err := f.appendExact(ctx, binary, args); err != nil {
-		rollbackErr := f.restoreRuleAbsent(context.WithoutCancel(ctx), binary, args)
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		rollbackErr := f.restoreRuleAbsent(c, binary, args)
 		return nil, false, errors.Join(err, wrapFirewallError("restore pre-add firewall state", rollbackErr))
 	}
 
 	verified, verifyErr := f.ruleExists(ctx, binary, args)
 	if verifyErr != nil || !verified {
-		rollbackErr := f.restoreRuleAbsent(context.WithoutCancel(ctx), binary, args)
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		rollbackErr := f.restoreRuleAbsent(c, binary, args)
 		if verifyErr != nil {
 			return nil, false, errors.Join(
 				fmt.Errorf("verify STL firewall rule: %w", verifyErr),
@@ -221,7 +229,7 @@ func (f IPTablesFirewall) EnsureInboundLocked(ctx context.Context, id domain.Lin
 		if err := undoCtx.Err(); err != nil {
 			return err
 		}
-		return f.deleteIfPresent(undoCtx, binary, args)
+		return f.restoreRuleAbsent(undoCtx, binary, args)
 	}
 	return undo, true, nil
 }
@@ -240,43 +248,50 @@ func (f IPTablesFirewall) RemoveInbound(ctx context.Context, id domain.LinkID, r
 		return false, err
 	}
 	defer release()
-	return f.RemoveInboundLocked(ctx, id, rule)
+	_, changed, err := f.RemoveInboundLocked(ctx, id, rule)
+	return changed, err
 }
 
 // RemoveInboundLocked is the caller-held-lock counterpart of RemoveInbound.
 // The caller must hold InboundFirewallClaim throughout mutation and any
 // compensation so Engine resource locking is never recursively reacquired.
-func (f IPTablesFirewall) RemoveInboundLocked(ctx context.Context, id domain.LinkID, rule InboundFirewallRule) (bool, error) {
+func (f IPTablesFirewall) RemoveInboundLocked(ctx context.Context, id domain.LinkID, rule InboundFirewallRule) (func(context.Context) error, bool, error) {
 	if err := f.validateMutation(id, rule, false); err != nil {
-		return false, err
+		return nil, false, err
 	}
-	binary := f.binary(rule.Peer)
-	args := firewallRuleArgs(id, rule)
-	exists, err := f.ruleExists(ctx, binary, args)
+	binary, args := f.binary(rule.Peer), firewallRuleArgs(id, rule)
+	exists, listing, err := f.inspectRule(ctx, binary, args)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if !exists {
-		return false, nil
+		return nil, false, nil
 	}
-
+	marker, err := firewallMarkerFromArgs(args)
+	if err != nil {
+		return nil, false, err
+	}
+	position, others := InputRulePosition(listing, marker)
+	if position <= 0 {
+		return nil, false, fmt.Errorf("original INPUT rule ordering unverified")
+	}
+	undo := func(c context.Context) error { return f.restoreRulePresent(c, binary, args, position, others, listing) }
+	fail := func(original error) (func(context.Context) error, bool, error) {
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		return nil, false, errors.Join(original, wrapFirewallError("restore pre-delete firewall state", undo(c)))
+	}
 	if err := f.deleteExact(ctx, binary, args); err != nil {
-		restoreErr := f.restoreRulePresent(context.WithoutCancel(ctx), binary, args)
-		return false, errors.Join(err, wrapFirewallError("restore pre-delete firewall state", restoreErr))
+		return fail(err)
 	}
-
 	stillExists, verifyErr := f.ruleExists(ctx, binary, args)
 	if verifyErr != nil {
-		restoreErr := f.restoreRulePresent(context.WithoutCancel(ctx), binary, args)
-		return false, errors.Join(
-			fmt.Errorf("verify removed STL firewall rule: %w", verifyErr),
-			wrapFirewallError("restore pre-delete firewall state", restoreErr),
-		)
+		return fail(verifyErr)
 	}
 	if stillExists {
-		return false, fmt.Errorf("STL firewall rule still exists after exact delete")
+		return fail(fmt.Errorf("STL firewall rule still exists after exact delete"))
 	}
-	return true, nil
+	return undo, true, nil
 }
 
 func (f IPTablesFirewall) validateMutation(id domain.LinkID, rule InboundFirewallRule, requireLocks bool) error {
@@ -313,58 +328,40 @@ func (f IPTablesFirewall) binary(peer netip.Addr) string {
 // successful read-only INPUT listing must independently prove that the STL
 // ownership marker is absent before this function can report absence.
 func (f IPTablesFirewall) ruleExists(ctx context.Context, binary string, ruleArgs []string) (bool, error) {
-	checkArgs := append([]string{"-w", firewallWaitSeconds, "-C", "INPUT"}, ruleArgs...)
-	_, checkErr := f.Runner.Run(ctx, binary, checkArgs...)
-	if checkErr == nil {
-		return true, nil
-	}
-
-	marker, err := firewallMarkerFromArgs(ruleArgs)
-	if err != nil {
-		return false, err
-	}
-	listResult, listErr := f.Runner.Run(ctx, binary, "-w", firewallWaitSeconds, "-S", "INPUT")
-	if listErr != nil {
-		return false, errors.Join(
-			fmt.Errorf("check exact STL firewall rule: %w", checkErr),
-			fmt.Errorf("list INPUT firewall rules: %w", listErr),
-		)
-	}
-	if firewallListingHasMarker(listResult.Stdout, marker) {
-		return false, errors.Join(
-			fmt.Errorf("check exact STL firewall rule: %w", checkErr),
-			fmt.Errorf("STL firewall ownership marker is present but exact rule could not be verified"),
-		)
-	}
-	return false, nil
+	exists, _, err := f.inspectRule(ctx, binary, ruleArgs)
+	return exists, err
 }
 
-func (f IPTablesFirewall) deleteIfPresent(ctx context.Context, binary string, ruleArgs []string) error {
-	exists, err := f.ruleExists(ctx, binary, ruleArgs)
-	if err != nil || !exists {
-		return err
+// Every transaction uses the same complete inventory and exact check. A
+// unique marker plus a successful -C establishes exact presence, while a
+// failed check and a valid marker-free inventory establish absence.
+func (f IPTablesFirewall) inspectRule(ctx context.Context, binary string, ruleArgs []string) (bool, string, error) {
+	marker, err := firewallMarkerFromArgs(ruleArgs)
+	if err != nil {
+		return false, "", err
 	}
-	if err := f.deleteExact(ctx, binary, ruleArgs); err != nil {
-		restoreErr := f.restoreRulePresent(context.WithoutCancel(ctx), binary, ruleArgs)
-		return errors.Join(err, wrapFirewallError("restore pre-delete firewall state", restoreErr))
+	_, checkErr := f.Runner.Run(ctx, binary, append([]string{"-w", firewallWaitSeconds, "-C", "INPUT"}, ruleArgs...)...)
+	result, listErr := f.Runner.Run(ctx, binary, "-w", firewallWaitSeconds, "-S", "INPUT")
+	if listErr != nil {
+		return false, "", errors.Join(checkErr, fmt.Errorf("list INPUT firewall rules: %w", listErr))
 	}
-	stillExists, verifyErr := f.ruleExists(ctx, binary, ruleArgs)
-	if verifyErr != nil {
-		restoreErr := f.restoreRulePresent(context.WithoutCancel(ctx), binary, ruleArgs)
-		return errors.Join(
-			fmt.Errorf("verify removed STL firewall rule: %w", verifyErr),
-			wrapFirewallError("restore pre-delete firewall state", restoreErr),
-		)
+	listing := string(result.Stdout)
+	if err := ValidateInputInventory(listing); err != nil {
+		return false, "", errors.Join(checkErr, err)
 	}
-	if stillExists {
-		return fmt.Errorf("STL firewall rule still exists after exact delete")
+	count := InputMarkerCount(listing, marker)
+	if checkErr == nil && count == 1 {
+		return true, listing, nil
 	}
-	return nil
+	if checkErr != nil && count == 0 {
+		return false, listing, nil
+	}
+	return false, "", errors.Join(checkErr, fmt.Errorf("STL firewall exact check and unique ownership inventory disagree"))
 }
 
 func (f IPTablesFirewall) appendExact(ctx context.Context, binary string, ruleArgs []string) error {
 	appendArgs := append([]string{"-w", firewallWaitSeconds, "-A", "INPUT"}, ruleArgs...)
-	if _, err := f.Runner.Run(ctx, binary, appendArgs...); err != nil {
+	if _, err := RunLocalEffect(ctx, f.Runner, "firewall", binary, appendArgs...); err != nil {
 		return fmt.Errorf("append STL firewall rule: %w", err)
 	}
 	return nil
@@ -372,7 +369,7 @@ func (f IPTablesFirewall) appendExact(ctx context.Context, binary string, ruleAr
 
 func (f IPTablesFirewall) deleteExact(ctx context.Context, binary string, ruleArgs []string) error {
 	deleteArgs := append([]string{"-w", firewallWaitSeconds, "-D", "INPUT"}, ruleArgs...)
-	if _, err := f.Runner.Run(ctx, binary, deleteArgs...); err != nil {
+	if _, err := RunLocalEffect(ctx, f.Runner, "firewall", binary, deleteArgs...); err != nil {
 		return fmt.Errorf("remove STL firewall rule: %w", err)
 	}
 	return nil
@@ -384,6 +381,10 @@ func (f IPTablesFirewall) deleteExact(ctx context.Context, binary string, ruleAr
 // marker. A delete error is tolerated only when read-only inspection
 // independently proves the owned marker is absent afterward.
 func (f IPTablesFirewall) restoreRuleAbsent(ctx context.Context, binary string, ruleArgs []string) error {
+	exists, err := f.ruleExists(ctx, binary, ruleArgs)
+	if err != nil || !exists {
+		return err
+	}
 	deleteErr := f.deleteExact(ctx, binary, ruleArgs)
 	exists, inspectErr := f.ruleExists(ctx, binary, ruleArgs)
 	if inspectErr != nil {
@@ -395,39 +396,35 @@ func (f IPTablesFirewall) restoreRuleAbsent(ctx context.Context, binary string, 
 	return nil
 }
 
-// restoreRulePresent reconciles an ambiguous delete/verification failure back
-// to the pre-delete state. It never appends when presence is uncertain: the
-// exact rule must first be positively absent under the same fail-closed
-// inspection semantics.
-func (f IPTablesFirewall) restoreRulePresent(ctx context.Context, binary string, ruleArgs []string) error {
-	exists, err := f.ruleExists(ctx, binary, ruleArgs)
+// Restore the original exact position only if all other rules still match
+// the pre-delete observation. Never guess an insertion point or modify a
+// foreign rule. A lost ACK is accepted only after exact ordered readback.
+func (f IPTablesFirewall) restoreRulePresent(ctx context.Context, binary string, ruleArgs []string, position int, others []string, original string) error {
+	exists, listing, err := f.inspectRule(ctx, binary, ruleArgs)
 	if err != nil {
-		return fmt.Errorf("inspect STL firewall rule before restore: %w", err)
+		return err
+	}
+	marker, err := firewallMarkerFromArgs(ruleArgs)
+	if err != nil {
+		return err
+	}
+	currentPosition, currentOthers := InputRulePosition(listing, marker)
+	if !slices.Equal(others, currentOthers) || (exists && currentPosition != position) {
+		return fmt.Errorf("original INPUT rule ordering cannot be verified; preserve current rules")
 	}
 	if exists {
+		if strings.TrimSpace(listing) != strings.TrimSpace(original) {
+			return fmt.Errorf("original INPUT rule contents changed")
+		}
 		return nil
 	}
-
-	appendErr := f.appendExact(ctx, binary, ruleArgs)
-	if appendErr != nil {
-		exists, inspectErr := f.ruleExists(context.WithoutCancel(ctx), binary, ruleArgs)
-		if inspectErr != nil {
-			return errors.Join(appendErr, fmt.Errorf("verify STL firewall restore: %w", inspectErr))
-		}
-		if exists {
-			return nil
-		}
-		return appendErr
+	args := append([]string{"-w", firewallWaitSeconds, "-I", "INPUT", strconv.Itoa(position)}, ruleArgs...)
+	_, writeErr := RunLocalEffect(ctx, f.Runner, "firewall", binary, args...)
+	exists, listing, err = f.inspectRule(ctx, binary, ruleArgs)
+	if err == nil && exists && strings.TrimSpace(listing) == strings.TrimSpace(original) {
+		return nil
 	}
-
-	exists, verifyErr := f.ruleExists(ctx, binary, ruleArgs)
-	if verifyErr != nil {
-		return fmt.Errorf("verify restored STL firewall rule: %w", verifyErr)
-	}
-	if !exists {
-		return fmt.Errorf("verify restored STL firewall rule: rule not found after restore")
-	}
-	return nil
+	return errors.Join(writeErr, err, fmt.Errorf("original INPUT rule ordering not restored"))
 }
 
 func firewallRuleArgs(id domain.LinkID, rule InboundFirewallRule) []string {
@@ -463,21 +460,6 @@ func firewallMarkerFromArgs(ruleArgs []string) (string, error) {
 	return "", fmt.Errorf("STL firewall rule is missing ownership marker")
 }
 
-func firewallListingHasMarker(stdout []byte, marker string) bool {
-	for _, line := range strings.Split(string(stdout), "\n") {
-		fields := strings.Fields(line)
-		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] != "--comment" {
-				continue
-			}
-			if strings.Trim(fields[i+1], "\"'") == marker {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func firewallClaim(id domain.LinkID, rule InboundFirewallRule) domain.ResourceClaim {
 	return domain.ResourceClaim{Kind: domain.ResourceFirewall, Key: firewallMarker(id, rule)}
 }
@@ -498,5 +480,7 @@ func wrapFirewallError(operation string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s: %w", operation, err)
+	// The outer backend may successfully compensate its own interface
+	// even though this independent host effect remains unverified.
+	return stlerr.Wrap(stlerr.CodeRollback, "firewall", "", "", operation+" failed", err)
 }

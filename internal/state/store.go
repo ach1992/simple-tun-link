@@ -19,19 +19,20 @@ import (
 )
 
 const (
-	SchemaVersion                    = 12
-	preProviderContractSchemaVersion = 11
-	preMASQUEMTUTuningSchemaVersion  = 10
-	preReplacementSchemaVersion      = 9
-	preTXQueueSchemaVersion          = 8
-	preLocalActivationSchemaVersion  = 7
-	preMASQUESchemaVersion           = 6
-	preQUICObfuscationSchemaVersion  = 5
-	preQUICSchemaVersion             = 4
-	preWSSSchemaVersion              = 3
-	legacySchemaVersion              = 1
-	preMTUSchemaVersion              = 2
-	DefaultRoot                      = "/var/lib/simple-tun-link"
+	SchemaVersion                     = 13
+	preLocalHostRecoverySchemaVersion = 12
+	preProviderContractSchemaVersion  = 11
+	preMASQUEMTUTuningSchemaVersion   = 10
+	preReplacementSchemaVersion       = 9
+	preTXQueueSchemaVersion           = 8
+	preLocalActivationSchemaVersion   = 7
+	preMASQUESchemaVersion            = 6
+	preQUICObfuscationSchemaVersion   = 5
+	preQUICSchemaVersion              = 4
+	preWSSSchemaVersion               = 3
+	legacySchemaVersion               = 1
+	preMTUSchemaVersion               = 2
+	DefaultRoot                       = "/var/lib/simple-tun-link"
 )
 
 var ErrNotFound = errors.New("link state not found")
@@ -71,6 +72,7 @@ type LinkRecord struct {
 }
 
 type Snapshot struct {
+	LocalHostOperations     []LocalHostOperation     `json:"local_host_operations,omitempty"`
 	SchemaVersion           int                      `json:"schema_version"`
 	Replacements            []ReplacementOperation   `json:"replacement_operations,omitempty"`
 	Links                   []LinkRecord             `json:"links"`
@@ -131,6 +133,7 @@ func (s *Snapshot) Delete(id domain.LinkID) bool {
 }
 
 func (s *Snapshot) normalize() {
+	s.LocalHostOperations = canonicalLocalHostOperations(s.LocalHostOperations)
 	if s.SchemaVersion == 0 {
 		s.SchemaVersion = SchemaVersion
 	}
@@ -305,11 +308,15 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) er
 	for i, op := range snapshot.Replacements {
 		previousReplacements[i] = cloneReplacement(op)
 	}
+	previousLocalOperations := cloneLocalHostOperations(snapshot.LocalHostOperations)
 	if err := mutate(&snapshot); err != nil {
 		return err
 	}
 	snapshot.normalize()
 	if err := validateSnapshot(snapshot); err != nil {
+		return err
+	}
+	if err := validateLocalHostTransition(previousOwners, previousLocalOperations, snapshot); err != nil {
 		return err
 	}
 	if err := validateProviderTransition(previousOwners, snapshot); err != nil {
@@ -395,6 +402,15 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("decode state: multiple JSON values")
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
+	}
+	if snapshot.SchemaVersion <= preLocalHostRecoverySchemaVersion {
+		var document any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			return Snapshot{}, err
+		}
+		if containsStateField(document, "local_host_operations") {
+			return Snapshot{}, fmt.Errorf("pre-local-recovery State cannot carry host operation authority")
+		}
 	}
 	if snapshot.SchemaVersion <= preProviderContractSchemaVersion {
 		var document any
@@ -553,7 +569,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
+	case preLocalHostRecoverySchemaVersion, preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:
@@ -719,6 +735,9 @@ func validateSnapshot(snapshot Snapshot) error {
 				return fmt.Errorf("invalid resource claim for %q: %w", record.Desired.ID, err)
 			}
 		}
+	}
+	if err := validateLocalHostOperations(snapshot); err != nil {
+		return err
 	}
 	if err := validateReplacements(snapshot); err != nil {
 		return err

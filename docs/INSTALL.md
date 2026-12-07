@@ -1192,8 +1192,10 @@ infer contracts for other unverified release tags.
 ### Current State compatibility and rollback
 
 Stable **v0.1.38** introduced State v11. Stable **v0.1.41**
-writes **State v12** on successful State mutation and reads valid historical
-State v1–v11. State v12 records committed provider identity/revision and
+wrote **State v12**. The current writer publishes **State v13** on successful
+State mutation and reads valid historical State v1–v12. State v13 adds
+durable local host recovery reservations for GRE, IPIP, L2TPv3, native
+WireGuard and Spoof. State v12 records committed provider identity/revision and
 optional native WireGuard routed cryptokey policy. State v8 added local pause intent, v9 local TX
 Queue policy, v10 staged replacement journals, and v11 separates original
 MASQUE material MTU from endpoint-local helper startup MTU and binds tuning
@@ -1205,7 +1207,7 @@ protected material.
 **Do not treat installer binary rollback as State rollback.** Once v0.1.38
 or a later v11 writer has written State v11, a pre-v11 reader (including
 v0.1.37) cannot manage it. Likewise, a v11 executable cannot manage State
-v12 after publication. A long-running older helper must not be assumed to
+v12 after publication; a v12 executable cannot manage State v13 after publication. A long-running older helper must not be assumed to
 be compatible with newer State. In particular, Spoof's authenticated peer
 binding and startup queue policy access saved State; qualify the installed
 helper generation and scoped recovery/restart before declaring a mixed

@@ -515,8 +515,11 @@ func TestQUICThroughputAvoidsNestedEngineLockAndDetectsStateDrift(t *testing.T) 
 				args = append(args, "--expected-link", "v1:"+strings.Repeat("0", 64))
 			}
 			code, output, stderr := callThroughput(append(args, "--json"), opts)
-			if !unlocked {
-				t.Fatal("canonical QUIC observer never acquired own lease")
+			if unlocked == (scenario == "stale_revision") {
+				t.Fatal("QUIC observer must acquire its own lease, except for an already stale revision")
+			}
+			if scenario == "stale_revision" && !strings.Contains(output, "throughput_expected_link_changed") {
+				t.Fatalf("stale selection not rejected before managed observation: %s", output)
 			}
 			if scenario == "state_changed_before_lease" || scenario == "stale_revision" {
 				if code == 0 || runner.probes != 0 || tool.calls != 0 {

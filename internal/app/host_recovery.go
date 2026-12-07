@@ -8,6 +8,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // outstandingRestoreObligations keeps the one existing host-wide restore
@@ -25,8 +26,51 @@ func outstandingSpoofRecovery(s state.Snapshot) int {
 }
 
 func outstandingRestoreObligations(s state.Snapshot) int {
-	return len(s.Links) + len(s.Replacements) + len(s.QUICCrashOperations) + len(s.WSSCrashOperations) +
-		len(s.MASQUEOperations) + outstandingSpoofRecovery(s)
+	return len(s.Links) + len(s.LocalHostOperations) + len(s.Replacements) + len(s.QUICCrashOperations) + len(s.WSSCrashOperations) +
+		len(s.MASQUEOperations) + len(s.IPsecVICIOperations) + len(s.IPsecXFRMOperations) +
+		len(s.IPsecReapplyOperations) + len(s.IPsecRemoveOperations) + outstandingSpoofRecovery(s)
+}
+
+// A pre-effect journal without a committed Link is still an unresolved
+// recovery obligation. Report it without replaying or consuming its reservation.
+func uncommittedRecoveryFailures(s state.Snapshot) []error {
+	var failures []error
+	seen := map[domain.LinkID]bool{}
+	add := func(id domain.LinkID, failure *stlerr.Error) {
+		if _, committed := s.Find(id); committed || seen[id] || failure == nil {
+			return
+		}
+		seen[id] = true
+		failures = append(failures, failure)
+	}
+	for _, op := range s.LocalHostOperations {
+		add(op.Intent.ID, LocalHostRecoveryRequired(s, op.Intent.ID, "restore"))
+	}
+	for _, op := range s.WSSCrashOperations {
+		add(op.Intent.ID, WSSRecoveryRequired(s, op.Intent.ID, "restore"))
+	}
+	for _, op := range s.QUICCrashOperations {
+		id := op.Plan.Local.LinkID
+		add(id, quicRestoreRecoveryRequired(s, id))
+	}
+	for _, op := range s.MASQUEOperations {
+		id := op.Intent.ID
+		failure := stlerr.New(stlerr.CodeConflict, "restore", string(id), "masque", "unfinished MASQUE pre-effect journal requires reconciliation")
+		failure.ReasonCode = "masque_recovery_required"
+		failure.NextStep = "Inspect the exact journal and original host resources; use stl link reconcile-masque " + string(id) + " --confirm " + string(id) + " --json only after its absence requirements are satisfied."
+		add(id, failure)
+	}
+	for _, op := range s.IPsecXFRMOperations {
+		add(op.Intent.ID, ipsecRecoveryRequired(s, op.Intent.ID))
+	}
+	for _, op := range s.IPsecVICIOperations {
+		id := op.Intent.Link.ID
+		failure := stlerr.New(stlerr.CodeConflict, "restore", string(id), "ipsec", "unfinished IPsec activation journal requires reconciliation")
+		failure.ReasonCode = "ipsec_activation_recovery_required"
+		failure.NextStep = "Preserve the exact pending intent and protected PSK; inspect stl doctor ipsec --json and obtain original VICI issuance evidence before any further mutation. No automatic clearance is supported for uncertain issuing phases."
+		add(id, failure)
+	}
+	return failures
 }
 
 // cleanupRestoreIfSettled is called AFTER committed post-Remove cleanup or

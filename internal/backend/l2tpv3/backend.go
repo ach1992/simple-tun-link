@@ -20,8 +20,9 @@ type Firewall interface {
 	HasInbound(context.Context, domain.LinkID, linux.InboundFirewallRule) (bool, error)
 	HasOwnedInbound(context.Context, domain.LinkID, bool) (bool, error)
 	FindOwnedInbound(context.Context, domain.LinkID, bool) (linux.InboundFirewallRule, bool, error)
+	ObserveOwnedInbound(context.Context, domain.LinkID, bool) (linux.InboundFirewallObservation, error)
 	EnsureInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (func(context.Context) error, bool, error)
-	RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (bool, error)
+	RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (func(context.Context) error, bool, error)
 }
 type CollisionInspector interface {
 	Inspect(context.Context, []domain.ResourceClaim) ([]linux.ObservedResource, error)
@@ -181,7 +182,7 @@ func (o observation) interfaceOwned(l domain.Link) bool {
 	return ok && owner == l.ID && o.iface.IfIndex > 0 && o.iface.IfName == o.id.name
 }
 
-func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observation, error) {
+func (b *Backend) inspectKernelIdentity(ctx context.Context, link domain.Link) (core.Observation, error) {
 	if err := validLink(link); err != nil {
 		return nil, err
 	}
@@ -253,6 +254,22 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 		iCopy := interfaces[i]
 		o.iface = &iCopy
 	}
+	return o, nil
+}
+
+// Capture the acknowledged session generation independently of address and
+// neighbor inventory. A later read failure must not discard the known ifindex.
+func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observation, error) {
+	raw, err := b.inspectKernelIdentity(ctx, link)
+	if err != nil {
+		return nil, err
+	}
+	return b.inspectKernelDetails(ctx, raw.(observation))
+}
+
+func (b *Backend) inspectKernelDetails(ctx context.Context, o observation) (core.Observation, error) {
+	id := o.id
+
 	if o.iface != nil {
 		addr, err := b.runner.Run(ctx, b.ip, "-json", "address", "show", "dev", id.name)
 		if err != nil {

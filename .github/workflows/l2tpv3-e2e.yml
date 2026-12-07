@@ -72,3 +72,16 @@ jobs:
             STL_E2E_PREBUILT_SHA256="$binary_sha" \
             STL_E2E_SOURCE_SHA="$source_sha" \
             bash scripts/e2e/l2tpv3-netns.sh
+      - name: Actual process death and same-kernel local recovery
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo modprobe dummy
+          sudo modprobe ip_gre
+          binary_sha="$(sha256sum "$RUNNER_TEMP/stl-l2tp-e2e.test" | awk '{print $1}')"
+          sudo env PATH="$PATH" \
+            STL_E2E_DISPOSABLE_HOST=approved \
+            STL_E2E_PREBUILT_TEST="$RUNNER_TEMP/stl-l2tp-e2e.test" \
+            STL_E2E_PREBUILT_SHA256="$binary_sha" \
+            STL_E2E_SOURCE_SHA="$(git rev-parse HEAD)" \
+            bash scripts/e2e/native-local-crash.sh

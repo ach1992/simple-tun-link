@@ -4,6 +4,7 @@ package spoofhost
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,55 +78,60 @@ func parseProperties(data []byte) (map[string]string, error) {
 	}
 	return props, nil
 }
-func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned, active bool, pid int, err error) {
+func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned, active bool, pid int, invocation string, err error) {
 	name := UnitName(link.ID)
 	raw, err := h.run(ctx, "systemctl", "--system", "show", name,
-		"--property=Id,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecStart,ControlGroup",
+		"--property=Id,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecStart,ControlGroup,InvocationID",
 		"--no-pager", "--all")
 	if err != nil {
-		return false, false, false, 0, err
+		return false, false, false, 0, "", err
 	}
 	v, err := parseProperties(raw)
 	if err != nil {
-		return false, false, false, 0, err
+		return false, false, false, 0, "", err
 	}
 	if v["LoadState"] == "not-found" {
-		return false, false, false, 0, nil
+		return false, false, false, 0, "", nil
 	}
 	exists = true
 	config, err := configPath(h.root, link.ID)
 	if err != nil {
-		return true, false, false, 0, err
+		return true, false, false, 0, "", err
 	}
 	command := h.executable + " spoof-helper --config " + config
 	owned = v["Id"] == name && v["LoadState"] == "loaded" && v["Transient"] == "yes" &&
 		v["FragmentPath"] == "/run/systemd/transient/"+name && v["Description"] == unitDescription(link.ID) &&
 		strings.Contains(v["ExecStart"], command)
 	if !owned {
-		return true, false, false, 0, nil
+		return true, false, false, 0, "", nil
 	}
 	if v["ActiveState"] != "active" || v["SubState"] != "running" {
-		return true, true, false, 0, nil
+		return true, true, false, 0, "", nil
 	}
 	pid, err = strconv.Atoi(v["MainPID"])
 	if err != nil || pid <= 1 {
-		return true, false, false, 0, errors.New("Spoof systemd MainPID invalid")
+		return true, false, false, 0, "", errors.New("Spoof systemd MainPID invalid")
 	}
 	args, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err != nil {
-		return true, false, false, 0, fmt.Errorf("Spoof original helper cannot be inspected: %w", err)
+		return true, false, false, 0, "", fmt.Errorf("Spoof original helper cannot be inspected: %w", err)
 	}
 	parts := strings.Split(strings.TrimSuffix(string(args), "\x00"), "\x00")
 	expected := []string{h.executable, "spoof-helper", "--config", config}
 	if len(parts) != len(expected) {
-		return true, false, false, 0, errors.New("Spoof original helper argv changed")
+		return true, false, false, 0, "", errors.New("Spoof original helper argv changed")
 	}
 	for i := range expected {
 		if parts[i] != expected[i] {
-			return true, false, false, 0, errors.New("Spoof original helper executable identity changed")
+			return true, false, false, 0, "", errors.New("Spoof original helper executable identity changed")
 		}
 	}
-	return true, true, true, pid, nil
+	invocation = v["InvocationID"]
+	decoded, decodeErr := hex.DecodeString(invocation)
+	if decodeErr != nil || len(decoded) != 16 || strings.Trim(invocation, "0") == "" {
+		return true, false, false, 0, "", errors.New("Spoof helper invocation identity unavailable")
+	}
+	return true, true, true, pid, invocation, nil
 }
 func (h *Host) inspectTUN(ctx context.Context, link domain.Link) (exists, owned, addressReady, route bool, index int, err error) {
 	name, err := carrier.TunnelName(link.ID)
@@ -192,13 +198,13 @@ func privatePeerRouteReady(raw []byte, commandErr error, name string, local neti
 	}
 	return routes[0].Dev == name && source == local.String(), nil
 }
-func (h *Host) Inspect(ctx context.Context, link domain.Link) (spoofbackend.HostObservation, error) {
+func (h *Host) inspectRuntime(ctx context.Context, link domain.Link) (spoofbackend.HostObservation, error) {
 	var out spoofbackend.HostObservation
 	if link.Backend != domain.BackendSpoof || link.Validate() != nil {
 		return out, errors.New("Spoof host Link invalid")
 	}
 	var err error
-	out.UnitExists, out.UnitOwned, out.UnitActive, out.HelperPID, err = h.unitStatus(ctx, link)
+	out.UnitExists, out.UnitOwned, out.UnitActive, out.HelperPID, out.HelperInvocationID, err = h.unitStatus(ctx, link)
 	if err != nil {
 		return out, err
 	}
@@ -209,12 +215,20 @@ func (h *Host) Inspect(ctx context.Context, link domain.Link) (spoofbackend.Host
 	if err != nil {
 		return out, err
 	}
+	if out.UnitOwned && out.UnitActive && out.InterfaceOwned && out.AddressReady && out.PeerRoute {
+		out.RuntimeReady = h.verifyMaterialConfig(link) == nil
+	}
+	return out, nil
+}
+
+func (h *Host) Inspect(ctx context.Context, link domain.Link) (spoofbackend.HostObservation, error) {
+	out, err := h.inspectRuntime(ctx, link)
+	if err != nil {
+		return out, err
+	}
 	out.FirewallExists, out.FirewallReady, err = inspectIngress(ctx, link)
 	if err != nil {
 		return out, fmt.Errorf("inspect Link-owned Spoof ingress rules: %w", err)
-	}
-	if out.UnitOwned && out.UnitActive && out.InterfaceOwned && out.AddressReady && out.PeerRoute {
-		out.RuntimeReady = h.verifyMaterialConfig(link) == nil
 	}
 	return out, nil
 }
@@ -282,6 +296,33 @@ func (h *Host) Preflight(ctx context.Context, link domain.Link, removing bool) e
 	}
 	return ctx.Err()
 }
+func (h *Host) helperLifecycle() helperLifecycle {
+	return helperLifecycle{
+		observe: h.inspectRuntime,
+		start: func(ctx context.Context, link domain.Link, restart bool) error {
+			unit := UnitName(link.ID)
+			if restart {
+				_, err := h.run(ctx, "systemctl", "--system", "restart", unit, "--no-pager")
+				return err
+			}
+			path, err := configPath(h.root, link.ID)
+			if err != nil {
+				return err
+			}
+			_, err = h.run(ctx, "systemd-run", "--system", "--collect", "--unit="+unit,
+				"--description="+unitDescription(link.ID), "--property=Type=exec",
+				"--property=Restart=on-failure", "--property=RestartSec=3s",
+				"--property=UMask=0077", "--property=NoNewPrivileges=yes",
+				h.executable, "spoof-helper", "--config", path)
+			return err
+		},
+		stop: func(ctx context.Context, link domain.Link) error {
+			_, err := h.run(ctx, "systemctl", "--system", "stop", UnitName(link.ID), "--no-pager")
+			return err
+		},
+	}
+}
+
 func (h *Host) Start(ctx context.Context, link domain.Link) (core.Rollback, error) {
 	if err := h.Preflight(ctx, link, false); err != nil {
 		return nil, err
@@ -294,110 +335,66 @@ func (h *Host) Start(ctx context.Context, link domain.Link) (core.Rollback, erro
 		if !link.Spoof.ManageIngress || before.FirewallReady {
 			return nil, nil
 		}
-		// The exact original transient helper/TUN is healthy but its owned
-		// firewall rules were removed (e.g. after an external firewall reload).
-		// Reconcile only missing Link-owned rules, never restart the tunnel.
-		undo, err := ensureIngress(ctx, link)
-		if err != nil {
-			return nil, fmt.Errorf("restore original Spoof ingress: %w", err)
-		}
-		return undo, nil
+		return ensureIngress(ctx, link)
 	}
-	if before.InterfaceExists || before.UnitExists && !before.UnitOwned || before.UnitActive {
-		return nil, errors.New("Spoof foreign/partial helper cannot be adopted")
-	}
-	unit := UnitName(link.ID)
-	if before.UnitExists {
-		_, err = h.run(ctx, "systemctl", "--system", "restart", unit, "--no-pager")
-	} else {
-		path, _ := configPath(h.root, link.ID)
-		_, err = h.run(ctx, "systemd-run", "--system", "--collect", "--unit="+unit,
-			"--description="+unitDescription(link.ID), "--property=Type=exec",
-			"--property=Restart=on-failure", "--property=RestartSec=3s",
-			"--property=UMask=0077", "--property=NoNewPrivileges=yes",
-			h.executable, "spoof-helper", "--config", path)
-	}
-	undo := func(c context.Context) error { _, e := h.Stop(c, link); return e }
+	// Runtime and ingress have separate deltas. Never call ordinary Stop
+	// from this rollback: that would remove pre-existing owned INPUT rules
+	// that the failed Start did not create.
+	runtimeUndo, err := h.helperLifecycle().startOwned(ctx, link, before)
 	if err != nil {
-		after, e := h.Inspect(ctx, link)
-		if e != nil || after.UnitExists && !after.UnitOwned {
-			return nil, fmt.Errorf("Spoof start effect uncertain: %w", core.ErrIndeterminateHostEffect)
-		}
-		if after.UnitExists {
-			return undo, err
-		}
-		return nil, err
+		return runtimeUndo, err
 	}
-	for i := 0; i < 50; i++ {
-		now, e := h.Inspect(ctx, link)
-		if e != nil {
-			return undo, e
+	ingressUndo, err := ensureIngress(ctx, link)
+	return func(c context.Context) error {
+		var ingressErr, runtimeErr error
+		if ingressUndo != nil {
+			ingressErr = ingressUndo(c)
 		}
-		if now.RuntimeReady {
-			if _, e := ensureIngress(ctx, link); e != nil {
-				return undo, fmt.Errorf("start original Spoof helper ready but managed ingress failed: %w", e)
-			}
-			return undo, nil
+		if runtimeUndo != nil {
+			runtimeErr = runtimeUndo(c)
 		}
-		if now.UnitExists && !now.UnitOwned || now.InterfaceExists && !now.InterfaceOwned && !(now.UnitOwned && now.UnitActive) {
-			return nil, fmt.Errorf("Spoof ownership changed during start: %w", core.ErrIndeterminateHostEffect)
-		}
-		select {
-		case <-ctx.Done():
-			return undo, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	return undo, errors.New("Spoof helper did not produce owned TUN/route locally; peer reachability is not required")
+		return errors.Join(ingressErr, runtimeErr)
+	}, err
 }
+
 func (h *Host) Stop(ctx context.Context, link domain.Link) (core.Rollback, error) {
 	before, err := h.Inspect(ctx, link)
 	if err != nil {
 		return nil, err
 	}
-	if !before.UnitExists && !before.InterfaceExists && !before.FirewallExists {
+	if helperVacant(before) && !before.FirewallExists {
 		return nil, nil
 	}
-	if before.UnitExists && !before.UnitOwned || before.InterfaceExists && !before.InterfaceOwned {
+	if before.UnitExists && !before.UnitOwned || before.InterfaceExists && !before.InterfaceOwned ||
+		before.InterfaceExists && !before.UnitExists {
 		return nil, errors.New("Spoof cannot stop unverified original helper/TUN")
-	}
-	if before.InterfaceExists && !before.UnitExists {
-		return nil, errors.New("Spoof cannot adopt or remove orphaned foreign/partial TUN")
 	}
 	if err := h.Preflight(ctx, link, true); err != nil {
 		return nil, err
 	}
-	undo := func(c context.Context) error { _, e := h.Start(c, link); return e }
+	var runtimeUndo, ingressUndo core.Rollback
+	undo := func(c context.Context) error {
+		var runtimeErr, ingressErr error
+		// Restore only the previously observed runtime and exact ingress
+		// delta, not a freshly planned firewall policy.
+		if runtimeUndo != nil {
+			runtimeErr = runtimeUndo(c)
+		}
+		if ingressUndo != nil {
+			ingressErr = ingressUndo(c)
+		}
+		return errors.Join(runtimeErr, ingressErr)
+	}
 	if before.UnitExists {
-		if _, err = h.run(ctx, "systemctl", "--system", "stop", UnitName(link.ID), "--no-pager"); err != nil {
-			return nil, fmt.Errorf("Spoof stop dispatched but outcome unknown: %w", core.ErrIndeterminateHostEffect)
-		}
-		verified := false
-		for i := 0; i < 40; i++ {
-			after, e := h.Inspect(ctx, link)
-			if e != nil {
-				return undo, fmt.Errorf("Spoof stopped helper inspection incomplete: %w", core.ErrIndeterminateHostEffect)
-			}
-			if !after.UnitExists && !after.InterfaceExists {
-				verified = true
-				break
-			}
-			if after.UnitExists && !after.UnitOwned || after.InterfaceExists && !after.InterfaceOwned {
-				return nil, fmt.Errorf("Spoof ownership changed after stop: %w", core.ErrIndeterminateHostEffect)
-			}
-			select {
-			case <-ctx.Done():
-				return undo, fmt.Errorf("Spoof stop timed out: %w", core.ErrIndeterminateHostEffect)
-			case <-time.After(100 * time.Millisecond):
-			}
-		}
-		if !verified {
-			return undo, fmt.Errorf("Spoof stop could not prove owned unit/TUN absence: %w", core.ErrIndeterminateHostEffect)
+		runtimeUndo, err = h.helperLifecycle().stopOwned(ctx, link, before)
+		if err != nil {
+			return undo, err
 		}
 	}
 	if before.FirewallExists {
-		if err := removeIngress(ctx, link); err != nil {
-			return undo, fmt.Errorf("Spoof helper stopped but exact owned ingress removal failed: %w", err)
+		ingressUndo, err = removeIngress(ctx, link)
+		if err != nil {
+			return undo, fmt.Errorf("Spoof helper stopped but managed ingress removal failed: %w", err)
 		}
 	}
 	return undo, nil

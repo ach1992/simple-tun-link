@@ -45,6 +45,15 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		return linux.CommandResult{}, errors.New("synthetic add failure")
 	}
 	switch {
+	case binary == "ip" && reflect.DeepEqual(args, []string{"-json", "link", "show"}):
+		rows := make([]map[string]any, 0)
+		for _, candidate := range append(append([]observedLink(nil), f.others...), f.target) {
+			if candidate.Exists {
+				rows = append(rows, map[string]any{"ifindex": candidate.IfIndex, "ifname": candidate.Name, "ifalias": candidate.Alias})
+			}
+		}
+		raw, _ := json.Marshal(rows)
+		return linux.CommandResult{Stdout: raw}, nil
 	case binary == "ip" && reflect.DeepEqual(args, []string{"-json", "address", "show"}):
 		if !f.localUnderlay.IsValid() {
 			return linux.CommandResult{}, errors.New("fixture local underlay missing")
@@ -78,6 +87,9 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		return linux.CommandResult{Stdout: raw}, nil
 	case binary == "ip" && len(args) == 5 && args[0] == "link" && args[1] == "add":
 		f.target = observedLink{Exists: true, IfIndex: 17, Name: args[2]}
+		if f.fail == "ip-add-after" {
+			return linux.CommandResult{}, errors.New("synthetic add failure after kernel effect")
+		}
 		return linux.CommandResult{}, nil
 	case binary == "wg" && reflect.DeepEqual(args, []string{"show", "interfaces"}):
 		if f.fail == "wg-observation" {
@@ -252,6 +264,10 @@ func (f *fakeFirewall) HasInbound(_ context.Context, _ domain.LinkID, r linux.In
 func (f *fakeFirewall) HasOwnedInbound(_ context.Context, _ domain.LinkID, _ bool) (bool, error) {
 	return f.exists, nil
 }
+func (f *fakeFirewall) ObserveOwnedInbound(ctx context.Context, id domain.LinkID, ipv6 bool) (linux.InboundFirewallObservation, error) {
+	rule, present, err := f.FindOwnedInbound(ctx, id, ipv6)
+	return linux.InboundFirewallObservation{Rule: rule, Present: present}, err
+}
 func (f *fakeFirewall) FindOwnedInbound(_ context.Context, _ domain.LinkID, _ bool) (linux.InboundFirewallRule, bool, error) {
 	return f.rule, f.exists, nil
 }
@@ -261,12 +277,12 @@ func (f *fakeFirewall) EnsureInboundLocked(_ context.Context, _ domain.LinkID, r
 	f.rule = r
 	return func(context.Context) error { f.exists = prev; return nil }, !prev, nil
 }
-func (f *fakeFirewall) RemoveInboundLocked(_ context.Context, _ domain.LinkID, r linux.InboundFirewallRule) (bool, error) {
+func (f *fakeFirewall) RemoveInboundLocked(_ context.Context, _ domain.LinkID, r linux.InboundFirewallRule) (func(context.Context) error, bool, error) {
 	if !f.exists || f.rule != r {
-		return false, nil
+		return nil, false, nil
 	}
 	f.exists = false
-	return true, nil
+	return func(context.Context) error { f.exists = true; return nil }, true, nil
 }
 
 type fakeCollisions struct{ conflicts []linux.ObservedResource }
@@ -710,13 +726,17 @@ type failureCommitStore struct {
 }
 
 func (s *failureCommitStore) Update(ctx context.Context, update func(*state.Snapshot) error) error {
-	if s.failUpdate {
-		s.attemptedUpdates++
-		// The durable state file and its publication metadata remain
-		// untouched. Engine must restore the host before it returns.
-		return errors.New("synthetic desired-state commit failure before publication")
-	}
-	return s.Store.Update(ctx, update)
+	return s.Store.Update(ctx, func(snapshot *state.Snapshot) error {
+		before := append([]state.LinkRecord(nil), snapshot.Links...)
+		if err := update(snapshot); err != nil {
+			return err
+		}
+		if s.failUpdate && (len(before) != len(snapshot.Links) || len(before) > 0 && !reflect.DeepEqual(before, snapshot.Links)) {
+			s.attemptedUpdates++
+			return errors.New("synthetic desired-state commit failure before publication")
+		}
+		return nil
+	})
 }
 
 func TestWireGuardEngineRemoveRejectsUnrecoverableCredentialBeforeAnyMutation(t *testing.T) {

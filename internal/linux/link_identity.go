@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"golang.org/x/sys/unix"
 )
 
@@ -138,7 +139,7 @@ func AddPermanentIPv4NeighborByIndex(ctx context.Context, index int, addr netip.
 	order.PutUint16(message[base+8:base+10], unix.NUD_PERMANENT)
 	message[base+11] = unix.RTN_UNICAST
 	copy(message[base+unix.SizeofNdMsg:], attrs)
-	return sendRouteNetlinkRequest(ctx, message, seq)
+	return sendLocalRouteNetlinkRequest(ctx, "local_neighbor", message, seq)
 }
 
 // DeleteLinkByIndex deletes the exact observed kernel link identity. Callers
@@ -153,7 +154,18 @@ func DeleteLinkByIndex(ctx context.Context, index int) error {
 
 func routeLinkRequest(ctx context.Context, messageType uint16, index int, flags, change uint32, attrType uint16, attrValue []byte) error {
 	const seq uint32 = 1
-	return sendRouteNetlinkRequest(ctx, routeLinkMessage(messageType, index, flags, change, attrType, attrValue, seq, unix.NLM_F_REQUEST|unix.NLM_F_ACK), seq)
+	stage := "route_netlink"
+	if messageType == unix.RTM_NEWLINK {
+		switch {
+		case change == unix.IFF_UP && attrType == 0:
+			stage = "local_admin"
+		case change == 0 && attrType == unix.IFLA_MTU:
+			stage = "local_mtu"
+		case change == 0 && attrType == unix.IFLA_TXQLEN:
+			stage = "local_tx_queue"
+		}
+	}
+	return sendLocalRouteNetlinkRequest(ctx, stage, routeLinkMessage(messageType, index, flags, change, attrType, attrValue, seq, unix.NLM_F_REQUEST|unix.NLM_F_ACK), seq)
 }
 
 func routeLinkMessage(messageType uint16, index int, flags, change uint32, attrType uint16, attrValue []byte, seq uint32, requestFlags uint16) []byte {
@@ -194,7 +206,16 @@ func appendNetlinkAttr(dst []byte, attrType uint16, value []byte) []byte {
 }
 
 func sendRouteNetlinkRequest(ctx context.Context, message []byte, seq uint32) error {
-	return exchangeRouteNetlink(ctx, message, seq, nil)
+	return sendLocalRouteNetlinkRequest(ctx, "route_netlink", message, seq)
+}
+
+func sendLocalRouteNetlinkRequest(ctx context.Context, stage string, message []byte, seq uint32) error {
+	finish, err := state.BeginLocalEffect(ctx, stage)
+	if err != nil {
+		return err
+	}
+	err = exchangeRouteNetlink(ctx, message, seq, nil)
+	return state.CompleteLocalEffect(finish, err, err == nil)
 }
 
 // The GETLINK reader and mutating ACK path share the scoped socket, sequence

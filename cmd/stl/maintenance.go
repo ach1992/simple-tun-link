@@ -115,7 +115,7 @@ func inspectOrphanLockOnlyRoot(root string) error {
 }
 
 func uninstallSnapshotEmpty(s state.Snapshot) bool {
-	return len(s.Links) == 0 && len(s.Replacements) == 0 && len(s.PendingSenders) == 0 &&
+	return len(s.Links) == 0 && len(s.LocalHostOperations) == 0 && len(s.Replacements) == 0 && len(s.PendingSenders) == 0 &&
 		len(s.PendingIPsec) == 0 && len(s.IPsecVICIOperations) == 0 &&
 		len(s.IPsecReapplyOperations) == 0 && len(s.IPsecRemoveOperations) == 0 &&
 		len(s.IPsecXFRMOperations) == 0 && len(s.IPsecRemovalReceipts) == 0 &&

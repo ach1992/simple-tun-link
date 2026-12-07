@@ -424,6 +424,42 @@ operations and checks optional caller preconditions inside existing Link and
 resource admission. Public intent is an allowlisted projection, not the
 State serialization; live status still requires native observation.
 
+State v13 adds `local_host_operations` to the same State store for GRE,
+IPIP, L2TPv3, native WireGuard and Spoof. An immutable public intent, prior
+committed record digest, resource claims and targeted host observation bind
+each preparation; a durable `issuing` transition precedes host effects.
+The successful commit consumes that exact reservation atomically. A
+completed in-process rollback releases it only after matching independent
+host readback; a prepared-but-undispatched record can be cleared without
+host effects. Issued and uncertain records remain reserved across process
+restart. Versioned dispatch receipts record native command/netlink dispatch
+and acknowledged completion (whole-operation receipts for Spoof lifecycle
+and restore persistence). A trusted original host boot witness is required
+for issued recovery authority, not for accounting for effects. A successful
+host acknowledgement is distinguished from a failed receipt publication:
+live compensation can verify its exact generation, but each compensating
+dispatch must still be durably recorded. Native firewall transactions use
+validated INPUT inventories and exact original order for compensation.
+Unresolved persistence has an independent sticky baseline witness for
+trusted unit contents and enablement, including across host reboots.
+The persistence manager records dispatch after read-only admission and
+before its first unit publication or enablement mutation; a definite
+pre-effect rejection does not create unresolved persistence.
+Uncertainty is sticky across later effects. In the original kernel, no-dispatch proof or fully
+settled effects plus fresh exact vacancy permit release. A retained-only
+native receipt can also release a still-committed original after fresh
+exact index, configuration, claim and canonical plan validation. For a
+previously paused original, retain the reservation while the canonical
+Pause and managed tuning writers recover the prior intent, then verify
+the same down interface before release. Generation-changing dispatch
+permanently invalidates that receipt; no unmanaged tuning value is
+inferred and paused intent is never automatically activated. A trusted
+later host kernel generation plus fresh exact vacancy remains an
+alternative. Neither path adopts or deletes live objects. This retains prior committed intent,
+never publishes abandoned intent, and leaves occupied or unconfirmed
+same-kernel effects for explicit original-resource investigation. Older
+journals cannot acquire this authority by adding receipt fields.
+
 The replacement Engine reuses maintenance, sorted Link and resource
 locks, the shared reservation scanner, native plans, Pause/Ensure/Remove,
 and existing receipt-bound retirement. The source adapter projects only

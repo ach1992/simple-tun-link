@@ -3,6 +3,8 @@ package linux
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"golang.org/x/sys/unix"
 )
 
@@ -66,7 +69,33 @@ func (e *unitPublicationError) Unwrap() error { return e.cause }
 // EnsureRestore installs/updates STL's single restore unit and enables it for
 // future boots. It deliberately never uses --now, start, or restart, so adding
 // persistence cannot mutate live Link state.
-func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable string) (func(context.Context) error, bool, error) {
+func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable string) (undo func(context.Context) error, changed bool, resultErr error) {
+	// Record one durable receipt for the entire persistence mutation,
+	// including internal compensation. Admission alone is read-only with
+	// respect to the restore unit and its enablement. No host effect may
+	// cross this boundary unless the receipt begin succeeded.
+	var finish func(bool) error
+	dispatched := false
+	prepare := func() error {
+		if finish != nil {
+			return nil
+		}
+		done, err := state.BeginLocalEffect(ctx, "restore_persistence")
+		if err != nil {
+			return err
+		}
+		finish = done
+		return nil
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			panic(p) // Never publish completion for an interrupted call.
+		}
+		if finish != nil {
+			resultErr = state.CompleteLocalEffect(finish, resultErr, resultErr == nil || !dispatched)
+		}
+	}()
+
 	if p.Runner == nil {
 		return nil, false, fmt.Errorf("systemd runner is required")
 	}
@@ -164,6 +193,9 @@ func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable str
 	fileChanged := !existed || string(prior) != content
 	// Start with the inspected original identity; publication may replace it.
 	if fileChanged {
+		if err := prepare(); err != nil {
+			return nil, false, err
+		}
 		// The systemctl inspection may have allowed an administrator to
 		// replace the existing unit. Never overwrite a changed identity.
 		if existed {
@@ -171,6 +203,7 @@ func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable str
 				return nil, false, fmt.Errorf("cannot replace changed STL unit: %w", err)
 			}
 		}
+		dispatched = true
 		incomingIdentity, err := p.publishOwnedUnit(unitDir, path, []byte(content), prior, existed, priorIdentity)
 		if err != nil {
 			var publication *unitPublicationError
@@ -221,6 +254,11 @@ func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable str
 
 	enabledChanged := false
 	if !wasEnabled {
+		// For an enable-only transition, capture the baseline here, then
+		// repeat the exact identity/effective-unit guard before dispatch.
+		if err := prepare(); err != nil {
+			return nil, false, err
+		}
 		if err := p.guardExactPublishedIdentity(path, []byte(content), publishedIdentity); err != nil {
 			return nil, false, fmt.Errorf("cannot enable changed STL unit identity: %w", err)
 		}
@@ -232,6 +270,7 @@ func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable str
 			}
 			return nil, false, errors.Join(fmt.Errorf("refusing to enable changed effective systemd unit: %w", err), repairErr)
 		}
+		dispatched = true
 		_, enableErr := p.Runner.Run(ctx, systemctl, "enable", restoreSystemdUnitName)
 		if enableErr == nil {
 			var durable bool
@@ -256,7 +295,7 @@ func (p SystemdPersistence) EnsureRestore(ctx context.Context, stlExecutable str
 		return func(context.Context) error { return nil }, false, nil
 	}
 
-	undo := func(undoCtx context.Context) error {
+	undo = func(undoCtx context.Context) error {
 		return p.compensatePublishedUnit(undoCtx, systemctl, unitDir, path, []byte(content), prior, publishedIdentity, existed, wasEnabled, fileChanged, enabledChanged)
 	}
 	keepPublishedPin = true
@@ -467,6 +506,65 @@ func (p SystemdPersistence) verifyPriorUnit(path string, prior []byte, existed b
 		return fmt.Errorf("prior STL-owned contents do not match or identity is untrusted: %w", err)
 	}
 	return nil
+}
+
+// ObserveRestorePersistence is a read-only baseline of exact trusted unit
+// contents and enablement. No arbitrary file identity is admitted; a
+// different inode with identical trusted bytes is not deletion authority.
+func (p SystemdPersistence) ObserveRestorePersistence(ctx context.Context) (string, error) {
+	if p.Runner == nil {
+		return "", fmt.Errorf("systemd runner is required")
+	}
+	dir := p.UnitDir
+	if dir == "" {
+		dir = "/etc/systemd/system"
+	}
+	path := filepath.Join(dir, restoreSystemdUnitName)
+	ctl := p.SystemctlBinary
+	if ctl == "" {
+		ctl = "systemctl"
+	}
+	if err := p.verifyUnitPath(path); err != nil {
+		return "", err
+	}
+	content, identity, err := readPinnedRegularUnit(path)
+	defer closePinnedUnit(identity)
+	present := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	verify := func() error {
+		if !present {
+			if err := p.verifyPriorUnit(path, nil, false); err != nil {
+				return err
+			}
+			return p.verifyAbsentEffectiveRestoreUnit(ctx, ctl)
+		}
+		if !p.trustsRestoreUnitContent(content) {
+			return fmt.Errorf("noncanonical restore unit")
+		}
+		if err := p.guardExactPublishedIdentity(path, content, identity); err != nil {
+			return err
+		}
+		return p.verifyEffectiveRestoreUnit(ctx, ctl, path)
+	}
+	if err := verify(); err != nil {
+		return "", err
+	}
+	enabled, err := p.isEnabled(ctx, ctl, restoreSystemdUnitName)
+	if err != nil {
+		return "", err
+	}
+	if !present && enabled {
+		return "", fmt.Errorf("enabled identity without owned restore unit")
+	}
+	if err := verify(); err != nil {
+		return "", err
+	}
+	sum := sha256.New()
+	fmt.Fprintf(sum, "present=%t;enabled=%t\n", present, enabled)
+	sum.Write(content)
+	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 // IsRestoreInstalled safely distinguishes a fresh host from missing desired

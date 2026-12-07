@@ -13,6 +13,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backendtest"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -141,6 +142,13 @@ func TestNativeWireGuardPausedRemoveCompensation(t *testing.T) {
 				t.Fatalf("rollback evidence: %+v", ev)
 			}
 			after, err := store.Load(ctx)
+			if scenario == "incomplete_reconstruction" {
+				pending, ok := after.FindLocalHostOperation(l.ID)
+				if !ok || pending.Phase != state.LocalHostIssuing || pending.Operation != "remove" {
+					t.Fatal("incomplete Remove recovery journal missing")
+				}
+				after.LocalHostOperations = nil
+			}
 			if err != nil || !reflect.DeepEqual(before, after) {
 				t.Fatal("changed committed paused intent")
 			}
@@ -285,6 +293,13 @@ func TestNativeWireGuardAbsentResumeActivationACK(t *testing.T) {
 				t.Fatalf("unverified reconstruction was mutated or rollback misreported: %+v %v", ev, err)
 			}
 			after, err := store.Load(ctx)
+			if !recoverable {
+				pending, ok := after.FindLocalHostOperation(l.ID)
+				if !ok || pending.Phase != state.LocalHostIssuing || pending.Operation != "ensure" {
+					t.Fatal("incomplete Resume recovery journal missing")
+				}
+				after.LocalHostOperations = nil
+			}
 			if err != nil || !reflect.DeepEqual(before, after) || !fw.exists || fw.rule != rule || !reflect.DeepEqual(siblings, k.others) {
 				t.Fatal("failed Resume changed committed intent, firewall or sibling resources")
 			}

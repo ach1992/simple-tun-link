@@ -11,6 +11,10 @@ import (
 // RestorePersistence owns one host-wide reboot restore mechanism. A separate
 // persistence mechanism is optional: on hosts without systemd, the engine can
 // still manage Links in manual/non-persistent mode.
+// A manager wired with canonical local effect tracking records the
+// restore_persistence receipt at its own mutation boundary, not before
+// read-only admission. The returned changed flag describes an actual
+// successful persistence transition, even if receipt completion fails.
 type RestorePersistence interface {
 	EnsureRestore(context.Context, string) (func(context.Context) error, bool, error)
 	RemoveRestore(context.Context) error
