@@ -418,7 +418,14 @@ func readSelectedPackagePreviewForKernel(ctx context.Context, selected tunnelOpt
 		}
 	}
 	if name := selectedKernelPackage(selected, distribution, actualRelease); name != "" {
-		allowed[name] = true
+		// A selected provider is permitted only with positively observed
+		// missing modular artifacts for this exact selected kernel.
+		for _, module := range plan.modules {
+			if module.Status == "missing_modular_artifact" {
+				allowed[name] = true
+				break
+			}
+		}
 	}
 	for _, name := range strings.Fields(plan.packages) {
 		if !allowed[name] {

@@ -300,7 +300,7 @@ func TestSelectedPackagePreviewDigestContractAndMASQUEPreparation(t *testing.T) 
 	missing := "distribution=debian\nversion=13\nselected_backends=masque\npackages=iproute2\nmissing_packages=iproute2\napt_install=" + selectedPlan + "\napt_install_sha256=" + sha + "\n"
 	read := func(ctx context.Context, raw string) (selectedPackagePreview, error) {
 		return readSelectedPackagePreviewWithRunner(ctx, selected, func(_ context.Context, stdout, _ io.Writer, args ...string) error {
-			if !slices.Equal(args, []string{"requirements", "--backends", "masque"}) {
+			if !slices.Equal(args, []string{"requirements", "--backends", "masque", "--kernel-modules", "tun"}) {
 				t.Fatalf("incorrect producer action: %q", args)
 			}
 			_, err := io.WriteString(stdout, raw)
@@ -372,7 +372,7 @@ func TestSelectedPackagePreviewDigestContractAndMASQUEPreparation(t *testing.T) 
 			canPrepare: func(io.Reader, io.Writer) bool { return true },
 			install: func(_ context.Context, _, _ io.Writer, args ...string) error {
 				installs++
-				if !slices.Equal(args, []string{"prepare", "--backends", "masque",
+				if !slices.Equal(args, []string{"prepare", "--backends", "masque", "--kernel-modules", "tun",
 					"--expected-missing", "iproute2", "--expected-apt-plan", selectedPlan}) {
 					t.Fatalf("unexpected package PREPARE plan: %q", args)
 				}
@@ -430,7 +430,7 @@ func TestMalformedReadOnlyInventoryShowsSafeMenuGuidanceWithoutPREPARE(t *testin
 	previewRuns := 0
 	runner := func(_ context.Context, stdout, stderr io.Writer, args ...string) error {
 		previewRuns++
-		if !slices.Equal(args, []string{"requirements", "--backends", "native,ipsec"}) {
+		if !slices.Equal(args, []string{"requirements", "--backends", "native,ipsec", "--kernel-modules", "xfrm_user,xfrm_interface,esp4"}) {
 			t.Fatalf("read-only check executed an unexpected operation: %q", args)
 		}
 		_, _ = io.WriteString(stderr, "E: private APT URL with "+private+"\n")
@@ -692,8 +692,14 @@ func TestSelectedKernelProviderPlanContract(t *testing.T) {
 				if tc.selected == selected && !slices.Equal(args, []string{"requirements", "--backends", "native", "--kernel-modules", "l2tp_ip,l2tp_eth"}) {
 					t.Fatalf("wrong selected kernel modules: %v", args)
 				}
-				_, err := fmt.Fprintf(out, "distribution=%s\nversion=24.04\nselected_backends=%s\npackages=iproute2 %s\nmissing_packages=%s\napt_install=%s\napt_install_sha256=%x\n",
-					tc.distro, selectedPackageBackends(tc.selected), tc.packageName, tc.packageName, plan, sha256.Sum256([]byte(plan)))
+				// The MASQUE case has no missing TUN artifact; a dynamic
+				// provider cannot be authorized by the backend name alone.
+				observations := "tun:builtin"
+				if tc.selected == selected {
+					observations = "l2tp_ip:missing_modular_artifact l2tp_eth:missing_modular_artifact"
+				}
+				_, err := fmt.Fprintf(out, "distribution=%s\nversion=24.04\nselected_backends=%s\npackages=iproute2 %s\nmissing_packages=%s\napt_install=%s\napt_install_sha256=%x\nkernel_release=%s\nkernel_scope=running\nkernel_modules=%s\n",
+					tc.distro, selectedPackageBackends(tc.selected), tc.packageName, tc.packageName, plan, sha256.Sum256([]byte(plan)), runningKernelRelease(), observations)
 				return err
 			}
 			got, err := readSelectedPackagePreviewWithRunner(context.Background(), tc.selected, runner)
