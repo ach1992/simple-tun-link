@@ -12,6 +12,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 type firewallRunner struct {
@@ -518,7 +519,7 @@ func TestIPTablesFirewallAmbiguousAppendFailurePropagatesRollbackFailure(t *test
 	if err == nil {
 		t.Fatal("expected ambiguous append plus rollback failure")
 	}
-	if !strings.Contains(err.Error(), "restore pre-add firewall state") {
+	if stlerr.CodeOf(err) != stlerr.CodeRollback || !strings.Contains(err.Error(), "restore pre-add firewall state") {
 		t.Fatalf("rollback failure not surfaced: %v", err)
 	}
 	if !runner.hasRule("iptables", args) {

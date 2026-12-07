@@ -12,6 +12,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 const firewallWaitSeconds = "5"
@@ -498,5 +499,7 @@ func wrapFirewallError(operation string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s: %w", operation, err)
+	// The outer backend may successfully compensate its own interface
+	// even though this independent host effect remains unverified.
+	return stlerr.Wrap(stlerr.CodeRollback, "firewall", "", "", operation+" failed", err)
 }

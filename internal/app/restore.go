@@ -74,17 +74,11 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	// A crash journal is NOT a committed, healthy Link, and an empty
 	// desired-State snapshot with pending effects is not proof that the
 	// host can be cleaned up or ordinary restore safely replayed.
-	if len(snapshot.MASQUEOperations) > 0 && len(snapshot.Links) == 0 {
-		return nil, stlerr.New(stlerr.CodeConflict, "restore_all", "", "masque",
-			"unfinished MASQUE host effect prevents empty-State restore-unit cleanup")
-	}
-	if len(snapshot.QUICCrashOperations) > 0 && len(snapshot.Links) == 0 {
-		return nil, stlerr.New(stlerr.CodeConflict, "restore_all", "", "quic",
-			"unresolved QUIC pre-effect intent prevents empty-State restore-unit cleanup")
-	}
-	if len(snapshot.WSSCrashOperations) > 0 && len(snapshot.Links) == 0 {
-		return nil, stlerr.New(stlerr.CodeConflict, "restore_all", "", "wireguard-wss",
-			"unresolved WSS pre-effect transaction prevents empty-State restore-unit cleanup")
+	if len(snapshot.Links) == 0 {
+		if pending := uncommittedRecoveryFailures(snapshot); len(pending) != 0 {
+			return nil, stlerr.Wrap(stlerr.CodeConflict, "restore_all", "", "",
+				"unfinished host operations prevent empty-State restore-unit cleanup", errors.Join(pending...))
+		}
 	}
 	if len(snapshot.Links) == 0 && e.restorePersistence != nil {
 		// Recheck under the same narrowly scoped lock used by every desired
@@ -97,17 +91,11 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot lock restore persistence", lockErr)
 		}
 		fresh, reconcileErr := e.store.Load(cleanupCtx)
-		if reconcileErr == nil && len(fresh.Links) == 0 && len(fresh.MASQUEOperations) > 0 {
-			reconcileErr = stlerr.New(stlerr.CodeConflict, "restore_all", "", "masque",
-				"pending MASQUE pre-effect journal forbids restore-unit cleanup")
-		}
-		if reconcileErr == nil && len(fresh.Links) == 0 && len(fresh.QUICCrashOperations) > 0 {
-			reconcileErr = stlerr.New(stlerr.CodeConflict, "restore_all", "", "quic",
-				"unresolved QUIC pre-effect intent prevents restore-unit cleanup")
-		}
-		if reconcileErr == nil && len(fresh.Links) == 0 && len(fresh.WSSCrashOperations) > 0 {
-			reconcileErr = stlerr.New(stlerr.CodeConflict, "restore_all", "", "wireguard-wss",
-				"unresolved WSS pre-effect intent prevents restore-unit cleanup")
+		if reconcileErr == nil && len(fresh.Links) == 0 {
+			if pending := uncommittedRecoveryFailures(fresh); len(pending) != 0 {
+				reconcileErr = stlerr.Wrap(stlerr.CodeConflict, "restore_all", "", "",
+					"unfinished host operations prevent restore-unit cleanup", errors.Join(pending...))
+			}
 		}
 		if reconcileErr == nil && outstandingRestoreObligations(fresh) > 0 {
 			reconcileErr = stlerr.New(stlerr.CodeConflict, "restore_all", "", "spoof", "pending Link or confirmed host recovery forbids restore-unit cleanup")
@@ -147,7 +135,7 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	}
 
 	results := make([]Result, 0, len(snapshot.Links))
-	perLinkFailures := spoofRetireFailures
+	perLinkFailures := append(spoofRetireFailures, uncommittedRecoveryFailures(snapshot)...)
 	if rpReconcileErr != nil {
 		perLinkFailures = append(perLinkFailures, stlerr.Wrap(stlerr.CodeState, "restore", "", "spoof", "operator-confirmed rp_filter settings could not be reconciled; unrelated Links will still be attempted", rpReconcileErr))
 	}

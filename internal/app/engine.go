@@ -2366,6 +2366,8 @@ func (e *Engine) rollbackFailureAtStage(ctx context.Context, request backend.Req
 		rollback := "unavailable"
 		if mutation == "not_attempted" {
 			rollback = "not_required"
+		} else if stlerr.CodeOf(original) == stlerr.CodeRollback {
+			rollback = "incomplete"
 		}
 		return stlerr.WithEvidence(original, stlerr.OperationEvidence{
 			Stage: stage, HostMutation: mutation, DesiredState: "no_commit_attempted", Rollback: rollback,
@@ -2383,6 +2385,9 @@ func (e *Engine) rollbackWithContextAtStage(ctx context.Context, request backend
 	undo backend.Rollback, stage, mutation string, original error) error {
 	evidence := stlerr.OperationEvidence{Stage: stage, HostMutation: mutation,
 		DesiredState: "no_commit_attempted", Rollback: "unavailable"}
+	if stlerr.CodeOf(original) == stlerr.CodeRollback {
+		evidence.Rollback = "incomplete"
+	}
 	if undo == nil {
 		return stlerr.WithEvidence(original, evidence)
 	}
@@ -2396,8 +2401,11 @@ func (e *Engine) rollbackWithContextAtStage(ctx context.Context, request backend
 		}
 		return stlerr.WithEvidence(failure, evidence)
 	}
-	// Callback success is not a second independent kernel/state verification.
-	evidence.Rollback = "completed_unverified"
+	// Callback success is not a second independent kernel/state verification,
+	// nor does it clear an independent failed compensation reported by Apply.
+	if evidence.Rollback != "incomplete" {
+		evidence.Rollback = "completed_unverified"
+	}
 	return stlerr.WithEvidence(original, evidence)
 }
 

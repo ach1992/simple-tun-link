@@ -285,3 +285,24 @@ func TestEngineProtectedCredentialProvisionIsNotMisreportedAsNoSideEffects(t *te
 		})
 	}
 }
+
+// A child may have failed its own compensation before returning Apply. A
+// successful sibling callback must not erase that independent failure.
+func TestNestedRollbackFailureSurvivesEngineCompensation(t *testing.T) {
+	engine, _ := newEngine(t, newFakeBackend())
+	link := linkFor(t, "nested-rollback", "10.92.20.0/31", "10.92.20.1/31")
+	req := backend.Request{Operation: backend.OperationEnsure, Link: link}
+	for _, hasUndo := range []bool{false, true} {
+		called := false
+		var undo backend.Rollback
+		if hasUndo {
+			undo = func(context.Context) error { called = true; return nil }
+		}
+		original := stlerr.Wrap(stlerr.CodeRollback, "firewall", "", "", "firewall rollback incomplete", errors.New("private_key=HIDDEN"))
+		err := engine.rollbackFailureAtStage(context.Background(), req, link, undo, "apply", "attempted", original)
+		requireOperationEvidence(t, err, "apply", "attempted", "no_commit_attempted", "incomplete")
+		if stlerr.CodeOf(err) != stlerr.CodeRollback || called != hasUndo || strings.Contains(stlerr.Public(err).Error(), "HIDDEN") {
+			t.Fatalf("incorrect nested compensation classification: %v, callback=%t", err, called)
+		}
+	}
+}

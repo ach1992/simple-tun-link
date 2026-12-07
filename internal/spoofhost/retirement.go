@@ -49,7 +49,7 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 	if _, still := snapshot.Find(link.ID); still {
 		return errors.New("Spoof Link still committed; cannot delete protected material")
 	}
-	unit, _, _, _, err := h.unitStatus(ctx, link)
+	unit, _, _, _, _, err := h.unitStatus(ctx, link)
 	if err != nil || unit {
 		return errors.New("Spoof original service not proven absent")
 	}
