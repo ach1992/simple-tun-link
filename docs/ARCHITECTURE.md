@@ -436,7 +436,11 @@ restart. Versioned dispatch receipts on a positively identified host record
 native command/netlink dispatch and acknowledged completion (whole-operation
 receipts for Spoof lifecycle and restore persistence). Uncertainty is sticky
 across later effects. In the original kernel, no-dispatch proof or fully
-settled effects plus fresh exact vacancy permit release. A trusted later host
+settled effects plus fresh exact vacancy permit release. A retained-only
+native receipt can also release a still-committed active original after
+fresh exact index, configuration, claim and canonical plan validation.
+Generation-changing dispatch permanently invalidates that receipt; no
+unmanaged tuning value or paused activation is inferred. A trusted later host
 kernel generation plus fresh exact vacancy remains an alternative. Neither
 path adopts or deletes live objects. This retains prior committed intent,
 never publishes abandoned intent, and leaves occupied or unconfirmed

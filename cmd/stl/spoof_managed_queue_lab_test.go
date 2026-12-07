@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	spoofbackend "github.com/ach1992/simple-tun-link/internal/backend/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/maintenance"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
@@ -72,6 +75,46 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	pid1, err := os.ReadFile("/proc/1/comm")
 	if err != nil || string(pid1) != "systemd\n" {
 		t.Fatal("requires real PID1 systemd")
+	}
+	// The child is admitted by the same disposable hosted-runner and
+	// fixture checks above. It uses the parent's committed local fixture,
+	// not a new helper or a different source inventory.
+	if path := os.Getenv("STL_SPOOF_LOCAL_CRASH_CHILD"); path != "" {
+		if path != filepath.Join(root, "remove-crash.json") {
+			t.Fatal("unexpected child fixture path")
+		}
+		raw, err := os.ReadFile(path)
+		var f localCrashFixture
+		if err != nil || json.Unmarshal(raw, &f) != nil || f.Root != state.DefaultRoot || f.Link.Backend != domain.BackendSpoof || f.Boundary != "before_commit" {
+			t.Fatal("invalid Spoof crash fixture")
+		}
+		host, err := spoofhost.New(state.DefaultRoot, executable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		impl, err := spoofbackend.New(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := state.NewFileStore(state.DefaultRoot)
+		saved, err := store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior, ok := saved.Find(f.Link.ID)
+		if !ok || prior.Desired != f.Link {
+			t.Fatal("child requires exact original committed intent")
+		}
+		gate := maintenance.Gate{Directory: filepath.Join(root, "maintenance"), Canonical: executable}
+		opts := runtimeOptions{stateRoot: state.DefaultRoot, backends: []backend.Backend{impl}, spoofRetirementHost: host,
+			stateStore: localCrashStore{Store: store, fixture: f}, localEffectTracking: true,
+			configureEngine: func(e *app.Engine) { e.SetMaintenanceGuard(gate) }}
+		engine, err := buildRuntimeEngine(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = engine.Remove(t.Context(), f.Link.ID)
+		t.Fatalf("Spoof child did not reach actual precommit interruption: %v", err)
 	}
 	// Never adopt an installed product or another fixture's State.
 	for _, p := range []string{state.DefaultRoot, "/usr/local/bin/stl", "/usr/local/lib/simple-tun-link"} {
@@ -155,7 +198,7 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	if err := unlock(); err != nil {
 		t.Fatal(err)
 	}
-	opts := &runtimeOptions{stateRoot: state.DefaultRoot, backends: []backend.Backend{impl}, spoofRetirementHost: host,
+	opts := &runtimeOptions{stateRoot: state.DefaultRoot, backends: []backend.Backend{impl}, spoofRetirementHost: host, localEffectTracking: true,
 		configureEngine: func(e *app.Engine) { e.SetMaintenanceGuard(gate) }}
 	engine, err := buildRuntimeEngine(*opts)
 	if err != nil {
@@ -451,6 +494,67 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	edit("unmanaged", domain.TXQueuePolicy{}, 257, now, false)
 	now = recreate(now)
 	check(domain.TXQueuePolicy{}, now, initial)
+	// Actual process termination after the selected original helper/TUN
+	// has stopped, before State commits Remove. Keep the prior credentials
+	// and restore only the still-committed intent, no peer/carrier traffic.
+	priorCrash := record(a.ID)
+	siblingCrash := record(b.ID)
+	fixture := localCrashFixture{Root: state.DefaultRoot, Link: priorCrash.Desired, Boundary: "before_commit"}
+	data, err := json.Marshal(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixturePath := filepath.Join(root, "remove-crash.json")
+	if err := os.WriteFile(fixturePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(ctx, testExe, "-test.run", "^TestSpoofManagedLocalQueueLab$", "-test.v")
+	child.Env = append(os.Environ(), "STL_SPOOF_LOCAL_CRASH_CHILD="+fixturePath)
+	out, err := child.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("Spoof crash process did not terminate: %v %s", err, out)
+	}
+	ws, ok := exit.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL || ctx.Err() != nil {
+		t.Fatalf("unexpected Spoof child outcome: %v %s", err, out)
+	}
+	snap, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, ok := snap.FindLocalHostOperation(a.ID)
+	boot, bootErr := hostidentity.CurrentKernelBootID()
+	if !ok || bootErr != nil || op.HostBootID != boot || op.Operation != "remove" || op.EffectProtocol != state.LocalSpoofEffectsV1 ||
+		op.EffectStage != "spoof_runtime" || !op.EffectsSettled() || !op.MatchesPrior(priorCrash, true) {
+		t.Fatalf("Spoof actual stopped helper receipt missing: %+v %v", op, bootErr)
+	}
+	absent, err := host.ObserveLocalRecovery(ctx, priorCrash.Desired)
+	if err != nil || !absent.Vacant {
+		t.Fatal("stopped helper and ingress vacancy not verified", err)
+	}
+	if _, err := engine.RestoreAll(ctx); err != nil {
+		t.Fatal("Spoof same-kernel restore after process death", err)
+	}
+	recovered := observe(a)
+	if recovered.HelperInvocationID == now.HelperInvocationID || recovered.InterfaceIndex == now.InterfaceIndex {
+		t.Fatal("original desired helper was not reconstructed")
+	}
+	if current := record(a.ID); current.Desired != priorCrash.Desired || current.ProviderIdentity.Incarnation != priorCrash.ProviderIdentity.Incarnation {
+		t.Fatal("original desired identity changed")
+	}
+	if !reflect.DeepEqual(record(b.ID), siblingCrash) || observe(b) != sibling {
+		t.Fatal("independent sibling changed in process-death recovery")
+	}
+	snap, err = store.Load(ctx)
+	if err != nil || len(snap.LocalHostOperations) != 0 {
+		t.Fatal("Spoof journal not consumed", err)
+	}
+	t.Log("SPOOF_REAL_HELPER_SIGKILL_REMOVE_SAME_KERNEL_RESTORE=PASS")
 	if _, err := engine.Remove(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}

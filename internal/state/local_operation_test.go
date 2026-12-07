@@ -147,3 +147,70 @@ func TestLocalEffectJournalCannotInventSettlement(t *testing.T) {
 		t.Fatal("birth witness rewritten")
 	}
 }
+
+func TestRetainedNativeReceiptCannotRegainGenerationAuthority(t *testing.T) {
+	ctx := context.Background()
+	store := NewFileStore(t.TempDir())
+	id, _ := domain.NewLinkID()
+	link := testLink(t, id, "10.98.12.0/31", "10.98.12.1/31")
+	claims := []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: "stl-retained"}}
+	if err := store.Update(ctx, func(s *Snapshot) error { s.Upsert(LinkRecord{Desired: link, OwnedResources: claims}); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, _ := saved.Find(id)
+	op := LocalHostOperation{Phase: LocalHostPrepared, Intent: link, Operation: "ensure", Nonce: strings.Repeat("a", 32),
+		BaselineDigest: strings.Repeat("b", 64), PriorDigest: LocalOwnerDigest(prior, true), PriorIfIndex: 100, Resources: claims,
+		HostBootID: "12345678-abcd-4abc-8abc-0123456789ab", EffectProtocol: LocalNativeEffectsV1, RetainedOnly: true}
+	update := func(next LocalHostOperation) error {
+		return store.Update(ctx, func(s *Snapshot) error {
+			if len(s.LocalHostOperations) == 0 {
+				s.LocalHostOperations = append(s.LocalHostOperations, next)
+			} else {
+				s.LocalHostOperations[0] = next
+			}
+			return nil
+		})
+	}
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.Phase = LocalHostIssuing
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.EffectSequence = 1
+	op.EffectStage = "local_admin"
+	op.EffectActive = true
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.EffectActive = false
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.EffectSequence++
+	op.EffectStage = "interface_create"
+	op.EffectActive = true
+	if err := update(op); err == nil {
+		t.Fatal("potential recreation preserved retained authority")
+	}
+	op.RetainedOnly = false
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.EffectActive = false
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.EffectSequence++
+	op.EffectStage = "local_mtu"
+	op.EffectActive = true
+	op.RetainedOnly = true
+	if err := update(op); err == nil {
+		t.Fatal("later tuning revived lost generation authority")
+	}
+}

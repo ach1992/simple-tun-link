@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
@@ -47,7 +48,7 @@ func LocalHostRecoveryRequired(s state.Snapshot, id domain.LinkID, operation str
 	}
 	issue := stlerr.New(stlerr.CodeConflict, operation, string(id), string(op.Intent.Backend), "unfinished local host transaction requires verified recovery")
 	issue.ReasonCode = "local_host_recovery_required"
-	issue.NextStep = "Preserve the original journal, committed Link and credentials. Inspect stl link intent " + string(id) + " --json and the selected local kernel/firewall/helper resources. Do not delete or adopt resources by name alone. An undispatched preparation can be released without a reboot. For issued operations, settled dispatch evidence in the same trusted kernel or a verified later host boot, together with exact vacancy, allows stl link restore --all to retain prior intent and release the original journal. Unsettled or occupied effects need original-resource investigation; no reboot is initiated by STL."
+	issue.NextStep = "Preserve the original journal, committed Link and credentials. Inspect stl link intent " + string(id) + " --json and the selected local kernel/firewall/helper resources. Do not delete or adopt resources by name alone. An undispatched preparation can be released without a reboot. For issued operations, settled dispatch evidence in the same trusted kernel with exact vacancy or a verified retained active original, or a verified later host boot with exact vacancy, allows stl link restore --all to retain prior intent and release the original journal. Unsettled or occupied effects need original-resource investigation; no reboot is initiated by STL."
 	return issue
 }
 
@@ -69,6 +70,17 @@ func (e *Engine) prepareLocalHostOperation(ctx context.Context, req backend.Requ
 			op.EffectProtocol = state.LocalSpoofEffectsV1
 		} else if req.Link.Backend.SupportsNativeRemoveMTURestore() {
 			op.EffectProtocol = state.LocalNativeEffectsV1
+			// Optional stronger receipt. Failure to establish it is not a
+			// new operation prerequisite; vacancy recovery remains available.
+			if prior.Desired.ID == req.Link.ID && baseline.IfIndex > 0 {
+				if impl, ok := e.backends.Get(req.Link.Backend); ok {
+					if a, ok := impl.(backend.LocalActivationObserver); ok {
+						current, readErr := a.ObserveLocalActivation(ctx, prior.Desired, prior.OwnedResources)
+						op.RetainedOnly = readErr == nil && current.IfIndex == baseline.IfIndex &&
+							(current.State == "up" || current.State == "down")
+					}
+				}
+			}
 		}
 	}
 	// Serialize publication with last-Link/empty-restore cleanup, as for
@@ -147,6 +159,7 @@ func (e *Engine) withLocalEffects(ctx context.Context, op *state.LocalHostOperat
 		next := *op
 		next.EffectSequence++
 		next.EffectStage = stage
+		next.RetainedOnly = next.RetainedOnly && state.LocalEffectPreservesGeneration(stage)
 		next.EffectUncertain = next.EffectUncertain || next.EffectActive
 		next.EffectActive = true
 		if err := e.publishLocalEffect(effectCtx, op, next); err != nil {
@@ -258,7 +271,8 @@ func (e *Engine) settleLocalHostFailure(ctx context.Context, op state.LocalHostO
 
 // Reconcile after positive dispatch settlement in the same trusted host
 // kernel or whole-host kernel extinction, with fresh backend-specific
-// vacancy. No host deletion, credential retirement,
+// vacancy or an independently verified retained committed original.
+// No host deletion, credential retirement,
 // desired-state adoption or replay of the interrupted request occurs here.
 // The existing ordinary Restore/Ensure may subsequently apply prior or
 // explicitly selected intent using its usual fresh admission.
@@ -331,6 +345,14 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 		}
 	}
 	check := func() bool {
+		// The old active intent is still authoritative. Its ordinary
+		// Ensure can reconcile activation and managed tuning on the
+		// retained original. Never use this to adopt an uncommitted
+		// generation, resurrect paused traffic or infer unmanaged values.
+		if sameSettled && present && op.RetainedOnly && retainedLocalOriginal(ctx, impl, op, prior) {
+			current, err := e.localHostBootID()
+			return err == nil && current == boot && ctx.Err() == nil
+		}
 		observed, err := observer.ObserveLocalRecovery(ctx, op.Intent)
 		if err != nil || !observed.Vacant {
 			return false
@@ -351,6 +373,50 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 		return fresh, stlerr.Wrap(stlerr.CodeState, "local_reconcile", string(id), string(op.Intent.Backend), "verified vacancy but recovery publication unconfirmed", err)
 	}
 	return e.store.Load(ctx)
+}
+
+// A retained-only receipt rules out all STL creation/deletion dispatches.
+// Fresh native observation and canonical plan validation must also prove
+// the original index, exact committed configuration and resource set.
+// No new plan is executed here. After release, the ordinary active-Link
+// Restore or explicit selected operation remains responsible for writes.
+func retainedLocalOriginal(ctx context.Context, impl backend.Backend, op state.LocalHostOperation, prior state.LinkRecord) bool {
+	if prior.Paused || op.PriorIfIndex <= 0 || !prior.Desired.Backend.SupportsNativeRemoveMTURestore() {
+		return false
+	}
+	old := prior.Desired
+	desired := op.Intent
+	if old != desired && !(old.TXQueue.Managed && old.SameExceptTXQueue(desired)) &&
+		!((old.MTU.Mode == domain.MTUAuto || old.MTU.Mode == domain.MTUManual) && old.AllowsLocalMTUEditTo(desired)) {
+		return false
+	}
+	a, ok := impl.(backend.LocalActivationObserver)
+	if !ok {
+		return false
+	}
+	current, err := a.ObserveLocalActivation(ctx, old, prior.OwnedResources)
+	if err != nil || current.IfIndex != op.PriorIfIndex || (current.State != "up" && current.State != "down") {
+		return false
+	}
+	req := backend.Request{Operation: backend.OperationEnsure, Prior: &old, Link: old, OwnedResources: prior.OwnedResources}
+	observed, err := impl.Inspect(ctx, old)
+	if err != nil {
+		return false
+	}
+	witness, ok := observed.(interface{ NativeRemoveOwnedIndex(domain.Link) int })
+	if !ok || witness.NativeRemoveOwnedIndex(old) != current.IfIndex {
+		return false
+	}
+	plan, err := impl.Plan(ctx, req, observed)
+	if err != nil || plan == nil {
+		return false
+	}
+	claims, err := validatedClaims(plan.Resources())
+	if err != nil || !slices.Equal(claims, prior.OwnedResources) || impl.Validate(ctx, req, observed, plan) != nil {
+		return false
+	}
+	final, err := a.ObserveLocalActivation(ctx, old, prior.OwnedResources)
+	return err == nil && final == current
 }
 
 // Restore discovers uncommitted reservations too, not just the saved Links.

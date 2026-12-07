@@ -40,6 +40,9 @@ type LocalHostOperation struct {
 	EffectStage     string `json:"effect_stage,omitempty"`
 	EffectActive    bool   `json:"effect_active,omitempty"`
 	EffectUncertain bool   `json:"effect_uncertain,omitempty"`
+	// True only when admission proved the original committed native
+	// interface and no recorded call could replace its generation.
+	RetainedOnly bool `json:"retained_only,omitempty"`
 }
 
 func SupportsLocalHostRecovery(b domain.Backend) bool {
@@ -115,13 +118,27 @@ func (op LocalHostOperation) EffectsSettled() bool {
 
 func validLocalEffectStage(stage string) bool {
 	switch stage {
-	case "interface_create", "receive_mapping", "l2tp_kernel", "wireguard_config", "firewall", "route_netlink", "restore_persistence", "spoof_runtime":
+	case "interface_create", "receive_mapping", "l2tp_kernel", "wireguard_config", "firewall", "route_netlink", "restore_persistence", "spoof_runtime", "local_admin", "local_mtu", "local_tx_queue", "local_neighbor":
+		return true
+	}
+	return false
+}
+
+// Only indexed mutations which cannot create/delete a device, and the
+// shared restore-unit writer, preserve the original native generation.
+func LocalEffectPreservesGeneration(stage string) bool {
+	switch stage {
+	case "local_admin", "local_mtu", "local_tx_queue", "local_neighbor", "restore_persistence":
 		return true
 	}
 	return false
 }
 
 func validLocalEffectProgress(op LocalHostOperation) bool {
+	if op.RetainedOnly && (op.EffectProtocol != LocalNativeEffectsV1 || op.PriorDigest == "" || op.PriorIfIndex <= 0 ||
+		op.EffectSequence > 0 && !LocalEffectPreservesGeneration(op.EffectStage)) {
+		return false
+	}
 	switch op.EffectProtocol {
 	case "":
 		return op.EffectSequence == 0 && op.EffectStage == "" && !op.EffectActive && !op.EffectUncertain
@@ -154,12 +171,16 @@ func localEffectTransition(old, next LocalHostOperation) bool {
 			return false
 		}
 	} else if old.EffectSequence < ^uint64(0) && next.EffectSequence == old.EffectSequence+1 && next.EffectActive {
-		if next.EffectUncertain != (old.EffectUncertain || old.EffectActive) {
+		if next.EffectUncertain != (old.EffectUncertain || old.EffectActive) || next.RetainedOnly != (old.RetainedOnly && LocalEffectPreservesGeneration(next.EffectStage)) {
 			return false
 		}
 	} else {
 		return false
 	}
+	if old.EffectSequence == next.EffectSequence && old.RetainedOnly != next.RetainedOnly {
+		return false
+	}
+	old.RetainedOnly = next.RetainedOnly
 	old.EffectSequence, old.EffectStage = next.EffectSequence, next.EffectStage
 	old.EffectActive, old.EffectUncertain = next.EffectActive, next.EffectUncertain
 	return reflect.DeepEqual(old, next)

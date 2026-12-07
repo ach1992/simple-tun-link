@@ -128,8 +128,13 @@ not represented as a committed Link.
 - On the trusted original host, a versioned dispatch receipt distinguishes
   `issuing` before the first effect, a completed acknowledged effect, and an
   outstanding or uncertain effect. No-dispatch receipts permit release;
-  settled receipts permit same-kernel release only after complete fresh
-  vacancy of both attempted and previous intent. Native commands and
+  settled receipts permit same-kernel release after complete fresh vacancy
+  of both attempted and previous intent, or for a retained active native
+  original with no generation-changing dispatch, its exact original
+  ifindex/configuration and committed resource plan independently verified.
+  Ordinary Restore reapplies the prior activation and managed tuning; it
+  does not guess an old unmanaged setting or activate a paused intent.
+  Native commands and
   netlink mutations record their dispatch and completion; Spoof helper
   lifecycle and restore-unit persistence use whole-operation receipts.
 - An outstanding or uncertain effect, legacy journal without these receipts,

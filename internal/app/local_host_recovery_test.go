@@ -392,3 +392,74 @@ func TestLocalHostSettledCreationDoesNotAdoptLiveEffect(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type retainedRecoveryObservation struct {
+	fakeObservation
+	index int
+}
+
+func (o retainedRecoveryObservation) NativeRemoveOwnedIndex(domain.Link) int { return o.index }
+
+type retainedRecoveryBackend struct {
+	*fakeBackend
+	index      int
+	activation string
+	planClaims []domain.ResourceClaim
+	invalid    bool
+}
+
+func (b *retainedRecoveryBackend) ObserveLocalActivation(context.Context, domain.Link, []domain.ResourceClaim) (backend.LocalActivation, error) {
+	return backend.LocalActivation{State: b.activation, IfIndex: b.index}, nil
+}
+func (b *retainedRecoveryBackend) Inspect(context.Context, domain.Link) (backend.Observation, error) {
+	return retainedRecoveryObservation{index: b.index}, nil
+}
+func (b *retainedRecoveryBackend) Plan(context.Context, backend.Request, backend.Observation) (backend.Plan, error) {
+	return fakePlan{resources: b.planClaims}, nil
+}
+func (b *retainedRecoveryBackend) Validate(context.Context, backend.Request, backend.Observation, backend.Plan) error {
+	if b.invalid {
+		return errors.New("foreign or mismatched resource")
+	}
+	return nil
+}
+
+func TestRetainedLocalOriginalRequiresCommittedIdentityAndRestorablePolicy(t *testing.T) {
+	ctx := context.Background()
+	old := linkFor(t, "retained", "10.98.21.0/31", "10.98.21.1/31")
+	claims := []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: old.DisplayName}}
+	prior := state.LinkRecord{Desired: old, OwnedResources: claims}
+	op := state.LocalHostOperation{PriorIfIndex: 100, Intent: old, RetainedOnly: true}
+	for _, tc := range []struct {
+		name   string
+		change func(*state.LocalHostOperation, *state.LinkRecord, *retainedRecoveryBackend)
+		want   bool
+	}{
+		{"active_original_down_after_pause", func(*state.LocalHostOperation, *state.LinkRecord, *retainedRecoveryBackend) {}, true},
+		{"different_interface", func(_ *state.LocalHostOperation, _ *state.LinkRecord, b *retainedRecoveryBackend) { b.index = 101 }, false},
+		{"foreign_resources", func(_ *state.LocalHostOperation, _ *state.LinkRecord, b *retainedRecoveryBackend) { b.invalid = true }, false},
+		{"different_claims", func(_ *state.LocalHostOperation, _ *state.LinkRecord, b *retainedRecoveryBackend) {
+			b.planClaims = []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: "different"}}
+		}, false},
+		{"paused_original", func(_ *state.LocalHostOperation, r *state.LinkRecord, _ *retainedRecoveryBackend) { r.Paused = true }, false},
+		{"unmanaged_queue_prior", func(o *state.LocalHostOperation, _ *state.LinkRecord, _ *retainedRecoveryBackend) {
+			o.Intent.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 200}
+		}, false},
+		{"managed_queue_prior", func(o *state.LocalHostOperation, r *state.LinkRecord, _ *retainedRecoveryBackend) {
+			r.Desired.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 100}
+			o.Intent.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 200}
+		}, true},
+		{"changed_topology", func(o *state.LocalHostOperation, _ *state.LinkRecord, _ *retainedRecoveryBackend) {
+			o.Intent.DisplayName = "other"
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, r := op, prior
+			b := &retainedRecoveryBackend{fakeBackend: newFakeBackend(), index: 100, activation: "down", planClaims: claims}
+			tc.change(&o, &r, b)
+			if got := retainedLocalOriginal(ctx, b, o, r); got != tc.want {
+				t.Fatalf("got %t want %t", got, tc.want)
+			}
+		})
+	}
+}

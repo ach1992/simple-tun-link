@@ -56,14 +56,16 @@ func (s localCrashStore) Update(ctx context.Context, mutate func(*state.Snapshot
 		if err := mutate(snapshot); err != nil {
 			return err
 		}
-		if s.fixture.Boundary == "before_commit" && had && before.Phase == state.LocalHostIssuing {
-			if _, still := snapshot.FindLocalHostOperation(id); !still && before.Operation == "remove" {
-				if _, saved := snapshot.Find(id); saved {
-					return nil
+		if had && before.Phase == state.LocalHostIssuing {
+			if _, still := snapshot.FindLocalHostOperation(id); !still {
+				saved, present := snapshot.Find(id)
+				remove := s.fixture.Boundary == "before_commit" && before.Operation == "remove" && !present
+				pause := s.fixture.Boundary == "before_pause_commit" && before.Operation == "pause" && present && saved.Paused
+				if remove || pause {
+					// Actual host Verify completed; final desired State
+					// has not been published.
+					crashExactProcess()
 				}
-				// Kill after the Engine has verified actual host effects,
-				// before the final desired-state mutation can publish.
-				crashExactProcess()
 			}
 		}
 		return nil
@@ -152,6 +154,8 @@ func TestNativeLocalRecoveryProcessCrash(t *testing.T) {
 		e, _ := localCrashRuntime(t, f.Root, f.Link.Backend, localCrashStore{Store: store, fixture: f})
 		if f.Boundary == "before_commit" {
 			_, err = e.Remove(t.Context(), f.Link.ID)
+		} else if f.Boundary == "before_pause_commit" {
+			_, err = e.ActivateSaved(t.Context(), f.Link.ID, app.ActivationRequest{Action: "pause"})
 		} else {
 			_, err = e.Ensure(t.Context(), f.Link)
 		}
@@ -254,6 +258,45 @@ func TestNativeLocalRecoveryProcessCrash(t *testing.T) {
 		t.Fatal("sibling kernel generation changed", err)
 	}
 	t.Log("NATIVE_LOCAL_SIGKILL_COMMITTED_REMOVE_SAME_BOOT_RESTORE=PASS")
+
+	// A verified completed Pause can leave the original generation
+	// present while the saved intent is still active. No reboot or manual
+	// deletion is needed; the ordinary Restore must restore that original.
+	activation := impl.(backend.LocalActivationObserver)
+	originalUp, err := activation.ObserveLocalActivation(ctx, original, restored.OwnedResources)
+	if err != nil || originalUp.State != "up" || originalUp.IfIndex <= 0 {
+		t.Fatal("original activation unavailable", err)
+	}
+	crash(root, original, "before_pause_commit")
+	snapPause := loadLocalCrashState(t, store)
+	pauseOp, ok := snapPause.FindLocalHostOperation(original.ID)
+	if !ok || !pauseOp.RetainedOnly || !pauseOp.EffectsSettled() || pauseOp.PriorIfIndex != originalUp.IfIndex ||
+		pauseOp.EffectStage != "local_admin" || !pauseOp.MatchesPrior(restored, true) {
+		t.Fatalf("retained Pause receipt missing: %+v", pauseOp)
+	}
+	down, err := activation.ObserveLocalActivation(ctx, original, restored.OwnedResources)
+	if err != nil || down.State != "down" || down.IfIndex != originalUp.IfIndex {
+		t.Fatal("original Pause effect not observed", err)
+	}
+	if _, err := e.RestoreAll(ctx); err != nil {
+		t.Fatal("retained original recovery", err)
+	}
+	current, err := activation.ObserveLocalActivation(ctx, original, restored.OwnedResources)
+	if err != nil || current != originalUp {
+		t.Fatal("original generation not restored", err)
+	}
+	postPause := loadLocalCrashState(t, store)
+	previous, ok := postPause.Find(original.ID)
+	siblingAfterPause, _ := postPause.Find(sibling.ID)
+	if !ok || previous.Paused || previous.Desired != restored.Desired || previous.ProviderIdentity.Incarnation != restored.ProviderIdentity.Incarnation ||
+		!reflect.DeepEqual(siblingAfterPause, siblingPrior) || len(postPause.LocalHostOperations) != 0 {
+		t.Fatal("interrupted Pause altered committed intent")
+	}
+	siblingNow, err = impl.(backend.LocalRecoveryObserver).ObserveLocalRecovery(ctx, sibling)
+	if err != nil || siblingNow != siblingObservation {
+		t.Fatal("interrupted Pause changed independent sibling", err)
+	}
+	t.Log("NATIVE_LOCAL_SIGKILL_RETAINED_PAUSE_RECOVERY=PASS")
 
 	// Before any native dispatch the durable issuing record is
 	// undispatched. Recovery must not publish a new uncommitted Link.
