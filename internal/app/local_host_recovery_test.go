@@ -250,3 +250,145 @@ func TestLocalHostRecoveryNormalVerifiedRollbackClearsJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The fake effect explicitly implements the same begin/ack protocol as
+// production native commands. Existing unqualified fakes stay legacy.
+type trackedLocalJournalBackend struct {
+	*localJournalBackend
+	interruption string
+}
+
+func (b *trackedLocalJournalBackend) Apply(ctx context.Context, req backend.Request, obs backend.Observation, p backend.Plan) (backend.Rollback, error) {
+	if b.interruption == "before_dispatch" {
+		panic("interrupted before effect")
+	}
+	finish, err := state.BeginLocalEffect(ctx, "interface_create")
+	if err != nil {
+		return nil, err
+	}
+	if b.interruption == "during_dispatch" {
+		panic("interrupted during effect")
+	}
+	undo, err := b.localJournalBackend.Apply(ctx, req, obs, p)
+	if err != nil {
+		return undo, err
+	}
+	if err := finish(b.interruption != "ambiguous"); err != nil {
+		return undo, err
+	}
+	if b.interruption != "" {
+		panic("interrupted after effect receipt")
+	}
+	return undo, nil
+}
+
+func TestLocalHostSameKernelEffectSettlement(t *testing.T) {
+	for _, mode := range []string{"before_dispatch", "during_dispatch", "acknowledged", "ambiguous"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			b := &trackedLocalJournalBackend{localJournalBackend: &localJournalBackend{fakeBackend: newFakeBackend()}}
+			registry, err := backend.NewRegistry(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := state.NewFileStore(root)
+			newEngine := func() *Engine {
+				e, err := New(registry, store, state.NewLockManager(root))
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.localHostBootID = func() (string, error) { return localBootA, nil }
+				e.EnableLocalEffectTracking()
+				return e
+			}
+			original := linkFor(t, "same-kernel-original", "10.98.9.0/31", "10.98.9.1/31")
+			sibling := linkFor(t, "same-kernel-sibling", "10.98.10.0/31", "10.98.10.1/31")
+			engine := newEngine()
+			if _, err := engine.Ensure(ctx, original); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := engine.Ensure(ctx, sibling); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := mustState(t, store).Find(original.ID)
+			b.interruption = mode
+			interruptLocalOperation(t, func() { _, _ = engine.Remove(ctx, original.ID) })
+			b.interruption = ""
+			pending, ok := mustState(t, store).FindLocalHostOperation(original.ID)
+			if !ok || pending.EffectProtocol != state.LocalNativeEffectsV1 || !pending.MatchesPrior(before, true) {
+				t.Fatal("original transaction witness missing")
+			}
+			shouldRecover := mode == "before_dispatch" || mode == "acknowledged"
+			resumed := newEngine()
+			_, err = resumed.RestoreAll(ctx)
+			if shouldRecover != (err == nil) {
+				t.Fatalf("same-kernel recovery outcome: %v, journal=%+v", err, pending)
+			}
+			after := mustState(t, store)
+			_, stillPending := after.FindLocalHostOperation(original.ID)
+			if stillPending == shouldRecover {
+				t.Fatal("incorrect journal disposition")
+			}
+			saved, ok := after.Find(original.ID)
+			if !ok || saved.Desired != before.Desired || saved.ProviderIdentity.Incarnation != before.ProviderIdentity.Incarnation {
+				t.Fatal("interrupted Remove changed prior intent")
+			}
+			if _, ok := b.present[sibling.ID]; !ok {
+				t.Fatal("sibling changed")
+			}
+			if shouldRecover {
+				if _, ok := b.present[original.ID]; !ok {
+					t.Fatal("original was not restored")
+				}
+				if _, err := resumed.RestoreAll(ctx); err != nil {
+					t.Fatal("repeat restore", err)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalHostSettledCreationDoesNotAdoptLiveEffect(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	b := &trackedLocalJournalBackend{localJournalBackend: &localJournalBackend{fakeBackend: newFakeBackend()}}
+	reg, err := backend.NewRegistry(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := state.NewFileStore(root)
+	makeEngine := func() *Engine {
+		e, err := New(reg, store, state.NewLockManager(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.localHostBootID = func() (string, error) { return localBootA, nil }
+		e.EnableLocalEffectTracking()
+		return e
+	}
+	l := linkFor(t, "uncommitted-same-kernel", "10.98.11.0/31", "10.98.11.1/31")
+	b.interruption = "acknowledged"
+	interruptLocalOperation(t, func() { _, _ = makeEngine().Ensure(ctx, l) })
+	b.interruption = ""
+	if _, err := makeEngine().RestoreAll(ctx); err == nil {
+		t.Fatal("settled dispatch adopted occupied uncommitted generation")
+	}
+	if _, present := mustState(t, store).Find(l.ID); present {
+		t.Fatal("uncommitted intent published")
+	}
+	// The independent fixture owner removes the exact residual. Settlement
+	// plus fresh vacancy now permits the original reservation to be released.
+	b.mu.Lock()
+	delete(b.present, l.ID)
+	b.mu.Unlock()
+	if _, err := makeEngine().RestoreAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(mustState(t, store).LocalHostOperations) != 0 {
+		t.Fatal("verified vacancy did not release")
+	}
+	if _, err := makeEngine().Ensure(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+}

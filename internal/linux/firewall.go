@@ -365,7 +365,7 @@ func (f IPTablesFirewall) deleteIfPresent(ctx context.Context, binary string, ru
 
 func (f IPTablesFirewall) appendExact(ctx context.Context, binary string, ruleArgs []string) error {
 	appendArgs := append([]string{"-w", firewallWaitSeconds, "-A", "INPUT"}, ruleArgs...)
-	if _, err := f.Runner.Run(ctx, binary, appendArgs...); err != nil {
+	if _, err := RunLocalEffect(ctx, f.Runner, "firewall", binary, appendArgs...); err != nil {
 		return fmt.Errorf("append STL firewall rule: %w", err)
 	}
 	return nil
@@ -373,7 +373,7 @@ func (f IPTablesFirewall) appendExact(ctx context.Context, binary string, ruleAr
 
 func (f IPTablesFirewall) deleteExact(ctx context.Context, binary string, ruleArgs []string) error {
 	deleteArgs := append([]string{"-w", firewallWaitSeconds, "-D", "INPUT"}, ruleArgs...)
-	if _, err := f.Runner.Run(ctx, binary, deleteArgs...); err != nil {
+	if _, err := RunLocalEffect(ctx, f.Runner, "firewall", binary, deleteArgs...); err != nil {
 		return fmt.Errorf("remove STL firewall rule: %w", err)
 	}
 	return nil

@@ -172,7 +172,7 @@ func (b *Backend) addFOU(ctx context.Context, m fouMapping) (bool, error) {
 		"local", m.Local.String(), "peer", m.Peer.String(),
 		"peer_port", strconv.Itoa(int(m.PeerPort)), "dev", m.Device,
 	)
-	if _, err := b.runner.Run(ctx, b.ipBinary, args...); err != nil {
+	if _, err := linux.RunLocalEffect(ctx, b.runner, "receive_mapping", b.ipBinary, args...); err != nil {
 		// A failed add is ambiguous. Do not delete a now-present exact mapping:
 		// an external actor may have won the race after our absence check.
 		return false, fmt.Errorf("create FOU/GUE receive mapping: %w", errors.Join(err, backend.ErrIndeterminateHostEffect))
@@ -219,7 +219,7 @@ func (b *Backend) deleteFOU(ctx context.Context, m fouMapping) (bool, error) {
 		"local", m.Local.String(), "peer", m.Peer.String(),
 		"peer_port", strconv.Itoa(int(m.PeerPort)), "dev", m.Device,
 	}
-	if _, err := b.runner.Run(ctx, b.ipBinary, args...); err != nil {
+	if _, err := linux.RunLocalEffect(ctx, b.runner, "receive_mapping", b.ipBinary, args...); err != nil {
 		after, inspectErr := b.inspectFOU(context.WithoutCancel(ctx))
 		if inspectErr == nil {
 			stillExact, nowCollision := mappingAtPort(after, m)

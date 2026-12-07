@@ -125,14 +125,22 @@ not represented as a committed Link.
   host cleanup.
 - If normal in-process compensation succeeds, Engine re-observes the
   original scoped resources before releasing the journal.
-- An `issuing` operation with unconfirmed effects cannot be safely
-  inferred from a familiar name, interface index, or a momentary vacant
-  inventory. Preserve the journal and inspect the exact original host.
-  A later trusted host boot and complete fresh vacancy of both attempted
-  and previous intent allow the normal restore/retry path to clear the
-  reservation. STL does not reboot the host. Without positive boot
-  provenance (for example, a nested container), this automatic issued
-  recovery is unavailable. Do not manually edit State to bypass it.
+- On the trusted original host, a versioned dispatch receipt distinguishes
+  `issuing` before the first effect, a completed acknowledged effect, and an
+  outstanding or uncertain effect. No-dispatch receipts permit release;
+  settled receipts permit same-kernel release only after complete fresh
+  vacancy of both attempted and previous intent. Native commands and
+  netlink mutations record their dispatch and completion; Spoof helper
+  lifecycle and restore-unit persistence use whole-operation receipts.
+- An outstanding or uncertain effect, legacy journal without these receipts,
+  or occupied resource does not grant same-kernel recovery authority merely
+  because a name, interface index, or momentary inventory looks familiar.
+  Preserve the journal and inspect the exact original host. A later trusted
+  host boot and complete fresh vacancy of both intents also allow release.
+  STL does not reboot the host or automatically delete occupied residual
+  resources. Without positive boot provenance (for example, a nested
+  container), automatic issued recovery is unavailable. Do not manually
+  edit State to bypass it.
 - `restore --all` retains/reapplies the prior committed intent, not the
   interrupted new intent. A new uncommitted Link requires an explicit
   retry. Other independent Links remain eligible for restore.

@@ -75,3 +75,75 @@ func TestPreLocalRecoveryStateCannotIntroduceJournalAuthority(t *testing.T) {
 		t.Fatal("read-only migration rewrote State")
 	}
 }
+
+func TestLocalEffectJournalCannotInventSettlement(t *testing.T) {
+	ctx := context.Background()
+	store := NewFileStore(t.TempDir())
+	id, _ := domain.NewLinkID()
+	op := LocalHostOperation{
+		Phase: LocalHostPrepared, Intent: testLink(t, id, "10.98.8.0/31", "10.98.8.1/31"),
+		Operation: "ensure", Nonce: strings.Repeat("a", 32), BaselineDigest: strings.Repeat("b", 64),
+		Resources:  []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: "stl-effect"}},
+		HostBootID: "12345678-abcd-4abc-8abc-0123456789ab", EffectProtocol: LocalNativeEffectsV1,
+	}
+	update := func(next LocalHostOperation) error {
+		return store.Update(ctx, func(s *Snapshot) error {
+			if len(s.LocalHostOperations) == 0 {
+				s.LocalHostOperations = append(s.LocalHostOperations, next)
+			} else {
+				s.LocalHostOperations[0] = next
+			}
+			return nil
+		})
+	}
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.Phase = LocalHostIssuing
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	fabricated := op
+	fabricated.EffectSequence = 1
+	fabricated.EffectStage = "interface_create"
+	if err := update(fabricated); err == nil {
+		t.Fatal("settled effect without durable dispatch")
+	}
+	op.EffectSequence = 1
+	op.EffectStage = "interface_create"
+	op.EffectActive = true
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	if op.EffectsSettled() {
+		t.Fatal("active effect treated as settled")
+	}
+	op.EffectActive = false
+	op.EffectUncertain = true
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	fabricated = op
+	fabricated.EffectUncertain = false
+	if err := update(fabricated); err == nil {
+		t.Fatal("ambiguous acknowledgement erased")
+	}
+	op.EffectSequence = 2
+	op.EffectStage = "firewall"
+	op.EffectActive = true
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	op.EffectActive = false
+	if err := update(op); err != nil {
+		t.Fatal(err)
+	}
+	if op.EffectsSettled() {
+		t.Fatal("later acknowledgement erased earlier uncertainty")
+	}
+	fabricated = op
+	fabricated.HostBootID = "22345678-abcd-4abc-8abc-0123456789ab"
+	if err := update(fabricated); err == nil {
+		t.Fatal("birth witness rewritten")
+	}
+}

@@ -35,6 +35,11 @@ func currentLocalHostBootID() (string, error) {
 	return boot, nil
 }
 
+// EnableLocalEffectTracking is wired by the production CLI only for its
+// canonical native adapters, indexed kernel tuning, firewall, persistence
+// and Spoof helper lifecycle. Test adapters must opt in deliberately.
+func (e *Engine) EnableLocalEffectTracking() { e.localEffectTracking = true }
+
 func LocalHostRecoveryRequired(s state.Snapshot, id domain.LinkID, operation string) *stlerr.Error {
 	op, ok := s.FindLocalHostOperation(id)
 	if !ok {
@@ -42,7 +47,7 @@ func LocalHostRecoveryRequired(s state.Snapshot, id domain.LinkID, operation str
 	}
 	issue := stlerr.New(stlerr.CodeConflict, operation, string(id), string(op.Intent.Backend), "unfinished local host transaction requires verified recovery")
 	issue.ReasonCode = "local_host_recovery_required"
-	issue.NextStep = "Preserve the original journal, committed Link and credentials. Inspect stl link intent " + string(id) + " --json and the selected local kernel/firewall/helper resources. Do not delete or adopt resources by name alone. An undispatched preparation can be released without a reboot. For an issued but unconfirmed transaction, a verified later host boot plus exact vacancy allows stl link restore --all to retain prior intent and release the original journal; no reboot is initiated by STL."
+	issue.NextStep = "Preserve the original journal, committed Link and credentials. Inspect stl link intent " + string(id) + " --json and the selected local kernel/firewall/helper resources. Do not delete or adopt resources by name alone. An undispatched preparation can be released without a reboot. For issued operations, settled dispatch evidence in the same trusted kernel or a verified later host boot, together with exact vacancy, allows stl link restore --all to retain prior intent and release the original journal. Unsettled or occupied effects need original-resource investigation; no reboot is initiated by STL."
 	return issue
 }
 
@@ -59,6 +64,13 @@ func (e *Engine) prepareLocalHostOperation(ctx context.Context, req backend.Requ
 	}
 	op := state.LocalHostOperation{Phase: state.LocalHostPrepared, Intent: req.Link, Operation: string(req.Operation), Nonce: hex.EncodeToString(nonce[:]), PriorDigest: state.LocalOwnerDigest(prior, prior.Desired.ID == req.Link.ID),
 		Resources: unionClaims(prior.OwnedResources, resources), BaselineDigest: baseline.Digest, PriorIfIndex: baseline.IfIndex, HostBootID: boot}
+	if e.localEffectTracking && boot != "" {
+		if req.Link.Backend == domain.BackendSpoof {
+			op.EffectProtocol = state.LocalSpoofEffectsV1
+		} else if req.Link.Backend.SupportsNativeRemoveMTURestore() {
+			op.EffectProtocol = state.LocalNativeEffectsV1
+		}
+	}
 	// Serialize publication with last-Link/empty-restore cleanup, as for
 	// the other durable pre-effect journals. Do not hold during Apply.
 	releaseRestore, lockErr := e.locks.Acquire(ctx, []domain.ResourceClaim{restoreLockClaim()})
@@ -102,6 +114,68 @@ func (e *Engine) markLocalHostIssuing(ctx context.Context, op state.LocalHostOpe
 		return fmt.Errorf("local recovery dispatch journal vanished")
 	})
 	return next, err
+}
+
+// Persist the next exact effect boundary under the already-held Link and
+// resource locks. Never advance the in-memory witness on a failed write;
+// the visible journal remains reserved if durability is uncertain.
+func (e *Engine) publishLocalEffect(ctx context.Context, op *state.LocalHostOperation, next state.LocalHostOperation) error {
+	old := *op
+	err := e.store.Update(ctx, func(s *state.Snapshot) error {
+		if !localHostJournalMatches(*s, old) {
+			return fmt.Errorf("local effect journal changed")
+		}
+		for i := range s.LocalHostOperations {
+			if s.LocalHostOperations[i].Intent.ID == old.Intent.ID {
+				s.LocalHostOperations[i] = next
+				return nil
+			}
+		}
+		return fmt.Errorf("local effect journal missing")
+	})
+	if err == nil {
+		*op = next
+	}
+	return err
+}
+
+func (e *Engine) withLocalEffects(ctx context.Context, op *state.LocalHostOperation) context.Context {
+	return state.WithLocalEffectTracking(ctx, func(effectCtx context.Context, stage string) (func(bool) error, error) {
+		if op.EffectSequence == ^uint64(0) {
+			return nil, fmt.Errorf("local effect sequence overflow")
+		}
+		next := *op
+		next.EffectSequence++
+		next.EffectStage = stage
+		next.EffectUncertain = next.EffectUncertain || next.EffectActive
+		next.EffectActive = true
+		if err := e.publishLocalEffect(effectCtx, op, next); err != nil {
+			return nil, err
+		}
+		return func(settled bool) error {
+			if !reflect.DeepEqual(*op, next) {
+				return fmt.Errorf("local effect completion no longer matches dispatch")
+			}
+			complete := next
+			complete.EffectActive = false
+			complete.EffectUncertain = complete.EffectUncertain || !settled
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(effectCtx), 30*time.Second)
+			defer cancel()
+			return e.publishLocalEffect(cleanup, op, complete)
+		}, nil
+	})
+}
+
+// Coarse settlement for existing synchronous, independently verified
+// persistence and Spoof lifecycle calls. Do not nest native checkpoints
+// within a coarse transaction: all of its dispatches belong to this receipt.
+func runLocalEffectAction(ctx context.Context, stage string, action func(context.Context) error) error {
+	finish, err := state.BeginLocalEffect(ctx, stage)
+	if err != nil {
+		return err
+	}
+	err = action(state.WithLocalEffectTracking(ctx, nil))
+	return errors.Join(err, finish(err == nil))
 }
 
 func localRecoveryGuidance(err error, guidance *stlerr.Error) error {
@@ -182,8 +256,9 @@ func (e *Engine) settleLocalHostFailure(ctx context.Context, op state.LocalHostO
 	return localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
 }
 
-// Reconcile only after positive whole-host kernel extinction and fresh
-// backend-specific vacancy. No host deletion, credential retirement,
+// Reconcile after positive dispatch settlement in the same trusted host
+// kernel or whole-host kernel extinction, with fresh backend-specific
+// vacancy. No host deletion, credential retirement,
 // desired-state adoption or replay of the interrupted request occurs here.
 // The existing ordinary Restore/Ensure may subsequently apply prior or
 // explicitly selected intent using its usual fresh admission.
@@ -194,12 +269,17 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 	}
 	blocked := func() (state.Snapshot, error) { return s, LocalHostRecoveryRequired(s, id, "local_reconcile") }
 	var boot string
+	sameSettled := false
 	if op.Phase != state.LocalHostPrepared {
 		if op.HostBootID == "" || e.localHostBootID == nil {
 			return blocked()
 		}
 		current, err := e.localHostBootID()
-		if err != nil || !hostidentity.ValidBootID(current) || current == op.HostBootID {
+		if err != nil || !hostidentity.ValidBootID(current) {
+			return blocked()
+		}
+		sameSettled = current == op.HostBootID && op.EffectsSettled()
+		if current == op.HostBootID && !sameSettled {
 			return blocked()
 		}
 		boot = current
@@ -224,7 +304,15 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 	if !op.MatchesPrior(prior, present) {
 		return blocked()
 	}
-	if op.Phase == state.LocalHostPrepared {
+	// No recorded call crossed its dispatch boundary. This is independent
+	// of the previous Link being present or absent.
+	if op.Phase == state.LocalHostPrepared || (sameSettled && op.EffectSequence == 0) {
+		if sameSettled {
+			current, err := e.localHostBootID()
+			if err != nil || current != boot || ctx.Err() != nil {
+				return blocked()
+			}
+		}
 		if err := e.clearLocalHostOperation(ctx, op); err != nil {
 			return fresh, err
 		}
@@ -266,7 +354,7 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 }
 
 // Restore discovers uncommitted reservations too, not just the saved Links.
-// It performs no recovery mutation for an unresolved same-kernel effect.
+// It never treats unresolved same-kernel dispatch as proven vacancy.
 func (e *Engine) restoreLocalHostOperations(ctx context.Context, s state.Snapshot, perLink time.Duration) []error {
 	var failures []error
 	for _, op := range s.LocalHostOperations {

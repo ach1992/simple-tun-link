@@ -214,7 +214,7 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	args := []string{"link", "add", name}
 	args = append(args, greTypeArgs(link)...)
 	progress.CreateAttempted = true
-	if _, err := b.runner.Run(ctx, b.ipBinary, args...); err != nil {
+	if _, err := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, args...); err != nil {
 		return progress, fmt.Errorf("create GRE interface: %w", err)
 	}
 	progress.Created = true

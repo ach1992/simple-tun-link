@@ -67,7 +67,10 @@ type Engine struct {
 	// inject deterministic boot transitions; production has no override.
 	kernelBootID    func() (string, error)
 	localHostBootID func() (string, error)
-	wssRetirement   interface {
+	// Set only by the canonical native/Spoof runtime assembly. Injected
+	// adapters are not presumed to implement the dispatch protocol.
+	localEffectTracking bool
+	wssRetirement       interface {
 		RetireAfterRemove(context.Context, domain.Link, state.WSSFileIdentity) error
 		CaptureIdentity(context.Context, domain.Link) (state.WSSFileIdentity, error)
 		VerifyAbsent(context.Context, domain.Link) error
@@ -1611,6 +1614,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				if prepareErr != nil {
 					return Result{}, contextualize(prepareErr, stlerr.CodeState, string(request.Operation), link, "cannot durably mark local host dispatch")
 				}
+				if preparedLocal.EffectProtocol != "" {
+					ctx = e.withLocalEffects(ctx, &preparedLocal)
+				}
 			}
 		}
 	}
@@ -1619,7 +1625,21 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		evidence.Stage = "apply"
 		evidence.HostMutation = "attempted"
 		evidence.Rollback = "unavailable"
-		undo, err = impl.Apply(ctx, request, observed, plan)
+		if preparedLocal.EffectProtocol == state.LocalSpoofEffectsV1 {
+			err = runLocalEffectAction(ctx, "spoof_runtime", func(effectCtx context.Context) error {
+				var applyErr error
+				undo, applyErr = impl.Apply(effectCtx, request, observed, plan)
+				return applyErr
+			})
+			if undo != nil {
+				originalUndo := undo
+				undo = func(c context.Context) error {
+					return runLocalEffectAction(c, "spoof_runtime", originalUndo)
+				}
+			}
+		} else {
+			undo, err = impl.Apply(ctx, request, observed, plan)
+		}
 		if undo != nil && nativeRemoveTuningRestore != nil {
 			backendUndo := undo
 			undo = func(undoCtx context.Context) error {
@@ -2052,7 +2072,17 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			// no backend Apply was needed.
 			evidence.HostMutation = "attempted"
 			var ensureErr error
-			persistenceUndo, _, ensureErr = e.restorePersistence.EnsureRestore(ctx, e.restoreExecutable)
+			ensureErr = runLocalEffectAction(ctx, "restore_persistence", func(effectCtx context.Context) error {
+				var actionErr error
+				persistenceUndo, _, actionErr = e.restorePersistence.EnsureRestore(effectCtx, e.restoreExecutable)
+				return actionErr
+			})
+			if persistenceUndo != nil {
+				originalUndo := persistenceUndo
+				persistenceUndo = func(c context.Context) error {
+					return runLocalEffectAction(c, "restore_persistence", originalUndo)
+				}
+			}
 			if ensureErr != nil {
 				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
 					stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr))

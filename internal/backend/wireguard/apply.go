@@ -301,7 +301,7 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		}
 	} else {
 		progress.CreateAttempted = true
-		if _, err := b.runner.Run(ctx, b.ipBinary, "link", "add", name, "type", "wireguard"); err != nil {
+		if _, err := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, "link", "add", name, "type", "wireguard"); err != nil {
 			return progress, fmt.Errorf("cannot create WireGuard interface: %w", err)
 		}
 		progress.Created = true
@@ -345,7 +345,7 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		"allowed-ips", link.WireGuardPeerAllowedIPs().WireGuardArgument(),
 		"persistent-keepalive", strconv.Itoa(int(link.WireGuard.LocalKeepalive)))
 	progress.ConfigAttempted = true
-	if _, err := b.runner.RunWithFiles(ctx, b.wgBinary, []*os.File{file}, args...); err != nil {
+	if _, err := linux.RunLocalEffectWithFiles(ctx, b.runner, "wireguard_config", b.wgBinary, []*os.File{file}, args...); err != nil {
 		return progress, fmt.Errorf("cannot configure WireGuard public peer settings")
 	}
 	progress.ConfigConfirmed = true

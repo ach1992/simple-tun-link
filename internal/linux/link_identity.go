@@ -3,7 +3,9 @@ package linux
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"net"
 	"net/netip"
 	"syscall"
@@ -194,7 +196,12 @@ func appendNetlinkAttr(dst []byte, attrType uint16, value []byte) []byte {
 }
 
 func sendRouteNetlinkRequest(ctx context.Context, message []byte, seq uint32) error {
-	return exchangeRouteNetlink(ctx, message, seq, nil)
+	finish, err := state.BeginLocalEffect(ctx, "route_netlink")
+	if err != nil {
+		return err
+	}
+	err = exchangeRouteNetlink(ctx, message, seq, nil)
+	return errors.Join(err, finish(err == nil))
 }
 
 // The GETLINK reader and mutating ACK path share the scoped socket, sequence

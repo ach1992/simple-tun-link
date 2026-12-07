@@ -17,8 +17,10 @@ import (
 // the attempted operation and its prior committed owner; it is NOT ownership
 // of a kernel object, firewall rule or transient service.
 const (
-	LocalHostPrepared = "prepared"
-	LocalHostIssuing  = "issuing"
+	LocalHostPrepared    = "prepared"
+	LocalHostIssuing     = "issuing"
+	LocalNativeEffectsV1 = "native-ack-v1"
+	LocalSpoofEffectsV1  = "spoof-ack-v1"
 )
 
 type LocalHostOperation struct {
@@ -31,6 +33,13 @@ type LocalHostOperation struct {
 	BaselineDigest string                 `json:"baseline_digest"`
 	PriorIfIndex   int                    `json:"prior_ifindex,omitempty"`
 	HostBootID     string                 `json:"host_boot_id,omitempty"`
+	// A versioned dispatch protocol is only recorded by the qualified
+	// production wiring. Old journals have no same-kernel authority.
+	EffectProtocol  string `json:"effect_protocol,omitempty"`
+	EffectSequence  uint64 `json:"effect_sequence,omitempty"`
+	EffectStage     string `json:"effect_stage,omitempty"`
+	EffectActive    bool   `json:"effect_active,omitempty"`
+	EffectUncertain bool   `json:"effect_uncertain,omitempty"`
 }
 
 func SupportsLocalHostRecovery(b domain.Backend) bool {
@@ -97,6 +106,65 @@ func validLocalDigest(s string, bytes int) bool {
 	}
 	return false
 }
+
+// Effects witness settlement of calls, not ownership or successful
+// desired-state publication. An ambiguous acknowledgement is sticky.
+func (op LocalHostOperation) EffectsSettled() bool {
+	return op.EffectProtocol != "" && !op.EffectActive && !op.EffectUncertain
+}
+
+func validLocalEffectStage(stage string) bool {
+	switch stage {
+	case "interface_create", "receive_mapping", "l2tp_kernel", "wireguard_config", "firewall", "route_netlink", "restore_persistence", "spoof_runtime":
+		return true
+	}
+	return false
+}
+
+func validLocalEffectProgress(op LocalHostOperation) bool {
+	switch op.EffectProtocol {
+	case "":
+		return op.EffectSequence == 0 && op.EffectStage == "" && !op.EffectActive && !op.EffectUncertain
+	case LocalNativeEffectsV1:
+		if !op.Intent.Backend.SupportsNativeRemoveMTURestore() {
+			return false
+		}
+	case LocalSpoofEffectsV1:
+		if op.Intent.Backend != domain.BackendSpoof {
+			return false
+		}
+	default:
+		return false
+	}
+	if !hostidentity.ValidBootID(op.HostBootID) {
+		return false
+	}
+	if op.EffectSequence == 0 {
+		return op.EffectStage == "" && !op.EffectActive && !op.EffectUncertain
+	}
+	return op.Phase == LocalHostIssuing && validLocalEffectStage(op.EffectStage)
+}
+
+func localEffectTransition(old, next LocalHostOperation) bool {
+	if old.Phase != LocalHostIssuing || next.Phase != LocalHostIssuing || old.EffectProtocol == "" {
+		return false
+	}
+	if old.EffectSequence == next.EffectSequence && old.EffectActive && !next.EffectActive {
+		if old.EffectStage != next.EffectStage || old.EffectUncertain && !next.EffectUncertain {
+			return false
+		}
+	} else if old.EffectSequence < ^uint64(0) && next.EffectSequence == old.EffectSequence+1 && next.EffectActive {
+		if next.EffectUncertain != (old.EffectUncertain || old.EffectActive) {
+			return false
+		}
+	} else {
+		return false
+	}
+	old.EffectSequence, old.EffectStage = next.EffectSequence, next.EffectStage
+	old.EffectActive, old.EffectUncertain = next.EffectActive, next.EffectUncertain
+	return reflect.DeepEqual(old, next)
+}
+
 func validateLocalHostOperations(s Snapshot) error {
 	seen := map[domain.LinkID]bool{}
 	for _, op := range s.LocalHostOperations {
@@ -104,7 +172,7 @@ func validateLocalHostOperations(s Snapshot) error {
 		if seen[id] || !SupportsLocalHostRecovery(op.Intent.Backend) || op.Intent.Validate() != nil ||
 			!validLocalDigest(op.Nonce, 16) || !validLocalDigest(op.BaselineDigest, 32) ||
 			op.PriorIfIndex < 0 || len(op.Resources) == 0 ||
-			(op.Phase != LocalHostPrepared && op.Phase != LocalHostIssuing) ||
+			(op.Phase != LocalHostPrepared && op.Phase != LocalHostIssuing) || !validLocalEffectProgress(op) ||
 			(op.HostBootID != "" && !hostidentity.ValidBootID(op.HostBootID)) {
 			return fmt.Errorf("invalid local host recovery journal")
 		}
@@ -161,6 +229,9 @@ func validateLocalHostTransition(previous map[domain.LinkID]LinkRecord, old []Lo
 		current, exists := next.FindLocalHostOperation(id)
 		if exists {
 			if !reflect.DeepEqual(op, current) {
+				if localEffectTransition(op, current) {
+					continue
+				}
 				if op.Phase != LocalHostPrepared || current.Phase != LocalHostIssuing {
 					return fmt.Errorf("local host recovery journal changed")
 				}

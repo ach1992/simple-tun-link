@@ -13,7 +13,7 @@ import (
 )
 
 func (b *Backend) command(ctx context.Context, args ...string) error {
-	_, err := b.runner.Run(ctx, b.ip, args...)
+	_, err := linux.RunLocalEffect(ctx, b.runner, "l2tp_kernel", b.ip, args...)
 	if err != nil {
 		return fmt.Errorf("L2TPv3 kernel operation %q failed: %w", args[1:], err)
 	}

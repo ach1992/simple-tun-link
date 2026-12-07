@@ -432,10 +432,16 @@ The successful commit consumes that exact reservation atomically. A
 completed in-process rollback releases it only after matching independent
 host readback; a prepared-but-undispatched record can be cleared without
 host effects. Issued and uncertain records remain reserved across process
-restart. A trusted later host kernel generation plus fresh exact vacancy
-can release them without adopting or deleting live objects. This retains
-prior committed intent, never publishes abandoned intent, and leaves
-unconfirmed same-kernel effects for explicit original-resource investigation.
+restart. Versioned dispatch receipts on a positively identified host record
+native command/netlink dispatch and acknowledged completion (whole-operation
+receipts for Spoof lifecycle and restore persistence). Uncertainty is sticky
+across later effects. In the original kernel, no-dispatch proof or fully
+settled effects plus fresh exact vacancy permit release. A trusted later host
+kernel generation plus fresh exact vacancy remains an alternative. Neither
+path adopts or deletes live objects. This retains prior committed intent,
+never publishes abandoned intent, and leaves occupied or unconfirmed
+same-kernel effects for explicit original-resource investigation. Older
+journals cannot acquire this authority by adding receipt fields.
 
 The replacement Engine reuses maintenance, sorted Link and resource
 locks, the shared reservation scanner, native plans, Pause/Ensure/Remove,
