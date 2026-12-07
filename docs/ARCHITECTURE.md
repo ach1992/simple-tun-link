@@ -437,12 +437,15 @@ native command/netlink dispatch and acknowledged completion (whole-operation
 receipts for Spoof lifecycle and restore persistence). Uncertainty is sticky
 across later effects. In the original kernel, no-dispatch proof or fully
 settled effects plus fresh exact vacancy permit release. A retained-only
-native receipt can also release a still-committed active original after
-fresh exact index, configuration, claim and canonical plan validation.
-Generation-changing dispatch permanently invalidates that receipt; no
-unmanaged tuning value or paused activation is inferred. A trusted later host
-kernel generation plus fresh exact vacancy remains an alternative. Neither
-path adopts or deletes live objects. This retains prior committed intent,
+native receipt can also release a still-committed original after fresh
+exact index, configuration, claim and canonical plan validation. For a
+previously paused original, retain the reservation while the canonical
+Pause and managed tuning writers recover the prior intent, then verify
+the same down interface before release. Generation-changing dispatch
+permanently invalidates that receipt; no unmanaged tuning value is
+inferred and paused intent is never automatically activated. A trusted
+later host kernel generation plus fresh exact vacancy remains an
+alternative. Neither path adopts or deletes live objects. This retains prior committed intent,
 never publishes abandoned intent, and leaves occupied or unconfirmed
 same-kernel effects for explicit original-resource investigation. Older
 journals cannot acquire this authority by adding receipt fields.

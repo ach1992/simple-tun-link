@@ -19,6 +19,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/backend"
+	l2tp "github.com/ach1992/simple-tun-link/internal/backend/l2tpv3"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/linux"
@@ -61,7 +62,9 @@ func (s localCrashStore) Update(ctx context.Context, mutate func(*state.Snapshot
 				saved, present := snapshot.Find(id)
 				remove := s.fixture.Boundary == "before_commit" && before.Operation == "remove" && !present
 				pause := s.fixture.Boundary == "before_pause_commit" && before.Operation == "pause" && present && saved.Paused
-				if remove || pause {
+				resume := s.fixture.Boundary == "before_resume_commit" && before.Operation == "ensure" && present && !saved.Paused
+				mtu := s.fixture.Boundary == "before_mtu_commit" && present && saved.Desired.MTU != s.fixture.Link.MTU
+				if remove || pause || resume || mtu {
 					// Actual host Verify completed; final desired State
 					// has not been published.
 					crashExactProcess()
@@ -156,6 +159,10 @@ func TestNativeLocalRecoveryProcessCrash(t *testing.T) {
 			_, err = e.Remove(t.Context(), f.Link.ID)
 		} else if f.Boundary == "before_pause_commit" {
 			_, err = e.ActivateSaved(t.Context(), f.Link.ID, app.ActivationRequest{Action: "pause"})
+		} else if f.Boundary == "before_resume_commit" {
+			_, err = e.ActivateSaved(t.Context(), f.Link.ID, app.ActivationRequest{Action: "resume"})
+		} else if f.Boundary == "before_mtu_commit" {
+			_, err = e.SetMTU(t.Context(), f.Link.ID, nil, domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1200})
 		} else {
 			_, err = e.Ensure(t.Context(), f.Link)
 		}
@@ -297,6 +304,77 @@ func TestNativeLocalRecoveryProcessCrash(t *testing.T) {
 		t.Fatal("interrupted Pause changed independent sibling", err)
 	}
 	t.Log("NATIVE_LOCAL_SIGKILL_RETAINED_PAUSE_RECOVERY=PASS")
+
+	// Persist an intentional Pause, then kill an uncommitted Resume.
+	// Restore must not skip the still-running prior paused Link.
+	if _, err := e.ActivateSaved(ctx, original.ID, app.ActivationRequest{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	pausedSnap := loadLocalCrashState(t, store)
+	paused, ok := pausedSnap.Find(original.ID)
+	if !ok || !paused.Paused {
+		t.Fatal("prior paused intent missing")
+	}
+	crash(root, original, "before_resume_commit")
+	resumeSnap := loadLocalCrashState(t, store)
+	resumeOp, ok := resumeSnap.FindLocalHostOperation(original.ID)
+	if !ok || !resumeOp.RetainedOnly || !resumeOp.EffectsSettled() || !resumeOp.MatchesPrior(paused, true) {
+		t.Fatalf("retained Resume receipt missing: %+v", resumeOp)
+	}
+	running, err := activation.ObserveLocalActivation(ctx, original, paused.OwnedResources)
+	if err != nil || running != originalUp {
+		t.Fatal("interrupted Resume did not activate original", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := e.RestoreAll(ctx); err != nil {
+			t.Fatal("paused original recovery", err)
+		}
+	}
+	down, err = activation.ObserveLocalActivation(ctx, original, paused.OwnedResources)
+	recoveredPaused := loadLocalCrashState(t, store)
+	actualPaused, ok := recoveredPaused.Find(original.ID)
+	if err != nil || !ok || down.State != "down" || down.IfIndex != originalUp.IfIndex ||
+		!reflect.DeepEqual(actualPaused, paused) || len(recoveredPaused.LocalHostOperations) != 0 {
+		t.Fatal("uncommitted Resume was not reverted", err)
+	}
+	t.Log("NATIVE_LOCAL_SIGKILL_RETAINED_RESUME_REVERTS_TO_PAUSE=PASS")
+
+	// Managed tuning can change on a retained paused interface without
+	// a topology transition. The canonical old policy must be restored.
+	crash(root, original, "before_mtu_commit")
+	tuneSnap := loadLocalCrashState(t, store)
+	tuneOp, ok := tuneSnap.FindLocalHostOperation(original.ID)
+	if !ok || !tuneOp.RetainedOnly || !tuneOp.EffectsSettled() || tuneOp.EffectStage != "local_mtu" ||
+		tuneOp.Intent.MTU.Bytes != 1200 || !tuneOp.MatchesPrior(paused, true) {
+		t.Fatalf("paused tuning receipt missing: %+v", tuneOp)
+	}
+	name, err := l2tp.InterfaceName(original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actualIndex, actualMTU, err := realL2TPInterfaceMTU(ctx, runner, name)
+	if err != nil || actualIndex != originalUp.IfIndex || actualMTU != 1200 {
+		t.Fatal("interrupted MTU effect not observed", err)
+	}
+	if _, err := e.RestoreAll(ctx); err != nil {
+		t.Fatal("paused managed MTU recovery", err)
+	}
+	actualIndex, actualMTU, err = realL2TPInterfaceMTU(ctx, runner, name)
+	finalPaused := loadLocalCrashState(t, store)
+	actualPaused, ok = finalPaused.Find(original.ID)
+	down, activationErr := activation.ObserveLocalActivation(ctx, original, paused.OwnedResources)
+	if err != nil || activationErr != nil || !ok || !reflect.DeepEqual(actualPaused, paused) || len(finalPaused.LocalHostOperations) != 0 ||
+		actualMTU != paused.Desired.MTU.Bytes || actualIndex != originalUp.IfIndex || down.State != "down" || down.IfIndex != originalUp.IfIndex {
+		t.Fatalf("paused tuning did not recover: mtu=%d index=%d activation=%+v errors=%v/%v", actualMTU, actualIndex, down, err, activationErr)
+	}
+	siblingNow, err = impl.(backend.LocalRecoveryObserver).ObserveLocalRecovery(ctx, sibling)
+	if err != nil || siblingNow != siblingObservation {
+		t.Fatal("paused recovery changed independent sibling", err)
+	}
+	t.Log("NATIVE_LOCAL_SIGKILL_RETAINED_PAUSED_MTU_RECOVERY=PASS")
+	if _, err := e.ActivateSaved(ctx, original.ID, app.ActivationRequest{Action: "resume"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Before any native dispatch the durable issuing record is
 	// undispatched. Recovery must not publish a new uncommitted Link.

@@ -129,13 +129,16 @@ not represented as a committed Link.
   `issuing` before the first effect, a completed acknowledged effect, and an
   outstanding or uncertain effect. No-dispatch receipts permit release;
   settled receipts permit same-kernel release after complete fresh vacancy
-  of both attempted and previous intent, or for a retained active native
+  of both attempted and previous intent, or for a retained native
   original with no generation-changing dispatch, its exact original
   ifindex/configuration and committed resource plan independently verified.
-  Ordinary Restore reapplies the prior activation and managed tuning; it
-  does not guess an old unmanaged setting or activate a paused intent.
-  Native commands and
-  netlink mutations record their dispatch and completion; Spoof helper
+  Ordinary Restore reapplies the prior active intent and managed tuning.
+  For previously paused intent, recovery first verifies/reapplies the
+  original Pause and any interrupted managed tuning edit under the
+  existing reservation, before releasing it. It does not guess an old
+  unmanaged setting or activate a paused intent.
+  Native commands and netlink mutations record their dispatch and
+  completion; Spoof helper
   lifecycle and restore-unit persistence use whole-operation receipts.
 - An outstanding or uncertain effect, legacy journal without these receipts,
   or occupied resource does not grant same-kernel recovery authority merely
