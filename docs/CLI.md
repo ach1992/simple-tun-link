@@ -2129,6 +2129,35 @@ installed readiness or peer reachability; an unlisted mode is not advertised.
 Managed-carrier Ensure requires the existing protected material and original
 generation admission. Spoof retains its own protected setup/import lifecycle.
 
+Each advertised mode includes a `prerequisite_plan_command` for exact selected
+package and kernel inventory, using the same canonical planner as guided PREPARE.
+
+```sh
+stl link prerequisites --backend l2tpv3 --encapsulation native --json
+sudo stl link prepare-prerequisites --backend l2tpv3 --encapsulation native --confirm PLAN_SHA256 --json
+```
+
+Use the returned `confirmation_sha256` from the preview; a changed plan,
+selection or kernel scope requires fresh consent. The prepare command is
+installer-owned/root-only and rechecks the exact signed package plan before
+effects. A selected plain native module load is independently admitted and
+verified, under the installed maintenance lease. Preparation never creates
+a Link, changes peer credentials or authorizes foreign service interruption.
+
+For an already installed non-running kernel, use `--kernel-release RELEASE`
+on both commands. The response distinguishes `kernel_scope=installed` from
+`running`, and reports artifacts rather than live readiness. It never changes
+boot order, loads that kernel's modules or reboots. Missing, unindexed and
+unknown artifacts are not proof of readiness. An installed kernel that is
+not currently running is not necessarily the kernel selected by the bootloader.
+
+For Spoof, `--manage-ingress` selects the optional firewall prerequisite;
+without it the unmanaged TUN path does not require that package.
+Helper provenance, IPsec service ownership/STOP consent, systemd/TUN and
+backend-specific runtime admission remain separate from package/artifact
+preparation. In particular, `requires_backend_admission` is not operational
+success. Use existing companion and service workflows for those actions.
+
 Intent reads one committed snapshot without native inspection or State
 publication. `saved_state` is committed, pending or absent in local State,
 not proof of a live or absent interface. Pending-operation and removal-receipt

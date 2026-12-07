@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/ach1992/simple-tun-link/internal/carrier/spoof"
+	"github.com/ach1992/simple-tun-link/internal/domain"
 )
 
 // Guided Spoof is presentation only: the exact public CLI delegates
@@ -299,6 +300,16 @@ func menuCreateSpoof(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 	if manageIngress && network.IngressInterface == "" {
 		return p.failed(fmt.Errorf("managed ingress requires an exact incoming interface; choose advanced at the outgoing-interface prompt"))
 	}
+	if menuCanUpdateNow(input, out) {
+		mode := domain.EncapNative
+		if outer == "udp" {
+			mode = domain.EncapUDP
+		}
+		picked := tunnelOption{backend: domain.BackendSpoof, mode: mode, managedIngress: manageIngress}
+		if prep := menuPrepareSelectedPackages(input, reader, out, errOut, picked, opts); !prep.canContinue {
+			return 4
+		}
+	}
 
 	output, err := askSpoofFilePath(p, "Confidential Setup Code output file")
 	if err != nil {
@@ -427,6 +438,16 @@ func menuImportSpoof(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 	}
 	if manageIngress && network.IngressInterface == "" {
 		return p.failed(fmt.Errorf("managed ingress requires an exact incoming interface; choose advanced at the outgoing-interface prompt"))
+	}
+	if menuCanUpdateNow(input, out) {
+		mode := domain.EncapNative
+		if offer.OuterProtocol() == "udp" {
+			mode = domain.EncapUDP
+		}
+		picked := tunnelOption{backend: domain.BackendSpoof, mode: mode, managedIngress: manageIngress}
+		if prep := menuPrepareSelectedPackages(input, reader, out, errOut, picked, opts); !prep.canContinue {
+			return 4
+		}
 	}
 
 	menuScreen(out, "Review / recipient Spoof Link")

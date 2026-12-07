@@ -41,6 +41,11 @@ func selectedPackageBackends(selected tunnelOption) string {
 		return "native,ipsec"
 	case domain.BackendMASQUE:
 		return "masque"
+	case domain.BackendSpoof:
+		if selected.managedIngress {
+			return "spoof-ingress"
+		}
+		return "spoof"
 	default:
 		return ""
 	}
@@ -49,39 +54,73 @@ func selectedPackageBackends(selected tunnelOption) string {
 // Both inventory and execution use the same exact backend/mode selection.
 // The installer independently observes the running kernel and resolves the
 // distro provider; neither the menu nor caller supplies a package name.
-func selectedPackageArgs(action string, selected tunnelOption) []string {
-	args := []string{action, "--backends", selectedPackageBackends(selected)}
-	modules := plainRequiredModules(selected)
+func selectedKernelModules(selected tunnelOption) []string {
 	switch selected.backend {
 	case domain.BackendWireGuard, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC:
-		modules = []string{"wireguard"}
+		return []string{"wireguard"}
+	case domain.BackendMASQUE, domain.BackendSpoof:
+		return []string{"tun"}
+	case domain.BackendIPsec:
+		return []string{"xfrm_user", "xfrm_interface", "esp4"}
+	default:
+		return plainRequiredModules(selected)
 	}
-	if len(modules) != 0 {
+}
+
+func selectedPackageArgs(action string, selected tunnelOption) []string {
+	return selectedPackageArgsForKernel(action, selected, "")
+}
+
+func selectedPackageArgsForKernel(action string, selected tunnelOption, release string) []string {
+	args := []string{action, "--backends", selectedPackageBackends(selected)}
+	if modules := selectedKernelModules(selected); len(modules) != 0 {
 		args = append(args, "--kernel-modules", strings.Join(modules, ","))
+		if release != "" {
+			args = append(args, "--kernel-release", release)
+		}
 	}
 	return args
 }
 
-func selectedRunningKernelPackage(selected tunnelOption, distribution string) string {
-	if distribution != "ubuntu" || len(selectedPackageArgs("requirements", selected)) == 3 {
-		return ""
-	}
+var kernelReleaseIdentity = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._+~-]*$")
+var ubuntuKernelPackageIdentity = regexp.MustCompile("^[a-z0-9][a-z0-9.+-]*$")
+
+func runningKernelRelease() string {
 	var kernel unix.Utsname
 	if unix.Uname(&kernel) != nil {
 		return ""
 	}
 	release := unix.ByteSliceToString(kernel.Release[:])
-	if !regexp.MustCompile(`^[a-z0-9][a-z0-9.+-]*$`).MatchString(release) {
+	if !kernelReleaseIdentity.MatchString(release) {
+		return ""
+	}
+	return release
+}
+
+func selectedRunningKernelPackage(selected tunnelOption, distribution string) string {
+	return selectedKernelPackage(selected, distribution, runningKernelRelease())
+}
+
+func selectedKernelPackage(selected tunnelOption, distribution, release string) string {
+	if distribution != "ubuntu" || len(selectedKernelModules(selected)) == 0 || !ubuntuKernelPackageIdentity.MatchString(release) {
 		return ""
 	}
 	return "linux-modules-extra-" + release
 }
 
+type selectedModuleObservation struct {
+	Module string `json:"module"`
+	Status string `json:"status"`
+}
+
 type selectedPackagePreview struct {
-	missing    string
-	packages   string
-	aptInstall string
-	aptDigest  string
+	missing       string
+	packages      string
+	aptInstall    string
+	aptDigest     string
+	kernelRelease string
+	kernelScope   string
+	modules       []selectedModuleObservation
 }
 
 // packagePreviewIssue is an authored operator reason and next step. Never
@@ -134,7 +173,11 @@ func packageInventoryFailure(stderr string, ctxErr error) error {
 	case aptReason == "apt_index_unverified":
 		issue.reason = "apt_index_unverified"
 		issue.next = "Inspect signed APT repositories, available indexes and apt-cache policy (read-only); no preparation was started."
-	case strings.HasPrefix(message, "installed running-kernel module provider "):
+	case strings.HasPrefix(message, "selected non-running kernel is not verified installed"):
+		issue.reason = "kernel_release_not_verified_installed"
+		issue.next = "Select an actual installed kernel release; inspect its image, configuration and module inventory. No boot setting or package changed."
+	case strings.HasPrefix(message, "installed running-kernel module provider "),
+		strings.HasPrefix(message, "installed installed-kernel module provider "):
 		issue.reason = "kernel_module_provider_incomplete"
 		issue.next = "Inspect uname -r, /boot/config for the running kernel, modinfo and the exact installed module provider package. Repair package integrity explicitly; no automatic reinstall or kernel upgrade."
 	case strings.HasPrefix(message, "installed selected prerequisite ") && strings.Contains(message, " is unusable;"):
@@ -185,6 +228,19 @@ func missingStrongSwanPackages(missing string) bool {
 func runEmbeddedInstaller(ctx context.Context, stdout, stderr io.Writer, args ...string) error {
 	if ctx == nil || len(canonicalInstaller) == 0 {
 		return errors.New("canonical installer unavailable")
+	}
+	if len(args) > 0 && args[0] == "prepare" {
+		running, err := os.Open("/proc/self/exe")
+		if err != nil {
+			return fmt.Errorf("running STL identity unavailable")
+		}
+		sum := sha256.New()
+		_, copyErr := io.Copy(sum, running)
+		closeErr := running.Close()
+		if copyErr != nil || closeErr != nil {
+			return fmt.Errorf("running STL digest unavailable")
+		}
+		args = append(append([]string(nil), args...), "--expected-installed-sha256", hex.EncodeToString(sum.Sum(nil)))
 	}
 	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-s", "--"}, args...)...)
 	cmd.Stdin = bytes.NewReader(canonicalInstaller)
@@ -241,6 +297,12 @@ func readSelectedPackagePreviewWithRunner(ctx context.Context, selected tunnelOp
 func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tunnelOption,
 	runner func(context.Context, io.Writer, io.Writer, ...string) error,
 	terminal io.Writer) (selectedPackagePreview, error) {
+	return readSelectedPackagePreviewForKernel(ctx, selected, "", runner, terminal)
+}
+
+func readSelectedPackagePreviewForKernel(ctx context.Context, selected tunnelOption, release string,
+	runner func(context.Context, io.Writer, io.Writer, ...string) error,
+	terminal io.Writer) (selectedPackagePreview, error) {
 	choice := selectedPackageBackends(selected)
 	if choice == "" {
 		return selectedPackagePreview{}, errors.New("unrecognized tunnel package selection")
@@ -251,7 +313,7 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 	}
 	defer func() { _ = stdout.Close(); _ = os.Remove(stdout.Name()) }()
 	diagnostics := &packagePreviewDiagnostics{terminal: terminal}
-	runErr := runner(ctx, stdout, diagnostics, selectedPackageArgs("requirements", selected)...)
+	runErr := runner(ctx, stdout, diagnostics, selectedPackageArgsForKernel("requirements", selected, release)...)
 	if runErr != nil {
 		return selectedPackagePreview{}, packageInventoryFailure(string(diagnostics.tail), ctx.Err())
 	}
@@ -259,7 +321,7 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 		return selectedPackagePreview{}, unavailablePackageInventory()
 	}
 	var plan selectedPackagePreview
-	var distribution string
+	var distribution, moduleInventory string
 	seen := map[string]bool{}
 	reader := bufio.NewReader(stdout)
 	for {
@@ -278,7 +340,7 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 		seen[key] = true
 		switch key {
 		case "distribution", "version", "selected_backends", "packages",
-			"missing_packages", "apt_install", "apt_install_sha256", "notice":
+			"missing_packages", "apt_install", "apt_install_sha256", "notice", "kernel_release", "kernel_scope", "kernel_modules":
 		default:
 			return selectedPackagePreview{}, invalidPackageInventory()
 		}
@@ -296,6 +358,12 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 			plan.aptInstall = value
 		case "apt_install_sha256":
 			plan.aptDigest = value
+		case "kernel_release":
+			plan.kernelRelease = value
+		case "kernel_scope":
+			plan.kernelScope = value
+		case "kernel_modules":
+			moduleInventory = value
 		}
 		if readErr == io.EOF {
 			break
@@ -309,7 +377,47 @@ func readSelectedPackagePreviewWithDiagnostics(ctx context.Context, selected tun
 	allowed := map[string]bool{"iproute2": true, "iptables": true, "kmod": true,
 		"wireguard-tools": true, "nftables": true, "charon-systemd": true,
 		"strongswan-swanctl": true, "libstrongswan-standard-plugins": true}
-	if name := selectedRunningKernelPackage(selected, distribution); name != "" {
+	actualRelease := runningKernelRelease()
+	if release != "" {
+		actualRelease = release
+	}
+	// Production live inventory reports all three kernel fields together.
+	// Existing isolated parser fixtures omit them for an OS-only inventory.
+	if seen["kernel_release"] || seen["kernel_scope"] || seen["kernel_modules"] || release != "" {
+		required := selectedKernelModules(selected)
+		if len(required) == 0 || !seen["kernel_release"] || !seen["kernel_scope"] || !seen["kernel_modules"] ||
+			!kernelReleaseIdentity.MatchString(plan.kernelRelease) || plan.kernelRelease != actualRelease {
+			return selectedPackagePreview{}, invalidPackageInventory()
+		}
+		expectedScope := "running"
+		if actualRelease != runningKernelRelease() {
+			expectedScope = "installed"
+		}
+		if plan.kernelScope != expectedScope {
+			return selectedPackagePreview{}, invalidPackageInventory()
+		}
+		terms := strings.Fields(moduleInventory)
+		if len(terms) != len(required) {
+			return selectedPackagePreview{}, invalidPackageInventory()
+		}
+		for i, term := range terms {
+			module, status, ok := strings.Cut(term, ":")
+			if !ok || module != required[i] {
+				return selectedPackagePreview{}, invalidPackageInventory()
+			}
+			switch status {
+			case "loaded":
+				if expectedScope != "running" {
+					return selectedPackagePreview{}, invalidPackageInventory()
+				}
+			case "builtin", "installed_artifact", "artifact_unindexed", "missing_modular_artifact", "not_configured", "unknown":
+			default:
+				return selectedPackagePreview{}, invalidPackageInventory()
+			}
+			plan.modules = append(plan.modules, selectedModuleObservation{module, status})
+		}
+	}
+	if name := selectedKernelPackage(selected, distribution, actualRelease); name != "" {
 		allowed[name] = true
 	}
 	for _, name := range strings.Fields(plan.packages) {
@@ -492,7 +600,8 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		stop()
 		if e != nil || refreshed.missing != plan.missing ||
 			refreshed.packages != plan.packages || refreshed.aptInstall != plan.aptInstall ||
-			refreshed.aptDigest != plan.aptDigest {
+			refreshed.aptDigest != plan.aptDigest || refreshed.kernelRelease != plan.kernelRelease ||
+			refreshed.kernelScope != plan.kernelScope {
 			menuNotice(out, "WARNING", "Package/dependency plan could not be confirmed after consent; no APT transaction started.")
 			menuField(out, "NEXT ACTION", "Review current APT package policy and start a NEW Create/PREPARE preview; the previous consent cannot be reused.")
 			if e != nil {
@@ -506,13 +615,7 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		menuNotice(out, "INFO", "Checking the exact package plan and host ownership. Installer and APT details follow.")
 		var childOutput menuInstallerOutput
 		childStdout, childStderr := childOutput.streamsVisible(out, errOut)
-		planFlag, planValue := "--expected-apt-plan", refreshed.aptInstall
-		// A long legitimate transitive plan may exceed OS argv limits; its
-		// SHA256 admits exactly the previously displayed, reverified plan.
-		if len(refreshed.aptInstall) > 16*1024 {
-			planFlag, planValue = "--expected-apt-plan-sha256", refreshed.aptDigest
-		}
-		args := append(selectedPackageArgs("prepare", selected), "--expected-missing", refreshed.missing, planFlag, planValue)
+		args := selectedPackagePrepareArgs(selected, refreshed)
 		if err := ops.install(prepCtx, childStdout, childStderr, args...); err != nil {
 			childOutput.failure(out, "prepare", err, prepCtx)
 			menuNotice(out, "FAILED", "Package preparation incomplete or denied. APT/vendor changes may persist after an attempted transaction; inspect and reconcile before retry.")
@@ -587,4 +690,14 @@ func menuEmbeddedInstallerSanity() error {
 		return errors.New("embedded installer identity unavailable")
 	}
 	return nil
+}
+
+// Both machine and terminal callers consume this identical exact APT plan.
+// Use a digest instead of oversized argv for a legitimate long dependency plan.
+func selectedPackagePrepareArgs(sel tunnelOption, p selectedPackagePreview) []string {
+	flag, value := "--expected-apt-plan", p.aptInstall
+	if len(p.aptInstall) > 16*1024 {
+		flag, value = "--expected-apt-plan-sha256", p.aptDigest
+	}
+	return append(selectedPackageArgsForKernel("prepare", sel, p.kernelRelease), "--expected-missing", p.missing, flag, value)
 }

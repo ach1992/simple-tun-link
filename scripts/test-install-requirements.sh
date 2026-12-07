@@ -22,6 +22,10 @@ for distro in 'ubuntu 20.04' 'ubuntu 22.04' 'ubuntu 22.10' 'ubuntu 24.04' 'ubunt
   write_os "$os" "$version"
   plan masque
   grep -qx "packages=iproute2" "$root/out" || fail "wrong MASQUE-only package list on $distro"
+  plan spoof
+  grep -qx "packages=iproute2" "$root/out" || fail "unmanaged Spoof requested firewall tools"
+  plan spoof-ingress
+  grep -qx "packages=iproute2 iptables" "$root/out" || fail "wrong managed Spoof package list"
   plan native,masque
   grep -qx "packages=iproute2 iptables kmod" "$root/out" || fail "MASQUE changed native packages on $distro"
   plan native
@@ -594,7 +598,7 @@ printf 'ALREADY_USABLE_TOOLS_SKIP_MISSING_APT_AND_REPOSITORY_GATES=PASS\n'
 # Exercise the exact production module/package selection with an isolated
 # fake kernel inventory and deterministic resolver. Never call host APT.
 (
-  for fn in selected_module_config ubuntu_kernel_extra_needed select_kernel_extra_package_for verify_kernel_extra_modules_for; do
+  for fn in selected_module_config ubuntu_kernel_extra_needed select_kernel_extra_package_for verify_kernel_extra_modules_for selected_kernel_module_status; do
     sed -n "/^$fn() {/,/^}/p" "$installer"
   done > "$root/kernel-extra-functions.sh"
   source "$root/kernel-extra-functions.sh"
@@ -685,6 +689,35 @@ printf 'ALREADY_USABLE_TOOLS_SKIP_MISSING_APT_AND_REPOSITORY_GATES=PASS\n'
   select_kernel_extra_package_for "$kernel" "$config" "$modules" "$sys"
   [[ ${packages[*]} == "iproute2 iptables kmod linux-modules-extra-$kernel" ]] ||
     fail 'selected missing FOU did not enter package plan'
+  # A live loaded driver is not evidence for a different installed kernel.
+  selected_kernel_modules=l2tp_ip,l2tp_eth
+  nextroot="$root/modules/$next"
+  nextconfig="$root/config-$next"
+  printf 'CONFIG_L2TP_IP=m\nCONFIG_L2TP_ETH=m\n' > "$nextconfig"
+  rm "$nextroot/kernel/l2tp_ip.ko.zst" "$nextroot/kernel/l2tp_eth.ko.zst"
+  mkdir "$sys/l2tp_ip" "$sys/l2tp_eth"
+  packages=(iproute2 iptables kmod)
+  kernel_target_scope=installed
+  select_kernel_extra_package_for "$next" "$nextconfig" "$nextroot" ""
+  [[ ${packages[*]} == "iproute2 iptables kmod linux-modules-extra-$next" ]] ||
+    fail 'next-kernel preparation reused running loaded evidence'
+  [[ $(selected_kernel_module_status "$next" "$nextconfig" "$nextroot" "" l2tp_ip) == missing_modular_artifact ]] ||
+    fail 'next-kernel missing module was not observed'
+  touch "$nextroot/kernel/l2tp_ip.ko.zst" "$nextroot/kernel/l2tp_eth.ko.zst"
+  modinfo() {
+    [[ $1 == -k && $2 == "$next" && $3 == -n ]] || fail 'wrong verification kernel'
+    [[ -f $nextroot/kernel/$4.ko.zst ]] || return 1
+    printf '%s\n' "$nextroot/kernel/$4.ko.zst"
+  }
+  verify_kernel_extra_modules_for "$next" "$nextconfig" "$nextroot" "" ||
+    fail 'next-kernel artifact verification failed'
+  [[ $(selected_kernel_module_status "$next" "$nextconfig" "$nextroot" "" l2tp_ip) == installed_artifact ]] ||
+    fail 'next-kernel artifact was mistaken for a loaded module'
+  rm "$nextroot/kernel/l2tp_eth.ko.zst"
+  if verify_kernel_extra_modules_for "$next" "$nextconfig" "$nextroot" ""; then
+    fail 'running loaded module masked missing next-kernel artifact'
+  fi
+  printf 'SELECTED_INSTALLED_KERNEL_ARTIFACT_SCOPE=PASS\n'
 )
 printf 'SELECTED_RUNNING_KERNEL_PACKAGE_DISCOVERY_AND_EXACT_APT_PLAN=PASS\n'
 
