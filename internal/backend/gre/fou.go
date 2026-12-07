@@ -37,8 +37,8 @@ func (b *Backend) inspectFOU(ctx context.Context) ([]fouMapping, error) {
 
 func parseFOUMappings(raw []byte) ([]fouMapping, error) {
 	var rows []map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, fmt.Errorf("parse FOU/GUE receive mappings: %w", err)
+	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "[") || json.Unmarshal(raw, &rows) != nil {
+		return nil, fmt.Errorf("invalid FOU/GUE receive mapping inventory")
 	}
 	out := make([]fouMapping, 0, len(rows))
 	for _, row := range rows {

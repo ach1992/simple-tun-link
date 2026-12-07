@@ -119,6 +119,9 @@ func (e *Engine) previewReplacementLocked(ctx context.Context, originalID domain
 	}
 	// A prior uncertain effect cannot authorize a new transfer. Reuse the
 	// existing recovery admissions, even when the adapter is otherwise eligible.
+	if err := LocalHostRecoveryRequired(snapshot, originalID, "replacement"); err != nil {
+		return ReplacementPlan{}, err
+	}
 	if _, pending := snapshot.FindMASQUEOperation(originalID); pending {
 		return ReplacementPlan{}, replacementError(stlerr.CodeConflict, originalID, "original pre-effect operation needs reconciliation")
 	}

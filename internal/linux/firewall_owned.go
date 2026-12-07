@@ -30,6 +30,11 @@ func (f IPTablesFirewall) FindOwnedInbound(ctx context.Context, id domain.LinkID
 	if err != nil {
 		return InboundFirewallRule{}, false, fmt.Errorf("inspect owned INPUT firewall rules: %w", err)
 	}
+	// A successful command with empty or partial stdout is not evidence
+	// that INPUT is empty. An exact chain listing includes one policy.
+	if err := ValidateInputInventory(string(inventory.Stdout)); err != nil {
+		return InboundFirewallRule{}, false, err
+	}
 	prefix := "stl:" + string(id) + ":"
 	var found InboundFirewallRule
 	count := 0
@@ -169,4 +174,24 @@ func RecoverOwnedInboundForRemoval(ctx context.Context, f interface {
 		return InboundFirewallRule{}, false, fmt.Errorf("owned firewall rule no longer matches committed tunnel endpoints/protocol")
 	}
 	return rule, true, nil
+}
+
+// ValidateInputInventory checks the framing of an iptables -S INPUT result.
+// Other owners' rule contents are intentionally not interpreted.
+func ValidateInputInventory(raw string) error {
+	policy := false
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "-P" && fields[1] == "INPUT" && !policy {
+			policy = true
+			continue
+		}
+		if !policy || len(fields) < 3 || fields[0] != "-A" || fields[1] != "INPUT" {
+			return fmt.Errorf("incomplete or invalid INPUT firewall inventory")
+		}
+	}
+	if !policy {
+		return fmt.Errorf("INPUT firewall policy not observed")
+	}
+	return nil
 }

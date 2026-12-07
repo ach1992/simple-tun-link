@@ -424,6 +424,19 @@ operations and checks optional caller preconditions inside existing Link and
 resource admission. Public intent is an allowlisted projection, not the
 State serialization; live status still requires native observation.
 
+State v13 adds `local_host_operations` to the same State store for GRE,
+IPIP, L2TPv3, native WireGuard and Spoof. An immutable public intent, prior
+committed record digest, resource claims and targeted host observation bind
+each preparation; a durable `issuing` transition precedes host effects.
+The successful commit consumes that exact reservation atomically. A
+completed in-process rollback releases it only after matching independent
+host readback; a prepared-but-undispatched record can be cleared without
+host effects. Issued and uncertain records remain reserved across process
+restart. A trusted later host kernel generation plus fresh exact vacancy
+can release them without adopting or deleting live objects. This retains
+prior committed intent, never publishes abandoned intent, and leaves
+unconfirmed same-kernel effects for explicit original-resource investigation.
+
 The replacement Engine reuses maintenance, sorted Link and resource
 locks, the shared reservation scanner, native plans, Pause/Ensure/Remove,
 and existing receipt-bound retirement. The source adapter projects only

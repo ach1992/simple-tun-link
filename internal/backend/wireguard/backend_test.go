@@ -722,13 +722,17 @@ type failureCommitStore struct {
 }
 
 func (s *failureCommitStore) Update(ctx context.Context, update func(*state.Snapshot) error) error {
-	if s.failUpdate {
-		s.attemptedUpdates++
-		// The durable state file and its publication metadata remain
-		// untouched. Engine must restore the host before it returns.
-		return errors.New("synthetic desired-state commit failure before publication")
-	}
-	return s.Store.Update(ctx, update)
+	return s.Store.Update(ctx, func(snapshot *state.Snapshot) error {
+		before := append([]state.LinkRecord(nil), snapshot.Links...)
+		if err := update(snapshot); err != nil {
+			return err
+		}
+		if s.failUpdate && (len(before) != len(snapshot.Links) || len(before) > 0 && !reflect.DeepEqual(before, snapshot.Links)) {
+			s.attemptedUpdates++
+			return errors.New("synthetic desired-state commit failure before publication")
+		}
+		return nil
+	})
 }
 
 func TestWireGuardEngineRemoveRejectsUnrecoverableCredentialBeforeAnyMutation(t *testing.T) {

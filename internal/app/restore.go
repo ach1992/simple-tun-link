@@ -49,6 +49,15 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	if e.spoofRPFilter == nil && (len(snapshot.SpoofRPFilterClaims) != 0 || len(snapshot.SpoofRPFilterSettings) != 0) {
 		rpReconcileErr = errors.New("confirmed Spoof rp_filter journal present but host policy manager unavailable")
 	}
+	// Recover exact extinct host effects before enumerating committed Links.
+	// Keep failures per Link and never block independent backends.
+	localRecoveryFailures := e.restoreLocalHostOperations(ctx, snapshot, perLink)
+	if len(snapshot.LocalHostOperations) != 0 {
+		snapshot, err = e.store.Load(ctx)
+		if err != nil {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot reload local host recovery journals", err)
+		}
+	}
 	// A committed Spoof Remove receipt is an authorization to resume only
 	// that exact original retirement. Do this before considering the host's
 	// last restore-unit owner; a crash during Remove cannot strand secrets.
@@ -136,6 +145,12 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 
 	results := make([]Result, 0, len(snapshot.Links))
 	perLinkFailures := append(spoofRetireFailures, uncommittedRecoveryFailures(snapshot)...)
+	for _, failure := range localRecoveryFailures {
+		id := domain.LinkID(stlerr.Public(failure).ObjectID)
+		if _, committed := snapshot.Find(id); committed {
+			perLinkFailures = append(perLinkFailures, failure)
+		}
+	}
 	if rpReconcileErr != nil {
 		perLinkFailures = append(perLinkFailures, stlerr.Wrap(stlerr.CodeState, "restore", "", "spoof", "operator-confirmed rp_filter settings could not be reconciled; unrelated Links will still be attempted", rpReconcileErr))
 	}
@@ -144,6 +159,9 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			// A superseded original is retained as protected State, not as a
 			// desired active service. This applies even after a trusted new
 			// kernel generation or a manual cold-boot witness.
+			continue
+		}
+		if _, pending := snapshot.FindLocalHostOperation(record.Desired.ID); pending {
 			continue
 		}
 		if blocked := quicRestoreRecoveryRequired(snapshot, record.Desired.ID); blocked != nil {
@@ -328,6 +346,10 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 	fresh, err := e.store.Load(ctx)
 	if err != nil {
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot reload persisted Link intent", err)
+	}
+	fresh, err = e.reconcileLocalHostLocked(ctx, fresh, id)
+	if err != nil {
+		return Result{}, true, err
 	}
 	record, exists := fresh.Find(id)
 	if op, pending := fresh.FindReplacement(id); pending {

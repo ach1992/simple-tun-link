@@ -33,6 +33,9 @@ an optional `evidence` object:
 | `rollback` | `not_required` (no backend Apply compensation needed), `unavailable` (callback not yet established), `not_attempted` (compensation deliberately not run, including after a confirmed commit), `completed_unverified` (callback returned success, **not a separate full host attestation**), `incomplete` |
 | `credential_provision` (optional) | `attempted`: protected per-Link key persistence was invoked separately before backend Apply; the exact key may remain even if backend mutation never started |
 
+The `local_prepare` stage covers durable preparation and dispatch-boundary
+publication for the native/Spoof host transaction. See below.
+
 The `credential_provision` **stage** is emitted when protected key persistence fails before backend/network Apply; `credential_provision:"attempted"` separately witnesses that the key may remain. This is not an ordinary host/network mutation.
 
 These values describe **this invocation only**. In particular,
@@ -107,6 +110,32 @@ Otherwise inventory remains unknown/generic; no automatic `modprobe`, no
 claimed empty `fou` inventory and no claimed free conflicting port.
 The check covers GRE Native (`ip_gre`), IPIP Native (`ipip`) and GRE/IPIP
 FOU/GUE receive mappings (`fou`).
+
+## Interrupted native and Spoof host transactions
+
+For GRE, IPIP, L2TPv3, native WireGuard and Spoof, the current State writer
+reserves exact intent and resources before dispatching host changes.
+`stl link intent LINK_ID --json` reports `local_host_recovery` in
+`pending_operations` if that reservation remains. The original committed
+intent and protected credentials are preserved; a failed first creation is
+not represented as a committed Link.
+
+- A `prepared` operation that never crossed the durable dispatch boundary
+  can be released on a normal retry or `stl link restore --all` without
+  host cleanup.
+- If normal in-process compensation succeeds, Engine re-observes the
+  original scoped resources before releasing the journal.
+- An `issuing` operation with unconfirmed effects cannot be safely
+  inferred from a familiar name, interface index, or a momentary vacant
+  inventory. Preserve the journal and inspect the exact original host.
+  A later trusted host boot and complete fresh vacancy of both attempted
+  and previous intent allow the normal restore/retry path to clear the
+  reservation. STL does not reboot the host. Without positive boot
+  provenance (for example, a nested container), this automatic issued
+  recovery is unavailable. Do not manually edit State to bypass it.
+- `restore --all` retains/reapplies the prior committed intent, not the
+  interrupted new intent. A new uncommitted Link requires an explicit
+  retry. Other independent Links remain eligible for restore.
 
 ## Read-only inspection after persistence failure
 

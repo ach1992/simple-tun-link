@@ -26,7 +26,7 @@ func outstandingSpoofRecovery(s state.Snapshot) int {
 }
 
 func outstandingRestoreObligations(s state.Snapshot) int {
-	return len(s.Links) + len(s.Replacements) + len(s.QUICCrashOperations) + len(s.WSSCrashOperations) +
+	return len(s.Links) + len(s.LocalHostOperations) + len(s.Replacements) + len(s.QUICCrashOperations) + len(s.WSSCrashOperations) +
 		len(s.MASQUEOperations) + len(s.IPsecVICIOperations) + len(s.IPsecXFRMOperations) +
 		len(s.IPsecReapplyOperations) + len(s.IPsecRemoveOperations) + outstandingSpoofRecovery(s)
 }
@@ -42,6 +42,9 @@ func uncommittedRecoveryFailures(s state.Snapshot) []error {
 		}
 		seen[id] = true
 		failures = append(failures, failure)
+	}
+	for _, op := range s.LocalHostOperations {
+		add(op.Intent.ID, LocalHostRecoveryRequired(s, op.Intent.ID, "restore"))
 	}
 	for _, op := range s.WSSCrashOperations {
 		add(op.Intent.ID, WSSRecoveryRequired(s, op.Intent.ID, "restore"))

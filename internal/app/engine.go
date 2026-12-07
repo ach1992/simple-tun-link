@@ -65,8 +65,9 @@ type Engine struct {
 	restoreModules                func(context.Context, domain.Link) error
 	// Trusted current kernel lifetime source. Tests in package app can
 	// inject deterministic boot transitions; production has no override.
-	kernelBootID  func() (string, error)
-	wssRetirement interface {
+	kernelBootID    func() (string, error)
+	localHostBootID func() (string, error)
+	wssRetirement   interface {
 		RetireAfterRemove(context.Context, domain.Link, state.WSSFileIdentity) error
 		CaptureIdentity(context.Context, domain.Link) (state.WSSFileIdentity, error)
 		VerifyAbsent(context.Context, domain.Link) error
@@ -97,7 +98,7 @@ func New(backends *backend.Registry, store state.Store, locks Locker) (*Engine, 
 		return nil, fmt.Errorf("backends, store, and locks are required")
 	}
 	e := &Engine{backends: backends, store: store, locks: locks,
-		kernelBootID: hostidentity.CurrentKernelBootID}
+		kernelBootID: hostidentity.CurrentKernelBootID, localHostBootID: currentLocalHostBootID}
 	if impl, exists := backends.Get(domain.BackendIPsec); exists {
 		// An operational IPsec backend can be used only inside this Engine's
 		// canonical mutation/journal authority, not by a parallel CLI writer.
@@ -381,6 +382,12 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 
 // Shared canonical Remove once the caller holds the maintenance/Link locks.
 func (e *Engine) removeLocked(ctx context.Context, id domain.LinkID, expected *domain.Link, reconcileIPsec bool, snapshot state.Snapshot) (Result, error) {
+	var reconcileErr error
+	snapshot, reconcileErr = e.reconcileLocalHostLocked(ctx, snapshot, id)
+	if reconcileErr != nil {
+		return Result{}, reconcileErr
+	}
+
 	if _, pending := snapshot.FindMASQUEOperation(id); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "masque",
 			"unresolved MASQUE pre-effect operation requires original-resource reconciliation")
@@ -571,6 +578,12 @@ func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, s
 
 func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
 	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission, activation backend.Request) (Result, error) {
+	var reconcileErr error
+	snapshot, reconcileErr = e.reconcileLocalHostLocked(ctx, snapshot, desired.ID)
+	if reconcileErr != nil {
+		return Result{}, reconcileErr
+	}
+
 	if _, _, err := replacementAdmission(ctx, snapshot, desired, backend.OperationEnsure); err != nil {
 		return Result{}, err
 	}
@@ -862,6 +875,16 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		return Result{}, stlerr.New(stlerr.CodeUnsupported, string(request.Operation), string(link.ID), string(link.Backend), "backend is not registered")
 	}
 
+	if _, supported := impl.(backend.LocalRecoveryObserver); supported && state.SupportsLocalHostRecovery(link.Backend) {
+		current, loadErr := e.store.Load(ctx)
+		if loadErr != nil {
+			return Result{}, contextualize(loadErr, stlerr.CodeState, string(request.Operation), link, "cannot load local recovery reservation")
+		}
+		if _, reconcileErr := e.reconcileLocalHostLocked(ctx, current, link.ID); reconcileErr != nil {
+			return Result{}, reconcileErr
+		}
+	}
+
 	inspectLink := link
 	if tuningEdit && link.Backend == domain.BackendMASQUE {
 		inspectLink = prior.Desired
@@ -937,6 +960,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		blocked := stlerr.New(stlerr.CodeConflict, "ensure", string(link.ID),
 			"wireguard-wss", "superseded WSS original cannot be restored or re-ensured")
 		blocked.ReasonCode = "wss_original_superseded"
+		return Result{}, blocked
+	}
+	if blocked := LocalHostRecoveryRequired(fresh, link.ID, string(request.Operation)); blocked != nil {
 		return Result{}, blocked
 	}
 	if _, pending := fresh.FindMASQUEOperation(link.ID); pending {
@@ -1548,6 +1574,46 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				string(request.Operation), link, "MASQUE durable pre-effect journal unavailable")
 		}
 	}
+	var preparedLocal state.LocalHostOperation
+	if observer, ok := impl.(backend.LocalRecoveryObserver); ok && state.SupportsLocalHostRecovery(link.Backend) {
+		potentialMTU := (request.Operation == backend.OperationEnsure || mtuEdit) && (publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual)
+		potentialQueue := link.Backend.UsesKernelTXQueue() && publicationRequest.Link.TXQueue.Managed && (queueEdit || request.Operation == backend.OperationEnsure)
+		freshOwner := prior.Desired.ID != link.ID
+		if changed || potentialMTU || potentialQueue || freshOwner {
+			evidence.Stage = "local_prepare"
+			baseline, readErr := observer.ObserveLocalRecovery(ctx, link)
+			if readErr != nil {
+				return Result{}, contextualize(readErr, stlerr.CodeInspect, string(request.Operation), link, "cannot capture original local effects before transaction")
+			}
+			if freshOwner && !baseline.Vacant {
+				return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "uncommitted local effects are not adoptable; verify original vacancy")
+			}
+			if changed || potentialMTU || potentialQueue {
+				defer func() {
+					if p := recover(); p != nil {
+						panic(p)
+					}
+					if err == nil || preparedLocal.Nonce == "" {
+						return
+					}
+					failureEvidence := evidence
+					if actual := stlerr.EvidenceOf(err); actual != nil {
+						failureEvidence = *actual
+					}
+					err = e.settleLocalHostFailure(ctx, preparedLocal, observer, link, baseline, err, failureEvidence)
+				}()
+				var prepareErr error
+				preparedLocal, prepareErr = e.prepareLocalHostOperation(ctx, publicationRequest, prior, resources, baseline)
+				if prepareErr != nil {
+					return Result{}, contextualize(prepareErr, stlerr.CodeState, string(request.Operation), link, "cannot durably prepare local host effects")
+				}
+				preparedLocal, prepareErr = e.markLocalHostIssuing(ctx, preparedLocal)
+				if prepareErr != nil {
+					return Result{}, contextualize(prepareErr, stlerr.CodeState, string(request.Operation), link, "cannot durably mark local host dispatch")
+				}
+			}
+		}
+	}
 	var undo backend.Rollback
 	if changed {
 		evidence.Stage = "apply"
@@ -2000,6 +2066,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	var publishedIdentity state.ProviderIdentity
 	var identityPrepared bool
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
+		if preparedLocal.Nonce != "" && (!localHostJournalMatches(*snapshot, preparedLocal) || !stateMatchesPrior(*snapshot, link.ID, prior)) {
+			return fmt.Errorf("local host recovery journal or original owner changed before State publication")
+		}
 		if tuningEdit && link.Backend.UsesKernelTXQueue() && !stateMatchesPrior(*snapshot, link.ID, postPreparePrior) {
 			return fmt.Errorf("saved tuning intent changed before publication")
 		}
@@ -2229,6 +2298,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if err := consumeManagedQUIC(snapshot, preparedQUIC); err != nil {
 			return err
 		}
+		if preparedLocal.Nonce != "" && !snapshot.DeleteLocalHostOperation(link.ID) {
+			return fmt.Errorf("local host recovery journal cannot be consumed atomically")
+		}
 		// Pending pre-effect journals still need the host restore entry point
 		// even after the last ordinary Link is durably removed.
 		remaining = outstandingRestoreObligations(*snapshot)
@@ -2257,6 +2329,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			published = loadErr == nil && quicPublished(visible, publicationRequest, resources, quicGeneration, prior, quicOriginalTermination)
 		}
 		oldState := loadErr == nil && stateMatchesPrior(visible, link.ID, postPreparePrior)
+		if preparedLocal.Nonce != "" && loadErr == nil {
+			_, pending := visible.FindLocalHostOperation(link.ID)
+			published = published && !pending
+			oldState = oldState && localHostJournalMatches(visible, preparedLocal)
+		}
 		if link.Backend == domain.BackendWireGuardQUIC && loadErr == nil {
 			op, exists := visible.FindQUICCrashOperation(link.ID)
 			oldState = oldState && (exists == (preparedQUIC.Managed != nil)) && (!exists || sameQUICOperation(op, preparedQUIC))

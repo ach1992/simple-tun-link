@@ -50,7 +50,7 @@ func (r *firewallRunner) Run(_ context.Context, name string, args ...string) (Co
 		if args[3] != "INPUT" {
 			return CommandResult{}, errors.New("unexpected firewall chain listing")
 		}
-		lines := make([]string, 0, len(r.rules))
+		lines := []string{"-P INPUT ACCEPT"}
 		for _, ruleKey := range r.rules {
 			fields := strings.Fields(ruleKey)
 			if len(fields) < 2 || fields[0] != name {

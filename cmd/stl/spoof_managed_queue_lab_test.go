@@ -293,13 +293,13 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	if got, err := linux.ReadLinkTXQueueByIndex(ctx, newA.InterfaceIndex); err != nil || got != 257 {
 		t.Fatalf("new helper did not restore legacy managed queue: %d %v", got, err)
 	}
-	// The v11 binary must reject actual candidate-produced v12 State.
+	// The v11 binary must reject actual candidate-produced current State.
 	currentRaw, err := os.ReadFile(filepath.Join(state.DefaultRoot, "state.json"))
-	if err != nil || json.Unmarshal(currentRaw, &header) != nil || header.Version != 12 {
-		t.Fatal("verified publication did not cross State v12 boundary")
+	if err != nil || json.Unmarshal(currentRaw, &header) != nil || header.Version != state.SchemaVersion {
+		t.Fatal("verified publication did not cross current State boundary")
 	}
 	if err := exec.CommandContext(ctx, filepath.Join(root, "stl.v11"), "link", "list", "--json").Run(); err == nil {
-		t.Fatal("historical reader accepted actual v12 State")
+		t.Fatal("historical reader accepted actual current State")
 	}
 	unchanged, err = os.ReadFile(filepath.Join(state.DefaultRoot, "state.json"))
 	if err != nil || !bytes.Equal(currentRaw, unchanged) {
