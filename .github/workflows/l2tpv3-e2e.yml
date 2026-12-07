@@ -77,6 +77,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           sudo modprobe dummy
+          sudo modprobe ip_gre
           binary_sha="$(sha256sum "$RUNNER_TEMP/stl-l2tp-e2e.test" | awk '{print $1}')"
           sudo env PATH="$PATH" \
             STL_E2E_DISPOSABLE_HOST=approved \

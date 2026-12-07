@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -92,6 +94,14 @@ func (r *firewallRunner) Run(_ context.Context, name string, args ...string) (Co
 			return CommandResult{}, err
 		}
 		return CommandResult{}, nil
+
+	case "-I":
+		position, err := strconv.Atoi(args[4])
+		if err != nil || position <= 0 || position > len(r.rules)+1 {
+			return CommandResult{}, errors.New("invalid insertion position")
+		}
+		r.rules = slices.Insert(r.rules, position-1, firewallTestRuleKey(name, args[5:]))
+		return CommandResult{}, r.failAfter[key]
 
 	case "-D":
 		ruleKey := firewallTestRuleKey(name, args[4:])
@@ -290,7 +300,7 @@ func TestIPTablesFirewallIPv6UsesIP6TablesAndReadOnlyAbsenceListing(t *testing.T
 		t.Fatal(err)
 	}
 
-	if runner.countCommandsContaining("ip6tables -w 5 -S INPUT") != 1 {
+	if runner.countCommandsContaining("ip6tables -w 5 -S INPUT") != 2 {
 		t.Fatalf("IPv6 absence was not established through ip6tables INPUT listing: %#v", runner.commands)
 	}
 	if !runner.hasRule("ip6tables", firewallRuleArgs(id, rule)) {
@@ -553,15 +563,15 @@ func TestIPTablesFirewallAmbiguousDeleteFailureRestoresPreOperationRule(t *testi
 	if !runner.hasRule("iptables", args) {
 		t.Fatal("ambiguous delete failure did not restore exact pre-operation rule")
 	}
-	if runner.countCommandsContaining(" -I INPUT ") != 0 {
-		t.Fatal("restoration used preemptive insertion")
+	if got := runner.countCommandsContaining(" -I INPUT 1 "); got != 1 {
+		t.Fatalf("exact prior position was not restored: %d", got)
 	}
-	if got := runner.countCommandsContaining(" -A INPUT "); got != 2 {
-		t.Fatalf("append count=%d, want initial append plus one restoration append", got)
+	if got := runner.countCommandsContaining(" -A INPUT "); got != 1 {
+		t.Fatalf("unexpected restoration append: %d", got)
 	}
 }
 
-func TestIPTablesFirewallUndoAmbiguousDeleteFailureRestoresPreOperationRule(t *testing.T) {
+func TestIPTablesFirewallUndoAmbiguousDeleteFailureRestoresPreOperationAbsence(t *testing.T) {
 	runner := newFirewallRunner()
 	fw := testFirewall(t, runner)
 	id := domain.LinkID("lnk_0123456789abcdef0123456789abcdef")
@@ -582,11 +592,14 @@ func TestIPTablesFirewallUndoAmbiguousDeleteFailureRestoresPreOperationRule(t *t
 		cause:    context.DeadlineExceeded,
 	}
 
-	if err := undo(context.Background()); err == nil {
-		t.Fatal("undo unexpectedly succeeded after ambiguous delete result")
+	if err := undo(context.Background()); err != nil {
+		t.Fatal("verified post-effect deletion must settle undo", err)
 	}
-	if !runner.hasRule("iptables", args) {
-		t.Fatal("failed undo did not restore exact pre-operation rule")
+	if runner.hasRule("iptables", args) {
+		t.Fatal("creation undo recreated the added rule")
+	}
+	if runner.countCommandsContaining(" -I INPUT ") != 0 || runner.countCommandsContaining(" -A INPUT ") != 1 {
+		t.Fatal("creation undo re-added a rule")
 	}
 }
 
@@ -667,8 +680,92 @@ func TestIPTablesFirewallCallerHeldLockPathDoesNotReacquire(t *testing.T) {
 	if _, changed, err = fw.EnsureInboundLocked(ctx, id, rule); err != nil || !changed {
 		t.Fatalf("caller-held-lock re-add failed: changed=%v err=%v", changed, err)
 	}
-	removed, err := fw.RemoveInboundLocked(ctx, id, rule)
+	_, removed, err := fw.RemoveInboundLocked(ctx, id, rule)
 	if err != nil || !removed {
 		t.Fatalf("caller-held-lock remove failed: removed=%v err=%v", removed, err)
+	}
+}
+
+func TestNativeFirewallRemoveUndoPreservesOriginalOrder(t *testing.T) {
+	ctx := context.Background()
+	id := domain.LinkID("lnk_0123456789abcdef0123456789abcdef")
+	sibling := domain.LinkID("lnk_fedcba9876543210fedcba9876543210")
+	rule := testFirewallRule()
+	for _, mode := range []string{"restore", "foreign_change"} {
+		t.Run(mode, func(t *testing.T) {
+			runner := newFirewallRunner()
+			fw := testFirewall(t, runner)
+			runner.seedRule("iptables", []string{"-i", "lo", "-j", "ACCEPT"})
+			runner.seedRule("iptables", firewallRuleArgs(id, rule))
+			runner.seedRule("iptables", []string{"-i", "eth0", "-j", "DROP"})
+			runner.seedRule("iptables", firewallRuleArgs(sibling, rule))
+			baseline := runner.snapshotRules()
+			before, err := fw.ObserveOwnedInbound(ctx, id, false)
+			if err != nil || !before.Present || before.OrderDigest == "" {
+				t.Fatal("original ordering missing", err)
+			}
+			undo, changed, err := fw.RemoveInboundLocked(ctx, id, rule)
+			if err != nil || !changed || undo == nil {
+				t.Fatal("remove", err)
+			}
+			if mode == "foreign_change" {
+				runner.seedRule("iptables", []string{"-i", "eth9", "-j", "REJECT"})
+				prior := runner.snapshotRules()
+				if err := undo(ctx); err == nil || !reflect.DeepEqual(prior, runner.snapshotRules()) {
+					t.Fatal("compensation guessed an ordering after foreign change")
+				}
+				return
+			}
+			for i := 0; i < 2; i++ {
+				if err := undo(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(baseline, runner.snapshotRules()) {
+				t.Fatal("rule restored in different position")
+			}
+			after, err := fw.ObserveOwnedInbound(ctx, id, false)
+			if err != nil || after != before {
+				t.Fatal("original firewall baseline not restored", err)
+			}
+			// A later order change with identical rule contents must not
+			// look equivalent in the recovery observation.
+			runner.rules[1], runner.rules[2] = runner.rules[2], runner.rules[1]
+			changedOrder, err := fw.ObserveOwnedInbound(ctx, id, false)
+			if err != nil || changedOrder.OrderDigest == before.OrderDigest {
+				t.Fatal("ordering change not observed", err)
+			}
+		})
+	}
+}
+
+type overrideInputInventoryRunner struct {
+	Runner
+	listing string
+}
+
+func (r overrideInputInventoryRunner) Run(ctx context.Context, name string, args ...string) (CommandResult, error) {
+	if len(args) == 4 && args[2] == "-S" && args[3] == "INPUT" {
+		return CommandResult{Stdout: []byte(r.listing)}, nil
+	}
+	return r.Runner.Run(ctx, name, args...)
+}
+
+func TestNativeFirewallTransactionsRejectInvalidInputInventory(t *testing.T) {
+	ctx := context.Background()
+	id := domain.LinkID("lnk_0123456789abcdef0123456789abcdef")
+	rule := testFirewallRule()
+	for _, listing := range []string{"", "-A INPUT -j ACCEPT", "-P FORWARD ACCEPT", "-P INPUT ACCEPT\n-A FORWARD -j DROP", "-P INPUT INVALID"} {
+		runner := newFirewallRunner()
+		fw := IPTablesFirewall{Runner: overrideInputInventoryRunner{runner, listing}}
+		if _, _, err := fw.EnsureInboundLocked(ctx, id, rule); err == nil {
+			t.Fatalf("invalid listing authorized add: %q", listing)
+		}
+		if _, _, err := fw.RemoveInboundLocked(ctx, id, rule); err == nil {
+			t.Fatalf("invalid listing authorized removal: %q", listing)
+		}
+		if runner.countCommandsContaining(" -A INPUT ") != 0 || runner.countCommandsContaining(" -D INPUT ") != 0 {
+			t.Fatal("mutated invalid inventory")
+		}
 	}
 }

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	st "github.com/ach1992/simple-tun-link/internal/state"
 )
 
 func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
@@ -120,7 +122,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 }
 
 func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
-	firewallRemoved := false
+	var firewallUndo func(context.Context) error
 	deleteAttempted := false
 	fouRemoved := false
 	rollback := func(undoCtx context.Context) error {
@@ -132,19 +134,18 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		if deleteAttempted {
 			errs = append(errs, b.restoreNativeAfterRemove(undoCtx, req, p, original.Target))
 		}
-		if firewallRemoved {
-			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
-			errs = append(errs, err)
+		if firewallUndo != nil {
+			errs = append(errs, firewallUndo(undoCtx))
 		}
 		return errors.Join(errs...)
 	}
 
 	if p.firewallChange {
-		removed, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
+		cb, _, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
 		if err != nil {
 			return rollback, err
 		}
-		firewallRemoved = removed
+		firewallUndo = cb
 	}
 	if p.interfaceChange {
 		fresh, err := b.Inspect(ctx, req.Link)
@@ -214,10 +215,17 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	args := []string{"link", "add", name}
 	args = append(args, greTypeArgs(link)...)
 	progress.CreateAttempted = true
-	if _, err := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, args...); err != nil {
-		return progress, fmt.Errorf("create GRE interface: %w", err)
+	_, createErr := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, args...)
+	if createErr != nil && !st.LocalEffectAcknowledged(createErr) {
+		return progress, fmt.Errorf("create GRE interface: %w", createErr)
 	}
 	progress.Created = true
+	captureCtx := ctx
+	if createErr != nil {
+		var cancel context.CancelFunc
+		captureCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+	}
 
 	// The successful exclusive name add proves that this operation created an
 	// interface at that instant. From here onward we capture and use its kernel
@@ -225,22 +233,30 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	// before every later mutation and any destructive rollback.
 	index, err := b.lookupIndex(name)
 	if err != nil || index <= 0 {
-		return progress, fmt.Errorf("resolve created GRE interface identity: %w", err)
+		return progress, errors.Join(createErr, fmt.Errorf("resolve created GRE interface identity: %w", err))
 	}
 	progress.IfIndex = index
-	state, err := b.verifyCreatedInterface(ctx, link, name, index, "")
+	state, err := b.verifyCreatedInterface(captureCtx, link, name, index, "")
 	if err != nil {
-		return progress, err
+		return progress, errors.Join(createErr, err)
 	}
 	if !rollbackStateMatchesCreationProgress(state, link, name, progress) {
-		return progress, fmt.Errorf("created GRE interface gained unexpected state before ownership marking; preserving current host state")
+		return progress, errors.Join(createErr, fmt.Errorf("created GRE interface gained unexpected state before ownership marking; preserving current host state"))
 	}
 
+	// Stop forward application when the receipt was not durably published.
+	// The existing rollback now has the actual acknowledged generation.
+	if createErr != nil {
+		return progress, createErr
+	}
 	owner, err := linux.OwnerTag(link.ID)
 	if err != nil {
 		return progress, err
 	}
 	if err := b.setAlias(ctx, index, owner); err != nil {
+		if st.LocalEffectAcknowledged(err) {
+			progress.OwnershipMarked = true
+		}
 		return progress, fmt.Errorf("mark GRE interface ownership: %w", err)
 	}
 	progress.OwnershipMarked = true
@@ -254,6 +270,9 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 
 	progress.AddressAttempted = true
 	if err := b.addAddress(ctx, index, link.Addresses.Local); err != nil {
+		if st.LocalEffectAcknowledged(err) {
+			progress.AddressAssigned = true
+		}
 		return progress, fmt.Errorf("assign GRE Link Address: %w", err)
 	}
 	progress.AddressAssigned = true
@@ -268,6 +287,9 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	if up {
 		progress.UpAttempted = true
 		if err := b.setUp(ctx, index); err != nil {
+			if st.LocalEffectAcknowledged(err) {
+				progress.UpConfirmed = true
+			}
 			return progress, fmt.Errorf("activate GRE interface: %w", err)
 		}
 		progress.UpConfirmed = true

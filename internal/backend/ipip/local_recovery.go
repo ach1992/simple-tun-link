@@ -18,7 +18,7 @@ func (b *Backend) ObserveLocalRecovery(ctx context.Context, link domain.Link) (b
 		return backend.LocalRecoverySnapshot{}, err
 	}
 	o := raw.(observation)
-	rule, present, err := b.firewall.FindOwnedInbound(ctx, link.ID, false)
+	firewall, err := b.firewall.ObserveOwnedInbound(ctx, link.ID, false)
 	if err != nil {
 		return backend.LocalRecoverySnapshot{}, err
 	}
@@ -53,11 +53,10 @@ func (b *Backend) ObserveLocalRecovery(ctx context.Context, link domain.Link) (b
 			return backend.LocalRecoverySnapshot{}, fmt.Errorf("duplicate or renamed recovery owner")
 		}
 	}
-	vacant := !target.Exists && !present && len(mappings) == 0
+	vacant := !target.Exists && !firewall.Present && len(mappings) == 0
 	return backend.MakeLocalRecoverySnapshot(vacant, index, struct {
-		Target          observedLink
-		Firewall        linux.InboundFirewallRule
-		FirewallPresent bool
-		Mappings        []fouMapping
-	}{target, rule, present, mappings})
+		Target   observedLink
+		Firewall linux.InboundFirewallObservation
+		Mappings []fouMapping
+	}{target, firewall, mappings})
 }

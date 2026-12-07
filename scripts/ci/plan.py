@@ -65,7 +65,7 @@ EXACT = {
     ), ("cross_backend",)),
     **dict.fromkeys((
         "scripts/e2e/l2tpv3-netns.sh", "scripts/e2e/l2tpv3-tcp.py",
-        "cmd/stl/l2tpv3_netns_test.go", "cmd/stl/local_host_crash_lab_test.go",
+        "cmd/stl/l2tpv3_netns_test.go", "cmd/stl/local_host_crash_lab_test.go", "cmd/stl/local_receipt_lab_test.go",
         "scripts/e2e/native-local-crash.sh",
     ), ("l2tpv3",)),
     **dict.fromkeys((

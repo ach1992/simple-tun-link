@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
 func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
@@ -119,21 +121,21 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 			return nil, err
 		}
 	}
-	removedFirewall, deleteAttempted := false, false
+	var firewallUndo func(context.Context) error
+	deleteAttempted := false
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
 		if deleteAttempted {
 			errs = append(errs, b.restoreNativeAfterRemove(undoCtx, req, p, original.Target))
 		}
-		if removedFirewall {
-			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
-			errs = append(errs, err)
+		if firewallUndo != nil {
+			errs = append(errs, firewallUndo(undoCtx))
 		}
 		return errors.Join(errs...)
 	}
 	if p.firewallChange {
-		removed, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
-		removedFirewall = removed
+		cb, _, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
+		firewallUndo = cb
 		if err != nil {
 			return rollback, err
 		}
@@ -301,24 +303,37 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		}
 	} else {
 		progress.CreateAttempted = true
-		if _, err := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, "link", "add", name, "type", "wireguard"); err != nil {
-			return progress, fmt.Errorf("cannot create WireGuard interface: %w", err)
+		_, createErr := linux.RunLocalEffect(ctx, b.runner, "interface_create", b.ipBinary, "link", "add", name, "type", "wireguard")
+		if createErr != nil && !state.LocalEffectAcknowledged(createErr) {
+			return progress, fmt.Errorf("cannot create WireGuard interface: %w", createErr)
 		}
 		progress.Created = true
+		captureCtx := ctx
+		if createErr != nil {
+			var cancel context.CancelFunc
+			captureCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+		}
 		var err error
 		index, err = b.lookupIndex(name)
 		if err != nil || index <= 0 {
-			return progress, fmt.Errorf("cannot resolve created WireGuard ifindex")
+			return progress, errors.Join(createErr, fmt.Errorf("cannot resolve created WireGuard ifindex"))
 		}
 		progress.IfIndex = index
-		if err := b.verifyCreation(ctx, link, name, progress); err != nil {
-			return progress, err
+		if err := b.verifyCreation(captureCtx, link, name, progress); err != nil {
+			return progress, errors.Join(createErr, err)
+		}
+		if createErr != nil {
+			return progress, createErr
 		}
 		alias, err := linux.OwnerTag(link.ID)
 		if err != nil {
 			return progress, err
 		}
 		if err := b.setAlias(ctx, index, alias); err != nil {
+			if state.LocalEffectAcknowledged(err) {
+				progress.Marked = true
+			}
 			return progress, fmt.Errorf("cannot mark WireGuard ownership: %w", err)
 		}
 		progress.Marked = true
@@ -346,6 +361,10 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		"persistent-keepalive", strconv.Itoa(int(link.WireGuard.LocalKeepalive)))
 	progress.ConfigAttempted = true
 	if _, err := linux.RunLocalEffectWithFiles(ctx, b.runner, "wireguard_config", b.wgBinary, []*os.File{file}, args...); err != nil {
+		if state.LocalEffectAcknowledged(err) {
+			progress.ConfigConfirmed = true
+			return progress, fmt.Errorf("WireGuard configuration receipt: %w", err)
+		}
 		return progress, fmt.Errorf("cannot configure WireGuard public peer settings")
 	}
 	progress.ConfigConfirmed = true
@@ -355,6 +374,9 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 
 	progress.AddressAttempted = true
 	if err := b.addAddress(ctx, index, link.Addresses.Local); err != nil {
+		if state.LocalEffectAcknowledged(err) {
+			progress.AddressAssigned = true
+		}
 		return progress, fmt.Errorf("cannot assign WireGuard Link Address: %w", err)
 	}
 	progress.AddressAssigned = true
@@ -364,6 +386,9 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 	if up {
 		progress.UpAttempted = true
 		if err := b.setUp(ctx, index); err != nil {
+			if state.LocalEffectAcknowledged(err) {
+				progress.UpConfirmed = true
+			}
 			return progress, fmt.Errorf("cannot activate WireGuard interface: %w", err)
 		}
 		progress.UpConfirmed = true

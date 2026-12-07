@@ -43,6 +43,11 @@ type LocalHostOperation struct {
 	// True only when admission proved the original committed native
 	// interface and no recorded call could replace its generation.
 	RetainedOnly bool `json:"retained_only,omitempty"`
+	// Files and enablement survive a kernel boot. Record the first
+	// persistence baseline and keep unresolved receipts independent of
+	// subsequent native effects. "unknown" carries no recovery authority.
+	PersistenceBefore    string `json:"persistence_before,omitempty"`
+	PersistenceUncertain bool   `json:"persistence_uncertain,omitempty"`
 }
 
 func SupportsLocalHostRecovery(b domain.Backend) bool {
@@ -118,7 +123,7 @@ func (op LocalHostOperation) EffectsSettled() bool {
 
 func validLocalEffectStage(stage string) bool {
 	switch stage {
-	case "interface_create", "receive_mapping", "l2tp_kernel", "wireguard_config", "firewall", "route_netlink", "restore_persistence", "spoof_runtime", "local_admin", "local_mtu", "local_tx_queue", "local_neighbor":
+	case "interface_create", "receive_mapping", "l2tp_kernel", "wireguard_config", "firewall", "route_netlink", "restore_persistence", "restore_persistence_undo", "spoof_runtime", "local_admin", "local_mtu", "local_tx_queue", "local_neighbor":
 		return true
 	}
 	return false
@@ -128,13 +133,28 @@ func validLocalEffectStage(stage string) bool {
 // shared restore-unit writer, preserve the original native generation.
 func LocalEffectPreservesGeneration(stage string) bool {
 	switch stage {
-	case "local_admin", "local_mtu", "local_tx_queue", "local_neighbor", "restore_persistence":
+	case "local_admin", "local_mtu", "local_tx_queue", "local_neighbor", "restore_persistence", "restore_persistence_undo":
 		return true
 	}
 	return false
 }
 
+func LocalEffectIsPersistence(stage string) bool {
+	return stage == "restore_persistence" || stage == "restore_persistence_undo"
+}
+
 func validLocalEffectProgress(op LocalHostOperation) bool {
+	if op.PersistenceBefore != "" && (op.EffectProtocol == "" || op.EffectSequence == 0 ||
+		op.PersistenceBefore != "unknown" && !validLocalDigest(op.PersistenceBefore, 32)) {
+		return false
+	}
+	if op.PersistenceUncertain && op.PersistenceBefore == "" {
+		return false
+	}
+	if LocalEffectIsPersistence(op.EffectStage) && op.PersistenceBefore != "" && op.EffectActive && !op.PersistenceUncertain {
+		return false
+	}
+
 	if op.RetainedOnly && (op.EffectProtocol != LocalNativeEffectsV1 || op.PriorDigest == "" || op.PriorIfIndex <= 0 ||
 		op.EffectSequence > 0 && !LocalEffectPreservesGeneration(op.EffectStage)) {
 		return false
@@ -180,6 +200,26 @@ func localEffectTransition(old, next LocalHostOperation) bool {
 	if old.EffectSequence == next.EffectSequence && old.RetainedOnly != next.RetainedOnly {
 		return false
 	}
+	if old.EffectSequence == next.EffectSequence {
+		if old.PersistenceBefore != next.PersistenceBefore {
+			return false
+		}
+		if !LocalEffectIsPersistence(old.EffectStage) && old.PersistenceUncertain != next.PersistenceUncertain {
+			return false
+		}
+		if LocalEffectIsPersistence(old.EffectStage) && old.PersistenceBefore != "" && !old.PersistenceUncertain {
+			return false
+		}
+	} else if LocalEffectIsPersistence(next.EffectStage) {
+		if next.PersistenceBefore == "" || !next.PersistenceUncertain ||
+			old.PersistenceBefore != "" && old.PersistenceBefore != next.PersistenceBefore {
+			return false
+		}
+	} else if old.PersistenceBefore != next.PersistenceBefore || old.PersistenceUncertain != next.PersistenceUncertain {
+		return false
+	}
+	old.PersistenceBefore, old.PersistenceUncertain = next.PersistenceBefore, next.PersistenceUncertain
+
 	old.RetainedOnly = next.RetainedOnly
 	old.EffectSequence, old.EffectStage = next.EffectSequence, next.EffectStage
 	old.EffectActive, old.EffectUncertain = next.EffectActive, next.EffectUncertain

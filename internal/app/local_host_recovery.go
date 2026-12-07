@@ -49,6 +49,9 @@ func LocalHostRecoveryRequired(s state.Snapshot, id domain.LinkID, operation str
 	issue := stlerr.New(stlerr.CodeConflict, operation, string(id), string(op.Intent.Backend), "unfinished local host transaction requires verified recovery")
 	issue.ReasonCode = "local_host_recovery_required"
 	issue.NextStep = "Preserve the original journal, committed Link and credentials. Inspect stl link intent " + string(id) + " --json and the selected local kernel/firewall/helper resources. Do not delete or adopt resources by name alone. An undispatched preparation can be released without a reboot. For issued operations, settled dispatch evidence in the same trusted kernel with exact vacancy or a verified retained original, or a verified later host boot with exact vacancy, allows stl link restore --all to retain prior intent and release the original journal. Unsettled or otherwise unverified occupied effects need original-resource investigation; no reboot is initiated by STL."
+	if op.PersistenceUncertain {
+		issue.NextStep += " Restore-unit content or enablement is unresolved and survives reboot. Inspect its original trusted file and systemd enablement; verify the prior persistence baseline before reconciliation."
+	}
 	return issue
 }
 
@@ -129,8 +132,8 @@ func (e *Engine) markLocalHostIssuing(ctx context.Context, op state.LocalHostOpe
 }
 
 // Persist the next exact effect boundary under the already-held Link and
-// resource locks. Never advance the in-memory witness on a failed write;
-// the visible journal remains reserved if durability is uncertain.
+// resource locks. A failed write never authorizes dispatch; exact visible
+// readback only reconciles the next comparison operand.
 func (e *Engine) publishLocalEffect(ctx context.Context, op *state.LocalHostOperation, next state.LocalHostOperation) error {
 	old := *op
 	err := e.store.Update(ctx, func(s *state.Snapshot) error {
@@ -147,6 +150,16 @@ func (e *Engine) publishLocalEffect(ctx context.Context, op *state.LocalHostOper
 	})
 	if err == nil {
 		*op = next
+		return nil
+	}
+	// A failed publication can already be visible after rename. Adopt
+	// only that exact record as the next comparison operand, NEVER as
+	// proof of durability or permission to dispatch. A compensating
+	// write must publish its own durable begin before any host effect.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if visible, readErr := e.store.Load(readCtx); readErr == nil && localHostJournalMatches(visible, next) {
+		*op = next
 	}
 	return err
 }
@@ -162,6 +175,19 @@ func (e *Engine) withLocalEffects(ctx context.Context, op *state.LocalHostOperat
 		next.RetainedOnly = next.RetainedOnly && state.LocalEffectPreservesGeneration(stage)
 		next.EffectUncertain = next.EffectUncertain || next.EffectActive
 		next.EffectActive = true
+		if state.LocalEffectIsPersistence(stage) {
+			if next.PersistenceBefore == "" {
+				next.PersistenceBefore = "unknown"
+				if observer, ok := e.restorePersistence.(interface {
+					ObserveRestorePersistence(context.Context) (string, error)
+				}); ok {
+					if digest, err := observer.ObserveRestorePersistence(effectCtx); err == nil && digest != "" {
+						next.PersistenceBefore = digest
+					}
+				}
+			}
+			next.PersistenceUncertain = true
+		}
 		if err := e.publishLocalEffect(effectCtx, op, next); err != nil {
 			return nil, err
 		}
@@ -172,6 +198,9 @@ func (e *Engine) withLocalEffects(ctx context.Context, op *state.LocalHostOperat
 			complete := next
 			complete.EffectActive = false
 			complete.EffectUncertain = complete.EffectUncertain || !settled
+			if state.LocalEffectIsPersistence(next.EffectStage) {
+				complete.PersistenceUncertain = !settled
+			}
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(effectCtx), 30*time.Second)
 			defer cancel()
 			return e.publishLocalEffect(cleanup, op, complete)
@@ -188,7 +217,7 @@ func runLocalEffectAction(ctx context.Context, stage string, action func(context
 		return err
 	}
 	err = action(state.WithLocalEffectTracking(ctx, nil))
-	return errors.Join(err, finish(err == nil))
+	return state.CompleteLocalEffect(finish, err, err == nil)
 }
 
 func localRecoveryGuidance(err error, guidance *stlerr.Error) error {
@@ -254,6 +283,9 @@ func (e *Engine) settleLocalHostFailure(ctx context.Context, op state.LocalHostO
 	noEffect := ev.HostMutation == "not_attempted" && ev.DesiredState == "no_commit_attempted"
 	compensated := ev.Rollback == "completed_unverified" && stlerr.CodeOf(original) != stlerr.CodeRollback && !errors.Is(original, backend.ErrIndeterminateHostEffect) &&
 		(ev.DesiredState == "no_commit_attempted" || ev.DesiredState == "prior_verified")
+	if op.PersistenceUncertain {
+		return localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+	}
 	if noEffect || compensated {
 		safe := noEffect
 		if compensated {
@@ -331,6 +363,23 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 			return fresh, err
 		}
 		return e.store.Load(ctx)
+	}
+	if op.PersistenceUncertain {
+		release, lockErr := e.locks.Acquire(ctx, []domain.ResourceClaim{restoreLockClaim()})
+		if lockErr != nil {
+			return blocked()
+		}
+		defer release()
+		observer, ok := e.restorePersistence.(interface {
+			ObserveRestorePersistence(context.Context) (string, error)
+		})
+		if !ok || op.PersistenceBefore == "" || op.PersistenceBefore == "unknown" {
+			return blocked()
+		}
+		digest, err := observer.ObserveRestorePersistence(ctx)
+		if err != nil || digest != op.PersistenceBefore {
+			return blocked()
+		}
 	}
 	impl, available := e.backends.Get(op.Intent.Backend)
 	observer, ok := impl.(backend.LocalRecoveryObserver)

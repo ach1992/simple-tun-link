@@ -1581,8 +1581,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	if observer, ok := impl.(backend.LocalRecoveryObserver); ok && state.SupportsLocalHostRecovery(link.Backend) {
 		potentialMTU := (request.Operation == backend.OperationEnsure || mtuEdit) && (publicationRequest.Link.MTU.Mode == domain.MTUAuto || publicationRequest.Link.MTU.Mode == domain.MTUManual)
 		potentialQueue := link.Backend.UsesKernelTXQueue() && publicationRequest.Link.TXQueue.Managed && (queueEdit || request.Operation == backend.OperationEnsure)
+		potentialPersistence := request.Operation == backend.OperationEnsure && e.restorePersistence != nil
 		freshOwner := prior.Desired.ID != link.ID
-		if changed || potentialMTU || potentialQueue || freshOwner {
+		if changed || potentialMTU || potentialQueue || freshOwner || potentialPersistence {
 			evidence.Stage = "local_prepare"
 			baseline, readErr := observer.ObserveLocalRecovery(ctx, link)
 			if readErr != nil {
@@ -1591,7 +1592,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if freshOwner && !baseline.Vacant {
 				return Result{}, stlerr.New(stlerr.CodeConflict, string(request.Operation), string(link.ID), string(link.Backend), "uncommitted local effects are not adoptable; verify original vacancy")
 			}
-			if changed || potentialMTU || potentialQueue {
+			if changed || potentialMTU || potentialQueue || potentialPersistence {
 				defer func() {
 					if p := recover(); p != nil {
 						panic(p)
@@ -2080,12 +2081,59 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if persistenceUndo != nil {
 				originalUndo := persistenceUndo
 				persistenceUndo = func(c context.Context) error {
-					return runLocalEffectAction(c, "restore_persistence", originalUndo)
+					return runLocalEffectAction(c, "restore_persistence_undo", originalUndo)
 				}
 			}
 			if ensureErr != nil {
-				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
-					stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr))
+				original := stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr)
+				// The persistence action can succeed independently of its
+				// durable receipt. Its exact callback is still authorized
+				// under the already-held persistence lock. Run BOTH
+				// compensations, even if the first one fails.
+				if persistenceUndo != nil {
+					backendUndo := undo
+					undo = func(c context.Context) error {
+						unitErr := persistenceUndo(c)
+						var hostErr error
+						if backendUndo != nil {
+							hostErr = backendUndo(c)
+						}
+						return errors.Join(unitErr, hostErr)
+					}
+				} else if preparedLocal.Nonce != "" && preparedLocal.PersistenceUncertain {
+					// A failed manager action may have changed persistent
+					// resources even without a callback. Keep the reservation
+					// unless the exact pre-effect unit is independently
+					// observed and the verification itself durably settles.
+					original = stlerr.Wrap(stlerr.CodeRollback, "ensure", string(link.ID), string(link.Backend),
+						"restore persistence outcome remains unverified", ensureErr)
+					if observer, ok := e.restorePersistence.(interface {
+						ObserveRestorePersistence(context.Context) (string, error)
+					}); ok && preparedLocal.PersistenceBefore != "unknown" {
+						rollbackBase := undo
+						undo = func(c context.Context) error {
+							var hostErr error
+							if rollbackBase != nil {
+								hostErr = rollbackBase(c)
+							}
+							proofErr := runLocalEffectAction(c, "restore_persistence_undo", func(readCtx context.Context) error {
+								digest, err := observer.ObserveRestorePersistence(readCtx)
+								if err != nil {
+									return err
+								}
+								if digest != preparedLocal.PersistenceBefore {
+									return fmt.Errorf("original restore unit state differs")
+								}
+								return nil
+							})
+							return errors.Join(hostErr, proofErr)
+						}
+						// The explicit proof callback now decides whether
+						// this failure is fully compensated or incomplete.
+						original = stlerr.Wrap(stlerr.CodeState, "ensure", string(link.ID), string(link.Backend), "cannot activate restore persistence", ensureErr)
+					}
+				}
+				return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation, original)
 			}
 		}
 	}

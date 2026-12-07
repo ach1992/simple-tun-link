@@ -124,7 +124,12 @@ not represented as a committed Link.
   can be released on a normal retry or `stl link restore --all` without
   host cleanup.
 - If normal in-process compensation succeeds, Engine re-observes the
-  original scoped resources before releasing the journal.
+  original scoped resources before releasing the journal. If the kernel
+  acknowledged a creation but recording its completion failed, forward
+  application stops; the live operation may still verify the exact created
+  generation and compensate it under a new durable dispatch receipt.
+  Firewall compensation verifies absence or the original rule position,
+  without replacing unrelated rules.
 - On the trusted original host, a versioned dispatch receipt distinguishes
   `issuing` before the first effect, a completed acknowledged effect, and an
   outstanding or uncertain effect. No-dispatch receipts permit release;
@@ -140,6 +145,10 @@ not represented as a committed Link.
   Native commands and netlink mutations record their dispatch and
   completion; Spoof helper
   lifecycle and restore-unit persistence use whole-operation receipts.
+  An unresolved restore-unit write or undo is recorded separately from
+  kernel effects. Inspect the prior trusted file contents and enablement;
+  a reboot does not erase persistence effects. Recovery requires evidence
+  of the prior persistence baseline as well as the applicable kernel proof.
 - An outstanding or uncertain effect, legacy journal without these receipts,
   or occupied resource does not grant same-kernel recovery authority merely
   because a name, interface index, or momentary inventory looks familiar.

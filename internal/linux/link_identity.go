@@ -3,7 +3,6 @@ package linux
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -216,7 +215,7 @@ func sendLocalRouteNetlinkRequest(ctx context.Context, stage string, message []b
 		return err
 	}
 	err = exchangeRouteNetlink(ctx, message, seq, nil)
-	return errors.Join(err, finish(err == nil))
+	return state.CompleteLocalEffect(finish, err, err == nil)
 }
 
 // The GETLINK reader and mutating ACK path share the scoped socket, sequence

@@ -434,7 +434,14 @@ host readback; a prepared-but-undispatched record can be cleared without
 host effects. Issued and uncertain records remain reserved across process
 restart. Versioned dispatch receipts on a positively identified host record
 native command/netlink dispatch and acknowledged completion (whole-operation
-receipts for Spoof lifecycle and restore persistence). Uncertainty is sticky
+receipts for Spoof lifecycle and restore persistence). A successful host
+acknowledgement is distinguished from a failed receipt publication:
+live compensation can verify its exact generation, but each compensating
+dispatch must still be durably recorded. Native firewall transactions use
+validated INPUT inventories and exact original order for compensation.
+Unresolved persistence has an independent sticky baseline witness for
+trusted unit contents and enablement, including across host reboots.
+Uncertainty is sticky
 across later effects. In the original kernel, no-dispatch proof or fully
 settled effects plus fresh exact vacancy permit release. A retained-only
 native receipt can also release a still-committed original after fresh

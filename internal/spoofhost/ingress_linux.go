@@ -19,6 +19,7 @@ import (
 
 	spoofcarrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -117,18 +118,7 @@ func (r managedIngress) args(link domain.Link) ([]string, string, error) {
 	args = append(args, "-m", "comment", "--comment", marker, "-j", "ACCEPT")
 	return args, marker, nil
 }
-func readOwnedMarkerCount(output, marker string) int {
-	count := 0
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] == "--comment" && strings.Trim(fields[i+1], "\"'") == marker {
-				count++
-			}
-		}
-	}
-	return count
-}
+func readOwnedMarkerCount(output, marker string) int { return linux.InputMarkerCount(output, marker) }
 
 // PreflightIngressPrerequisites is read-only. It runs before writing a
 // confidential Setup Code so unavailable firewall backends do not create
@@ -205,6 +195,9 @@ func inspectIngressRule(ctx context.Context, run ingressRunner, link domain.Link
 	if inspectErr != nil {
 		return false, "", fmt.Errorf("inspect exact Spoof INPUT firewall: %w", inspectErr)
 	}
+	if err := linux.ValidateInputInventory(listing); err != nil {
+		return false, "", err
+	}
 	count := readOwnedMarkerCount(listing, marker)
 	if count > 1 {
 		return false, "", fmt.Errorf("multiple rules with exact Spoof Link firewall ownership marker %s", marker)
@@ -272,22 +265,6 @@ type ingressChange struct {
 // Capture the position of a removed original relative to the INPUT policy
 // and all other rules. Never promote a previously blocked exception to rule
 // one merely because compensation had to recreate it.
-func ingressPosition(listing, marker string) (int, []string) {
-	position, index := 0, 0
-	var others []string
-	for _, line := range strings.Split(strings.TrimSpace(listing), "\n") {
-		if strings.HasPrefix(line, "-A INPUT ") {
-			index++
-			if readOwnedMarkerCount(line, marker) == 1 {
-				position = index
-				continue
-			}
-		}
-		others = append(others, line)
-	}
-	return position, others
-}
-
 func ensureIngress(ctx context.Context, link domain.Link) (func(context.Context) error, error) {
 	rules, err := ingressRules(link)
 	if err != nil {
@@ -337,8 +314,8 @@ func applyIngressChanges(ctx context.Context, run ingressRunner, link domain.Lin
 					failures = append(failures, markerErr)
 					continue
 				}
-				originalPosition, originalOthers := ingressPosition(change.priorListing, marker)
-				currentPosition, currentOthers := ingressPosition(listing, marker)
+				originalPosition, originalOthers := linux.InputRulePosition(change.priorListing, marker)
+				currentPosition, currentOthers := linux.InputRulePosition(listing, marker)
 				if originalPosition == 0 || !slices.Equal(originalOthers, currentOthers) ||
 					(current && originalPosition != currentPosition) {
 					failures = append(failures, errors.New("original INPUT rule ordering cannot be verified; preserve current rules"))

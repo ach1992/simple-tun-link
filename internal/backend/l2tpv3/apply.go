@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
 func (b *Backend) command(ctx context.Context, args ...string) error {
@@ -139,6 +141,7 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	if !existingTunnel {
 		p.tunnelAttempted = true
 		if err = b.addTunnel(ctx, l, id); err != nil {
+			p.tunnelCreated = state.LocalEffectAcknowledged(err)
 			return p, err
 		}
 		p.tunnelCreated = true
@@ -147,21 +150,31 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		return p, err
 	}
 	p.sessionAttempted = true
-	if err = b.addSession(ctx, id); err != nil {
-		return p, err
+	sessionErr := b.addSession(ctx, id)
+	if sessionErr != nil && !state.LocalEffectAcknowledged(sessionErr) {
+		return p, sessionErr
 	}
 	p.sessionCreated = true
-	raw, e := b.inspectKernelIdentity(ctx, l)
+	captureCtx := ctx
+	if sessionErr != nil {
+		var cancel context.CancelFunc
+		captureCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+	}
+	raw, e := b.inspectKernelIdentity(captureCtx, l)
 	if e != nil {
-		return p, e
+		return p, errors.Join(sessionErr, e)
 	}
 	o := raw.(observation)
 	if !o.tunnelMatches(l) || !o.sessionMatches() || !o.uniqueOwner() ||
 		!noForeignL2TPSessions(o) || o.iface == nil || o.iface.IfIndex <= 0 ||
 		o.iface.IfAlias != "" || slicesUp(o.iface.Flags) || o.iface.Address == "" {
-		return p, fmt.Errorf("acknowledged L2TPv3 session generation not verified")
+		return p, errors.Join(sessionErr, fmt.Errorf("acknowledged L2TPv3 session generation not verified"))
 	}
 	p.ifindex, p.initialMAC = o.iface.IfIndex, o.iface.Address
+	if sessionErr != nil {
+		return p, sessionErr
+	}
 	// Read addresses/neighbors only after capturing the exact acknowledged
 	// tunnel/session/device generation. Failures here remain compensable.
 	raw, e = b.inspectKernelDetails(ctx, o)
@@ -173,6 +186,9 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	}
 	p.macAttempted = true
 	if err = b.setMAC(ctx, p.ifindex, id.mac); err != nil {
+		if state.LocalEffectAcknowledged(err) {
+			p.macWritten = true
+		}
 		return p, fmt.Errorf("L2TPv3 MAC set not verified: %w", err)
 	}
 	p.macWritten = true
@@ -185,6 +201,9 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	}
 	p.aliasAttempted = true
 	if err = b.setAlias(ctx, p.ifindex, tag); err != nil {
+		if state.LocalEffectAcknowledged(err) {
+			p.aliasWritten = true
+		}
 		return p, err
 	}
 	p.aliasWritten = true
@@ -193,6 +212,9 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	}
 	p.addressAttempted = true
 	if err = b.addAddress(ctx, p.ifindex, l.Addresses.Local); err != nil {
+		if state.LocalEffectAcknowledged(err) {
+			p.addressWritten = true
+		}
 		return p, err
 	}
 	p.addressWritten = true
@@ -205,6 +227,9 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	if up || neighborWanted {
 		p.neighborAttempted = true
 		if err = b.setPermanentNeighbor(ctx, l, id, p.ifindex); err != nil {
+			if state.LocalEffectAcknowledged(err) {
+				p.neighborWritten = true
+			}
 			return p, err
 		}
 		p.neighborWritten = true
@@ -215,6 +240,9 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	if up {
 		p.upAttempted = true
 		if err = b.setUp(ctx, p.ifindex); err != nil {
+			if state.LocalEffectAcknowledged(err) {
+				p.upWritten = true
+			}
 			return p, err
 		}
 		p.upWritten = true
@@ -518,7 +546,7 @@ func (b *Backend) restoreAfterRemove(ctx context.Context, link domain.Link, orig
 }
 
 func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
-	firewallRemoved := false
+	var firewallUndo func(context.Context) error
 	sessionDeleteAttempted := false
 	tunnelDeleteAttempted := false
 	undo := func(undoCtx context.Context) error {
@@ -526,15 +554,14 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		if sessionDeleteAttempted || tunnelDeleteAttempted {
 			errs = append(errs, b.restoreAfterRemove(undoCtx, req.Link, original))
 		}
-		if firewallRemoved {
-			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
-			errs = append(errs, err)
+		if firewallUndo != nil {
+			errs = append(errs, firewallUndo(undoCtx))
 		}
 		return errors.Join(errs...)
 	}
 	if p.firewallChange {
-		removed, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
-		firewallRemoved = removed
+		cb, _, err := b.firewall.RemoveInboundLocked(ctx, req.Link.ID, p.firewallRule)
+		firewallUndo = cb
 		if err != nil {
 			return undo, err
 		}

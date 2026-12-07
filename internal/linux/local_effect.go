@@ -2,7 +2,6 @@ package linux
 
 import (
 	"context"
-	"errors"
 	"os"
 
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -20,7 +19,7 @@ func RunLocalEffect(ctx context.Context, runner Runner, stage, name string, args
 		return CommandResult{}, err
 	}
 	result, runErr := runner.Run(ctx, name, args...)
-	return result, errors.Join(runErr, finish(localCommandSettled(result, runErr)))
+	return result, state.CompleteLocalEffect(finish, runErr, localCommandSettled(result, runErr))
 }
 
 func RunLocalEffectWithFiles(ctx context.Context, runner FileRunner, stage, name string, files []*os.File, args ...string) (CommandResult, error) {
@@ -29,7 +28,7 @@ func RunLocalEffectWithFiles(ctx context.Context, runner FileRunner, stage, name
 		return CommandResult{}, err
 	}
 	result, runErr := runner.RunWithFiles(ctx, name, files, args...)
-	return result, errors.Join(runErr, finish(localCommandSettled(result, runErr)))
+	return result, state.CompleteLocalEffect(finish, runErr, localCommandSettled(result, runErr))
 }
 
 func localCommandSettled(result CommandResult, err error) bool {

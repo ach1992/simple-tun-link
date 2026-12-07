@@ -3,6 +3,8 @@ package linux
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -467,6 +469,65 @@ func (p SystemdPersistence) verifyPriorUnit(path string, prior []byte, existed b
 		return fmt.Errorf("prior STL-owned contents do not match or identity is untrusted: %w", err)
 	}
 	return nil
+}
+
+// ObserveRestorePersistence is a read-only baseline of exact trusted unit
+// contents and enablement. No arbitrary file identity is admitted; a
+// different inode with identical trusted bytes is not deletion authority.
+func (p SystemdPersistence) ObserveRestorePersistence(ctx context.Context) (string, error) {
+	if p.Runner == nil {
+		return "", fmt.Errorf("systemd runner is required")
+	}
+	dir := p.UnitDir
+	if dir == "" {
+		dir = "/etc/systemd/system"
+	}
+	path := filepath.Join(dir, restoreSystemdUnitName)
+	ctl := p.SystemctlBinary
+	if ctl == "" {
+		ctl = "systemctl"
+	}
+	if err := p.verifyUnitPath(path); err != nil {
+		return "", err
+	}
+	content, identity, err := readPinnedRegularUnit(path)
+	defer closePinnedUnit(identity)
+	present := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	verify := func() error {
+		if !present {
+			if err := p.verifyPriorUnit(path, nil, false); err != nil {
+				return err
+			}
+			return p.verifyAbsentEffectiveRestoreUnit(ctx, ctl)
+		}
+		if !p.trustsRestoreUnitContent(content) {
+			return fmt.Errorf("noncanonical restore unit")
+		}
+		if err := p.guardExactPublishedIdentity(path, content, identity); err != nil {
+			return err
+		}
+		return p.verifyEffectiveRestoreUnit(ctx, ctl, path)
+	}
+	if err := verify(); err != nil {
+		return "", err
+	}
+	enabled, err := p.isEnabled(ctx, ctl, restoreSystemdUnitName)
+	if err != nil {
+		return "", err
+	}
+	if !present && enabled {
+		return "", fmt.Errorf("enabled identity without owned restore unit")
+	}
+	if err := verify(); err != nil {
+		return "", err
+	}
+	sum := sha256.New()
+	fmt.Fprintf(sum, "present=%t;enabled=%t\n", present, enabled)
+	sum.Write(content)
+	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 // IsRestoreInstalled safely distinguishes a fresh host from missing desired

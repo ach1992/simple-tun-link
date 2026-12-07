@@ -27,7 +27,7 @@ fi
 # No collision with existing host addresses or non-default routes.
 python3 - <<'PY'
 import ipaddress,json,subprocess
-nets=[ipaddress.ip_network("198.18.244.0/30")]+[ipaddress.ip_network(f"10.254.{i}.0/30") for i in range(241,246)]
+nets=[ipaddress.ip_network("198.18.244.0/30")]+[ipaddress.ip_network(f"10.254.{i}.0/30") for i in list(range(241,246))+[249,250]]
 for row in json.loads(subprocess.check_output(["ip","-4","-json","address","show"])):
     for a in row.get("addr_info",[]):
         existing=ipaddress.ip_network(f"{a['local']}/{a['prefixlen']}",strict=False)
@@ -76,4 +76,4 @@ ip address add 198.18.244.1/30 dev "$name"
 ip link set dev "$name" up
 echo "NATIVE_LOCAL_CRASH_SOURCE_SHA=$STL_E2E_SOURCE_SHA"
 echo "NATIVE_LOCAL_CRASH_TEST_SHA256=$STL_E2E_PREBUILT_SHA256"
-STL_NATIVE_LOCAL_CRASH_LAB=approved "$STL_E2E_PREBUILT_TEST" -test.run '^TestNativeLocalRecoveryProcessCrash$' -test.v -test.timeout 100s
+STL_NATIVE_LOCAL_CRASH_LAB=approved "$STL_E2E_PREBUILT_TEST" -test.run '^TestNativeLocal(RecoveryProcessCrash|ReceiptFailure)$' -test.v -test.timeout 150s

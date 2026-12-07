@@ -19,7 +19,7 @@ func (b *Backend) ObserveLocalRecovery(ctx context.Context, link domain.Link) (b
 		return backend.LocalRecoverySnapshot{}, err
 	}
 	o := raw.(observation)
-	rule, present, err := b.firewall.FindOwnedInbound(ctx, link.ID, false)
+	firewall, err := b.firewall.ObserveOwnedInbound(ctx, link.ID, false)
 	if err != nil {
 		return backend.LocalRecoverySnapshot{}, err
 	}
@@ -50,14 +50,13 @@ func (b *Backend) ObserveLocalRecovery(ctx context.Context, link domain.Link) (b
 	} else if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ip, o.id.name, link.ID, 0); err != nil {
 		return backend.LocalRecoverySnapshot{}, err
 	}
-	return backend.MakeLocalRecoverySnapshot(kernelIdentityVacant(o) && !present, index, struct {
-		Target          *iface
-		Tunnel          *tunnel
-		Sessions        []session
-		Addresses       []netip.Prefix
-		ForeignAddress  bool
-		Neighbors       []neighbor
-		Firewall        linux.InboundFirewallRule
-		FirewallPresent bool
-	}{target, o.tunnel, sessions, o.addresses, o.foreignAddress, o.neighbors, rule, present})
+	return backend.MakeLocalRecoverySnapshot(kernelIdentityVacant(o) && !firewall.Present, index, struct {
+		Target         *iface
+		Tunnel         *tunnel
+		Sessions       []session
+		Addresses      []netip.Prefix
+		ForeignAddress bool
+		Neighbors      []neighbor
+		Firewall       linux.InboundFirewallObservation
+	}{target, o.tunnel, sessions, o.addresses, o.foreignAddress, o.neighbors, firewall})
 }

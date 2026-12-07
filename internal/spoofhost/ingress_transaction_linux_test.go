@@ -142,3 +142,28 @@ func TestIngressRollbackAcceptsOnlyVerifiedLostACK(t *testing.T) {
 		t.Fatalf("verified rollback incorrectly failed: %v %v", err, f.rules)
 	}
 }
+
+func TestIngressTransactionRejectsInvalidInventoryAfterCheckFailure(t *testing.T) {
+	l := ingressFixture(t, "auto")
+	rules, err := ingressRules(l)
+	if err != nil || len(rules) == 0 {
+		t.Fatal("fixture rules", err)
+	}
+	for _, listing := range []string{"", "-A INPUT -j ACCEPT", "-P FORWARD ACCEPT", "-P INPUT ACCEPT\n-A FORWARD -j DROP", "-P INPUT INVALID", "-P INPUT ACCEPT\n-A INPUT -i eth9 -j DROP"} {
+		run := func(_ context.Context, args ...string) (string, error) {
+			if args[0] == "-S" {
+				return listing, nil
+			}
+			if args[0] == "-C" {
+				return "", errors.New("fixture exact check failed")
+			}
+			t.Fatalf("read-only observation mutated INPUT: %v", args)
+			return "", nil
+		}
+		got, _, err := inspectIngressRule(context.Background(), run, l, rules[0])
+		valid := strings.HasPrefix(listing, "-P INPUT ACCEPT\n-A INPUT ")
+		if got || (err == nil) != valid {
+			t.Fatalf("listing=%q present=%t err=%v", listing, got, err)
+		}
+	}
+}

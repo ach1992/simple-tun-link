@@ -179,6 +179,10 @@ func (f *fakeFirewall) HasInbound(_ context.Context, _ domain.LinkID, rule linux
 func (f *fakeFirewall) HasOwnedInbound(context.Context, domain.LinkID, bool) (bool, error) {
 	return f.present, nil
 }
+func (f *fakeFirewall) ObserveOwnedInbound(ctx context.Context, id domain.LinkID, ipv6 bool) (linux.InboundFirewallObservation, error) {
+	rule, present, err := f.FindOwnedInbound(ctx, id, ipv6)
+	return linux.InboundFirewallObservation{Rule: rule, Present: present}, err
+}
 func (f *fakeFirewall) FindOwnedInbound(_ context.Context, _ domain.LinkID, _ bool) (linux.InboundFirewallRule, bool, error) {
 	if !f.present {
 		return linux.InboundFirewallRule{}, false, nil
@@ -201,10 +205,16 @@ func (f *fakeFirewall) EnsureInboundLocked(_ context.Context, _ domain.LinkID, r
 	f.present = true
 	return func(context.Context) error { f.present = was; return nil }, !was, nil
 }
-func (f *fakeFirewall) RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (bool, error) {
+func (f *fakeFirewall) RemoveInboundLocked(context.Context, domain.LinkID, linux.InboundFirewallRule) (func(context.Context) error, bool, error) {
 	was := f.present
 	f.present = false
-	return was, nil
+	return func(context.Context) error {
+		if f.failEnsure {
+			return errors.New("firewall restore failed")
+		}
+		f.present = was
+		return nil
+	}, was, nil
 }
 
 type fakeCollisions struct{ items []linux.ObservedResource }

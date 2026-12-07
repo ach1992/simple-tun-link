@@ -12,6 +12,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
 type fouMapping struct {
@@ -177,6 +178,9 @@ func (b *Backend) addFOU(ctx context.Context, m fouMapping) (bool, error) {
 		"peer_port", strconv.Itoa(int(m.PeerPort)), "dev", m.Device,
 	)
 	if _, err := linux.RunLocalEffect(ctx, b.runner, "receive_mapping", b.ipBinary, args...); err != nil {
+		if state.LocalEffectAcknowledged(err) {
+			return true, err
+		}
 		// A failed add is ambiguous. Do not delete a now-present exact mapping:
 		// an external actor may have won the race after our absence check.
 		return false, fmt.Errorf("create FOU/GUE receive mapping: %w", errors.Join(err, backend.ErrIndeterminateHostEffect))

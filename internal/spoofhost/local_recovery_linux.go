@@ -69,12 +69,9 @@ func (h *Host) ObserveLocalRecovery(ctx context.Context, link domain.Link) (core
 		}
 		prefix := "stl:spoof:" + string(link.ID) + ":"
 		for _, line := range strings.Split(listing, "\n") {
-			fields := strings.Fields(line)
-			for i := 0; i+1 < len(fields); i++ {
-				if fields[i] == "--comment" && strings.HasPrefix(strings.Trim(fields[i+1], "\"'"), prefix) {
-					rules = append(rules, line)
-					break
-				}
+			fields, _ := linux.InputInventoryFields(line)
+			if strings.HasPrefix(linux.InputComment(fields), prefix) {
+				rules = append(rules, line)
 			}
 		}
 		if (len(rules) > 0) != obs.FirewallExists {
