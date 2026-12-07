@@ -145,9 +145,13 @@ not represented as a committed Link.
   Native commands and netlink mutations record their dispatch and
   completion; Spoof helper
   lifecycle and restore-unit persistence use whole-operation receipts.
-  An unresolved restore-unit write or undo is recorded separately from
-  kernel effects. Inspect the prior trusted file contents and enablement;
-  a reboot does not erase persistence effects. Recovery requires evidence
+  Effects are recorded even when a trusted boot witness is unavailable.
+  A definite read-only restore-unit admission rejection does not leave
+  an unresolved persistence effect; correct the conflict and retry after
+  verified backend compensation. An unresolved restore-unit write or
+  undo is recorded separately from kernel effects. Inspect the prior
+  trusted file contents and enablement; a reboot does not erase persistence
+  effects. Recovery requires evidence
   of the prior persistence baseline as well as the applicable kernel proof.
 - An outstanding or uncertain effect, legacy journal without these receipts,
   or occupied resource does not grant same-kernel recovery authority merely

@@ -389,3 +389,55 @@ func TestSymlinkedOwnedMarkerUnitIsNotTrusted(t *testing.T) {
 		t.Fatalf("external file was mutated: %q %v", got, err)
 	}
 }
+
+// Receipt admission must precede the first persistent mutation, including
+// an enable-only transition; an already-correct unit needs no receipt.
+func TestEnsureRestoreReceiptAdmissionBeforeMutation(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		existing, enabled, noop bool
+		executable              string
+	}{
+		{"create", false, false, false, "/usr/local/bin/stl"},
+		{"replace", true, true, false, "/usr/local/bin/stl"},
+		{"enable_only", true, false, false, "/opt/stl-previous/stl"},
+		{"noop", true, true, true, "/opt/stl-previous/stl"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, path, prior, runner, manager := newCompensationFixture(t, tc.existing, tc.enabled)
+			blocked := errors.New("injected receipt begin failure")
+			begins := 0
+			ctx := state.WithLocalEffectTracking(context.Background(), func(_ context.Context, stage string) (func(bool) error, error) {
+				if stage != "restore_persistence" {
+					t.Fatalf("unexpected stage %q", stage)
+				}
+				begins++
+				return nil, blocked
+			})
+			undo, changed, err := manager.EnsureRestore(ctx, tc.executable)
+			if tc.noop {
+				if err != nil || changed || undo == nil || begins != 0 {
+					t.Fatalf("no-op required a receipt: %v", err)
+				}
+			} else if !errors.Is(err, blocked) || changed || undo != nil || begins != 1 {
+				t.Fatalf("failed receipt did not block mutation: %v", err)
+			}
+			got, err := os.ReadFile(path)
+			if tc.existing {
+				if err != nil || string(got) != string(prior) {
+					t.Fatalf("original unit changed: %v", err)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unit appeared before receipt: %v", err)
+			}
+			if runner.enabled[restoreSystemdUnitName] != tc.enabled {
+				t.Fatal("enablement changed before receipt")
+			}
+			for _, command := range runner.commands {
+				if strings.Contains(command, " daemon-reload") || strings.Contains(command, " enable ") || strings.Contains(command, " disable ") {
+					t.Fatalf("unexpected mutating command: %s", command)
+				}
+			}
+		})
+	}
+}

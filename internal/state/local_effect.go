@@ -45,11 +45,11 @@ func LocalEffectAcknowledged(err error) bool {
 // such, even when recording its outcome also fails.
 func CompleteLocalEffect(finish func(bool) error, actionErr error, settled bool) error {
 	receiptErr := finish(settled)
+	if receiptErr == nil {
+		return actionErr
+	}
 	if actionErr != nil {
 		return errors.Join(actionErr, receiptErr)
 	}
-	if receiptErr != nil {
-		return &LocalEffectReceiptError{Cause: receiptErr}
-	}
-	return nil
+	return &LocalEffectReceiptError{Cause: receiptErr}
 }

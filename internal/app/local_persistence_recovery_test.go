@@ -17,7 +17,8 @@ import (
 
 type persistenceSettlementStore struct {
 	state.Store
-	fail, failed bool
+	fail, failed      bool
+	persistenceBegins int
 }
 
 func (s *persistenceSettlementStore) Update(ctx context.Context, mutate func(*state.Snapshot) error) error {
@@ -27,6 +28,10 @@ func (s *persistenceSettlementStore) Update(ctx context.Context, mutate func(*st
 			return err
 		}
 		for _, op := range prior {
+			if next, ok := snapshot.FindLocalHostOperation(op.Intent.ID); ok && next.EffectStage == "restore_persistence" &&
+				next.EffectActive && next.EffectSequence == op.EffectSequence+1 {
+				s.persistenceBegins++
+			}
 			if next, ok := snapshot.FindLocalHostOperation(op.Intent.ID); s.fail && !s.failed && ok &&
 				op.EffectStage == "restore_persistence" && op.EffectActive && next.EffectSequence == op.EffectSequence && !next.EffectActive {
 				s.failed = true
@@ -37,7 +42,7 @@ func (s *persistenceSettlementStore) Update(ctx context.Context, mutate func(*st
 	})
 }
 
-type persistenceSystemctlFixture struct{ enabled, failDisable bool }
+type persistenceSystemctlFixture struct{ enabled, failEnable, failDisable bool }
 
 func (r *persistenceSystemctlFixture) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
 	if name != "systemctl" || len(args) == 0 {
@@ -53,6 +58,9 @@ func (r *persistenceSystemctlFixture) Run(_ context.Context, name string, args .
 		return linux.CommandResult{Stdout: []byte("disabled\n")}, &linux.CommandError{Command: name, ExitCode: 1}
 	case "enable":
 		r.enabled = true
+		if r.failEnable {
+			return linux.CommandResult{}, errors.New("injected enable failure after effect")
+		}
 		return linux.CommandResult{}, nil
 	case "disable":
 		if r.failDisable {
@@ -64,96 +72,319 @@ func (r *persistenceSystemctlFixture) Run(_ context.Context, name string, args .
 	return linux.CommandResult{}, errors.New("unexpected systemctl operation")
 }
 
+func persistenceBootWitnesses() []struct {
+	name    string
+	witness func() (string, error)
+} {
+	return []struct {
+		name    string
+		witness func() (string, error)
+	}{
+		{"trusted", func() (string, error) { return localBootA, nil }},
+		{"unavailable", func() (string, error) { return "", errors.New("boot witness unavailable") }},
+		{"untrusted", func() (string, error) { return "untrusted", nil }},
+	}
+}
+
 func TestLocalPersistenceSettlementFailureCompensatesExactUnit(t *testing.T) {
-	for _, scenario := range []string{"first_unit", "existing_owned_transition", "failed_compensation"} {
-		t.Run(scenario, func(t *testing.T) {
-			ctx := context.Background()
-			root, unitDir := t.TempDir(), t.TempDir()
-			runner := &persistenceSystemctlFixture{}
-			manager := linux.SystemdPersistence{Runner: runner, UnitDir: unitDir, VerifyExecutable: func(string) error { return nil }, VerifyUnitPath: func(string) error { return nil }}
-			path := filepath.Join(unitDir, "simple-tun-link-restore.service")
-			var priorBytes []byte
-			if scenario == "existing_owned_transition" {
-				if _, _, err := manager.EnsureRestore(ctx, "/opt/stl/stl"); err != nil {
-					t.Fatal(err)
-				}
-				var err error
-				priorBytes, err = os.ReadFile(path)
+	for _, boot := range persistenceBootWitnesses() {
+		t.Run(boot.name, func(t *testing.T) {
+			for _, scenario := range []string{"first_unit", "existing_owned_transition", "existing_disabled_enable_only", "failed_compensation"} {
+				t.Run(scenario, func(t *testing.T) {
+					ctx := context.Background()
+					root, unitDir := t.TempDir(), t.TempDir()
+					runner := &persistenceSystemctlFixture{}
+					manager := linux.SystemdPersistence{Runner: runner, UnitDir: unitDir, VerifyExecutable: func(string) error { return nil }, VerifyUnitPath: func(string) error { return nil }}
+					path := filepath.Join(unitDir, "simple-tun-link-restore.service")
+					var priorBytes []byte
+					if scenario == "existing_owned_transition" || scenario == "existing_disabled_enable_only" {
+						priorExecutable := "/opt/stl/stl"
+						if scenario == "existing_disabled_enable_only" {
+							priorExecutable = "/usr/local/bin/stl"
+						}
+						if _, _, err := manager.EnsureRestore(ctx, priorExecutable); err != nil {
+							t.Fatal(err)
+						}
+						var err error
+						priorBytes, err = os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if scenario == "existing_disabled_enable_only" {
+							runner.enabled = false
+						}
+					}
+					beforeDigest, err := manager.ObserveRestorePersistence(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b := &localJournalBackend{fakeBackend: newFakeBackend()}
+					reg, err := backend.NewRegistry(b)
+					if err != nil {
+						t.Fatal(err)
+					}
+					store := state.NewFileStore(root)
+					fault := &persistenceSettlementStore{Store: store, fail: true}
+					e, err := NewWithRestorePersistence(reg, fault, state.NewLockManager(root), manager, "/usr/local/bin/stl")
+					if err != nil {
+						t.Fatal(err)
+					}
+					e.localHostBootID = boot.witness
+					e.EnableLocalEffectTracking()
+					l := linkFor(t, "persistence-receipt", "10.98.90.0/31", "10.98.90.1/31")
+					runner.failDisable = scenario == "failed_compensation"
+					_, err = e.Ensure(ctx, l)
+					if !fault.failed || err == nil {
+						t.Fatal("did not reach settlement failure", err)
+					}
+					got := mustState(t, store)
+					if len(got.Links) != 0 || b.rollbackCount != 1 {
+						t.Fatal("prior State or backend compensation not preserved")
+					}
+					if scenario == "failed_compensation" {
+						if stlerr.CodeOf(err) != stlerr.CodeRollback || stlerr.EvidenceOf(err).Rollback != "incomplete" {
+							t.Fatal("unresolved persistence not typed", err)
+						}
+						op, ok := got.FindLocalHostOperation(l.ID)
+						if !ok || !op.PersistenceUncertain || op.PersistenceBefore != beforeDigest {
+							t.Fatal("durable persistence uncertainty lost")
+						}
+						data, err := os.ReadFile(path)
+						if err != nil || !runner.enabled || !strings.Contains(string(data), "ExecStart=/usr/local/bin/stl link restore --all") {
+							t.Fatal("fixture did not leave unresolved unit", err)
+						}
+						e.localHostBootID = func() (string, error) { return localBootB, nil }
+						if _, err := e.RestoreAll(ctx); err == nil {
+							t.Fatal("kernel change incorrectly settled persistent unit")
+						}
+						if _, ok := mustState(t, store).FindLocalHostOperation(l.ID); !ok {
+							t.Fatal("persistent uncertainty consumed")
+						}
+						// Independently restore the exact original owned unit state.
+						runner.failDisable = false
+						if err := manager.RemoveRestore(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if boot.name == "trusted" {
+							if _, err := e.RestoreAll(ctx); err != nil {
+								t.Fatal("verified persistent and kernel recovery", err)
+							}
+						} else {
+							if op.HostBootID != "" || op.EffectsSettled() {
+								t.Fatal("untrusted birth received recovery authority")
+							}
+							if _, err := e.RestoreAll(ctx); err == nil {
+								t.Fatal("later trusted boot promoted untrusted birth")
+							}
+							if _, ok := mustState(t, store).FindLocalHostOperation(l.ID); !ok {
+								t.Fatal("untrusted original reservation consumed")
+							}
+						}
+						return
+					}
+					if stlerr.CodeOf(err) != stlerr.CodeState || len(got.LocalHostOperations) != 0 {
+						t.Fatal("verified compensation did not consume journal", err)
+					}
+					afterDigest, err := manager.ObserveRestorePersistence(ctx)
+					if err != nil || beforeDigest != afterDigest {
+						t.Fatal("unit baseline changed", err)
+					}
+					if priorBytes != nil {
+						data, err := os.ReadFile(path)
+						if err != nil || !reflect.DeepEqual(data, priorBytes) || runner.enabled != (scenario == "existing_owned_transition") {
+							t.Fatal("prior unit content or enablement not restored", err)
+						}
+					} else if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || runner.enabled {
+						t.Fatal("first unit retained", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// The canonical manager can pass its own admission while the independent
+// baseline observer fails. Unknown persistence must not become a vacancy proof.
+type unavailablePersistenceObserver struct{ linux.SystemdPersistence }
+
+func (p unavailablePersistenceObserver) ObserveRestorePersistence(context.Context) (string, error) {
+	return "", errors.New("independent persistence observation unavailable")
+}
+
+func TestLocalPersistencePreflightRejectDoesNotReserve(t *testing.T) {
+	for _, boot := range persistenceBootWitnesses() {
+		for _, existing := range []bool{false, true} {
+			name := "new_link"
+			if existing {
+				name = "committed_noop"
+			}
+			t.Run(boot.name+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				root, unitDir := t.TempDir(), t.TempDir()
+				runner := &persistenceSystemctlFixture{}
+				manager := linux.SystemdPersistence{Runner: runner, UnitDir: unitDir, VerifyExecutable: func(string) error { return nil }, VerifyUnitPath: func(string) error { return nil }}
+				b := &localJournalBackend{fakeBackend: newFakeBackend()}
+				reg, err := backend.NewRegistry(b)
 				if err != nil {
 					t.Fatal(err)
 				}
-			}
-			beforeDigest, err := manager.ObserveRestorePersistence(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b := &localJournalBackend{fakeBackend: newFakeBackend()}
-			reg, err := backend.NewRegistry(b)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := state.NewFileStore(root)
-			fault := &persistenceSettlementStore{Store: store, fail: true}
-			e, err := NewWithRestorePersistence(reg, fault, state.NewLockManager(root), manager, "/usr/local/bin/stl")
-			if err != nil {
-				t.Fatal(err)
-			}
-			e.localHostBootID = func() (string, error) { return localBootA, nil }
-			e.EnableLocalEffectTracking()
-			l := linkFor(t, "persistence-receipt", "10.98.90.0/31", "10.98.90.1/31")
-			runner.failDisable = scenario == "failed_compensation"
-			_, err = e.Ensure(ctx, l)
-			if !fault.failed || err == nil {
-				t.Fatal("did not reach settlement failure", err)
-			}
-			got := mustState(t, store)
-			if len(got.Links) != 0 || b.rollbackCount != 1 {
-				t.Fatal("prior State or backend compensation not preserved")
-			}
-			if scenario == "failed_compensation" {
-				if stlerr.CodeOf(err) != stlerr.CodeRollback || stlerr.EvidenceOf(err).Rollback != "incomplete" {
-					t.Fatal("unresolved persistence not typed", err)
+				store := state.NewFileStore(root)
+				tracking := &persistenceSettlementStore{Store: store}
+				e, err := NewWithRestorePersistence(reg, tracking, state.NewLockManager(root), manager, "/usr/local/bin/stl")
+				if err != nil {
+					t.Fatal(err)
 				}
-				op, ok := got.FindLocalHostOperation(l.ID)
-				if !ok || !op.PersistenceUncertain || op.PersistenceBefore != beforeDigest {
-					t.Fatal("durable persistence uncertainty lost")
+				e.localHostBootID = boot.witness
+				e.EnableLocalEffectTracking()
+				l := linkFor(t, "persistence-preflight", "10.98.91.0/31", "10.98.91.1/31")
+				path := filepath.Join(unitDir, "simple-tun-link-restore.service")
+				var prior []byte
+				if existing {
+					if _, err := e.Ensure(ctx, l); err != nil {
+						t.Fatal(err)
+					}
+					prior, err = os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				foreign := []byte("[Unit]\nDescription=external\n")
+				if err := os.WriteFile(path, foreign, 0644); err != nil {
+					t.Fatal(err)
+				}
+				original := mustState(t, store)
+				begins := tracking.persistenceBegins
+				applies, rollbacks := b.applyCount, b.rollbackCount
+				_, err = e.Ensure(ctx, l)
+				if err == nil || stlerr.CodeOf(err) != stlerr.CodeState {
+					t.Fatalf("expected preflight rejection, got %v", err)
+				}
+				after := mustState(t, store)
+				if len(after.LocalHostOperations) != 0 || !reflect.DeepEqual(after.Links, original.Links) {
+					t.Fatal("preflight rejection retained reservation or changed committed State")
+				}
+				if tracking.persistenceBegins != begins {
+					t.Fatal("read-only rejection recorded as persistence dispatch")
 				}
 				data, err := os.ReadFile(path)
-				if err != nil || !runner.enabled || !strings.Contains(string(data), "ExecStart=/usr/local/bin/stl link restore --all") {
-					t.Fatal("fixture did not leave unresolved unit", err)
+				if err != nil || !reflect.DeepEqual(data, foreign) || runner.enabled != existing {
+					t.Fatal("foreign unit or enablement changed", err)
+				}
+				observation, err := b.ObserveLocalRecovery(ctx, l)
+				if err != nil || observation.Vacant == existing {
+					t.Fatal("kernel baseline not preserved", err)
+				}
+				if existing {
+					if b.applyCount != applies || b.rollbackCount != rollbacks {
+						t.Fatal("no-op backend mutated")
+					}
+					if err := os.WriteFile(path, prior, 0644); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if b.applyCount != applies+1 || b.rollbackCount != rollbacks+1 {
+						t.Fatal("failed creation not compensated")
+					}
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := e.Ensure(ctx, l); err != nil {
+					t.Fatal("ordinary retry after correcting prerequisite", err)
+				}
+				if got := mustState(t, store); len(got.Links) != 1 || len(got.LocalHostOperations) != 0 {
+					t.Fatal("retry did not commit normally")
+				}
+				if existing && tracking.persistenceBegins != begins {
+					t.Fatal("unchanged persistence recorded as a dispatched mutation")
+				}
+			})
+		}
+	}
+}
+
+func TestLocalPersistenceInternalFailureAccountsForActualEffects(t *testing.T) {
+	for _, boot := range persistenceBootWitnesses() {
+		for _, scenario := range []string{"compensated", "unresolved", "unknown_baseline"} {
+			t.Run(boot.name+"/"+scenario, func(t *testing.T) {
+				ctx := context.Background()
+				root, unitDir := t.TempDir(), t.TempDir()
+				runner := &persistenceSystemctlFixture{failEnable: true, failDisable: scenario != "compensated"}
+				manager := linux.SystemdPersistence{Runner: runner, UnitDir: unitDir, VerifyExecutable: func(string) error { return nil }, VerifyUnitPath: func(string) error { return nil }}
+				before, err := manager.ObserveRestorePersistence(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var persistence RestorePersistence = manager
+				if scenario == "unknown_baseline" {
+					persistence = unavailablePersistenceObserver{manager}
+					before = "unknown"
+				}
+				b := &localJournalBackend{fakeBackend: newFakeBackend()}
+				reg, err := backend.NewRegistry(b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store := state.NewFileStore(root)
+				e, err := NewWithRestorePersistence(reg, store, state.NewLockManager(root), persistence, "/usr/local/bin/stl")
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.localHostBootID = boot.witness
+				e.EnableLocalEffectTracking()
+				l := linkFor(t, "persistence-internal", "10.98.92.0/31", "10.98.92.1/31")
+				_, err = e.Ensure(ctx, l)
+				if err == nil {
+					t.Fatal("expected actual post-publication failure")
+				}
+				snap := mustState(t, store)
+				if len(snap.Links) != 0 || b.rollbackCount != 1 {
+					t.Fatal("backend compensation not completed")
+				}
+				if scenario == "compensated" {
+					after, readErr := manager.ObserveRestorePersistence(ctx)
+					if stlerr.CodeOf(err) != stlerr.CodeState || len(snap.LocalHostOperations) != 0 || readErr != nil || after != before {
+						t.Fatal("known-clean compensation retained reservation", err, readErr)
+					}
+					runner.failEnable = false
+					if _, err := e.Ensure(ctx, l); err != nil {
+						t.Fatal("known-clean retry failed", err)
+					}
+					return
+				}
+				if stlerr.CodeOf(err) != stlerr.CodeRollback || stlerr.EvidenceOf(err).Rollback != "incomplete" {
+					t.Fatal("unresolved persistent effect not typed", err)
+				}
+				op, ok := snap.FindLocalHostOperation(l.ID)
+				if !ok || !op.PersistenceUncertain || op.PersistenceBefore != before {
+					t.Fatal("unresolved persistence evidence missing")
+				}
+				if boot.name != "trusted" && (op.HostBootID != "" || op.EffectsSettled()) {
+					t.Fatal("untrusted witness acquired generation authority")
+				}
+				if data, readErr := os.ReadFile(filepath.Join(unitDir, "simple-tun-link-restore.service")); readErr != nil || len(data) == 0 || !runner.enabled {
+					t.Fatal("fixture did not retain real unit/enablement effect", readErr)
 				}
 				e.localHostBootID = func() (string, error) { return localBootB, nil }
 				if _, err := e.RestoreAll(ctx); err == nil {
-					t.Fatal("kernel change incorrectly settled persistent unit")
+					t.Fatal("kernel change cleared unresolved persistence")
 				}
 				if _, ok := mustState(t, store).FindLocalHostOperation(l.ID); !ok {
-					t.Fatal("persistent uncertainty consumed")
+					t.Fatal("reservation consumed")
 				}
-				// Independently restore the exact original owned unit state.
-				runner.failDisable = false
-				if err := manager.RemoveRestore(ctx); err != nil {
-					t.Fatal(err)
+				if scenario == "unknown_baseline" {
+					runner.failDisable = false
+					if err := manager.RemoveRestore(ctx); err != nil {
+						t.Fatal(err)
+					}
+					// Even with clean current state, an unknown original baseline
+					// cannot confer authority to automatically abandon the journal.
+					e.restorePersistence = manager
+					if _, err := e.RestoreAll(ctx); err == nil {
+						t.Fatal("unknown baseline incorrectly settled")
+					}
 				}
-				if _, err := e.RestoreAll(ctx); err != nil {
-					t.Fatal("verified persistent and kernel recovery", err)
-				}
-				return
-			}
-			if stlerr.CodeOf(err) != stlerr.CodeState || len(got.LocalHostOperations) != 0 {
-				t.Fatal("verified compensation did not consume journal", err)
-			}
-			afterDigest, err := manager.ObserveRestorePersistence(ctx)
-			if err != nil || beforeDigest != afterDigest {
-				t.Fatal("unit baseline changed", err)
-			}
-			if scenario == "existing_owned_transition" {
-				data, err := os.ReadFile(path)
-				if err != nil || !reflect.DeepEqual(data, priorBytes) || !runner.enabled {
-					t.Fatal("prior enabled unit contents not restored", err)
-				}
-			} else if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || runner.enabled {
-				t.Fatal("first unit retained", err)
-			}
-		})
+			})
+		}
 	}
 }

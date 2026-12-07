@@ -34,7 +34,8 @@ type LocalHostOperation struct {
 	PriorIfIndex   int                    `json:"prior_ifindex,omitempty"`
 	HostBootID     string                 `json:"host_boot_id,omitempty"`
 	// A versioned dispatch protocol is only recorded by the qualified
-	// production wiring. Old journals have no same-kernel authority.
+	// production wiring. Accounting does not require a trusted boot ID;
+	// receipts without one (and older journals) have no kernel recovery authority.
 	EffectProtocol  string `json:"effect_protocol,omitempty"`
 	EffectSequence  uint64 `json:"effect_sequence,omitempty"`
 	EffectStage     string `json:"effect_stage,omitempty"`
@@ -115,10 +116,11 @@ func validLocalDigest(s string, bytes int) bool {
 	return false
 }
 
-// Effects witness settlement of calls, not ownership or successful
-// desired-state publication. An ambiguous acknowledgement is sticky.
+// EffectsSettled reports usable original-kernel settlement evidence, not
+// ownership or successful desired-state publication. A missing original
+// boot witness or ambiguous acknowledgement cannot grant recovery authority.
 func (op LocalHostOperation) EffectsSettled() bool {
-	return op.EffectProtocol != "" && !op.EffectActive && !op.EffectUncertain
+	return hostidentity.ValidBootID(op.HostBootID) && op.EffectProtocol != "" && !op.EffectActive && !op.EffectUncertain
 }
 
 func validLocalEffectStage(stage string) bool {
@@ -155,7 +157,7 @@ func validLocalEffectProgress(op LocalHostOperation) bool {
 		return false
 	}
 
-	if op.RetainedOnly && (op.EffectProtocol != LocalNativeEffectsV1 || op.PriorDigest == "" || op.PriorIfIndex <= 0 ||
+	if op.RetainedOnly && (!hostidentity.ValidBootID(op.HostBootID) || op.EffectProtocol != LocalNativeEffectsV1 || op.PriorDigest == "" || op.PriorIfIndex <= 0 ||
 		op.EffectSequence > 0 && !LocalEffectPreservesGeneration(op.EffectStage)) {
 		return false
 	}
@@ -173,7 +175,7 @@ func validLocalEffectProgress(op LocalHostOperation) bool {
 	default:
 		return false
 	}
-	if !hostidentity.ValidBootID(op.HostBootID) {
+	if op.HostBootID != "" && !hostidentity.ValidBootID(op.HostBootID) {
 		return false
 	}
 	if op.EffectSequence == 0 {

@@ -463,3 +463,53 @@ func TestRetainedLocalOriginalRequiresCommittedIdentityAndRestorablePolicy(t *te
 		})
 	}
 }
+
+// Receipts are accounting even when the original host boot cannot be
+// authenticated. A complete receipt and current vacancy must not grant
+// same-kernel or later-kernel authority without the original witness.
+func TestLocalHostAcknowledgedReceiptWithoutBootCannotAuthorizeRecovery(t *testing.T) {
+	for _, boot := range persistenceBootWitnesses() {
+		if boot.name == "trusted" {
+			continue
+		}
+		t.Run(boot.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			b := &trackedLocalJournalBackend{localJournalBackend: &localJournalBackend{fakeBackend: newFakeBackend()}}
+			registry, err := backend.NewRegistry(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := state.NewFileStore(root)
+			newEngine := func(witness func() (string, error)) *Engine {
+				e, err := New(registry, store, state.NewLockManager(root))
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.localHostBootID = witness
+				e.EnableLocalEffectTracking()
+				return e
+			}
+			l := linkFor(t, "unattested-receipt", "10.98.93.0/31", "10.98.93.1/31")
+			b.interruption = "acknowledged"
+			interruptLocalOperation(t, func() { _, _ = newEngine(boot.witness).Ensure(ctx, l) })
+			b.interruption = ""
+			op, ok := mustState(t, store).FindLocalHostOperation(l.ID)
+			if !ok || op.HostBootID != "" || op.EffectProtocol != state.LocalNativeEffectsV1 ||
+				op.EffectSequence != 1 || op.EffectActive || op.EffectUncertain || op.EffectsSettled() {
+				t.Fatal("accounting lost or untrusted receipt granted recovery authority")
+			}
+			b.mu.Lock()
+			delete(b.present, l.ID)
+			b.mu.Unlock()
+			for _, witness := range []func() (string, error){boot.witness, func() (string, error) { return localBootA, nil }, func() (string, error) { return localBootB, nil }} {
+				if _, err := newEngine(witness).RestoreAll(ctx); err == nil {
+					t.Fatal("unattested original birth incorrectly reconciled")
+				}
+				if _, ok := mustState(t, store).FindLocalHostOperation(l.ID); !ok {
+					t.Fatal("reservation disappeared")
+				}
+			}
+		})
+	}
+}

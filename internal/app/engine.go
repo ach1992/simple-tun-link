@@ -2069,16 +2069,16 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		defer persistenceRelease()
 
 		if request.Operation == backend.OperationEnsure {
-			// Host restore-unit publication may have been attempted even if
-			// no backend Apply was needed.
-			evidence.HostMutation = "attempted"
+			// The canonical persistence manager owns the actual dispatch
+			// boundary: read-only admission or a no-op must not fabricate
+			// a possibly dispatched persistence mutation.
 			var ensureErr error
-			ensureErr = runLocalEffectAction(ctx, "restore_persistence", func(effectCtx context.Context) error {
-				var actionErr error
-				persistenceUndo, _, actionErr = e.restorePersistence.EnsureRestore(effectCtx, e.restoreExecutable)
-				return actionErr
-			})
-			if persistenceUndo != nil {
+			var persistenceChanged bool
+			persistenceUndo, persistenceChanged, ensureErr = e.restorePersistence.EnsureRestore(ctx, e.restoreExecutable)
+			if preparedLocal.EffectProtocol == "" || persistenceChanged || preparedLocal.PersistenceUncertain {
+				evidence.HostMutation = "attempted"
+			}
+			if persistenceUndo != nil && persistenceChanged {
 				originalUndo := persistenceUndo
 				persistenceUndo = func(c context.Context) error {
 					return runLocalEffectAction(c, "restore_persistence_undo", originalUndo)

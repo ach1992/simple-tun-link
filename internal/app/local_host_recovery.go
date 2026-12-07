@@ -68,14 +68,14 @@ func (e *Engine) prepareLocalHostOperation(ctx context.Context, req backend.Requ
 	}
 	op := state.LocalHostOperation{Phase: state.LocalHostPrepared, Intent: req.Link, Operation: string(req.Operation), Nonce: hex.EncodeToString(nonce[:]), PriorDigest: state.LocalOwnerDigest(prior, prior.Desired.ID == req.Link.ID),
 		Resources: unionClaims(prior.OwnedResources, resources), BaselineDigest: baseline.Digest, PriorIfIndex: baseline.IfIndex, HostBootID: boot}
-	if e.localEffectTracking && boot != "" {
+	if e.localEffectTracking {
 		if req.Link.Backend == domain.BackendSpoof {
 			op.EffectProtocol = state.LocalSpoofEffectsV1
 		} else if req.Link.Backend.SupportsNativeRemoveMTURestore() {
 			op.EffectProtocol = state.LocalNativeEffectsV1
 			// Optional stronger receipt. Failure to establish it is not a
 			// new operation prerequisite; vacancy recovery remains available.
-			if prior.Desired.ID == req.Link.ID && baseline.IfIndex > 0 {
+			if boot != "" && prior.Desired.ID == req.Link.ID && baseline.IfIndex > 0 {
 				if impl, ok := e.backends.Get(req.Link.Backend); ok {
 					if a, ok := impl.(backend.LocalActivationObserver); ok {
 						current, readErr := a.ObserveLocalActivation(ctx, prior.Desired, prior.OwnedResources)
