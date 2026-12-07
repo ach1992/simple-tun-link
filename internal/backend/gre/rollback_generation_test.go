@@ -114,3 +114,79 @@ func TestNativeRollbackVerifiesDeleteReadback(t *testing.T) {
 		})
 	}
 }
+
+// The original delete may have completed even when userspace sees an error.
+// Keep the original committed configuration, or safely clean a failed
+// reconstruction and report incomplete restoration instead of success.
+func TestNativeRemoveACKLossCompensatesOriginal(t *testing.T) {
+	for _, mode := range []string{"before-effect", "after-effect", "after-effect-rebuild-fails", "other-kind-index-reused"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			l := testLink()
+			name, _ := InterfaceName(l.ID)
+			r := &fakeRunner{link: l, name: name}
+			fw := &fakeFirewall{}
+			b := newTestBackend(t, r, fw, fakeCollisions{})
+			apply := func(req core.Request) (core.Plan, core.Rollback, error) {
+				t.Helper()
+				obs, err := b.Inspect(ctx, l)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := b.Plan(ctx, req, obs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Validate(ctx, req, obs, p); err != nil {
+					t.Fatal(err)
+				}
+				undo, err := b.Apply(ctx, req, obs, p)
+				return p, undo, err
+			}
+			ensure := core.Request{Operation: core.OperationEnsure, Link: l}
+			create, _, err := apply(ensure)
+			if err != nil {
+				t.Fatal(err)
+			}
+			originalIndex := r.state.IfIndex
+			deleteCalls := 0
+			b.deleteLink = func(_ context.Context, index int) error {
+				deleteCalls++
+				if mode == "before-effect" {
+					return errors.New("delete pre-effect ACK error")
+				}
+				r.state = observedLink{}
+				if mode == "other-kind-index-reused" {
+					r.extra = []observedLink{{Exists: true, IfIndex: index, Name: "foreign-index"}}
+				}
+				if deleteCalls == 1 {
+					return errors.New("delete post-effect ACK error")
+				}
+				return nil
+			}
+			if mode == "after-effect-rebuild-fails" {
+				b.addAddress = func(context.Context, int, netip.Prefix) error { return errors.New("rebuild address failed") }
+			}
+			_, undo, err := apply(core.Request{Operation: core.OperationRemove, Link: l, Prior: &l, OwnedResources: create.Resources()})
+			if err == nil || undo == nil {
+				t.Fatal("expected remove failure")
+			}
+			err = undo(ctx)
+			switch mode {
+			case "before-effect", "after-effect":
+				_, verifyErr := b.Verify(ctx, ensure)
+				if err != nil || verifyErr != nil || !fw.present || deleteCalls != 1 {
+					t.Fatalf("original committed link not restored: rollback=%v verify=%v firewall=%t deletes=%d", err, verifyErr, fw.present, deleteCalls)
+				}
+			case "after-effect-rebuild-fails":
+				if err == nil || r.state.Exists || deleteCalls != 2 || !fw.present {
+					t.Fatalf("partial reconstructed interface leaked or failure hidden: %v", err)
+				}
+			case "other-kind-index-reused":
+				if !errors.Is(err, core.ErrIndeterminateHostEffect) || r.state.Exists || len(r.extra) != 1 || r.extra[0].IfIndex != originalIndex || deleteCalls != 1 {
+					t.Fatalf("foreign generation not preserved: %v", err)
+				}
+			}
+		})
+	}
+}

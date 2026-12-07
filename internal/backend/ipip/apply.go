@@ -121,7 +121,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 
 func (b *Backend) applyRemove(ctx context.Context, req core.Request, original observation, p plan) (core.Rollback, error) {
 	firewallRemoved := false
-	interfaceRemoved := false
+	deleteAttempted := false
 	fouRemoved := false
 	rollback := func(undoCtx context.Context) error {
 		var errs []error
@@ -129,12 +129,8 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 			_, err := b.addFOU(undoCtx, p.fouMapping)
 			errs = append(errs, err)
 		}
-		if interfaceRemoved {
-			// Reconstruct the observed administrative state, not the active
-			// Ensure default. Paused/down Links must never briefly carry traffic
-			// during compensation, including when reconstruction fails.
-			_, err := b.createOwnedInterface(undoCtx, req.Link, p.name, original.Target.Up)
-			errs = append(errs, err)
+		if deleteAttempted {
+			errs = append(errs, b.restoreNativeAfterRemove(undoCtx, req, p, original.Target))
 		}
 		if firewallRemoved {
 			_, _, err := b.firewall.EnsureInboundLocked(undoCtx, req.Link.ID, p.firewallRule)
@@ -159,10 +155,10 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		if state.IfIndex != original.Target.IfIndex || !state.matchesOwnedConfig(req.Link, p.name) || state.Up != original.Target.Up {
 			return rollback, fmt.Errorf("IPIP interface identity changed before removal")
 		}
+		deleteAttempted = true
 		if err := b.deleteLink(ctx, state.IfIndex); err != nil {
 			return rollback, fmt.Errorf("delete owned IPIP interface: %w", err)
 		}
-		interfaceRemoved = true
 	}
 	if p.fouChange {
 		target := p.fouMapping
@@ -182,6 +178,35 @@ func (b *Backend) applyRemove(ctx context.Context, req core.Request, original ob
 		}
 	}
 	return rollback, nil
+}
+
+// A failed delete ACK can mean that the committed interface was deleted.
+// Restore only if the original generation survived intact or its full local
+// identity is vacant. If reconstruction itself fails, compensate its own
+// acknowledged partial creation without adopting another actor's resources.
+func (b *Backend) restoreNativeAfterRemove(ctx context.Context, req core.Request, p plan, original observedLink) error {
+	fresh, err := b.Inspect(ctx, req.Link)
+	if err != nil {
+		return errors.Join(err, core.ErrIndeterminateHostEffect)
+	}
+	current := fresh.(observation).Target
+	if current.Exists {
+		if current.IfIndex == original.IfIndex && current.Up == original.Up && current.matchesOwnedConfig(req.Link, p.name) {
+			return nil
+		}
+		return fmt.Errorf("original IPIP generation changed during Remove: %w", core.ErrIndeterminateHostEffect)
+	}
+	if err := b.verifyRollbackVacancy(ctx, req.Link, p.name, original.IfIndex); err != nil {
+		return err
+	}
+	progress, err := b.createOwnedInterface(ctx, req.Link, p.name, original.Up)
+	if err != nil {
+		if progress.CreateAttempted {
+			err = errors.Join(err, b.rollbackCreatedInterface(ctx, req.Link, p.name, progress))
+		}
+		return fmt.Errorf("restore IPIP interface after Remove: %w", err)
+	}
+	return nil
 }
 
 func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, name string, up bool) (creationProgress, error) {

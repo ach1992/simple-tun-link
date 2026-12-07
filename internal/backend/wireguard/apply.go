@@ -186,10 +186,8 @@ func (b *Backend) restoreNativeAfterRemove(ctx context.Context, req core.Request
 		}
 		return fmt.Errorf("original WireGuard generation or administrative state changed during Remove; preserve host")
 	}
-	for _, other := range obs.Links {
-		if other.IfIndex == original.IfIndex {
-			return fmt.Errorf("original WireGuard index reused; preserve host")
-		}
+	if err := b.verifyNativeRollbackVacancy(ctx, req.Link, p.name, original.IfIndex); err != nil {
+		return err
 	}
 	// Recreate only a vacant provider identity. The committed resource
 	// claims and protected key remain intact until successful State commit.
@@ -223,6 +221,9 @@ func (b *Backend) restoreNativeAfterRemove(ctx context.Context, req core.Request
 	}
 	progress, err := b.createOwnedInterface(ctx, req.Link, p.name, original.Up)
 	if err != nil {
+		if progress.CreateAttempted {
+			err = errors.Join(err, b.rollbackCreatedInterface(ctx, req.Link, p.name, progress))
+		}
 		return err
 	}
 	after, err := b.ObserveLocalActivation(ctx, req.Link, req.OwnedResources)

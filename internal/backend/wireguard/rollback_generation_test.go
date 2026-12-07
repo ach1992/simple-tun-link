@@ -80,3 +80,41 @@ func TestNativeWGRollbackVerifiesDeleteReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeWGFailedRemoveReconstructionDoesNotLeakPartialGeneration(t *testing.T) {
+	engine, b, l, keys, k, fw, store := engineFixture(t)
+	ctx := context.Background()
+	before, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := before.Find(l.ID); !ok {
+		t.Fatal("missing original committed fixture")
+	}
+	deleteCalls := 0
+	b.deleteLink = func(context.Context, int) error {
+		deleteCalls++
+		k.target = observedLink{}
+		if deleteCalls == 1 {
+			return errors.New("delete post-effect ACK error")
+		}
+		return nil
+	}
+	b.addAddress = func(context.Context, int, netip.Prefix) error { return errors.New("rebuild address failed") }
+	if _, err := engine.Remove(ctx, l.ID); err == nil {
+		t.Fatal("incomplete restoration reported as success")
+	}
+	if k.target.Exists || deleteCalls != 2 || !fw.exists {
+		t.Fatalf("failed reconstruction leaked partial interface or lost firewall: exists=%t deletes=%d firewall=%t", k.target.Exists, deleteCalls, fw.exists)
+	}
+	after, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := after.Find(l.ID); !ok {
+		t.Fatal("failed Remove lost committed intent")
+	}
+	if _, err := keys.Load(l.ID); err != nil {
+		t.Fatalf("failed Remove lost key: %v", err)
+	}
+}
