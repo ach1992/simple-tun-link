@@ -3,12 +3,14 @@ package gre
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
+	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 )
@@ -174,7 +176,7 @@ func (b *Backend) addFOU(ctx context.Context, m fouMapping) (bool, error) {
 	if _, err := b.runner.Run(ctx, b.ipBinary, args...); err != nil {
 		// A failed add is ambiguous. Do not delete a now-present exact mapping:
 		// an external actor may have won the race after our absence check.
-		return false, fmt.Errorf("create FOU/GUE receive mapping: %w", err)
+		return false, fmt.Errorf("create FOU/GUE receive mapping: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
 	after, err := b.inspectFOU(ctx)
 	if err != nil {
@@ -241,4 +243,18 @@ func (b *Backend) deleteFOU(ctx context.Context, m fouMapping) (bool, error) {
 
 func fouResourceClaim(link domain.Link) domain.ResourceClaim {
 	return domain.ResourceClaim{Kind: domain.ResourceUDPListenPort, Key: strconv.Itoa(int(link.GRE.UDPPort))}
+}
+
+// The failed add did not prove ownership; re-observe but never delete an
+// exact or conflicting mapping from that unacknowledged operation.
+func (b *Backend) verifyFOUVacancy(ctx context.Context, m fouMapping) error {
+	rows, err := b.inspectFOU(ctx)
+	if err != nil {
+		return errors.Join(err, core.ErrIndeterminateHostEffect)
+	}
+	exact, collision := mappingAtPort(rows, m)
+	if exact || collision {
+		return fmt.Errorf("unacknowledged FOU/GUE mapping may remain; preserving host state: %w", core.ErrIndeterminateHostEffect)
+	}
+	return nil
 }

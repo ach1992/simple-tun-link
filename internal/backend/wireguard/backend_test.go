@@ -45,6 +45,15 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		return linux.CommandResult{}, errors.New("synthetic add failure")
 	}
 	switch {
+	case binary == "ip" && reflect.DeepEqual(args, []string{"-json", "link", "show"}):
+		rows := make([]map[string]any, 0)
+		for _, candidate := range append(append([]observedLink(nil), f.others...), f.target) {
+			if candidate.Exists {
+				rows = append(rows, map[string]any{"ifindex": candidate.IfIndex, "ifname": candidate.Name, "ifalias": candidate.Alias})
+			}
+		}
+		raw, _ := json.Marshal(rows)
+		return linux.CommandResult{Stdout: raw}, nil
 	case binary == "ip" && reflect.DeepEqual(args, []string{"-json", "address", "show"}):
 		if !f.localUnderlay.IsValid() {
 			return linux.CommandResult{}, errors.New("fixture local underlay missing")
@@ -78,6 +87,9 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		return linux.CommandResult{Stdout: raw}, nil
 	case binary == "ip" && len(args) == 5 && args[0] == "link" && args[1] == "add":
 		f.target = observedLink{Exists: true, IfIndex: 17, Name: args[2]}
+		if f.fail == "ip-add-after" {
+			return linux.CommandResult{}, errors.New("synthetic add failure after kernel effect")
+		}
 		return linux.CommandResult{}, nil
 	case binary == "wg" && reflect.DeepEqual(args, []string{"show", "interfaces"}):
 		if f.fail == "wg-observation" {

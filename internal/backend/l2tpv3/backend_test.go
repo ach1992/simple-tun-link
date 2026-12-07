@@ -100,23 +100,25 @@ func TestIdentityPairingAndValidation(t *testing.T) {
 }
 
 type fakeKernel struct {
-	link            domain.Link
-	id              identity
-	tunnels         []tunnel
-	sessions        []session
-	ifc             *iface
-	otherInterfaces []iface
-	adminWrites     []bool
-	addr            []netip.Prefix
-	neigh           []neighbor
-	ipv6            []map[string]any
-	onAddNeighbor   func()
-	onAddSession    func()
-	nextIfIndex     int
-	fail            string
-	failAfter       string
-	failAfterErr    error
-	calls           []string
+	link              domain.Link
+	id                identity
+	tunnels           []tunnel
+	sessions          []session
+	ifc               *iface
+	otherInterfaces   []iface
+	adminWrites       []bool
+	addr              []netip.Prefix
+	neigh             []neighbor
+	ipv6              []map[string]any
+	onAddNeighbor     func()
+	onAddSession      func()
+	nextIfIndex       int
+	fail              string
+	failOnce          string
+	skipSessionDelete bool
+	failAfter         string
+	failAfterErr      error
+	calls             []string
 }
 
 func newFakeKernel(t *testing.T, l domain.Link) *fakeKernel {
@@ -170,6 +172,10 @@ func (h *fakeKernel) setAdmin(ix int, up bool) error {
 func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linux.CommandResult, error) {
 	joined := strings.Join(args, " ")
 	h.calls = append(h.calls, joined)
+	if h.failOnce != "" && strings.Contains(joined, h.failOnce) {
+		h.failOnce = ""
+		return linux.CommandResult{}, errors.New("injected transient inspection failure")
+	}
 	if h.fail != "" && strings.Contains(joined, h.fail) {
 		return linux.CommandResult{}, errors.New("injected command failure")
 	}
@@ -227,17 +233,26 @@ func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		if h.ifc == nil {
 			return linux.CommandResult{}, errors.New("no session")
 		}
-		h.sessions = nil
+		if h.skipSessionDelete {
+			return linux.CommandResult{}, nil
+		}
+		h.sessions = slices.DeleteFunc(h.sessions, func(s session) bool {
+			return s.TunnelID == h.id.tunnel && s.SessionID == h.id.session
+		})
 		h.ifc = nil
 		h.addr = nil
 		h.neigh = nil
 		h.ipv6 = nil
 		return linux.CommandResult{}, h.afterEffect(joined)
 	case strings.HasPrefix(joined, "l2tp del tunnel "):
-		if len(h.sessions) != 0 {
-			return linux.CommandResult{}, errors.New("session still attached")
+		for _, session := range h.sessions {
+			if session.TunnelID == h.id.tunnel {
+				return linux.CommandResult{}, errors.New("session still attached")
+			}
 		}
-		h.tunnels = nil
+		h.tunnels = slices.DeleteFunc(h.tunnels, func(t tunnel) bool {
+			return t.TunnelID == h.id.tunnel
+		})
 		return linux.CommandResult{}, h.afterEffect(joined)
 	default:
 		return linux.CommandResult{}, fmt.Errorf("unexpected kernel command %q", joined)

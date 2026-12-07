@@ -150,6 +150,12 @@ ip netns exec "$ns_a" ip l2tp del tunnel tunnel_id "$tunnel_id"
 run_engine a restore
 run_engine a check
 ip netns exec "$ns_a" ping -n -q -I 10.253.115.1 -c 4 -i 0.2 -W 2 10.253.115.2
+echo "L2TPV3_FAILED_SECONDARY_CREATE_ROLLBACK"
+for action in create-address-inspect-fail create-neighbor-inspect-fail; do
+  run_engine a "$action" secondary
+  ip netns exec "$ns_a" ping -n -q -I 10.253.115.1 -c 2 -W 2 10.253.115.2
+  ip netns exec "$ns_b" ping -n -q -I 10.253.115.2 -c 2 -W 2 10.253.115.1
+done
 echo "L2TPV3_MULTILINK_SAME_PUBLIC_UNDERLAY"
 run_engine a ensure secondary
 run_engine b ensure secondary

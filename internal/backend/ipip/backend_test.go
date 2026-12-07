@@ -35,6 +35,8 @@ func testLink() domain.Link {
 
 type fakeRunner struct {
 	failFOUDeleteAfterEffect bool
+	failCreateBefore         string
+	failCreateAfter          string
 	link                     domain.Link
 	name                     string
 	state                    observedLink
@@ -47,7 +49,19 @@ type fakeRunner struct {
 func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.CommandResult, error) {
 	r.commands = append(r.commands, strings.Join(append([]string{name}, args...), " "))
 	joined := strings.Join(args, " ")
+	if r.failCreateBefore != "" && strings.HasPrefix(joined, r.failCreateBefore) {
+		return linux.CommandResult{}, errors.New("injected pre-effect creation failure")
+	}
 	switch {
+	case joined == "-json link show":
+		rows := make([]linkJSON, 0, 1+len(r.extra))
+		for _, state := range append([]observedLink{r.state}, r.extra...) {
+			if state.Exists {
+				rows = append(rows, rowFromState(state))
+			}
+		}
+		raw, _ := json.Marshal(rows)
+		return linux.CommandResult{Stdout: raw}, nil
 	// Fixture-backed exact host assignment: success-path route hints are
 	// independently verified just like production underlay admission.
 	case joined == "-json address show":
@@ -101,6 +115,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 			Exists: true, IfIndex: 77, Name: r.name, Local: r.link.Underlay.Local, Peer: r.link.Underlay.Peer,
 			Encapsulation: r.link.Encapsulation, UDPPort: port,
 		}
+		if r.failCreateAfter == "link add " {
+			return linux.CommandResult{}, errors.New("injected post-effect interface creation failure")
+		}
 		return linux.CommandResult{}, nil
 	case strings.HasPrefix(joined, "fou add port "):
 		mapping, _ := desiredFOUMapping(r.link, linux.Route{Peer: r.link.Underlay.Peer, Source: r.link.Underlay.Local, Device: "eth0"})
@@ -110,6 +127,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 			}
 		}
 		r.mappings = append(r.mappings, mapping)
+		if r.failCreateAfter == "fou add " {
+			return linux.CommandResult{}, errors.New("injected post-effect FOU creation failure")
+		}
 		return linux.CommandResult{}, nil
 	case strings.HasPrefix(joined, "fou del port "):
 		port, _ := UDPPort(r.link)

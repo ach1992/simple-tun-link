@@ -34,6 +34,7 @@ func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Obs
 type creationProgress struct {
 	IfIndex          int
 	Created          bool
+	CreateAttempted  bool
 	OwnershipMarked  bool
 	AddressAttempted bool
 	AddressAssigned  bool
@@ -44,6 +45,7 @@ type creationProgress struct {
 func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observation, p plan) (core.Rollback, error) {
 	progress := creationProgress{}
 	fouCreated := false
+	fouAmbiguous := false
 	var firewallUndo func(context.Context) error
 	var activationUndo core.Rollback
 	rollback := func(undoCtx context.Context) error {
@@ -54,12 +56,18 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 		if firewallUndo != nil {
 			errs = append(errs, firewallUndo(undoCtx))
 		}
-		if progress.Created {
+		if progress.CreateAttempted {
 			errs = append(errs, b.rollbackCreatedInterface(undoCtx, req.Link, p.name, progress))
 		}
 		if fouCreated {
 			_, err := b.deleteFOU(undoCtx, p.fouMapping)
-			errs = append(errs, err)
+			// A delete ACK error can follow successful removal. Establish
+			// vacancy rather than either falsely claiming cleanup or retrying.
+			if vacancyErr := b.verifyFOUVacancy(undoCtx, p.fouMapping); vacancyErr != nil {
+				errs = append(errs, errors.Join(err, vacancyErr))
+			}
+		} else if fouAmbiguous {
+			errs = append(errs, b.verifyFOUVacancy(undoCtx, p.fouMapping))
 		}
 		return errors.Join(errs...)
 	}
@@ -79,6 +87,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 	if p.fouChange {
 		changed, err := b.addFOU(ctx, p.fouMapping)
 		fouCreated = changed
+		fouAmbiguous = errors.Is(err, core.ErrIndeterminateHostEffect)
 		if err != nil {
 			return rollback, err
 		}
@@ -183,6 +192,7 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 		return progress, err
 	}
 	args = append(args, typeArgs...)
+	progress.CreateAttempted = true
 	if _, err := b.runner.Run(ctx, b.ipBinary, args...); err != nil {
 		return progress, fmt.Errorf("create IPIP interface: %w", err)
 	}
@@ -326,30 +336,25 @@ func (b *Backend) rollbackCreatedInterface(ctx context.Context, link domain.Link
 	obs := fresh.(observation)
 	state := obs.Target
 	if !state.Exists {
-		for _, candidate := range obs.Links {
-			if candidate.IfIndex == progress.IfIndex {
-				return fmt.Errorf("created IPIP ifindex now identifies different state; preserving current host state")
-			}
-		}
-		return nil
+		return b.verifyRollbackVacancy(ctx, link, name, progress.IfIndex)
 	}
 	if !rollbackStateMatchesCreationProgress(state, link, name, progress) {
 		return fmt.Errorf("created IPIP interface state changed before rollback; preserving current host state")
 	}
-	if err := b.deleteLink(ctx, progress.IfIndex); err != nil {
-		return fmt.Errorf("delete created IPIP interface during rollback: %w", err)
+	deleteErr := b.deleteLink(ctx, progress.IfIndex)
+	if err := b.verifyRollbackVacancy(ctx, link, name, progress.IfIndex); err != nil {
+		return errors.Join(deleteErr, err)
 	}
 	return nil
 }
 
 func (b *Backend) preserveUnindexedCreatedInterface(ctx context.Context, link domain.Link, name string) error {
-	fresh, err := b.Inspect(ctx, link)
-	if err != nil {
-		return fmt.Errorf("inspect unindexed IPIP interface for rollback: %w", err)
+	return b.verifyRollbackVacancy(ctx, link, name, 0)
+}
+
+func (b *Backend) verifyRollbackVacancy(ctx context.Context, link domain.Link, name string, index int) error {
+	if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, link.ID, index); err != nil {
+		return fmt.Errorf("created IPIP generation not vacant; preserving current host state: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
-	state := fresh.(observation).Target
-	if !state.Exists {
-		return nil
-	}
-	return fmt.Errorf("created IPIP interface identity was never captured; preserving current host state for explicit reconciliation")
+	return nil
 }

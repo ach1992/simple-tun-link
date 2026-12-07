@@ -27,17 +27,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Inject an error only AFTER the real kernel has accepted a destructive
-// iproute2 operation. This runner cannot manufacture successful kernel calls.
+// Inject a failure only after an actual successful kernel operation.
+// This runner cannot manufacture successful kernel calls.
 type l2tpPostEffectRunner struct {
 	linux.Runner
-	command  string
-	injected bool
-	effects  *nativeCompensationEffects
+	command          string
+	readAfterSession string
+	sessionAdded     bool
+	injected         bool
+	effects          *nativeCompensationEffects
 }
 
 func (r *l2tpPostEffectRunner) Run(ctx context.Context, binary string, args ...string) (linux.CommandResult, error) {
 	out, err := r.Runner.Run(ctx, binary, args...)
+	if err == nil && strings.HasPrefix(strings.Join(args, " "), "l2tp add session ") {
+		r.sessionAdded = true
+	}
+	if err == nil && r.sessionAdded && !r.injected && r.readAfterSession != "" &&
+		strings.HasPrefix(strings.Join(args, " "), r.readAfterSession) {
+		r.injected = true
+		return out, errors.New("injected L2TPv3 post-session inspection error")
+	}
 	if err == nil && r.effects != nil && strings.HasPrefix(strings.Join(args, " "), "l2tp del session") {
 		r.effects.deletes++
 	}
@@ -50,8 +60,7 @@ func (r *l2tpPostEffectRunner) Run(ctx context.Context, binary string, args ...s
 }
 
 // This real-kernel fault-injection wrapper must preserve capture-time
-// limits on read-only address inventory. The post-effect fault remains
-// scoped to ordinary kernel mutation calls in Run above.
+// limits on read-only address inventory. Faults are scoped to Run above.
 func (r *l2tpPostEffectRunner) RunBounded(ctx context.Context, limits linux.CaptureLimits, binary string, args ...string) (linux.CommandResult, error) {
 	bounded, ok := r.Runner.(linux.BoundedRunner)
 	if !ok {
@@ -155,6 +164,70 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 			t.Fatalf("real Linux L2TPv3 Ensure: %v", err)
 		}
 		t.Logf("L2TPV3_NETNS_ENSURE_OK role=%s changed=%t", role, res.Changed)
+	case "create-address-inspect-fail", "create-neighbor-inspect-fail":
+		store := state.NewFileStore(root)
+		before, err := store.Load(ctx)
+		if err != nil || len(before.Links) != 1 {
+			t.Fatalf("expected one healthy committed sibling: %v", err)
+		}
+		if _, found := before.Find(link.ID); found {
+			t.Fatal("fault target is already committed")
+		}
+		primary := before.Links[0]
+		name, err := l2tp.InterfaceName(link.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inventory := func(kind string) []byte {
+			t.Helper()
+			res, err := runner.Run(ctx, "ip", "-json", "l2tp", "show", kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(res.Stdout, &rows); err != nil || len(rows) != 1 {
+				t.Fatalf("expected only the sibling %s: %s (%v)", kind, res.Stdout, err)
+			}
+			raw, err := json.Marshal(rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		tunnels, sessions := inventory("tunnel"), inventory("session")
+		if action == "create-address-inspect-fail" {
+			faultRunner.readAfterSession = "-json address show dev " + name
+		} else {
+			faultRunner.readAfterSession = "-json neigh show dev " + name
+		}
+		_, err = engine.Ensure(ctx, link)
+		proof := stlerr.EvidenceOf(err)
+		if err == nil || !faultRunner.injected || proof == nil || proof.Stage != "apply" ||
+			proof.Rollback != "completed_unverified" || effects.deletes != 1 {
+			t.Fatalf("post-session fault not compensated: %v %+v injected=%t deletes=%d", err, proof, faultRunner.injected, effects.deletes)
+		}
+		after, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldState, err := json.Marshal(before)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newState, err := json.Marshal(after)
+		if err != nil || !bytes.Equal(oldState, newState) {
+			t.Fatal("failed secondary creation changed committed State")
+		}
+		if err := linux.VerifyLocalInterfaceVacancy(ctx, runner, "ip", name, link.ID, 0); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(tunnels, inventory("tunnel")) || !bytes.Equal(sessions, inventory("session")) {
+			t.Fatal("failed secondary creation changed sibling kernel identity")
+		}
+		if _, err := b.Verify(ctx, backend.Request{Operation: backend.OperationEnsure, Link: primary.Desired}); err != nil {
+			t.Fatalf("sibling backend/firewall ownership changed: %v", err)
+		}
+		t.Logf("L2TPV3_FAILED_SECONDARY_CREATE_CLEAN_PASS action=%s", action)
 	case "exclusive-neighbor":
 		observed, err := b.DiagnosticState(ctx, link)
 		if err != nil || observed.IfIndex <= 0 {

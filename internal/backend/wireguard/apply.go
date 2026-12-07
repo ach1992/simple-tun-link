@@ -44,6 +44,7 @@ type creationProgress struct {
 	OriginalAlias                     string
 	IfIndex                           int
 	Created, Marked                   bool
+	CreateAttempted                   bool
 	ConfigAttempted, ConfigConfirmed  bool
 	AddressAttempted, AddressAssigned bool
 	UpAttempted, UpConfirmed          bool
@@ -61,7 +62,7 @@ func (b *Backend) applyEnsure(ctx context.Context, req core.Request, obs observa
 		if firewallUndo != nil {
 			errs = append(errs, firewallUndo(undoCtx))
 		}
-		if progress.Created {
+		if progress.CreateAttempted || progress.Created {
 			errs = append(errs, b.rollbackCreatedInterface(undoCtx, req.Link, p.name, progress))
 		}
 		return errors.Join(errs...)
@@ -298,6 +299,7 @@ func (b *Backend) createOwnedInterface(ctx context.Context, link domain.Link, na
 			return progress, fmt.Errorf("WSS tagged kernel rename uncertain: %w", err)
 		}
 	} else {
+		progress.CreateAttempted = true
 		if _, err := b.runner.Run(ctx, b.ipBinary, "link", "add", name, "type", "wireguard"); err != nil {
 			return progress, fmt.Errorf("cannot create WireGuard interface: %w", err)
 		}
@@ -436,8 +438,12 @@ func createdStateMatches(state observedLink, link domain.Link, name string, p cr
 
 func (b *Backend) rollbackCreatedInterface(ctx context.Context, link domain.Link, name string, p creationProgress) error {
 	if p.IfIndex <= 0 {
-		// A name alone is not proof: the newly allocated kernel identity was
-		// never captured, so do not delete a possible replacement.
+		// Managed carriers retain their journal-bound original proof. For
+		// ordinary WG an unacknowledged creation may be vacant, but a name
+		// alone cannot authorize deleting an occupied interface.
+		if b.managedHost() == nil {
+			return b.verifyNativeRollbackVacancy(ctx, link, name, 0)
+		}
 		return fmt.Errorf("created WireGuard ifindex unknown; reconcile interface before retry")
 	}
 	current, err := b.Inspect(ctx, link)
@@ -458,7 +464,7 @@ func (b *Backend) rollbackCreatedInterface(ctx context.Context, link domain.Link
 			// authorize WSS nft guard removal.
 			return fmt.Errorf("original WSS kernel interface not visible; cannot attest targeted deletion")
 		}
-		return nil
+		return b.verifyNativeRollbackVacancy(ctx, link, name, p.IfIndex)
 	}
 	// A native creation can fail its final IFF_UP acknowledgement after
 	// the kernel has enabled the interface. Only this late step has a
@@ -492,5 +498,19 @@ func (b *Backend) rollbackCreatedInterface(ctx context.Context, link domain.Link
 			return fmt.Errorf("native WireGuard generation changed before rollback; preserving interface")
 		}
 	}
-	return b.deleteLink(ctx, p.IfIndex)
+	deleteErr := b.deleteLink(ctx, p.IfIndex)
+	if b.managedHost() != nil {
+		return deleteErr
+	}
+	if err := b.verifyNativeRollbackVacancy(ctx, link, name, p.IfIndex); err != nil {
+		return errors.Join(deleteErr, err)
+	}
+	return nil
+}
+
+func (b *Backend) verifyNativeRollbackVacancy(ctx context.Context, link domain.Link, name string, index int) error {
+	if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, link.ID, index); err != nil {
+		return fmt.Errorf("created WireGuard generation unverified; preserving interface: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
+	}
+	return nil
 }
