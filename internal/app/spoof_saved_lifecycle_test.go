@@ -19,10 +19,11 @@ import (
 // Local runtime fixture; exercises the production Spoof adapter and the
 // real Engine/FileStore/locks without starting external network traffic.
 type spoofLifecycleHost struct {
-	root                        string
-	current                     map[domain.LinkID]spoofbackend.HostObservation
-	queues                      map[int]uint32
-	next, starts, stops, writes int
+	root                                      string
+	current                                   map[domain.LinkID]spoofbackend.HostObservation
+	queues                                    map[int]uint32
+	next, starts, stops, writes               int
+	queueObservations, failQueueObservationAt int
 }
 
 func (h *spoofLifecycleHost) Inspect(_ context.Context, l domain.Link) (spoofbackend.HostObservation, error) {
@@ -42,6 +43,10 @@ func (h *spoofLifecycleHost) VerifyLocalAttachment(_ context.Context, l domain.L
 	return backend.LocalActivation{State: "unknown"}, nil
 }
 func (h *spoofLifecycleHost) ObserveQueueTarget(ctx context.Context, l domain.Link) (backend.LocalActivation, error) {
+	h.queueObservations++
+	if h.queueObservations == h.failQueueObservationAt {
+		return backend.LocalActivation{}, stlerr.WithInitiatingFailure(errors.New("private raw diagnostic output"), "helper_pidfd_poll", "errno_9")
+	}
 	a, err := h.VerifyLocalAttachment(ctx, l, h.current[l.ID])
 	if a.State != "up" {
 		return a, errors.New("queue needs live interface")
@@ -242,4 +247,31 @@ func TestSpoofSavedLifecycleAndManagedQueueRollback(t *testing.T) {
 		t.Fatal("failed restart lost prior active policy")
 	}
 	verifySibling()
+
+	// If a genuine owner observation fails after a successful local
+	// startup, Resume must not clear paused intent or discard its journal.
+	// The safe predicate must survive the Engine's generic queue error.
+	act("pause", true, true)
+	paused = get(l.ID)
+	h.failQueueObservationAt = h.queueObservations + 2
+	if _, err = e.ActivateSaved(ctx, l.ID, ActivationRequest{Action: "resume"}); err == nil || !errors.Is(err, backend.ErrIndeterminateHostEffect) {
+		t.Fatalf("unverified queue observation accepted: %v", err)
+	}
+	evidence := stlerr.EvidenceOf(err)
+	if evidence == nil || evidence.Stage != "tx_queue_apply" || evidence.InitiatingStage != "helper_pidfd_poll" ||
+		evidence.InitiatingReason != "errno_9" || evidence.Rollback != "unavailable" {
+		t.Fatalf("lost precise initiating cause: %+v", evidence)
+	}
+	snap := mustState(t, store)
+	savedPaused, ok := snap.Find(l.ID)
+	if !ok || !reflect.DeepEqual(savedPaused, paused) {
+		t.Fatal("unverified Resume changed paused intent")
+	}
+	if _, ok := snap.FindLocalHostOperation(l.ID); !ok {
+		t.Fatal("unverified Resume discarded recovery journal")
+	}
+	savedSibling, ok := snap.Find(sibling.ID)
+	if !ok || !reflect.DeepEqual(savedSibling, other) || h.current[sibling.ID] != siblingRuntime {
+		t.Fatal("unverified Resume changed sibling")
+	}
 }

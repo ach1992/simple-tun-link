@@ -7,6 +7,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // QueueIO owns the indexed kernel operation, not interface identity. The
@@ -24,22 +25,26 @@ func (q QueueIO) ObserveQueue(ctx context.Context, expected backend.LocalActivat
 	if q.Read == nil || expected.IfIndex <= 0 || (expected.State != "up" && expected.State != "down") {
 		return 0, fmt.Errorf("TX queue interface generation is unverified")
 	}
-	check := func() error {
+	check := func(stage string) error {
 		got, err := observe(ctx)
 		if err != nil || got != expected {
-			return errors.Join(fmt.Errorf("TX queue interface generation changed: %w", backend.ErrIndeterminateHostEffect), err)
+			reason := "interface_generation_changed"
+			if err != nil {
+				reason = "owner_observation_failed"
+			}
+			return stlerr.WithInitiatingFailure(errors.Join(fmt.Errorf("TX queue interface generation changed: %w", backend.ErrIndeterminateHostEffect), err), stage, reason)
 		}
 		return nil
 	}
-	if err := check(); err != nil {
+	if err := check("tx_queue_owner_before_read"); err != nil {
 		return 0, err
 	}
 	value, readErr := q.Read(ctx, expected.IfIndex)
 	// An unavailable kernel attribute does not establish that the original
 	// interface survived the read. Preserve both causes if it did not.
-	generationErr := check()
+	generationErr := check("tx_queue_owner_after_read")
 	if readErr != nil {
-		readErr = fmt.Errorf("TX queue readback unavailable: %w", readErr)
+		readErr = stlerr.WithInitiatingFailure(fmt.Errorf("TX queue readback unavailable: %w", readErr), "tx_queue_read", "readback_unavailable")
 	}
 	if err := errors.Join(readErr, generationErr); err != nil {
 		return 0, err

@@ -12,6 +12,7 @@ import (
 	carrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
@@ -20,13 +21,13 @@ import (
 func (h *Host) ObserveQueueTarget(ctx context.Context, link domain.Link) (core.LocalActivation, error) {
 	before, err := h.Inspect(ctx, link)
 	if err != nil {
-		return core.LocalActivation{State: "unknown"}, err
+		return core.LocalActivation{State: "unknown"}, stlerr.WithInitiatingFailure(err, "spoof_queue_target", "runtime_inspection_failed")
 	}
 	target, err := h.VerifyLocalAttachment(ctx, link, before)
 	if err == nil && target.State != "up" {
-		return target, errors.New("Spoof original local queue target not ready")
+		return target, stlerr.WithInitiatingFailure(errors.New("Spoof original local queue target not ready"), "spoof_queue_target", "runtime_not_ready")
 	}
-	return target, err
+	return target, stlerr.WithInitiatingFailure(err, "spoof_queue_target", "attachment_unverified")
 }
 
 // VerifyLocalAttachment reuses an existing observation but pins the original
@@ -58,11 +59,11 @@ func (h *Host) VerifyLocalAttachment(ctx context.Context, link domain.Link, befo
 	verifyUnit := func() error {
 		raw, err := h.run(ctx, "systemctl", "--system", "show", unit, "--property=Id,LoadState,Transient,FragmentPath,Description,ActiveState,SubState,MainPID,ExecMainPID,InvocationID,ExecMainStartTimestampMonotonic,ControlGroup,ExecStart,ExecStartEx", "--no-pager", "--all")
 		if err != nil {
-			return err
+			return stlerr.WithInitiatingFailure(err, "spoof_helper_unit", "inventory_unavailable")
 		}
 		props, err := parseProperties(raw)
 		if err != nil {
-			return err
+			return stlerr.WithInitiatingFailure(err, "spoof_helper_unit", "inventory_invalid")
 		}
 		if props["Id"] != unit || props["LoadState"] != "loaded" || props["Transient"] != "yes" ||
 			props["FragmentPath"] != "/run/systemd/transient/"+unit || props["Description"] != unitDescription(link.ID) ||
@@ -73,10 +74,10 @@ func (h *Host) VerifyLocalAttachment(ctx context.Context, link domain.Link, befo
 			props["ExecMainStartTimestampMonotonic"] == "0" ||
 			!systemdunit.MatchesExecStart(props["ExecStart"], h.executable, args, false) ||
 			!systemdunit.MatchesExecStart(props["ExecStartEx"], h.executable, args, true) {
-			return errors.New("Spoof exact transient helper definition unverified")
+			return stlerr.WithInitiatingFailure(errors.New("Spoof exact transient helper definition unverified"), "spoof_helper_unit", "definition_unverified")
 		}
 		if invocation != "" && (invocation != props["InvocationID"] || started != props["ExecMainStartTimestampMonotonic"]) {
-			return errors.New("Spoof original helper invocation changed")
+			return stlerr.WithInitiatingFailure(errors.New("Spoof original helper invocation changed"), "spoof_helper_unit", "invocation_changed")
 		}
 		invocation, started = props["InvocationID"], props["ExecMainStartTimestampMonotonic"]
 		return nil
@@ -86,26 +87,43 @@ func (h *Host) VerifyLocalAttachment(ctx context.Context, link domain.Link, befo
 	}
 	pin, err := systemdunit.PinHelperProcess(before.HelperPID, h.executable, args, "/system.slice/"+unit)
 	if err != nil {
-		return unknown, err
+		return unknown, stlerr.WithInitiatingFailure(err, "spoof_helper_pin", "process_identity_unverified")
 	}
 	defer pin.Close()
 	name, err := carrier.TunnelName(link.ID)
 	if err != nil {
 		return unknown, err
 	}
-	owned, err := linux.ProcessOwnsExclusiveTUN(before.HelperPID, name, before.InterfaceIndex)
+	owned, reason, err := linux.ObserveProcessExclusiveTUN(before.HelperPID, name, before.InterfaceIndex)
 	if err != nil || !owned {
-		return unknown, errors.Join(errors.New("Spoof helper does not own the original TUN descriptor"), err)
+		return unknown, stlerr.WithInitiatingFailure(errors.Join(errors.New("Spoof helper does not own the original TUN descriptor"), err), "spoof_tun_owner", reason)
 	}
 	after, err := h.Inspect(ctx, link)
-	if err != nil || after != before || !pin.Alive() {
-		return unknown, errors.Join(errors.New("Spoof original helper/TUN changed during attachment observation"), err)
+	if err != nil || after != before {
+		reason := "runtime_generation_changed"
+		if err != nil {
+			reason = "runtime_inspection_failed"
+		}
+		return unknown, stlerr.WithInitiatingFailure(errors.Join(errors.New("Spoof original helper/TUN changed during attachment observation"), err), "spoof_attachment_recheck", reason)
+	}
+	checkLifetime := func() error {
+		exited, err := pin.Exited()
+		if err != nil {
+			return stlerr.WithInitiatingFailure(err, "spoof_helper_pin", "process_lifetime_unverified")
+		}
+		if exited {
+			return stlerr.WithInitiatingFailure(errors.New("Spoof helper exited during attachment observation"), "spoof_helper_pin", "process_exited")
+		}
+		return nil
+	}
+	if err := checkLifetime(); err != nil {
+		return unknown, err
 	}
 	if err := verifyUnit(); err != nil {
 		return unknown, err
 	}
-	if !pin.Alive() {
-		return unknown, errors.New("Spoof helper exited during attachment observation")
+	if err := checkLifetime(); err != nil {
+		return unknown, err
 	}
 	return core.LocalActivation{State: "up", IfIndex: before.InterfaceIndex}, nil
 }
