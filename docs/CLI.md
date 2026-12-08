@@ -863,6 +863,16 @@ false`, `connectivity: "not_measured"`, and ownership-verified
 of absence; an observed administrative-up interface alone is not operational
 verification. This allows consumers to recognize interrupted transitions
 without treating a failed status as healthy or launching peer probes.
+For Spoof, a successful read may include `local_activation` even when
+lifecycle mutation is not supported. An observed `up` is based on the
+exact committed claims, original helper invocation and exclusive private
+TUN descriptor, not a peer response or an inferred interface name.
+The interface name is the committed `link.throughput_interface` in that
+same status envelope; use its observed ifindex together with
+`link.provider_identity` and `saved_observation_consistency`. This is a
+point-in-time witness, not a persistent kernel generation token. A
+pending local-host recovery yields a typed error and unknown local
+activation rather than positive attachment or passive traffic evidence.
 Single-Link diagnose and throughput reject paused intent with
 `link_paused`; all-Link diagnostics report blocked paused entries
 without initiating their peer probes. A blocked dependency transition

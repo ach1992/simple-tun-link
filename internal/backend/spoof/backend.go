@@ -144,24 +144,42 @@ func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (HostOb
 	return b.host.Inspect(ctx, link)
 }
 
-// ObserveLocalActivation supplies read-only generation evidence for the
-// shared passive sampler. Spoof still does not advertise Pause/Resume.
+// ObserveLocalActivation supplies the exact helper/TUN witness for read-only
+// attribution. Observational support is independent of lifecycle mutation.
 func (b *Backend) ObserveLocalActivation(ctx context.Context, link domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
 	h, err := b.DiagnosticState(ctx, link)
 	if err != nil {
-		return core.LocalActivation{}, err
+		return core.LocalActivation{State: "unknown"}, err
 	}
+	return b.ObserveLocalActivationFrom(ctx, link, claims, h)
+}
+
+// ObserveLocalActivationFrom uses the diagnostic observation already acquired
+// by Status. The host independently proves that exact generation or vacancy.
+func (b *Backend) ObserveLocalActivationFrom(ctx context.Context, link domain.Link, claims []domain.ResourceClaim, h HostObservation) (core.LocalActivation, error) {
+	unknown := core.LocalActivation{State: "unknown"}
 	expected, err := expectedClaims(link)
 	if err != nil || !exactOwned(core.Request{Link: link, Prior: &link, OwnedResources: claims}, expected) {
-		return core.LocalActivation{}, errors.New("Spoof committed identity unverified")
+		return unknown, errors.New("Spoof committed identity unverified")
 	}
-	if h.RuntimeReady && h.UnitOwned && h.UnitActive && h.InterfaceOwned && h.PeerRoute && h.InterfaceIndex > 0 {
-		return core.LocalActivation{State: "up", IfIndex: h.InterfaceIndex}, nil
+	host, ok := b.host.(interface {
+		VerifyLocalAttachment(context.Context, domain.Link, HostObservation) (core.LocalActivation, error)
+	})
+	if !ok {
+		return unknown, errors.New("Spoof exact attachment observer unavailable")
 	}
-	if !h.UnitExists && !h.InterfaceExists {
-		return core.LocalActivation{State: "absent"}, nil
+	seen, err := host.VerifyLocalAttachment(ctx, link, h)
+	if err != nil || ctx.Err() != nil {
+		return unknown, errors.Join(err, ctx.Err())
 	}
-	return core.LocalActivation{State: "unknown"}, nil
+	// Never correlate the initial diagnostic with a replacement runtime.
+	if seen.State == "up" && h.RuntimeReady && h.UnitExists && h.UnitOwned && h.UnitActive &&
+		h.InterfaceExists && h.InterfaceOwned && h.AddressReady && h.PeerRoute &&
+		seen.IfIndex > 0 && seen.IfIndex == h.InterfaceIndex ||
+		seen.State == "absent" && seen.IfIndex == 0 && !h.UnitExists && !h.UnitActive && !h.InterfaceExists {
+		return seen, nil
+	}
+	return unknown, nil
 }
 func (o observation) LocalActivation() core.LocalActivation {
 	if o.host.RuntimeReady && o.host.UnitOwned && o.host.UnitActive && o.host.InterfaceOwned && o.host.PeerRoute && o.host.InterfaceIndex > 0 {

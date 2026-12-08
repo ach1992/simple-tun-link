@@ -384,6 +384,12 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	if blocked := app.WSSRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
 	}
+	if blocked := app.LocalHostRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
+		unknown := backend.LocalActivation{State: "unknown"}
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
+			Connectivity: "not_measured", LocalActivation: &unknown}
+		return writeReadFailure(stdout, stderr, jsonOutput, blocked, &response)
+	}
 	if record.Paused {
 		if options == nil {
 			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
@@ -475,7 +481,38 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if inspectErr != nil {
 			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 		}
-		runtime := spoofhost.TrustedRuntimeStatus(root, id, host)
+		selected := selectReadBackend(options, record.Desired.Backend)
+		target := backend.LocalActivation{State: "unknown"}
+		queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, nil)
+		if observer, ok := selected.(interface {
+			ObserveLocalActivationFrom(context.Context, domain.Link, []domain.ResourceClaim, spoofbackend.HostObservation) (backend.LocalActivation, error)
+		}); ok {
+			observe := func(c context.Context) (backend.LocalActivation, error) {
+				seen, err := observer.ObserveLocalActivationFrom(c, record.Desired, record.OwnedResources, host)
+				target = backend.LocalActivation{State: "unknown"}
+				if err == nil {
+					target = seen
+				}
+				return target, err
+			}
+			// The indexed queue read already brackets its readback with
+			// the ownership witness. Reuse those observations for Status,
+			// and compare both to the SAME initial helper invocation.
+			if host.RuntimeReady && host.InterfaceIndex > 0 {
+				expected := backend.LocalActivation{State: "up", IfIndex: host.InterfaceIndex}
+				if value, err := kernelQueueIO().ObserveQueue(ctx, expected, observe); err == nil {
+					queue = diagnostics.ProjectTXQueue(record.Desired.TXQueue, &value)
+				}
+			} else {
+				_, _ = observe(ctx)
+			}
+		}
+		// The report cannot attest connectivity for an unverified attachment.
+		reportHost := host
+		if target.State != "up" {
+			reportHost = spoofbackend.HostObservation{}
+		}
+		runtime := spoofhost.TrustedRuntimeStatus(root, id, reportHost)
 		connectivity := "not_confirmed"
 		if runtime.State == "CONNECTED" && runtime.Authenticated && runtime.BilateralConfirmed {
 			connectivity = "authenticated_bilateral"
@@ -485,10 +522,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			PrivateRoute: host.PeerRoute, RuntimeReady: host.RuntimeReady,
 			Runtime: runtime}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: host.RuntimeReady, Connectivity: connectivity, SpoofState: &projection}
-		selected := selectReadBackend(options, record.Desired.Backend)
-		target := observeSavedLocalActivation(ctx, record, selected)
-		queue := projectKernelQueue(ctx, record, selected, target)
+			InterfaceVerified: target.State == "up", Connectivity: connectivity, SpoofState: &projection, LocalActivation: &target}
 		response.TXQueue = &queue
 
 		if jsonOutput {

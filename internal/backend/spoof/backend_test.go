@@ -20,6 +20,12 @@ type fixtureHost struct {
 func (h *fixtureHost) Inspect(context.Context, domain.Link) (HostObservation, error) {
 	return h.current, nil
 }
+func (h *fixtureHost) VerifyLocalAttachment(_ context.Context, link domain.Link, before HostObservation) (core.LocalActivation, error) {
+	if before != h.current {
+		return core.LocalActivation{State: "unknown"}, nil
+	}
+	return (observation{link: link, host: h.current}).LocalActivation(), nil
+}
 func (h *fixtureHost) Preflight(context.Context, domain.Link, bool) error { h.preflights++; return nil }
 func (h *fixtureHost) Start(context.Context, domain.Link) (core.Rollback, error) {
 	h.starts++

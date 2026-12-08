@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -342,6 +343,98 @@ func (h *runningTUNSpoofHostFixture) ObserveQueueTarget(context.Context, domain.
 	return h.witness, h.witnessErr
 }
 
+func (h *runningTUNSpoofHostFixture) VerifyLocalAttachment(ctx context.Context, l domain.Link, _ spoofbackend.HostObservation) (backend.LocalActivation, error) {
+	return h.ObserveQueueTarget(ctx, l)
+}
+
+func TestSpoofStatusPublishesVerifiedAttachment(t *testing.T) {
+	ctx := t.Context()
+	link := domain.Link{
+		ID: "lnk_1234567890abcdef1234567890abcdef", Backend: domain.BackendSpoof, Encapsulation: domain.EncapUDP,
+		Underlay:  domain.Underlay{Local: netip.MustParseAddr("192.0.2.1"), Peer: netip.MustParseAddr("192.0.2.2")},
+		Addresses: domain.LinkAddresses{Local: netip.MustParsePrefix("10.248.55.1/32"), Peer: netip.MustParsePrefix("10.248.55.2/32")},
+		Spoof: domain.SpoofOptions{Role: "creator", SourceFile: "/root/stl/spoof/sources.txt", OuterProtocol: "udp",
+			ListenPort: 48001, PeerPort: 48002, LocalPublicKey: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32)), MaterialSHA256: strings.Repeat("a", 64)},
+	}
+	h := &runningTUNSpoofHostFixture{HostObservation: spoofbackend.HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true,
+		InterfaceExists: true, InterfaceOwned: true, AddressReady: true, PeerRoute: true, RuntimeReady: true, InterfaceIndex: 21},
+		witness: backend.LocalActivation{State: "up", IfIndex: 21}}
+	b, err := spoofbackend.New(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := b.Inspect(ctx, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := b.Plan(ctx, backend.Request{Operation: backend.OperationEnsure, Link: link}, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	record, err := (state.LinkRecord{Desired: link, OwnedResources: p.Resources()}).WithProviderIdentity(state.LinkRecord{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := state.NewFileStore(root)
+	if err := store.Update(ctx, func(s *state.Snapshot) error { s.Upsert(record); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string, index int) {
+		t.Helper()
+		code, raw, stderr := readCLI(t, root, []backend.Backend{b}, "link", "status", string(link.ID), "--json")
+		var got linkStatusResponse
+		if code != 0 || stderr != "" || json.Unmarshal([]byte(raw), &got) != nil ||
+			got.Link.ID != link.ID || got.Link.ProviderIdentity != record.ProviderIdentity ||
+			got.SavedObservationConsistency != "canonical_link_lease" ||
+			got.LocalActivation == nil || got.LocalActivation.State != want || got.LocalActivation.IfIndex != index ||
+			got.InterfaceVerified != (want == "up") || got.Connectivity == "authenticated_bilateral" ||
+			got.Link.LocalActivationSupported {
+			t.Fatalf("wrong attachment projection: %d %s %s", code, raw, stderr)
+		}
+		if want == "up" && got.Link.ThroughputInterface == "" {
+			t.Fatal("missing committed private interface name")
+		}
+	}
+	check("up", 21)
+	h.witnessErr = errors.New("unverified live descriptor")
+	check("unknown", 0)
+	h.witnessErr = nil
+	h.witness.IfIndex = 22
+	check("unknown", 0)
+	h.HostObservation = spoofbackend.HostObservation{}
+	h.witness = backend.LocalActivation{State: "absent"}
+	check("absent", 0)
+	// An unresolved local journal reserves the committed identity but does
+	// not attest an operational attachment or a passive traffic interval.
+	h.HostObservation = spoofbackend.HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true,
+		InterfaceExists: true, InterfaceOwned: true, AddressReady: true, PeerRoute: true, RuntimeReady: true, InterfaceIndex: 21}
+	h.witness = backend.LocalActivation{State: "up", IfIndex: 21}
+	op := state.LocalHostOperation{Phase: state.LocalHostPrepared, Intent: link, Operation: "ensure",
+		Nonce: strings.Repeat("a", 32), BaselineDigest: strings.Repeat("b", 64),
+		PriorDigest: state.LocalOwnerDigest(record, true), Resources: record.OwnedResources}
+	if err := store.Update(ctx, func(s *state.Snapshot) error { s.LocalHostOperations = append(s.LocalHostOperations, op); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	calls := h.witnessCalls
+	code, raw, _ := readCLI(t, root, []backend.Backend{b}, "link", "status", string(link.ID), "--json")
+	var blocked linkStatusResponse
+	if code == 0 || json.Unmarshal([]byte(raw), &blocked) != nil || blocked.Error == nil ||
+		blocked.Error.ReasonCode != "local_host_recovery_required" || blocked.Link.ProviderIdentity != record.ProviderIdentity ||
+		blocked.InterfaceVerified || blocked.LocalActivation == nil || blocked.LocalActivation.State != "unknown" ||
+		blocked.LocalActivation.IfIndex != 0 || h.witnessCalls != calls {
+		t.Fatalf("pending recovery incorrectly attributed: %d %s", code, raw)
+	}
+	snapshot, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := samplingRecord(snapshot, link.ID); err == nil {
+		t.Fatal("pending recovery permitted passive attribution")
+	}
+
+}
+
 func TestRunningTUNWitnessUsesOriginalCommittedOwnership(t *testing.T) {
 	ctx := t.Context()
 	f := newMenuMASQUEFixture(t, false)
@@ -405,11 +498,11 @@ func TestRunningTUNWitnessUsesOriginalCommittedOwnership(t *testing.T) {
 		t.Fatal("strong original Spoof witness not consumed")
 	}
 	h.witnessErr = errors.New("helper descriptor not owned")
-	// Passive status remains positive; it cannot replace the strong witness.
-	if a, e := b.ObserveLocalActivation(ctx, spoof, saved.OwnedResources); e != nil || a.State != "up" {
-		t.Fatal("fixture passive status not positive")
+	// Both observation and queue paths now consume the strong witness.
+	if a, e := b.ObserveLocalActivation(ctx, spoof, saved.OwnedResources); e == nil || a.State != "unknown" {
+		t.Fatal("unverified descriptor promoted by passive status")
 	}
-	if observeRunningTUN(ctx, opts, &saved) || h.witnessCalls != 2 {
+	if observeRunningTUN(ctx, opts, &saved) || h.witnessCalls != 3 {
 		t.Fatal("passive Spoof status substituted for fd proof")
 	}
 	h.witnessErr = nil
