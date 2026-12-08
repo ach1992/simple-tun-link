@@ -53,9 +53,9 @@ func TestMenuMissingIPsecSAHasSpecificReadOnlyNextStep(t *testing.T) {
 
 func TestMenuManageOnlyOffersConnectForIPsec(t *testing.T) {
 	opts, fake, _ := manageFixture(t, 1)
-	code, out, errText := scriptedManage(opts, "3\n1\n7\n0\n8\n")
-	if code != 0 || errText != "" || strings.Contains(out, "7 Connect IPsec") ||
-		!strings.Contains(out, "Connect IPsec is available for saved IPsec tunnels only") ||
+	code, out, errText := scriptedManage(opts, "3\n1\n99\n0\n8\n")
+	if code != 0 || errText != "" || strings.Contains(out, "Connect IPsec") ||
+		!strings.Contains(out, "Choose an available tunnel action.") ||
 		len(fake.applies) != 1 {
 		t.Fatalf("GRE menu exposed or executed IPsec command: code=%d errors=%q", code, errText)
 	}

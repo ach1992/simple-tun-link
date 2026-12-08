@@ -13,6 +13,52 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
+func selectedTunnelChoices(record state.LinkRecord, trafficInteractive, replacementAvailable bool) numberedMenuChoices {
+	var choices numberedMenuChoices
+	backendKind := record.Desired.Backend
+	choices = append(choices, numberedMenuChoice{"status", "Local status", "Read-only", "", "s"})
+	if !record.Paused && trafficInteractive {
+		choices = append(choices, numberedMenuChoice{"traffic", "Live traffic", "Sample current local RX/TX; no test traffic", "", ""})
+	}
+	choices = append(choices, numberedMenuChoice{"diagnose", "Check connection", "Read-only diagnostics", "", "d"})
+	if backendKind == domain.BackendWireGuardWSS || backendKind == domain.BackendWireGuardQUIC || backendKind == domain.BackendMASQUE {
+		choices = append(choices, numberedMenuChoice{"share", "Share Setup Link", "Original sender offer only; may require private file", "SHOW", "e"})
+	} else {
+		choices = append(choices, numberedMenuChoice{"share", "Share Setup Link", "Copy original link safely", "SHOW", "e"})
+	}
+	choices = append(choices, numberedMenuChoice{"details", "Connection details", "View both server settings", "", "i"})
+	choices = append(choices, numberedMenuChoice{"remove", "Remove this tunnel", "Local cleanup and saved private offer; confirm", "REMOVE", "r"})
+	choices = append(choices, numberedMenuChoice{"delete-handoff", "Delete receiver link", "Only the original menu-saved private offer", "DELETE", ""})
+	if backendKind == domain.BackendIPsec && !record.Paused {
+		choices = append(choices, numberedMenuChoice{"connect-ipsec", "Connect IPsec", "Explicit IKEv2 initiation after peer import", "CONNECT", ""})
+	}
+	if backendKind == domain.BackendSpoof {
+		choices = append(choices, numberedMenuChoice{"fix-rp-filter", "Fix rp_filter", "Preview Loose/Off or restore previous host settings", "NETWORK", ""})
+	}
+	if !record.Paused {
+		choices = append(choices, numberedMenuChoice{"repair", "Repair tunnel", "Reapply saved local settings; confirm", "REPAIR", ""})
+	}
+	if backendKind.SupportsLocalMTUEdit() {
+		choices = append(choices, numberedMenuChoice{"mtu", "Edit MTU", "Change this server's MTU policy; confirm", "APPLY", ""})
+	}
+	if backendKind.SupportsLocalActivation() {
+		if record.Paused {
+			choices = append(choices, numberedMenuChoice{"resume", "Resume tunnel", "Enable saved local Link; confirm", "RESUME", ""})
+			choices = append(choices, numberedMenuChoice{"pause", "Reapply pause", "Keep paused intent; correct local drift", "PAUSE", ""})
+		} else {
+			choices = append(choices, numberedMenuChoice{"pause", "Pause tunnel", "Keep configuration; prevent automatic restore", "PAUSE", ""})
+			choices = append(choices, numberedMenuChoice{"restart", "Restart tunnel", "Interrupt and reapply local Link", "RESTART", ""})
+		}
+	}
+	if backendKind.SupportsLocalTXQueueEdit() {
+		choices = append(choices, numberedMenuChoice{"tx-queue", "Edit TX Queue", "Local transmit queue (packets); confirm", "APPLY", ""})
+	}
+	if replacementAvailable {
+		choices = append(choices, numberedMenuChoice{"replace", "Replace transport", "Stage a fresh successor; keep original until verified commit", "STAGE", ""})
+	}
+	return choices
+}
+
 // Manage uses a numbered human selection and the exact canonical Engine.
 func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, options *runtimeOptions) int {
 	links, err := savedMenuLinks(options)
@@ -67,47 +113,8 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			menuField(out, "Desired lifecycle", "Active")
 		}
 		menuSection(out, "Tunnel actions")
-		menuOption(out, "1", "Local status", "Read-only")
-		if !selectedRecord.Paused && menuTrafficInteractive(input, out) {
-			menuOption(out, "15", "Live traffic", "Sample current local RX/TX; no test traffic")
-		}
-		menuOption(out, "2", "Check connection", "Read-only diagnostics")
-		if selected.Backend == domain.BackendWireGuardWSS || selected.Backend == domain.BackendWireGuardQUIC || selected.Backend == domain.BackendMASQUE {
-			menuActionOption(out, "3", "Share Setup Link", "Original sender offer only; may require private file", "SHOW")
-		} else {
-			menuActionOption(out, "3", "Share Setup Link", "Copy original link safely", "SHOW")
-		}
-		menuOption(out, "4", "Connection details", "View both server settings")
-		menuActionOption(out, "5", "Remove this tunnel", "Local cleanup and saved private offer; confirm", "REMOVE")
-		menuActionOption(out, "6", "Delete receiver link", "Only the original menu-saved private offer", "DELETE")
-		if selected.Backend == domain.BackendIPsec && !selectedRecord.Paused {
-			menuActionOption(out, "7", "Connect IPsec", "Explicit IKEv2 initiation after peer import", "CONNECT")
-		}
-		if selected.Backend == domain.BackendSpoof {
-			menuActionOption(out, "7", "Fix rp_filter", "Preview Loose/Off or restore previous host settings", "NETWORK")
-		}
-		if !selectedRecord.Paused {
-			menuActionOption(out, "8", "Repair tunnel", "Reapply saved local settings; confirm", "REPAIR")
-		}
-		if selected.Backend.SupportsLocalMTUEdit() {
-			menuActionOption(out, "9", "Edit MTU", "Change this server's MTU policy; confirm", "APPLY")
-		}
-		if selected.Backend.SupportsLocalActivation() {
-			if selectedRecord.Paused {
-				menuActionOption(out, "11", "Resume tunnel", "Enable saved local Link; confirm", "RESUME")
-				menuActionOption(out, "10", "Reapply pause", "Keep paused intent; correct local drift", "PAUSE")
-			} else {
-				menuActionOption(out, "10", "Pause tunnel", "Keep configuration; prevent automatic restore", "PAUSE")
-				menuActionOption(out, "12", "Restart tunnel", "Interrupt and reapply local Link", "RESTART")
-			}
-		}
-		if selected.Backend.SupportsLocalTXQueueEdit() {
-			menuActionOption(out, "13", "Edit TX Queue", "Local transmit queue (packets); confirm", "APPLY")
-		}
-		if replacementAvailable {
-			menuActionOption(out, "14", "Replace transport", "Stage a fresh successor; keep original until verified commit", "STAGE")
-		}
-		menuOption(out, "0", "Back", "Main menu")
+		choices := selectedTunnelChoices(selectedRecord, menuTrafficInteractive(input, out), replacementAvailable)
+		choices.render(out, "Main menu")
 		fmt.Fprint(out, "Choose an action: ")
 		action, err := readMenuAnswer(reader)
 		if errors.Is(err, io.EOF) {
@@ -123,10 +130,13 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			menuField(out, "Local IP", selected.Addresses.Local.String())
 			menuField(out, "Other IP", selected.Addresses.Peer.String())
 		}
-		switch strings.ToLower(action) {
-		case "", "0", "b", "q":
+		if action == "" || action == "0" || strings.EqualFold(action, "b") || strings.EqualFold(action, "q") {
 			return 0
-		case "1", "s":
+		}
+		choice, _ := choices.resolve(action)
+		action = choice.action
+		switch action {
+		case "status":
 			code := menuShowLocalStatus(id, out, errOut, options)
 			if code != 0 && !menuEscapeCapable(out) {
 				fmt.Fprintln(out, "Local status not confirmed. Saved tunnel unchanged.")
@@ -135,18 +145,18 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				menuTrafficAfterStatus(input, reader, out, errOut, options, selected)
 				continue
 			}
-		case "15":
+		case "traffic":
 			if selectedRecord.Paused || !menuTrafficInteractive(input, out) {
 				menuNotice(out, "WARNING", "Live traffic requires an active tunnel and an interactive terminal.")
 				break
 			}
 			menuTrafficFlow(reader, out, errOut, options, selected, true)
 			continue
-		case "2", "d":
+		case "diagnose":
 			if code := menuCheckOneConnection(id, out, errOut, options); code != 0 && !menuEscapeCapable(out) {
 				fmt.Fprintln(out, "Connection not verified; check peer setup and firewall.")
 			}
-		case "3", "e":
+		case "share":
 			if selected.Backend == domain.BackendGRE || selected.Backend == domain.BackendIPIP || selected.Backend == domain.BackendL2TPv3 {
 				if code := menuSharePlainLink(id, out, errOut, options); code != 0 {
 					menuProse(out, "Setup Link cannot be rebuilt from the current saved state. No network changes made.")
@@ -157,7 +167,7 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				// and verify full current Link identity before disclosure.
 				menuSensitiveHandoffAction(input, reader, out, errOut, options, selected, false)
 			}
-		case "4", "i":
+		case "details":
 			current, err := savedMenuLinks(options)
 			if err != nil {
 				menuNotice(out, "FAILED", "Cannot read saved tunnel settings; nothing changed.")
@@ -176,53 +186,42 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				fmt.Fprintln(out, "This tunnel is no longer saved; return to My tunnels and select again.")
 				return 0
 			}
-		case "5", "r":
+		case "remove":
 			code := menuRemoveLink(input, reader, out, errOut, options, selected)
 			menuAcknowledge(input, reader, out)
 			return code
-		case "6":
+		case "delete-handoff":
 			if selected.Backend == domain.BackendGRE || selected.Backend == domain.BackendIPIP || selected.Backend == domain.BackendL2TPv3 {
 				menuNotice(out, "INFO", "Plaintext links are generated on demand; there is no private receiver file.")
 				menuAcknowledge(input, reader, out)
 				continue
 			}
 			menuSensitiveHandoffAction(input, reader, out, errOut, options, selected, true)
-		case "7":
-			if selected.Backend == domain.BackendSpoof {
-				menuSpoofRPFilter(input, reader, out, errOut, options, selected)
-				break
-			}
-			if selected.Backend != domain.BackendIPsec {
-				menuNotice(out, "WARNING", "Connect IPsec is available for saved IPsec tunnels only.")
-				break
-			}
-			if selectedRecord.Paused {
-				menuNotice(out, "WARNING", "Resume the paused tunnel before connecting.")
-				break
-			}
+		case "fix-rp-filter":
+			menuSpoofRPFilter(input, reader, out, errOut, options, selected)
+		case "connect-ipsec":
 			menuConnectIPsec(input, reader, out, errOut, options, selected)
-		case "14":
+		case "replace":
 			if !replacementAvailable {
 				menuNotice(out, "WARNING", "Selected backend has no qualified reversible replacement transition.")
 				break
 			}
 			return menuReplacement(input, reader, out, errOut, options, id)
-		case "8", "9", "10", "11", "12", "13":
-			editMTU := action == "9"
+		case "repair", "mtu", "pause", "resume", "restart", "tx-queue":
+			editMTU := action == "mtu"
 			code := 0
-			if action == "13" {
+			if action == "tx-queue" {
 				if !selected.Backend.SupportsLocalTXQueueEdit() {
 					menuNotice(out, "WARNING", "TX Queue editing is not available for this backend.")
 					break
 				}
 				code = menuSavedTXQueue(input, reader, out, errOut, options, selectedRecord)
-			} else if action == "10" || action == "11" || action == "12" {
-				if !selected.Backend.SupportsLocalActivation() || (action == "11" && !selectedRecord.Paused) || (action == "12" && selectedRecord.Paused) {
+			} else if action == "pause" || action == "resume" || action == "restart" {
+				if !selected.Backend.SupportsLocalActivation() || (action == "resume" && !selectedRecord.Paused) || (action == "restart" && selectedRecord.Paused) {
 					menuNotice(out, "WARNING", "Action unavailable for this saved lifecycle. Review current status.")
 					break
 				}
-				actions := map[string]string{"10": "pause", "11": "resume", "12": "restart"}
-				code = menuSavedActivation(input, reader, out, errOut, options, selectedRecord, actions[action])
+				code = menuSavedActivation(input, reader, out, errOut, options, selectedRecord, action)
 			} else {
 				if selectedRecord.Paused && !editMTU {
 					menuNotice(out, "WARNING", "Resume the Link explicitly before Repair.")
@@ -245,6 +244,9 @@ func menuManage(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			if err == nil {
 				for _, record := range current {
 					if record.Desired.ID == id {
+						if selected.Backend != record.Desired.Backend {
+							replacementAvailable = menuReplacementSourceAvailable(options, record.Desired.Backend)
+						}
 						selected, found = record.Desired, true
 						selectedRecord = record
 						break

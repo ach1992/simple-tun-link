@@ -192,7 +192,7 @@ func TestMenuManagePTYRemoveOnlySelectedSamePeerLink(t *testing.T) {
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("5")
+	tty.send("6")
 	tty.expect("PREVIEW ONLY")
 	tty.expect("To permanently REMOVE this tunnel")
 	tty.send("REMOVE")
@@ -220,7 +220,7 @@ func TestMenuManagePTYQueuedConfirmationCannotRemove(t *testing.T) {
 	tty.send("1")
 	tty.expect("Choose an action: ")
 	// Pre-paste an exact Link ID before the preview and confirmation prompt.
-	if _, err := io.WriteString(tty.master, "5\nREMOVE\n"); err != nil {
+	if _, err := io.WriteString(tty.master, "6\nREMOVE\n"); err != nil {
 		t.Fatal(err)
 	}
 	tty.expect("To permanently REMOVE this tunnel")
@@ -249,7 +249,7 @@ func TestMenuManagePTYRemoveFailureDoesNotClaimSuccess(t *testing.T) {
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("5")
+	tty.send("6")
 	tty.expect("To permanently REMOVE this tunnel")
 	tty.send("REMOVE")
 	tty.expect("did not complete successfully")
@@ -287,7 +287,7 @@ func TestMenuManagePTYChangedDesiredStateRejectsStalePreview(t *testing.T) {
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("5")
+	tty.send("6")
 	tty.expect("To permanently REMOVE this tunnel")
 	// Another writer changed the stable Link's desired configuration while
 	// the operator considered the old preview. The stale choice is not valid.
@@ -329,7 +329,7 @@ func TestMenuManagePTYShowsCopyableConnectionDetailsAndReexportsSavedSetup(t *te
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("4")
+	tty.send("5")
 	tty.expect("TWO-SERVER CONNECTION DETAILS")
 	tty.expect("Local endpoint")
 	tty.expect("Remote tunnel IP")
@@ -337,7 +337,7 @@ func TestMenuManagePTYShowsCopyableConnectionDetailsAndReexportsSavedSetup(t *te
 	tty.expect("Press Enter to continue... ")
 	tty.send("")
 	tty.expect("Choose an action: ")
-	tty.send("3")
+	tty.send("4")
 	tty.expect("stl://")
 	tty.expect("Press Enter to continue... ")
 	tty.send("")
