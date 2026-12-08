@@ -76,24 +76,46 @@ assert_link_traffic() {
   return 1
 }
 
+# The committed provider revision tracks saved intent, including pause and
+# tuning changes. Compare ownership independently of that evolving witness,
+# and explicitly require revision rotation only for committed intent changes.
+revision_for() {
+  record "$side" "$id" | jq -er '.provider_identity.revision | select(test("^r1:[0-9a-f]{32}$"))'
+}
+assert_revision() {
+  local next
+  next=$(revision_for)
+  case "$1" in
+    changed) [[ "$next" != "$last_revision" ]] ;;
+    stable) [[ "$next" == "$last_revision" ]] ;;
+    *) return 2 ;;
+  esac || { echo "Unexpected provider revision transition: side=$side expected=$1" >&2; return 1; }
+  last_revision=$next
+}
 for side in alpha beta; do
+  record "$side" "$id" | jq -e '.provider_identity.incarnation | test("^i1:[0-9a-f]{32}$")' >/dev/null
+  last_revision=$(revision_for)
   original_index=$(ip -n "$side" -j link show dev "$iface" | jq -r '.[0].ifindex')
-  before_tuning=$(record "$side" "$id" | jq -cS 'del(.desired.mtu,.desired.tx_queue,.paused)')
+  before_tuning=$(record "$side" "$id" | jq -cS 'del(.desired.mtu,.desired.tx_queue,.paused,.provider_identity.revision)')
   invoke_json "$side" link set-mtu "$id" 1337 --confirm "$id" --json | jq -e --argjson ix "$original_index" '.local_activation.state=="up" and .local_activation.ifindex==$ix' >/dev/null
+  assert_revision changed
   invoke_json "$side" link set-tx-queue "$id" 257 --confirm "$id" --json | jq -e --argjson ix "$original_index" '.local_activation.state=="up" and .local_activation.ifindex==$ix' >/dev/null
+  assert_revision changed
   invoke_json "$side" link set-tx-queue "$id" 257 --confirm "$id" --json | jq -e '.changed==false and .desired_changed==false' >/dev/null
+  assert_revision stable
   invoke_json "$side" link status "$id" --json | jq -e '.tx_queue.state=="matched" and .tx_queue.effective_packets==257' >/dev/null
-  test "$(record "$side" "$id" | jq -cS 'del(.desired.mtu,.desired.tx_queue,.paused)')" = "$before_tuning"
+  assert_revision stable
+  test "$(record "$side" "$id" | jq -cS 'del(.desired.mtu,.desired.tx_queue,.paused,.provider_identity.revision)')" = "$before_tuning"
   original=$(state_for "$side")
   jq -e --argjson ix "$original_index" '.ifindex==$ix and .mtu==1337 and .txqlen==257' <<<"$original" >/dev/null
   assert_link_traffic
   assert_siblings
-  saved=$(record "$side" "$id" | jq -cS 'del(.paused)')
+  saved=$(record "$side" "$id" | jq -cS 'del(.paused,.provider_identity.revision)')
   unit=$(unit_for "$side")
   guard=$(python3 -c 'import hashlib,sys; print("stlwss_"+hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$id")
   assert_original() {
     test "$(state_for "$side")" = "$original"
-    test "$(record "$side" "$id" | jq -cS 'del(.paused)')" = "$saved"
+    test "$(record "$side" "$id" | jq -cS 'del(.paused,.provider_identity.revision)')" = "$saved"
     ip netns exec "$side" nft -j list table inet "$guard" >/dev/null
     jq -e '((.wss_crash_operations//[])|length)==0' "$lab/$side-state/state.json" >/dev/null
   }
@@ -110,22 +132,30 @@ for side in alpha beta; do
   # namespace. An existing resource claim alone must not attest protection.
   ip netns exec "$side" nft delete table inet "$guard"
   invoke "$side" link pause "$id" --confirm "$id" --json
+  assert_revision changed
   assert_paused
   invoke_json "$side" link set-tx-queue "$id" 0 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  assert_revision changed
   invoke_json "$side" link status "$id" --json | jq -e '.tx_queue.effective_packets==0 and .tx_queue.state=="matched"' >/dev/null
   invoke_json "$side" link set-tx-queue "$id" 257 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  assert_revision changed
   invoke_json "$side" link set-mtu "$id" 1320 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  assert_revision changed
   ip -n "$side" -j link show dev "$iface" | jq -e '.[0].mtu==1320 and (.[0].flags|index("UP")==null)' >/dev/null
   invoke_json "$side" link set-mtu "$id" 1337 --confirm "$id" --json | jq -e '.local_activation.state=="down"' >/dev/null
+  assert_revision changed
   assert_paused
   echo "WSS_REAL_MTU_QUEUE_RETAINED_ACTIVE_PAUSED=PASS side=$side"
   ip netns exec "$side" nft delete table inet "$guard"
   invoke_json "$side" link status "$id" --json | jq -e '.local_activation.state=="unknown"' >/dev/null
   invoke_json "$side" link pause "$id" --confirm "$id" --json | jq -e '.changed==true and .desired_changed==false' >/dev/null
+  assert_revision stable
   assert_paused
   invoke_json "$side" link pause "$id" --confirm "$id" --json | jq -e '.changed==false and .desired_changed==false' >/dev/null
+  assert_revision stable
   echo "WSS_RETAINED_ACTIVE_AND_PAUSED_GUARD_REPAIR=PASS side=$side"
   invoke "$side" link restore --all
+  assert_revision stable
   assert_paused
   if [[ "$side" == beta ]]; then
     # An unrelated connected UDP socket occupies the released local
@@ -172,9 +202,11 @@ time.sleep(120)' "$marker" &
   assert_siblings
   ip netns exec "$side" nft delete table inet "$guard"
   invoke_json "$side" link reconcile-wss-original "$id" --confirm "$id" --json | jq -e '.journal_cleared==true and .local_activation_verified==true and .host_vacant_verified==false' >/dev/null
+  assert_revision stable
   echo "WSS_INTERRUPTED_PAUSED_GUARD_RECOVERY=PASS side=$side"
   assert_paused
   invoke "$side" link resume "$id" --confirm "$id" --json
+  assert_revision changed
   sleep 5
   assert_original
   assert_link_traffic
@@ -186,15 +218,18 @@ time.sleep(120)' "$marker" &
   fi
   jq -e --arg id "$id" '(.wss_crash_operations[]|select(.intent.id==$id)|.operation)=="pause"' "$lab/$side-state/state.json" >/dev/null
   invoke_json "$side" link reconcile-wss-original "$id" --confirm "$id" --json | jq -e '.local_activation_verified==true and .journal_cleared==true' >/dev/null
+  assert_revision stable
   sleep 5
   assert_original
   assert_link_traffic
   assert_siblings
   invoke "$side" link restart "$id" --confirm "$id" --json
+  assert_revision stable
   sleep 5
   assert_original
   assert_link_traffic
   assert_siblings
+  echo "WSS_PROVIDER_IDENTITY_AND_REVISION_TRANSITIONS=PASS side=$side"
   echo "WSS_LOCAL_ACTIVATION_ROLE_RECOVERY_AND_SIBLINGS=PASS side=$side"
 done
 # Paused originals remain removable, with exact owned deletion and retirement.
