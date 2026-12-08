@@ -123,16 +123,20 @@ func (e *Engine) restorePendingSpoofRetirements(ctx context.Context, snapshot st
 		id := receipt.Link.ID
 		stepCtx, cancel := restoreStepContext(ctx, perLink)
 		unlock, err := e.locks.Acquire(stepCtx, []domain.ResourceClaim{linkLock(id)})
-		if err == nil {
+		if err != nil {
+			err = stlerr.Wrap(stlerr.CodeState, "spoof_retire", string(id), "spoof", "cannot acquire original retirement Link lock", err)
+		} else {
 			err = e.retireSpoofCredentialLocked(stepCtx, id)
-			unlockErr := unlock()
-			if err == nil {
-				err = unlockErr
+			if unlockErr := unlock(); unlockErr != nil {
+				err = stlerr.Wrap(stlerr.CodeState, "spoof_retire", string(id), "spoof", "cannot release original retirement Link lock", errors.Join(err, unlockErr))
 			}
 		}
 		cancel()
 		if err != nil {
 			failures = append(failures, fmt.Errorf("resume original Spoof credential retirement %s: %w", id, err))
+			if !scopedPreliminaryRestoreFailure(err) {
+				break
+			}
 		}
 	}
 	return failures

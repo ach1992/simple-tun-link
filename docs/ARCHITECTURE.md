@@ -406,6 +406,29 @@ is recognized for ownership-checked migration and rollback through the
 same persistence transaction. This does not authorize arbitrary edited
 units, drop-ins or other systemd resources.
 
+Restore orders local address producers before consumers, irrespective
+of whether their remote endpoints match. The normal backend uses the
+explicit committed source for route hints and proves actual local
+assignment independently. A confirmed missing local endpoint before
+effects can defer that Link until a kernel address event/readback; ready
+independent Links continue, and the deferred Link re-enters ordinary
+locked admission. The same scheduler handles confirmed missing routes
+when the existing MTU policy actually requires a source-bound route.
+Spoof dependencies use the effective primary and alternate local receiver
+binds, not advertised NAT endpoints. No blind effect replay, fixed boot sleep, alternate
+source selection, or host-network rewrite is introduced. A known
+unresolved producer or conflicting reservation cannot authorize its
+consumer. Incomplete Link-local effects may coexist with continued
+independent recovery only after exact original intent, complete existing
+resource reservations, and shared durable State publication are verified
+under the original locks. Native/Spoof effect receipts and the existing
+managed carrier/IPsec journals remain the recovery authorities; no new
+ownership evidence or automatic clearance is inferred from isolation.
+Definite selected credential rejection before effects preserves the original
+reservation without stopping independent Links. Shared State, lock,
+persistence, protected-root and unclassified failures retain the stop
+boundary, including during preliminary reconciliation and retirement.
+
 ### Staged transport replacement
 
 State schema v10 adds `replacement_operations` to the canonical snapshot.

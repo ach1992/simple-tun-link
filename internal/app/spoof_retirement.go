@@ -30,8 +30,12 @@ func (e *Engine) retireSpoofCredentialLocked(ctx context.Context, id domain.Link
 		return stlerr.New(stlerr.CodeUnsupported, "spoof_retire", string(id), "spoof", "Spoof exact-owned material retirement host is unavailable")
 	}
 	if err := e.spoofRetirement.RetireAfterRemove(ctx, receipt.Link); err != nil {
-		return stlerr.Wrap(stlerr.CodeState, "spoof_retire", string(id), "spoof",
-			fmt.Sprintf("protected original retirement is incomplete (%v); verify owned service/TUN and retry stl link retire-spoof", err), err)
+		code := stlerr.CodeState
+		if scopedPreliminaryRestoreFailure(err) {
+			code = stlerr.CodeOf(err)
+		}
+		return stlerr.Wrap(code, "spoof_retire", string(id), "spoof",
+			"protected original retirement is incomplete; verify owned service/TUN and retry stl link retire-spoof", err)
 	}
 	after, err := e.store.Load(ctx)
 	if err != nil {

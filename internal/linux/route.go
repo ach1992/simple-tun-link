@@ -3,10 +3,16 @@ package linux
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
+	"syscall"
+
+	"github.com/ach1992/simple-tun-link/internal/hostaddress"
+	"golang.org/x/sys/unix"
 )
 
 // Route describes the kernel-selected path toward one concrete peer. Source is
@@ -82,6 +88,51 @@ func (r RouteResolver) ResolveFrom(ctx context.Context, peer, source netip.Addr)
 		return Route{}, fmt.Errorf("valid source address of the peer's family is required")
 	}
 	return r.resolve(ctx, peer, source)
+}
+
+// ResolveFromForReadiness uses the normal source-bound lookup. Only an
+// unsuccessful route command can require the native errno confirmation;
+// successful lookups and ordinary backend admission remain unchanged.
+func (r RouteResolver) ResolveFromForReadiness(ctx context.Context, peer, source netip.Addr) (Route, error) {
+	route, err := r.ResolveFrom(ctx, peer, source)
+	if err == nil {
+		return route, nil
+	}
+	var command *CommandError
+	if ctx.Err() == nil && source.Is4() && peer.Is4() &&
+		errors.As(err, &command) && command.ExitCode == 2 && !command.Canceled && !command.TimedOut {
+		// iproute2's exit status alone is not evidence of missing routes.
+		// Confirm the kernel's exact errno without parsing localized stderr.
+		if lookupErr := sourceRouteLookup(ctx, peer, source); errors.Is(lookupErr, unix.ENETUNREACH) {
+			return Route{}, errors.Join(err, &hostaddress.MissingSourceRoute{Source: source, Peer: peer})
+		}
+	}
+	return Route{}, err
+}
+
+func sourceRouteLookup(ctx context.Context, peer, source netip.Addr) error {
+	if !peer.Is4() || !source.Is4() {
+		return fmt.Errorf("IPv4 source route observation requires IPv4 endpoints")
+	}
+	dst, src := peer.As4(), source.As4()
+	attrs := appendNetlinkAttr(nil, unix.RTA_DST, dst[:])
+	attrs = appendNetlinkAttr(attrs, unix.RTA_SRC, src[:])
+	const seq uint32 = 1
+	message := make([]byte, unix.SizeofNlMsghdr+unix.SizeofRtMsg+len(attrs))
+	order := binary.NativeEndian
+	order.PutUint32(message[0:4], uint32(len(message)))
+	order.PutUint16(message[4:6], unix.RTM_GETROUTE)
+	order.PutUint16(message[6:8], unix.NLM_F_REQUEST)
+	order.PutUint32(message[8:12], seq)
+	base := unix.SizeofNlMsghdr
+	message[base], message[base+1], message[base+2] = unix.AF_INET, 32, 32
+	copy(message[base+unix.SizeofRtMsg:], attrs)
+	return exchangeRouteNetlink(ctx, message, seq, func(reply syscall.NetlinkMessage) (bool, error) {
+		if reply.Header.Type != unix.RTM_NEWROUTE || len(reply.Data) < unix.SizeofRtMsg {
+			return false, fmt.Errorf("unexpected source route reply")
+		}
+		return true, nil
+	})
 }
 
 func (r RouteResolver) resolve(ctx context.Context, peer, boundSource netip.Addr) (Route, error) {

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -143,8 +144,14 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 				inspect = quic.InspectJournalGeneration
 			}
 			actual, err := inspect(root, p, req.Link.WireGuard.ListenPort, quic.DefaultExecutable, g.MaterialNonce, expected)
-			if err != nil || actual != expected {
-				return nil, state.QUICCrashOperation{}, fmt.Errorf("committed QUIC protected generation differs")
+			if err != nil {
+				return nil, state.QUICCrashOperation{}, err
+			}
+			if actual.Executable != expected.Executable {
+				return nil, state.QUICCrashOperation{}, fmt.Errorf("committed QUIC shared executable differs")
+			}
+			if actual != expected {
+				return nil, state.QUICCrashOperation{}, stlerr.New(stlerr.CodeConflict, "quic_identity", string(req.Link.ID), "wireguard-quic", "committed QUIC protected generation differs")
 			}
 		}
 	}
@@ -224,7 +231,9 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 		s.QUICCrashOperations = append(s.QUICCrashOperations, op)
 		return nil
 	})
-	release()
+	if unlockErr := release(); unlockErr != nil && isRestoreAttempt(ctx) {
+		err = errors.Join(err, unlockErr)
+	}
 	if err != nil {
 		return nil, op, stlerr.Wrap(stlerr.CodeState, "quic_prepare", string(req.Link.ID), string(req.Link.Backend), "managed QUIC journal durability unverified; no host effect attempted", err)
 	}

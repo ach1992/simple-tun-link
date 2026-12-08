@@ -120,7 +120,7 @@ func (f *ipsecGenerationFixture) Run(_ context.Context, name string, args ...str
 		if f.wrongSource {
 			src = "192.0.2.99"
 		}
-		row = map[string]any{"dst": f.profile.Link.Underlay.Peer.String(), "dev": "eth0", "prefsrc": src, "mtu": 1500}
+		row = map[string]any{"dst": f.profile.Link.Underlay.Peer.String(), "dev": "eth0", "from": src, "mtu": 1500}
 	case name == "ip" && slices.Contains(args, "link") && args[len(args)-1] == "eth0":
 		row = map[string]any{"ifindex": 2, "ifname": "eth0", "mtu": 1500}
 	case name == "ip" && slices.Contains(args, "link") && args[len(args)-1] == f.profile.InterfaceName:

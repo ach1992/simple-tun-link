@@ -14,6 +14,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 func managedGuardFixture(t *testing.T) (*Managed, *guardTestRunner, domain.Link, context.Context, *int) {
@@ -137,5 +138,31 @@ func TestManagedGuardRequiresRealDurableJournalAndQuarantinesUnknownCreate(t *te
 	}
 	if _, err := m.RemoveGuard(deleted, link); err == nil || *calls != 1 {
 		t.Fatal("failed create minted guard deletion authority")
+	}
+}
+
+type failedGuardStateRead struct {
+	state.Store
+	failure error
+}
+
+func (s failedGuardStateRead) Load(context.Context) (state.Snapshot, error) {
+	return state.Snapshot{}, s.failure
+}
+
+func TestManagedGuardSharedStateFailureStopsAdmission(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	m, _, link, ctx, calls := managedGuardFixture(t)
+	failure := errors.New("fixture shared State read failure")
+	m.store = failedGuardStateRead{m.store, failure}
+	if _, err := m.Begin(ctx, link, nil); stlerr.CodeOf(err) != stlerr.CodeState || !errors.Is(err, failure) {
+		t.Fatal("Begin lost shared State failure", err)
+	}
+	if err := m.Preflight(ctx, link, false); stlerr.CodeOf(err) != stlerr.CodeState || !errors.Is(err, failure) {
+		t.Fatal("sibling guard admission lost shared State failure", err)
+	}
+	if _, err := m.EnsureGuard(ctx, link); stlerr.CodeOf(err) != stlerr.CodeState || !errors.Is(err, failure) || *calls != 0 {
+		t.Fatal("guard mutation allowed after shared State failure", err)
 	}
 }

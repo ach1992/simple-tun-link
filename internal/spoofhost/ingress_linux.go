@@ -40,12 +40,10 @@ func ingressRules(link domain.Link) ([]managedIngress, error) {
 	if link.Spoof.IngressInterface == "" {
 		return nil, errors.New("managed Spoof ingress requires explicit --ingress-device")
 	}
-	local := receiveBindEndpoint(link)
-	other, err := domain.ParseSpoofAlternates(link.Spoof.BindAlternates, local)
+	endpoints, err := link.SpoofReceiveBindings()
 	if err != nil {
 		return nil, err
 	}
-	endpoints := append([]netip.AddrPort{local}, other...)
 	names := []string{"udp", "icmp", "tcp", "gre", "ipip", "proto58", "l2tpv3"}
 	outer := link.Spoof.OuterProtocol
 	if outer != "" && outer != "auto" {

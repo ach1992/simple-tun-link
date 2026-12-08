@@ -12,6 +12,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // Managed is the fixed production nft adapter used by the canonical managed
@@ -58,7 +59,7 @@ func (m *Managed) Begin(ctx context.Context, link domain.Link, prior *state.QUIC
 	s := &managedScope{link: link, boot: boot, ns: ns}
 	snapshot, err := m.store.Load(ctx)
 	if err != nil {
-		return nil, err
+		return nil, stlerr.Wrap(stlerr.CodeState, "quic_guard_admission", string(link.ID), "wireguard-quic", "cannot verify shared QUIC guard State", err)
 	}
 	record, present := snapshot.Find(link.ID)
 	if prior != nil {
@@ -67,14 +68,14 @@ func (m *Managed) Begin(ctx context.Context, link domain.Link, prior *state.QUIC
 		}
 		bound, ok := core.QUICGenerationFromContext(ctx)
 		if !present || record.Desired != link || record.QUICGeneration != *prior || !ok || bound != *prior {
-			return nil, fmt.Errorf("managed QUIC guard original owner changed")
+			return nil, stlerr.New(stlerr.CodeState, "quic_guard_admission", string(link.ID), "wireguard-quic", "managed QUIC guard original owner changed")
 		}
 		if prior.KernelBootID == boot && prior.NetworkNS != ns {
 			return nil, fmt.Errorf("managed QUIC original network namespace changed")
 		}
 		s.prior = *prior
 	} else if present {
-		return nil, fmt.Errorf("managed QUIC guard cannot replace a committed owner")
+		return nil, stlerr.New(stlerr.CodeState, "quic_guard_admission", string(link.ID), "wireguard-quic", "managed QUIC guard cannot replace a committed owner")
 	}
 	return context.WithValue(ctx, managedScopeKey{}, s), nil
 }
@@ -86,11 +87,11 @@ func (m *Managed) scope(ctx context.Context, link domain.Link) (*managedScope, e
 	}
 	snapshot, err := m.store.Load(ctx)
 	if err != nil {
-		return nil, err
+		return nil, stlerr.Wrap(stlerr.CodeState, "quic_guard_admission", string(link.ID), "wireguard-quic", "cannot verify shared QUIC guard State", err)
 	}
 	actual, found := snapshot.FindQUICCrashOperation(link.ID)
 	if !found || !reflect.DeepEqual(actual, op) {
-		return nil, fmt.Errorf("managed QUIC guard durable journal changed")
+		return nil, stlerr.New(stlerr.CodeState, "quic_guard_admission", string(link.ID), "wireguard-quic", "managed QUIC guard durable journal changed")
 	}
 	origin := op.Nonce
 	if op.Managed.HadCommittedLink {
@@ -180,7 +181,7 @@ func (m *Managed) Preflight(ctx context.Context, link domain.Link, guardPresent 
 	}
 	snapshot, err := m.store.Load(ctx)
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "quic_guard_admission", string(link.ID), "wireguard-quic", "cannot verify protected carrier sibling State", err)
 	}
 	ws, qs, err := linux.VerifiedManagedWGIngressSiblings(ctx, m.runner, snapshot, link.ID)
 	if err != nil {

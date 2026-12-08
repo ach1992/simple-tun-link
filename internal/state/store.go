@@ -247,7 +247,7 @@ func (s *FileStore) Load(ctx context.Context) (Snapshot, error) {
 	return s.loadUnlocked()
 }
 
-func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) error {
+func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) (resultErr error) {
 	if mutate == nil {
 		return fmt.Errorf("state mutate function is required")
 	}
@@ -258,7 +258,13 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) er
 	if err != nil {
 		return err
 	}
-	defer lock.release()
+	defer func() {
+		if unlockErr := lock.release(); unlockErr != nil {
+			// A successful publication followed by a failed lock release
+			// must not be mistaken for a definitely unapplied write.
+			resultErr = errors.Join(resultErr, &PublicationError{Cause: unlockErr})
+		}
+	}()
 
 	snapshot, err := s.loadUnlocked()
 	if err != nil {

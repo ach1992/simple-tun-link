@@ -70,3 +70,48 @@ func OpenProtected(root string, create bool) (int, error) {
 	}
 	return fd, nil
 }
+
+// SameDirectory compares held directory descriptors, not merely pathnames.
+func SameDirectory(first, second int) bool {
+	return VerifySameDirectory(first, second) == nil
+}
+
+// VerifySameDirectory distinguishes positive directory identity drift from an
+// unavailable descriptor observation. The caller determines the error scope.
+func VerifySameDirectory(first, second int) error {
+	var a, b unix.Stat_t
+	if err := unix.Fstat(first, &a); err != nil {
+		return fmt.Errorf("held directory inspection failed: %w", err)
+	}
+	if err := unix.Fstat(second, &b); err != nil {
+		return fmt.Errorf("current directory inspection failed: %w", err)
+	}
+	if a.Mode&unix.S_IFMT != unix.S_IFDIR || b.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		a.Dev != b.Dev || a.Ino != b.Ino || a.Mode != b.Mode || a.Uid != b.Uid {
+		return ErrEntryConflict
+	}
+	return nil
+}
+
+// ReopenSharedParent reattests the canonical protected root and backend
+// parent before a reader attributes failure to only one selected child.
+// The caller owns the returned descriptor. No directory is created.
+func ReopenSharedParent(root, backend string, heldRoot, heldParent int) (int, error) {
+	fresh, err := OpenProtected(root, false)
+	if err != nil {
+		return -1, fmt.Errorf("shared protected root unavailable: %w", err)
+	}
+	defer unix.Close(fresh)
+	if !SameDirectory(heldRoot, fresh) {
+		return -1, fmt.Errorf("shared protected root changed")
+	}
+	parent, err := OpenOwnedPrivateDir(fresh, backend, false)
+	if err != nil {
+		return -1, fmt.Errorf("shared credential parent unavailable: %w", err)
+	}
+	if !SameDirectory(heldParent, parent) {
+		unix.Close(parent)
+		return -1, fmt.Errorf("shared credential parent changed")
+	}
+	return parent, nil
+}

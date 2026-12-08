@@ -1,6 +1,9 @@
 package wss
 
 import (
+	"context"
+	"github.com/ach1992/simple-tun-link/internal/credentials"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,5 +166,121 @@ func TestWSSRetirementBindsExactOriginalFilesAndPartialDeletion(t *testing.T) {
 	}
 	if absent, err := TLSAbsent(root, link); err != nil || !absent {
 		t.Fatalf("TLS still present: %v", err)
+	}
+}
+
+func TestWSSOriginalIdentityDistinguishesSelectedAndSharedAbsence(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := wssTestLink()
+	link.Backend = domain.BackendWireGuardWSS
+	link.WSS = domain.WSSOptions{Role: "listen", TCPPort: 59443, TLSServerName: "198.51.100.21"}
+	listen, dial, err := GeneratePair(link.ID, "198.51.100.21")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listen.Clear()
+	defer dial.Clear()
+	if err := Stage(root, link, listen); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(root, "credentials", "wss")
+	private := filepath.Join(parent, string(link.ID))
+	if err := WritePrivateNoReplace(filepath.Join(private, "restrictions.yaml"), []byte("original-policy\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(private, "authorization-token"), filepath.Join(private, "retained-original")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); stlerr.CodeOf(err) != stlerr.CodeConflict {
+		t.Fatalf("selected file absence not scoped: %v", err)
+	}
+	if err := os.Rename(private, private+"-retained"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); stlerr.CodeOf(err) != stlerr.CodeConflict {
+		t.Fatalf("selected directory absence not scoped: %v", err)
+	}
+	if err := os.Rename(parent, parent+"-retained"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); err == nil || stlerr.CodeOf(err) == stlerr.CodeConflict {
+		t.Fatalf("shared parent failure wrongly scoped: %v", err)
+	}
+}
+
+func TestWSSFingerprintReattestsSharedParentOnSuccess(t *testing.T) {
+	for _, mode := range []string{"shared_parent", "selected_directory"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			link := wssTestLink()
+			link.Backend = domain.BackendWireGuardWSS
+			link.WSS = domain.WSSOptions{Role: "listen", TCPPort: 59443, TLSServerName: "198.51.100.21"}
+			listen, dial, err := GeneratePair(link.ID, "198.51.100.21")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listen.Clear()
+			defer dial.Clear()
+			if err := Stage(root, link, listen); err != nil {
+				t.Fatal(err)
+			}
+			parent := filepath.Join(root, "credentials", "wss")
+			private := filepath.Join(parent, string(link.ID))
+			if err := WritePrivateNoReplace(filepath.Join(private, "restrictions.yaml"), []byte("fixture-policy\n")); err != nil {
+				t.Fatal(err)
+			}
+			want := stlerr.CodeState
+			target := parent
+			if mode == "selected_directory" {
+				target = private
+				want = stlerr.CodeConflict
+			}
+			reads := 0
+			got, err := captureFileIdentity(root, link, func(fd int, name string) ([]byte, error) {
+				raw, err := credentials.ReadPrivateFile(fd, name)
+				if err != nil {
+					return nil, err
+				}
+				reads++
+				if reads == 5 {
+					if err := os.Rename(target, target+"-retained"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(target, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return raw, nil
+			})
+			if reads != 5 || stlerr.CodeOf(err) != want || got.Certificate != "" {
+				t.Fatalf("wrong fingerprint scope: reads=%d err=%v", reads, err)
+			}
+		})
+	}
+}
+
+func TestWSSSiblingGuardStateFailureRetainsSharedClassification(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The canonical reader must fail, not reinterpret a malformed State as
+	// an empty collection of sibling guards.
+	if err := os.WriteFile(filepath.Join(root, "state.json"), []byte("invalid fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := Host{StateRoot: root}
+	_, _, err := h.verifiedSiblingGuards(context.Background(), wssTestLink().ID)
+	if stlerr.CodeOf(err) != stlerr.CodeState {
+		t.Fatal("shared sibling State classified as local", err)
 	}
 }

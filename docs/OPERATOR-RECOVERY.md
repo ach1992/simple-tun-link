@@ -218,7 +218,18 @@ failure without taking additional network authority.
    `stl link restore --all` invokes the same Engine and reports completed
    count plus validated **per-Link failure reason, next action and stage**
    where evidence exists. It does not silently ignore failed siblings.
-   Unrecoverable shared-state or rollback failure stops the batch.
+   Shared State/lock/persistence uncertainty or an unclassified effect stops
+   the batch. A failed operation with its exact committed prior owner and
+   complete durable resource reservation verified can remain unresolved
+   without preventing independent Links from restoring. Its original
+   recovery requirements still apply, and affected dependent Links are
+   not started. A nonzero exit with completed siblings is partial success,
+   not authorization to erase a journal. For a missing committed local
+   endpoint before effects, Restore observes local address assignment
+   events within its configured operation budget; it neither selects a
+   different local endpoint nor modifies network configuration. L2TPv3
+   errors may additionally include the secret-free initiating stage and
+   reason in `error.evidence` alongside the separate rollback outcome.
 6. For IPsec/XFRM, run `stl doctor ipsec --json` first to inspect
    native-exclusive service prerequisites. When **not** admitted, the
    operational backend stays unregistered and status/diagnosis is blocked.

@@ -42,7 +42,7 @@ func (e *Engine) advanceIPsecXFRMPhase(ctx context.Context, p ipsec.Profile, fro
 	if !state.IPsecXFRMNextPhase(from, to) {
 		return fmt.Errorf("invalid XFRM phase transition")
 	}
-	return e.store.Update(ctx, func(s *state.Snapshot) error {
+	err := e.store.Update(ctx, func(s *state.Snapshot) error {
 		journal, ok := s.FindIPsecXFRMOperation(p.Link.ID)
 		if !ok || journal.Intent != p.Link || journal.Phase != from {
 			return fmt.Errorf("XFRM staged/committed ownership changed")
@@ -82,6 +82,10 @@ func (e *Engine) advanceIPsecXFRMPhase(ctx context.Context, p ipsec.Profile, fro
 		}
 		return fmt.Errorf("XFRM journal disappeared")
 	})
+	if err != nil && isRestoreAttempt(ctx) {
+		return &sharedRestoreFailure{cause: stlerr.Wrap(stlerr.CodeState, "restore", string(p.Link.ID), "ipsec", "IPsec journal publication unverified", err)}
+	}
+	return err
 }
 
 // ReconcileIPsecXFRM safely aborts an incomplete owned XFRM creation.

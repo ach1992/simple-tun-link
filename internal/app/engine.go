@@ -16,6 +16,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/linktuning"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -63,6 +64,8 @@ type Engine struct {
 	restorePersistence            RestorePersistence
 	restoreExecutable             string
 	restoreModules                func(context.Context, domain.Link) error
+	restoreAddressWait            func(context.Context, netip.Addr) error
+	restoreRouteWait              func(context.Context, hostaddress.MissingSourceRoute) error
 	// Trusted current kernel lifetime source. Tests in package app can
 	// inject deterministic boot transitions; production has no override.
 	kernelBootID    func() (string, error)
@@ -141,6 +144,19 @@ func (e *Engine) SetQueueIO(io linktuning.QueueIO) {
 // never while browsing a menu or creating/removing Links.
 func (e *Engine) SetRestoreModuleBootstrap(fn func(context.Context, domain.Link) error) {
 	e.restoreModules = fn
+}
+
+// SetRestoreAddressWait wires a read-only local address readiness observer.
+// Only a positively identified, pre-effect missing committed address is
+// eligible. The normal Engine admission is repeated after readiness.
+func (e *Engine) SetRestoreAddressWait(fn func(context.Context, netip.Addr) error) {
+	e.restoreAddressWait = fn
+}
+
+// SetRestoreRouteWait wires passive observation of a positively missing
+// source-policy route that the selected backend actually needs for Restore.
+func (e *Engine) SetRestoreRouteWait(fn func(context.Context, hostaddress.MissingSourceRoute) error) {
+	e.restoreRouteWait = fn
 }
 
 // SetIPsecRetirementStore installs the local, protected credential backend for
@@ -917,7 +933,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	if err != nil {
 		return Result{}, stlerr.Wrap(stlerr.CodeState, string(request.Operation), string(link.ID), string(link.Backend), "cannot lock Link resources", err)
 	}
-	defer resourceRelease()
+	defer func() {
+		if unlockErr := resourceRelease(); unlockErr != nil && isRestoreAttempt(ctx) {
+			err = stlerr.Wrap(stlerr.CodeState, string(request.Operation), string(link.ID), string(link.Backend), "cannot release Link resource locks", errors.Join(err, unlockErr))
+		}
+	}()
 
 	// Resource locks can wait behind another Link operation. Refresh observed and
 	// persisted state after acquiring them so stale plans cannot silently claim a
@@ -1126,7 +1146,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 					return Result{}, fmt.Errorf("current-boot QUIC replacement cannot be adopted")
 				}
 				vacant, err := quicRuntime.QUICHostVacant(ctx, link)
-				if err != nil || !vacant {
+				if err != nil {
+					return Result{}, fmt.Errorf("QUIC post-reboot host vacancy unverified: %w", err)
+				}
+				if !vacant {
 					return Result{}, fmt.Errorf("QUIC post-reboot host vacancy unverified")
 				}
 			} else if index.QUICOriginalIfIndex() != prior.QUICGeneration.WGIfIndex {
@@ -1273,8 +1296,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 		original, err := e.wssRetirement.CaptureIdentity(ctx, link)
 		if err != nil {
-			return Result{}, stlerr.Wrap(stlerr.CodeState, "wss_identity", string(link.ID), "wireguard-wss",
-				"cannot verify original WSS credential contents", err)
+			return Result{}, contextualize(err, stlerr.CodeState, "wss_identity", link,
+				"cannot verify original WSS credential contents")
 		}
 		if original != prior.WSSFiles {
 			return Result{}, stlerr.New(stlerr.CodeConflict, "wss_identity", string(link.ID), "wireguard-wss",
@@ -1381,6 +1404,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	preserveIPsecMTU := retainedIPsecIndex > 0 && localTransition &&
 		prior.Desired == link && !requiresIPsecDevice && !requiresVICILoad
 	var preparedIPsecReapply state.IPsecReapplyOperation
+	var preparedXFRMNonce string
 	if reapplyIPsec {
 		// If preparation or a later effect fails, retain the exact journal
 		// and expose only a safe, phase-specific recovery direction.
@@ -1479,8 +1503,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 					return fmt.Errorf("restored XFRM device lacks committed owner journal")
 				}
 			}
+			preparedXFRMNonce = hex.EncodeToString(nonce[:])
 			s.IPsecXFRMOperations = append(s.IPsecXFRMOperations, state.IPsecXFRMOperation{
-				Intent: link, Nonce: hex.EncodeToString(nonce[:]), Phase: state.IPsecXFRMPrepared})
+				Intent: link, Nonce: preparedXFRMNonce, Phase: state.IPsecXFRMPrepared})
 			return nil
 		}); err != nil {
 			return Result{}, stlerr.New(stlerr.CodeState, "ipsec_xfrm", string(link.ID), "ipsec",
@@ -1576,6 +1601,48 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			return Result{}, contextualize(err, stlerr.CodeState,
 				string(request.Operation), link, "MASQUE durable pre-effect journal unavailable")
 		}
+	}
+	// Managed adapters already reserve the full per-Link resources before
+	// Apply. Reuse their exact journals rather than invent a second
+	// recovery protocol or authorize retries of unresolved effects.
+	if isRestoreAttempt(ctx) && request.Operation == backend.OperationEnsure && prior.Desired == link {
+		defer func() {
+			if err == nil {
+				return
+			}
+			ev := evidence
+			if actual := stlerr.EvidenceOf(err); actual != nil {
+				ev = *actual
+			}
+			switch {
+			case preparedWSS.Nonce != "":
+				err = e.settleReservedRestoreFailure(ctx, postPreparePrior, resources, preparedWSS.Resources, err, ev, func(s state.Snapshot) bool {
+					op, exists := s.FindWSSCrashOperation(link.ID)
+					return exists && sameWSSCrashOperation(op, preparedWSS)
+				})
+			case preparedQUIC.Managed != nil:
+				err = e.settleReservedRestoreFailure(ctx, prior, resources, preparedQUIC.Resources, err, ev, func(s state.Snapshot) bool {
+					op, exists := s.FindQUICCrashOperation(link.ID)
+					return exists && sameQUICOperation(op, preparedQUIC)
+				})
+			case preparedMASQUE.Nonce != "":
+				err = e.settleReservedRestoreFailure(ctx, prior, resources, preparedMASQUE.Resources, err, ev, func(s state.Snapshot) bool {
+					return masqueJournalMatches(s, link.ID, preparedMASQUE)
+				})
+			case preparedIPsecReapply.Nonce != "":
+				err = e.settleReservedRestoreFailure(ctx, prior, resources, prior.OwnedResources, err, ev, func(s state.Snapshot) bool {
+					op, exists := s.FindIPsecReapplyOperation(link.ID)
+					// IPsec phases legitimately advance during backend Apply.
+					// Compare the original nonce/intent and all other fields.
+					expected := preparedIPsecReapply
+					expected.Phase = op.Phase
+					device, creating := s.FindIPsecXFRMOperation(link.ID)
+					return exists && op == expected &&
+						creating == (preparedXFRMNonce != "") &&
+						(!creating || (device.Nonce == preparedXFRMNonce && device.Intent == link))
+				})
+			}
+		}()
 	}
 	var preparedLocal state.LocalHostOperation
 	if observer, ok := impl.(backend.LocalRecoveryObserver); ok && state.SupportsLocalHostRecovery(link.Backend) {
@@ -1775,8 +1842,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if errors.Is(mtuErr, backend.ErrIndeterminateHostEffect) {
 				undo = nil
 			}
-			return stlerr.Wrap(stlerr.CodeApply, "managed_mtu", string(link.ID), string(link.Backend),
-				"managed MTU could not be safely applied and verified", mtuErr)
+			return contextualize(mtuErr, stlerr.CodeApply, "managed_mtu", link,
+				"managed MTU could not be safely applied and verified")
 		}
 		return nil
 	}
@@ -2066,7 +2133,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, evidence.Stage, evidence.HostMutation,
 				stlerr.Wrap(stlerr.CodeState, string(request.Operation), string(link.ID), string(link.Backend), "cannot lock restore persistence", lockErr))
 		}
-		defer persistenceRelease()
+		defer func() {
+			if unlockErr := persistenceRelease(); unlockErr != nil && isRestoreAttempt(ctx) {
+				err = stlerr.Wrap(stlerr.CodeState, string(request.Operation), string(link.ID), string(link.Backend), "cannot release restore persistence lock", errors.Join(err, unlockErr))
+			}
+		}()
 
 		if request.Operation == backend.OperationEnsure {
 			// The canonical persistence manager owns the actual dispatch

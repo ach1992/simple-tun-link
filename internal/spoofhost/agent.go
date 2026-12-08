@@ -116,15 +116,7 @@ func newAgent(root string, link domain.Link, material Material, bind func(*carri
 		status: RuntimeStatus{SchemaVersion: 1, LinkID: link.ID, PID: os.Getpid(), State: "WAITING_FOR_PEER", PrivateL3Status: "UNVERIFIED"}}
 }
 func (a *Agent) localEndpoint() netip.AddrPort {
-	bind := a.link.Spoof.BindIPv4
-	if !bind.IsValid() {
-		bind = a.link.Underlay.Local
-	}
-	port := a.link.Spoof.BindPort
-	if port == 0 {
-		port = a.link.Spoof.ListenPort
-	}
-	return netip.AddrPortFrom(bind, port)
+	return a.link.SpoofReceiveBind()
 }
 func (a *Agent) peerEndpoint() netip.AddrPort {
 	return netip.AddrPortFrom(a.link.Underlay.Peer, a.link.Spoof.PeerPort)
@@ -135,9 +127,8 @@ func (a *Agent) peerEndpoints() []netip.AddrPort {
 	return append([]netip.AddrPort{primary}, more...)
 }
 func (a *Agent) localEndpoints() []netip.AddrPort {
-	primary := a.localEndpoint()
-	more, _ := domain.ParseSpoofAlternates(a.link.Spoof.BindAlternates, primary)
-	return append([]netip.AddrPort{primary}, more...)
+	endpoints, _ := a.link.SpoofReceiveBindings()
+	return endpoints
 }
 func (a *Agent) advertisedLocalEndpoints() []netip.AddrPort {
 	primary := netip.AddrPortFrom(a.link.Underlay.Local, a.link.Spoof.ListenPort)

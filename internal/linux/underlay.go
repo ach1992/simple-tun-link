@@ -94,7 +94,16 @@ func ResolveConfiguredUnderlay(ctx context.Context, routes interface {
 	var suggested Route
 	var routeErr error
 	if routes != nil {
-		suggested, routeErr = routes.Resolve(ctx, peer)
+		// Query the committed source when the resolver supports it.
+		// The resulting outgoing device is still only advisory: ingress
+		// ownership must agree with the independently inventoried endpoint.
+		if bound, ok := routes.(interface {
+			ResolveFrom(context.Context, netip.Addr, netip.Addr) (Route, error)
+		}); ok {
+			suggested, routeErr = bound.ResolveFrom(ctx, peer, local)
+		} else {
+			suggested, routeErr = routes.Resolve(ctx, peer)
+		}
 	}
 	endpoints, err := ListLocalIPv4Endpoints(ctx, runner)
 	if err != nil {

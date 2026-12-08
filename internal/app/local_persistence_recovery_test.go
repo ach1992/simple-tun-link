@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
+	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -386,5 +387,111 @@ func TestLocalPersistenceInternalFailureAccountsForActualEffects(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Exercise the real State writer and canonical preliminary journal sweep.
+// A second reservation that never dispatched is safe to clear independently,
+// but not after shared restore-unit persistence cannot be reconciled.
+func TestRestorePreliminaryPersistenceStopsBeforeNextJournal(t *testing.T) {
+	for _, mode := range []string{"unresolved", "verified", "link_local", "unresolved_after_ordinary"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			root, unitDir := t.TempDir(), t.TempDir()
+			runner := &persistenceSystemctlFixture{}
+			manager := linux.SystemdPersistence{Runner: runner, UnitDir: unitDir, VerifyExecutable: func(string) error { return nil }, VerifyUnitPath: func(string) error { return nil }}
+			b := &localJournalBackend{fakeBackend: newFakeBackend()}
+			reg, err := backend.NewRegistry(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := state.NewFileStore(root)
+			e, err := NewWithRestorePersistence(reg, store, state.NewLockManager(root), manager, "/usr/local/bin/stl")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.EnableLocalEffectTracking()
+			e.localHostBootID = func() (string, error) { return localBootA, nil }
+			committed := linkFor(t, "persistence-committed", "10.98.96.0/31", "10.98.96.1/31")
+			if _, err := e.Ensure(ctx, committed); err != nil {
+				t.Fatal(err)
+			}
+			baseline, err := manager.ObserveRestorePersistence(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			applies := b.applyCount
+			a := linkFor(t, "persistence-first", "10.98.94.0/31", "10.98.94.1/31")
+			z := linkFor(t, "persistence-later", "10.98.95.0/31", "10.98.95.1/31")
+			a.ID = domain.LinkID("lnk_" + strings.Repeat("1", 32))
+			z.ID = domain.LinkID("lnk_" + strings.Repeat("f", 32))
+			if mode == "unresolved_after_ordinary" {
+				a.ID, z.ID = z.ID, a.ID
+			}
+			// Prepare and advance through the normal journal/effect writer.
+			prepare := func(l domain.Link) state.LocalHostOperation {
+				t.Helper()
+				claims := []domain.ResourceClaim{{Kind: domain.ResourceInterface, Key: l.DisplayName}}
+				vacancy, err := backend.MakeLocalRecoverySnapshot(true, 0, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				op, err := e.prepareLocalHostOperation(ctx, backend.Request{Operation: backend.OperationEnsure, Link: l}, state.LinkRecord{}, claims, vacancy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return op
+			}
+			first := prepare(a)
+			first, err = e.markLocalHostIssuing(ctx, first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := first
+			next.EffectSequence = 1
+			next.EffectActive = true
+			next.EffectStage = "interface_create"
+			if mode != "link_local" {
+				next.EffectStage = "restore_persistence"
+				next.PersistenceBefore = baseline
+				next.PersistenceUncertain = true
+			}
+			if err := e.publishLocalEffect(ctx, &first, next); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "verified" {
+				// A new verified boot plus exact original persistence and vacancy.
+				e.localHostBootID = func() (string, error) { return localBootB, nil }
+			} else if mode != "link_local" {
+				// A new kernel is not proof of persistent unit settlement.
+				e.localHostBootID = func() (string, error) { return localBootB, nil }
+				if err := manager.RemoveRestore(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			later := prepare(z)
+			before := mustState(t, store)
+			_, err = e.RestoreAll(ctx)
+			after := mustState(t, store)
+			_, laterPresent := after.FindLocalHostOperation(later.Intent.ID)
+			_, firstPresent := after.FindLocalHostOperation(first.Intent.ID)
+			switch mode {
+			case "verified":
+				if err != nil || firstPresent || laterPresent {
+					t.Fatal("verified settlement failed", err)
+				}
+			case "link_local":
+				if err == nil || !firstPresent || laterPresent {
+					t.Fatal("ordinary unresolved Link-local receipt prevented independent clearance", err)
+				}
+			default:
+				if stlerr.CodeOf(err) != stlerr.CodeState || !reflect.DeepEqual(before.LocalHostOperations, after.LocalHostOperations) {
+					t.Fatalf("shared persistence did not stop before later journal clearance: first=%t later=%t err=%v", firstPresent, laterPresent, err)
+				}
+			}
+			if b.applyCount != applies || !reflect.DeepEqual(before.Links, after.Links) {
+				t.Fatal("uncommitted journal replayed or committed intent changed")
+			}
+		})
 	}
 }
