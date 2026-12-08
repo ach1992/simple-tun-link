@@ -4,12 +4,14 @@ package systemdunit
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,12 +31,32 @@ func (p *ProcessPin) Exited() (bool, error) {
 	if p == nil || p.fd < 0 {
 		return false, errors.New("original helper process pin unavailable")
 	}
-	fds := []unix.PollFd{{Fd: int32(p.fd), Events: unix.POLLIN}}
-	n, err := unix.Poll(fds, 0)
-	if err != nil || n > 1 || fds[0].Revents & ^int16(unix.POLLIN|unix.POLLHUP) != 0 {
-		return false, errors.New("helper process lifetime unverified")
+	return pollProcessExited(p.fd, unix.Poll)
+}
+
+// A signal can interrupt ppoll even with a zero timeout and a live pidfd.
+// Repeat only that interrupted read-only syscall, not a failed identity
+// check or a lifecycle operation. Each call starts with fresh revents.
+func pollProcessExited(fd int, poll func([]unix.PollFd, int) (int, error)) (bool, error) {
+	for {
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, err := poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			reason := "poll_failed"
+			var errno unix.Errno
+			if errors.As(err, &errno) {
+				reason = "errno_" + strconv.FormatUint(uint64(errno), 10)
+			}
+			return false, stlerr.WithInitiatingFailure(fmt.Errorf("helper process lifetime unverified: %w", err), "helper_pidfd_poll", reason)
+		}
+		if n > 1 || fds[0].Revents & ^int16(unix.POLLIN|unix.POLLHUP) != 0 {
+			return false, stlerr.WithInitiatingFailure(errors.New("helper process lifetime unverified"), "helper_pidfd_poll", "unexpected_poll_result")
+		}
+		return n == 1 && fds[0].Revents&int16(unix.POLLIN|unix.POLLHUP) != 0, nil
 	}
-	return n == 1 && fds[0].Revents&int16(unix.POLLIN|unix.POLLHUP) != 0, nil
 }
 
 func (p *ProcessPin) Alive() bool {
@@ -111,8 +133,11 @@ func PinHelperProcess(pid int, executable string, args []string, cgroup string) 
 			matches++
 		}
 	}
-	if matches != 1 || !pin.Alive() {
+	if matches != 1 {
 		return nil, errors.New("helper process generation changed")
+	}
+	if exited, err := pin.Exited(); err != nil || exited {
+		return nil, errors.Join(errors.New("helper process generation changed"), err)
 	}
 	ok = true
 	return pin, nil

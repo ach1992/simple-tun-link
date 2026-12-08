@@ -612,13 +612,10 @@ measurement of peer traffic.
 ### Pause, resume and restart (local activation)
 
 The GRE and IPIP adapters (Native, FOU and GUE), native L2TPv3 Direct-IP,
-native WireGuard, IPsec ESP/NAT-T, managed WSS and managed MASQUE H2/H3 implement this transition. Other
-backends currently expose `local_activation_supported:
-false`; do not emulate the transition with arbitrary interface or service
-commands. The menu exposes actions only where the adapter implements them.
+native WireGuard, IPsec ESP/NAT-T, managed WSS/QUIC, MASQUE H2/H3 and Spoof Direct TUN implement this transition. Do not emulate it with arbitrary interface or service commands. The menu exposes actions only where the adapter implements them.
 
 - **Pause:** bring the exact owned native interface administratively down,
-  stop the exact owned MASQUE helper, or verify absence; retain the committed configuration, resource claims,
+  stop the exact owned MASQUE or Spoof helper, or verify absence; retain the committed configuration, resource claims,
   and pairing identity, and persist local paused intent. Repeat Pause to
   correct verified local drift. No peer change.
 - **Resume:** explicitly reconcile the selected saved local configuration
@@ -626,7 +623,7 @@ commands. The menu exposes actions only where the adapter implements them.
   on committed success. Repeated Resume of an active healthy Link is
   idempotent.
 - **Restart:** an explicit down/up transition on the same verified owned
-  native interface, a stop/start of the exact managed MASQUE helper, or
+  native interface, a stop/start of the exact managed MASQUE or Spoof helper, or
   reconciliation of absent resources from saved intent.
   Restart of a paused Link is rejected; Resume is the explicit choice.
   It may interrupt traffic. It is not a peer restart or pairing reset.
@@ -666,6 +663,15 @@ protected material and executable identity, and exact verified guard
 handles. Only a guard created and attested in the retained transaction
 may update those handles. A later explicit Resume may be requested
 after recovery. The existing cold-boot recovery remains distinct.
+
+Spoof Pause stops and collects only the selected transient helper and its
+nonpersistent TUN and removes its managed ingress delta. Saved intent, exact
+claims, protected material, peer binding, path history, adaptive MTU policy
+and local TX queue policy remain committed. Restore skips paused intent.
+Resume creates the local original helper/TUN from saved configuration; peer
+connectivity is not required for local success. Restart stops the selected
+owned invocation and starts a new one. A changed or uncertain generation
+retains the existing recovery journal rather than adopting another runtime.
 
 IPsec uses the same local administrative transition on the exact owned XFRM
 interface. Pause retains the protected PSK, scoped VICI connection and
@@ -739,7 +745,7 @@ Spoof Direct TUN also uses a live, verified original helper-owned interface
 for queue changes without changing its adaptive MTU or carrier settings.
 Its helper reads committed local queue policy on TUN creation; the
 publication/startup lock prevents automatic recreation from racing a
-selected policy edit. This does not add Spoof Pause/Resume capability.
+selected policy edit. Paused Spoof queue edits save the policy for explicit Resume without starting the helper.
 If local repair is necessary, the normal lifecycle and dependent-Link
 checks still apply. MASQUE H2/H3 applies the setting through its helper;
 a changed active policy can recreate the helper and TUN, changing its
@@ -864,6 +870,18 @@ false`, `connectivity: "not_measured"`, and ownership-verified
 of absence; an observed administrative-up interface alone is not operational
 verification. This allows consumers to recognize interrupted transitions
 without treating a failed status as healthy or launching peer probes.
+For Spoof, an observed `local_activation.state: up` is based on the
+exact committed claims, original helper invocation and exclusive private
+TUN descriptor, not a peer response or an inferred interface name.
+The interface name is the committed `link.throughput_interface` in that
+same status envelope; use its observed ifindex together with
+`link.provider_identity` and `saved_observation_consistency`. This is a
+point-in-time witness, not a persistent kernel generation token. Peer
+reports require the same current helper invocation ID, PID and freshness.
+A report from a pre-upgrade helper without the invocation ID is unverified
+peer evidence; this does not disable its tunnel or invalidate local ownership. A
+pending local-host recovery yields a typed error and unknown local
+activation rather than positive attachment or passive traffic evidence.
 Single-Link diagnose and throughput reject paused intent with
 `link_paused`; all-Link diagnostics report blocked paused entries
 without initiating their peer probes. A blocked dependency transition

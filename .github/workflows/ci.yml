@@ -105,6 +105,11 @@ jobs:
             mount -t sysfs sysfs /sys
             STL_SPOOF_STARTUP_ACCEPTANCE=1 "$1" -test.run "^TestPrivilegedSpoofTUNReadinessWaitsForPeerRoute$" -test.v
           ' bash "$fixture/spoofhost.test"
+          go test -race -c -o "$fixture/spoof-carrier.test" ./internal/carrier/spoof
+          sudo unshare --net --fork bash -euo pipefail -c '
+            ip link set lo up
+            STL_SPOOF_RECEIVER_ACCEPTANCE=1 "$1" -test.run "^TestPrivileged(AutoUDPReceiverHonorsIngressDevice|MultiEndpointReceiverRecreation)$" -test.v -test.timeout=45s
+          ' bash "$fixture/spoof-carrier.test"
       - name: Managed Spoof local TX Queue (real helper, no carrier traffic)
         if: fromJSON(needs.plan.outputs.selection || '{}').spoof && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: bash scripts/e2e/spoof-managed-local-queue.sh

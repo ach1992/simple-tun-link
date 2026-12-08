@@ -48,13 +48,13 @@ func TestHelperStartCompensationGeneration(t *testing.T) {
 					}
 					return nil
 				},
-				stop: func(context.Context, domain.Link) error {
+				stop: func(context.Context, domain.Link, spoofbackend.HostObservation) error {
 					stops++
 					current = empty
 					return nil
 				},
 			}
-			undo, err := h.startOwned(context.Background(), domain.Link{}, empty)
+			_, undo, err := h.startOwned(context.Background(), domain.Link{}, empty)
 			if (err == nil) != tc.ack || (undo != nil) != tc.ack {
 				t.Fatalf("start=%v undo present=%v", err, undo != nil)
 			}
@@ -102,7 +102,7 @@ func TestHelperStopCompensationOnlyRestoresProvenVacancy(t *testing.T) {
 					current = helperFixture(103, 10, "restored")
 					return nil
 				},
-				stop: func(context.Context, domain.Link) error {
+				stop: func(context.Context, domain.Link, spoofbackend.HostObservation) error {
 					stops++
 					current = tc.after
 					if !tc.ack {

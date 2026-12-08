@@ -29,8 +29,8 @@ type HostObservation struct {
 type Host interface {
 	Inspect(context.Context, domain.Link) (HostObservation, error)
 	Preflight(context.Context, domain.Link, bool) error
-	Start(context.Context, domain.Link) (core.Rollback, error)
-	Stop(context.Context, domain.Link) (core.Rollback, error)
+	StartObserved(context.Context, domain.Link, HostObservation) (HostObservation, core.Rollback, error)
+	StopObserved(context.Context, domain.Link, HostObservation) (core.Rollback, error)
 }
 type Backend struct{ host Host }
 
@@ -66,13 +66,14 @@ func (o observation) ObservedResources() []domain.ResourceClaim {
 }
 
 type plan struct {
-	link        domain.Link
-	resources   []domain.ResourceClaim
-	start, stop bool
+	link          domain.Link
+	resources     []domain.ResourceClaim
+	start, stop   bool
+	before, after HostObservation
 }
 
-func (p plan) Empty() bool                       { return !p.start && !p.stop }
-func (p plan) Resources() []domain.ResourceClaim { return slices.Clone(p.resources) }
+func (p *plan) Empty() bool                       { return !p.start && !p.stop }
+func (p *plan) Resources() []domain.ResourceClaim { return slices.Clone(p.resources) }
 func expectedClaims(link domain.Link) ([]domain.ResourceClaim, error) {
 	name, err := carrier.TunnelName(link.ID)
 	if err != nil {
@@ -144,24 +145,42 @@ func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (HostOb
 	return b.host.Inspect(ctx, link)
 }
 
-// ObserveLocalActivation supplies read-only generation evidence for the
-// shared passive sampler. Spoof still does not advertise Pause/Resume.
+// ObserveLocalActivation supplies the exact helper/TUN witness for read-only
+// attribution. Observational support is independent of lifecycle mutation.
 func (b *Backend) ObserveLocalActivation(ctx context.Context, link domain.Link, claims []domain.ResourceClaim) (core.LocalActivation, error) {
 	h, err := b.DiagnosticState(ctx, link)
 	if err != nil {
-		return core.LocalActivation{}, err
+		return core.LocalActivation{State: "unknown"}, err
 	}
+	return b.ObserveLocalActivationFrom(ctx, link, claims, h)
+}
+
+// ObserveLocalActivationFrom uses the diagnostic observation already acquired
+// by Status. The host independently proves that exact generation or vacancy.
+func (b *Backend) ObserveLocalActivationFrom(ctx context.Context, link domain.Link, claims []domain.ResourceClaim, h HostObservation) (core.LocalActivation, error) {
+	unknown := core.LocalActivation{State: "unknown"}
 	expected, err := expectedClaims(link)
 	if err != nil || !exactOwned(core.Request{Link: link, Prior: &link, OwnedResources: claims}, expected) {
-		return core.LocalActivation{}, errors.New("Spoof committed identity unverified")
+		return unknown, errors.New("Spoof committed identity unverified")
 	}
-	if h.RuntimeReady && h.UnitOwned && h.UnitActive && h.InterfaceOwned && h.PeerRoute && h.InterfaceIndex > 0 {
-		return core.LocalActivation{State: "up", IfIndex: h.InterfaceIndex}, nil
+	host, ok := b.host.(interface {
+		VerifyLocalAttachment(context.Context, domain.Link, HostObservation) (core.LocalActivation, error)
+	})
+	if !ok {
+		return unknown, errors.New("Spoof exact attachment observer unavailable")
 	}
-	if !h.UnitExists && !h.InterfaceExists {
-		return core.LocalActivation{State: "absent"}, nil
+	seen, err := host.VerifyLocalAttachment(ctx, link, h)
+	if err != nil || ctx.Err() != nil {
+		return unknown, errors.Join(err, ctx.Err())
 	}
-	return core.LocalActivation{State: "unknown"}, nil
+	// Never correlate the initial diagnostic with a replacement runtime.
+	if seen.State == "up" && h.RuntimeReady && h.UnitExists && h.UnitOwned && h.UnitActive &&
+		h.InterfaceExists && h.InterfaceOwned && h.AddressReady && h.PeerRoute &&
+		seen.IfIndex > 0 && seen.IfIndex == h.InterfaceIndex ||
+		seen.State == "absent" && seen.IfIndex == 0 && !h.UnitExists && !h.UnitActive && !h.InterfaceExists {
+		return seen, nil
+	}
+	return unknown, nil
 }
 func (o observation) LocalActivation() core.LocalActivation {
 	if o.host.RuntimeReady && o.host.UnitOwned && o.host.UnitActive && o.host.InterfaceOwned && o.host.PeerRoute && o.host.InterfaceIndex > 0 {
@@ -208,11 +227,12 @@ func (b *Backend) Plan(_ context.Context, req core.Request, observed core.Observ
 	if err != nil {
 		return nil, err
 	}
-	p := plan{link: req.Link, resources: claims}
+	p := &plan{link: req.Link, resources: claims, before: o.host, after: o.host}
 	switch req.Operation {
 	case core.OperationEnsure:
-		p.start = !o.host.RuntimeReady || req.Link.Spoof.ManageIngress && !o.host.FirewallReady
-	case core.OperationRemove:
+		p.start = req.RestartLocal || !o.host.RuntimeReady || req.Link.Spoof.ManageIngress && !o.host.FirewallReady
+		p.stop = req.RestartLocal && o.host.UnitActive
+	case core.OperationRemove, core.OperationPause:
 		p.stop = o.host.UnitExists || o.host.InterfaceExists || req.Link.Spoof.ManageIngress && o.host.FirewallExists
 	default:
 		return nil, errors.New("unsupported Spoof operation")
@@ -233,7 +253,7 @@ func exactOwned(req core.Request, expected []domain.ResourceClaim) bool {
 }
 func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.Observation, proposed core.Plan) error {
 	o, ok := observed.(observation)
-	p, pok := proposed.(plan)
+	p, pok := proposed.(*plan)
 	if !ok || !pok || o.link != req.Link || p.link != req.Link {
 		return errors.New("Spoof stale plan")
 	}
@@ -242,6 +262,12 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		return errors.New("Spoof resource claims differ")
 	}
 	h := o.host
+	if (req.RestartLocal || req.Operation == core.OperationPause || req.Operation == core.OperationRemove || !p.Empty()) && p.before != h {
+		return errors.New("Spoof runtime generation changed since planning")
+	}
+	if (req.RestartLocal || req.ResumePaused || req.Operation == core.OperationPause) && !exactOwned(req, expected) {
+		return errors.New("Spoof local activation requires exact committed owner claims")
+	}
 	if h.UnitExists && !h.UnitOwned || h.InterfaceExists && !h.InterfaceOwned {
 		return errors.New("Spoof original unit/TUN ownership unverified")
 	}
@@ -259,42 +285,107 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		if req.Prior == nil && (h.UnitExists || h.InterfaceExists || req.Link.Spoof.ManageIngress && h.FirewallExists) {
 			return errors.New("Spoof cannot adopt pre-existing service/TUN as new Link")
 		}
-		if h.UnitActive && !h.RuntimeReady {
+		if h.UnitActive && !h.RuntimeReady && !req.RestartLocal {
 			return errors.New("Spoof active helper is not locally ready; investigate before repair")
 		}
-		if p.start != (!h.RuntimeReady || req.Link.Spoof.ManageIngress && !h.FirewallReady) {
+		if p.start != (req.RestartLocal || !h.RuntimeReady || req.Link.Spoof.ManageIngress && !h.FirewallReady) ||
+			p.stop != (req.RestartLocal && h.UnitActive) {
 			return errors.New("Spoof Ensure plan stale")
 		}
 		return b.host.Preflight(ctx, req.Link, false)
-	case core.OperationRemove:
+	case core.OperationRemove, core.OperationPause:
 		if !exactOwned(req, expected) {
 			return errors.New("Spoof Remove requires exact committed ownership")
 		}
 		if p.stop != (h.UnitExists || h.InterfaceExists || req.Link.Spoof.ManageIngress && h.FirewallExists) {
 			return errors.New("Spoof Remove plan stale")
 		}
+		if req.Operation == core.OperationPause && !p.stop {
+			return nil
+		}
 		return b.host.Preflight(ctx, req.Link, true)
 	default:
 		return errors.New("Spoof operation invalid")
 	}
 }
-func (b *Backend) Apply(ctx context.Context, req core.Request, _ core.Observation, candidate core.Plan) (core.Rollback, error) {
-	p, ok := candidate.(plan)
-	if !ok || p.link != req.Link || p.Empty() {
+func (b *Backend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
+	p, ok := candidate.(*plan)
+	o, ook := observed.(observation)
+	if !ok || !ook || p.link != req.Link || o.link != req.Link || p.before != o.host || p.Empty() {
 		return nil, errors.New("Spoof invalid apply")
+	}
+	if req.Operation == core.OperationEnsure && req.RestartLocal && p.stop && p.start {
+		restore, err := b.host.StopObserved(ctx, req.Link, o.host)
+		if err != nil {
+			return restore, err
+		}
+		if restore == nil {
+			return nil, core.ErrIndeterminateHostEffect
+		}
+		absent, err := b.host.Inspect(ctx, req.Link)
+		if err != nil || !absent.stopped() {
+			return nil, errors.Join(core.ErrIndeterminateHostEffect, err)
+		}
+		vacancy, err := b.ObserveLocalActivationFrom(ctx, req.Link, req.OwnedResources, absent)
+		if err != nil || vacancy.State != "absent" {
+			return nil, errors.Join(core.ErrIndeterminateHostEffect, err)
+		}
+		started, stopNew, err := b.host.StartObserved(ctx, req.Link, absent)
+		p.after = started
+		if errors.Is(err, core.ErrIndeterminateHostEffect) || err == nil && stopNew == nil {
+			return nil, errors.Join(core.ErrIndeterminateHostEffect, err)
+		}
+		return func(c context.Context) error {
+			if stopNew != nil {
+				if err := stopNew(c); err != nil {
+					return err
+				}
+			}
+			return restore(c)
+		}, err
 	}
 	switch req.Operation {
 	case core.OperationEnsure:
 		if p.start {
-			return b.host.Start(ctx, req.Link)
+			started, undo, err := b.host.StartObserved(ctx, req.Link, o.host)
+			p.after = started
+			return undo, err
 		}
-	case core.OperationRemove:
+	case core.OperationRemove, core.OperationPause:
 		if p.stop {
-			return b.host.Stop(ctx, req.Link)
+			undo, err := b.host.StopObserved(ctx, req.Link, o.host)
+			p.after = HostObservation{}
+			return undo, err
 		}
 	}
 	return nil, fmt.Errorf("Spoof unexpected apply %s", req.Operation)
 }
+
+func (h HostObservation) stopped() bool {
+	return !h.UnitExists && !h.UnitActive && !h.InterfaceExists && !h.FirewallExists
+}
+
+// A replacement cannot be attributed to an already applied lifecycle
+// operation, even if the deterministic unit/interface name matches.
+func (p *plan) VerifyAppliedObservation(verified core.Observation) error {
+	o, ok := verified.(observation)
+	if !ok || o.link != p.link {
+		return errors.Join(errors.New("Spoof applied observation identity changed"), core.ErrIndeterminateHostEffect)
+	}
+	if p.Empty() {
+		return nil
+	}
+	if p.start {
+		if !o.host.RuntimeReady || p.after.HelperPID != o.host.HelperPID ||
+			p.after.HelperInvocationID != o.host.HelperInvocationID || p.after.InterfaceIndex != o.host.InterfaceIndex {
+			return errors.Join(errors.New("Spoof applied helper/TUN generation changed"), core.ErrIndeterminateHostEffect)
+		}
+	} else if !o.host.stopped() {
+		return errors.Join(errors.New("Spoof stop vacancy changed"), core.ErrIndeterminateHostEffect)
+	}
+	return nil
+}
+
 func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observation, error) {
 	current, err := b.Inspect(ctx, req.Link)
 	if err != nil {
@@ -307,12 +398,22 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 			req.Link.Spoof.ManageIngress && !h.FirewallReady {
 			return nil, errors.New("Spoof managed helper/TUN/route not locally ready (no remote path required)")
 		}
-	case core.OperationRemove:
-		if h.UnitExists || h.InterfaceExists || h.UnitActive || req.Link.Spoof.ManageIngress && h.FirewallExists {
+	case core.OperationRemove, core.OperationPause:
+		if !h.stopped() {
 			return nil, errors.New("Spoof host resources still present")
 		}
 	default:
 		return nil, errors.New("Spoof Verify invalid operation")
+	}
+	if req.Operation == core.OperationPause || req.ResumePaused || req.RestartLocal {
+		seen, err := b.ObserveLocalActivationFrom(ctx, req.Link, req.OwnedResources, h)
+		want := "up"
+		if req.Operation == core.OperationPause {
+			want = "absent"
+		}
+		if err != nil || seen.State != want {
+			return nil, errors.Join(errors.New("Spoof selected local activation unverified"), err)
+		}
 	}
 	return current, ctx.Err()
 }

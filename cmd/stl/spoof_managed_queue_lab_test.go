@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -494,6 +495,125 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	edit("unmanaged", domain.TXQueuePolicy{}, 257, now, false)
 	now = recreate(now)
 	check(domain.TXQueuePolicy{}, now, initial)
+	// Use the canonical Engine lifecycle, not direct systemctl or a fake
+	// supervisor. The original local-only fixtures have no outgoing Source
+	// inventory; peer reachability must never be required for these effects.
+	activation := func(action, want string, changed, desiredChanged bool) {
+		t.Helper()
+		r, err := engine.ActivateSaved(ctx, a.ID, app.ActivationRequest{Action: action})
+		if err != nil || r.LocalActivation == nil || r.LocalActivation.State != want ||
+			r.Changed != changed || r.DesiredChanged != desiredChanged {
+			t.Fatalf("selected %s lifecycle failed: %+v %v", action, r, err)
+		}
+		if !reflect.DeepEqual(record(b.ID), bSaved) || observe(b) != sibling ||
+			queue(sibling) != siblingQueue || mtu(sibling) != siblingMTU {
+			t.Fatal("selected lifecycle changed independent sibling")
+		}
+	}
+	waitReport := func(l domain.Link, h spoofbackend.HostObservation, newer time.Time) spoofhost.RuntimeStatus {
+		t.Helper()
+		for {
+			r := spoofhost.TrustedRuntimeStatus(state.DefaultRoot, l.ID, h)
+			if r.InvocationID == h.HelperInvocationID && r.PID == h.HelperPID &&
+				r.UpdatedAt.After(newer) && r.State == "NO_WORKING_PATH" &&
+				!r.Authenticated && !r.BilateralConfirmed {
+				return r
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("no fresh original idle helper report", ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	beforePause := record(a.ID)
+	originalInvocation := now.HelperInvocationID
+	oldReport := waitReport(beforePause.Desired, now, time.Time{})
+	// Preserve the exact protected file, not just a public checksum.
+	materialPath, err := spoofhost.MaterialFile(state.DefaultRoot, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalMaterial, err := os.ReadFile(materialPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(originalMaterial)
+	assertPaused := func() {
+		t.Helper()
+		r := record(a.ID)
+		h, err := host.Inspect(ctx, r.Desired)
+		if err != nil || !r.Paused || h.UnitExists || h.UnitActive || h.InterfaceExists || h.FirewallExists {
+			t.Fatalf("paused runtime was not collected: %v", err)
+		}
+		observed, err := impl.ObserveLocalActivation(ctx, r.Desired, r.OwnedResources)
+		if err != nil || observed.State != "absent" || observed.IfIndex != 0 {
+			t.Fatalf("paused ownership vacancy unverified: %+v %v", observed, err)
+		}
+		if r.ProviderIdentity.Incarnation != beforePause.ProviderIdentity.Incarnation ||
+			!reflect.DeepEqual(r.OwnedResources, beforePause.OwnedResources) {
+			t.Fatal("pause lost original committed owner")
+		}
+		got, err := os.ReadFile(materialPath)
+		defer clear(got)
+		if err != nil || !bytes.Equal(got, originalMaterial) {
+			t.Fatal("pause changed original material")
+		}
+	}
+	activation("pause", "absent", true, true)
+	assertPaused()
+	paused := record(a.ID)
+	if paused.ProviderIdentity.Revision == beforePause.ProviderIdentity.Revision || paused.Desired != beforePause.Desired {
+		t.Fatal("pause did not publish exact saved intent transition")
+	}
+	stopped, err := spoofhost.ReadRuntimeStatus(state.DefaultRoot, a.ID)
+	if err != nil || stopped.State != "STOPPED" || stopped.InvocationID != originalInvocation ||
+		stopped.Authenticated || stopped.BilateralConfirmed || !stopped.UpdatedAt.After(oldReport.UpdatedAt) {
+		t.Fatalf("original helper did not publish terminal observation: %v", err)
+	}
+	activation("pause", "absent", false, false)
+	if !reflect.DeepEqual(record(a.ID), paused) {
+		t.Fatal("repeat Pause changed committed revision")
+	}
+	pausedPolicy := domain.TXQueuePolicy{Managed: true, Packets: 257}
+	editResult, err := engine.SetTXQueue(ctx, a.ID, pausedPolicy, app.ActivationRequest{})
+	if err != nil || editResult.Changed || !editResult.DesiredChanged || editResult.LocalActivation == nil ||
+		editResult.LocalActivation.State != "absent" || record(a.ID).Desired.TXQueue != pausedPolicy {
+		t.Fatalf("paused queue publication failed: %+v %v", editResult, err)
+	}
+	if _, err := engine.RestoreAll(ctx); err != nil {
+		t.Fatal("RestoreAll on paused selected Link", err)
+	}
+	// Let the original systemd restart delay and report cycle elapse.
+	// The sibling must still publish fresh reports while A remains vacant.
+	_ = waitReport(b, sibling, time.Now().Add(3*time.Second))
+	assertPaused()
+	unchangedReport, err := spoofhost.ReadRuntimeStatus(state.DefaultRoot, a.ID)
+	if err != nil || unchangedReport.InvocationID != stopped.InvocationID ||
+		!unchangedReport.UpdatedAt.Equal(stopped.UpdatedAt) {
+		t.Fatal("paused helper respawned or published after stop")
+	}
+	activation("resume", "up", true, true)
+	resumed := observe(record(a.ID).Desired)
+	if resumed.HelperInvocationID == originalInvocation || resumed.InterfaceIndex == now.InterfaceIndex {
+		t.Fatal("Resume did not establish a new selected runtime")
+	}
+	check(pausedPolicy, resumed, 257)
+	_ = waitReport(record(a.ID).Desired, resumed, stopped.UpdatedAt)
+	resumedRecord := record(a.ID)
+	activation("resume", "up", false, false)
+	if observe(record(a.ID).Desired) != resumed || !reflect.DeepEqual(record(a.ID), resumedRecord) {
+		t.Fatal("repeat Resume restarted original")
+	}
+	activation("restart", "up", true, false)
+	now = observe(record(a.ID).Desired)
+	if now.HelperInvocationID == resumed.HelperInvocationID || now.InterfaceIndex == resumed.InterfaceIndex ||
+		!reflect.DeepEqual(record(a.ID), resumedRecord) {
+		t.Fatal("Restart did not recreate only the selected runtime")
+	}
+	check(pausedPolicy, now, 257)
+	_ = waitReport(record(a.ID).Desired, now, stopped.UpdatedAt)
+	t.Log("SPOOF_REAL_HELPER_PAUSE_RESUME_RESTART_IDLE_AND_SIBLING=PASS")
 	// Actual process termination after the selected original helper/TUN
 	// has stopped, before State commits Remove. Keep the prior credentials
 	// and restore only the still-committed intent, no peer/carrier traffic.
@@ -555,11 +675,101 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 		t.Fatal("Spoof journal not consumed", err)
 	}
 	t.Log("SPOOF_REAL_HELPER_SIGKILL_REMOVE_SAME_KERNEL_RESTORE=PASS")
+	if queue(recovered) != 257 {
+		t.Fatal("recovered helper lost committed queue")
+	}
+	activation("pause", "absent", true, true)
+	assertPaused()
 	if _, err := engine.Remove(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
+	if h, err := host.Inspect(ctx, a); err != nil || h.UnitExists || h.InterfaceExists {
+		t.Fatal("paused removal recreated a runtime", err)
+	}
 	if observe(b) != sibling || queue(sibling) != siblingQueue || mtu(sibling) != siblingMTU {
 		t.Fatal("selected removal affected sibling")
+	}
+	// The receiver shutdown fix must reach the real canonical helper
+	// lifecycle with multiple local endpoints, not just socket fixtures.
+	// Reuse the same isolated veth and empty inventory; no carrier traffic.
+	for i, profile := range []string{"gre", "icmp", "auto"} {
+		multiID, err := domain.NewLinkID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := seedSpoofLocalLink(t, ctx, engine, multiID, source, i+3, domain.MTUPolicy{Mode: domain.MTUAuto}, func(l *domain.Link) {
+			l.Spoof.OuterProtocol = profile
+			if profile != "auto" {
+				l.Encapsulation = domain.EncapNative
+			}
+			l.Spoof.IngressInterface = localIF
+			l.Spoof.BindAlternates = net.JoinHostPort(l.Underlay.Local.String(), strconv.Itoa(48403+i))
+		})
+		t.Cleanup(func() {
+			if t.Failed() {
+				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, err := host.Stop(c, l); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		original := record(l.ID)
+		endpoints, err := l.SpoofReceiveBindings()
+		if err != nil || len(endpoints) != 2 {
+			t.Fatalf("multi-endpoint fixture: %v %v", endpoints, err)
+		}
+		verifyMulti := func(previous spoofbackend.HostObservation) spoofbackend.HostObservation {
+			t.Helper()
+			h := observe(l)
+			r := waitReport(l, h, time.Time{})
+			if previous.HelperPID != 0 && (h.HelperInvocationID == previous.HelperInvocationID || h.InterfaceIndex == previous.InterfaceIndex) {
+				t.Fatal("multi-endpoint lifecycle did not recreate the selected runtime")
+			}
+			for _, ep := range endpoints {
+				required := []string{profile}
+				if profile == "auto" {
+					required = []string{"udp", "gre", "icmp"}
+				}
+				for _, p := range required {
+					if !slices.Contains(r.ActiveReceiveProfiles, ep.String()+"/"+p) {
+						t.Fatalf("missing recreated listener %s/%s", ep, p)
+					}
+				}
+			}
+			current := record(l.ID)
+			if current.Desired != original.Desired || current.ProviderIdentity.Incarnation != original.ProviderIdentity.Incarnation ||
+				!reflect.DeepEqual(current.OwnedResources, original.OwnedResources) ||
+				!reflect.DeepEqual(record(b.ID), bSaved) || observe(b) != sibling {
+				t.Fatal("multi-endpoint lifecycle changed selected identity or independent sibling")
+			}
+			return h
+		}
+		previous := verifyMulti(spoofbackend.HostObservation{})
+		for _, action := range []string{"pause", "resume", "restart", "pause"} {
+			r, err := engine.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: action})
+			if err != nil || r.LocalActivation == nil || !r.Changed {
+				t.Fatalf("multi-endpoint %s/%s failed: %+v %v", profile, action, r, err)
+			}
+			if action == "pause" {
+				h, err := host.Inspect(ctx, l)
+				report, reportErr := spoofhost.ReadRuntimeStatus(state.DefaultRoot, l.ID)
+				if err != nil || reportErr != nil || r.LocalActivation.State != "absent" || h.UnitExists || h.InterfaceExists ||
+					report.State != "STOPPED" || report.InvocationID != previous.HelperInvocationID ||
+					!record(l.ID).Paused {
+					t.Fatalf("multi-endpoint %s pause not collected: %v %v", profile, err, reportErr)
+				}
+			} else {
+				previous = verifyMulti(previous)
+			}
+			if !reflect.DeepEqual(record(b.ID), bSaved) || observe(b) != sibling {
+				t.Fatal("multi-endpoint selected transition changed sibling")
+			}
+		}
+		if _, err := engine.Remove(ctx, l.ID); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("SPOOF_MULTI_ENDPOINT_%s_REAL_HELPER_LIFECYCLE=PASS", profile)
 	}
 	if _, err := engine.Remove(ctx, b.ID); err != nil {
 		t.Fatal(err)

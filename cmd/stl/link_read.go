@@ -384,6 +384,12 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	if blocked := app.WSSRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
 		return readCommandPublicError(stdout, stderr, jsonOutput, blocked)
 	}
+	if blocked := app.LocalHostRecoveryRequired(snapshot, id, "link_status"); blocked != nil {
+		unknown := backend.LocalActivation{State: "unknown"}
+		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
+			Connectivity: "not_measured", LocalActivation: &unknown}
+		return writeReadFailure(stdout, stderr, jsonOutput, blocked, &response)
+	}
 	if record.Paused {
 		if options == nil {
 			options, err = assembleRuntimeOptionsForBackend(root, record.Desired.Backend)
@@ -475,7 +481,40 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if inspectErr != nil {
 			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 		}
+		// Read the generation-tagged report before the final live attachment
+		// witness. Neither a reused PID nor a replacement during the report
+		// read can promote old peer evidence.
 		runtime := spoofhost.TrustedRuntimeStatus(root, id, host)
+		selected := selectReadBackend(options, record.Desired.Backend)
+		target := backend.LocalActivation{State: "unknown"}
+		queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, nil)
+		if observer, ok := selected.(interface {
+			ObserveLocalActivationFrom(context.Context, domain.Link, []domain.ResourceClaim, spoofbackend.HostObservation) (backend.LocalActivation, error)
+		}); ok {
+			observe := func(c context.Context) (backend.LocalActivation, error) {
+				seen, err := observer.ObserveLocalActivationFrom(c, record.Desired, record.OwnedResources, host)
+				target = backend.LocalActivation{State: "unknown"}
+				if err == nil {
+					target = seen
+				}
+				return target, err
+			}
+			// The indexed queue read already brackets its readback with
+			// the ownership witness. Reuse those observations for Status,
+			// and compare both to the SAME initial helper invocation.
+			if host.RuntimeReady && host.InterfaceIndex > 0 {
+				expected := backend.LocalActivation{State: "up", IfIndex: host.InterfaceIndex}
+				if value, err := kernelQueueIO().ObserveQueue(ctx, expected, observe); err == nil {
+					queue = diagnostics.ProjectTXQueue(record.Desired.TXQueue, &value)
+				}
+			} else {
+				_, _ = observe(ctx)
+			}
+		}
+		// The report cannot attest connectivity for an unverified attachment.
+		if target.State != "up" {
+			runtime = spoofhost.TrustedRuntimeStatus(root, id, spoofbackend.HostObservation{})
+		}
 		connectivity := "not_confirmed"
 		if runtime.State == "CONNECTED" && runtime.Authenticated && runtime.BilateralConfirmed {
 			connectivity = "authenticated_bilateral"
@@ -485,10 +524,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			PrivateRoute: host.PeerRoute, RuntimeReady: host.RuntimeReady,
 			Runtime: runtime}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: host.RuntimeReady, Connectivity: connectivity, SpoofState: &projection}
-		selected := selectReadBackend(options, record.Desired.Backend)
-		target := observeSavedLocalActivation(ctx, record, selected)
-		queue := projectKernelQueue(ctx, record, selected, target)
+			InterfaceVerified: target.State == "up", Connectivity: connectivity, SpoofState: &projection, LocalActivation: &target}
 		response.TXQueue = &queue
 
 		if jsonOutput {
@@ -533,9 +569,12 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			UnitActive: observed.UnitActive, InterfaceExists: observed.InterfaceExists,
 			InterfaceOwned: observed.InterfaceOwned, InterfaceIndex: observed.InterfaceIndex,
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}
-		activation := masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
+		activation := backend.LocalActivation{State: "unknown"}
+		if !pending {
+			activation = masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
+		}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue, MASQUEMTU: projectMASQUEMTU(record, observed, !pending)}
+			InterfaceVerified: activation.State == "up", Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue, MASQUEMTU: projectMASQUEMTU(record, observed, !pending)}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				fmt.Fprintln(stderr, "cannot encode MASQUE status")

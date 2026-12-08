@@ -210,38 +210,74 @@ func TestMASQUEStatusExposesLocalOwnershipWithoutFabricatingPeerConnectivity(t *
 		t.Fatal(err)
 	}
 	desired.MASQUE.MaterialSHA256 = strings.Repeat("b", 64)
-	root := t.TempDir()
-	if err := state.NewFileStore(root).Update(context.Background(), func(s *state.Snapshot) error {
-		s.Upsert(state.LinkRecord{Desired: desired, MASQUELastEffectNonce: strings.Repeat("c", 64)})
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for _, ready := range []bool{false, true} {
-		fixture := masqueStatusFixture{observed: masquebackend.HostObservation{
-			UnitExists: true, UnitOwned: true, UnitActive: ready, InterfaceExists: ready, InterfaceOwned: ready, InterfaceIndex: 17,
-			LocalAddress: desired.Addresses.Local, PeerRoute: ready, RuntimeReady: ready,
-		}}
-		impl, err := masquebackend.New(fixture)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out, errOut bytes.Buffer
-		opts := &runtimeOptions{stateRoot: root, backends: []core.Backend{impl}}
-		code := linkReadCommand([]string{"status", string(desired.ID), "--json"}, &out, &errOut, opts)
-		if code != 0 {
-			t.Fatalf("local diagnostic failed: %s", errOut.String())
-		}
-		var resp linkStatusResponse
-		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
-			t.Fatal(err)
-		}
-		if resp.Connectivity != "not_measured" || resp.InterfaceVerified != ready || resp.MASQUEState == nil || resp.MASQUEState.RuntimeReady != ready || resp.MASQUEState.InterfaceIndex != 17 {
-			t.Fatalf("status lied about peer connectivity or local ownership: %+v", resp)
-		}
-		if strings.Contains(out.String(), "PRIVATE KEY") || strings.Contains(out.String(), "connected") {
-			t.Fatal("status exposed sensitive or unverified connectivity data")
-		}
+	for _, tc := range []struct {
+		name                   string
+		ready, claims, pending bool
+	}{
+		{"inactive", false, true, false},
+		{"owned active", true, true, false},
+		{"missing committed claims", true, false, false},
+		{"pending effect", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := state.NewFileStore(root)
+			fixture := masqueStatusFixture{observed: masquebackend.HostObservation{
+				UnitExists: true, UnitOwned: true, UnitActive: tc.ready,
+				InterfaceExists: tc.ready, InterfaceOwned: tc.ready, InterfaceIndex: 17,
+				LocalAddress: desired.Addresses.Local, PeerRoute: tc.ready, RuntimeReady: tc.ready,
+			}}
+			impl, err := masquebackend.New(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := state.LinkRecord{Desired: desired, MASQUELastEffectNonce: strings.Repeat("c", 64)}
+			if tc.claims {
+				o, err := impl.Inspect(t.Context(), desired)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := impl.Plan(t.Context(), core.Request{Operation: core.OperationEnsure, Link: desired}, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record.OwnedResources = p.Resources()
+			}
+			if err := store.Update(t.Context(), func(s *state.Snapshot) error { s.Upsert(record); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pending {
+				if err := store.Update(t.Context(), func(s *state.Snapshot) error {
+					r, _ := s.Find(desired.ID)
+					s.MASQUEOperations = append(s.MASQUEOperations, state.MASQUEOperation{Intent: r.Desired, Operation: "ensure", Nonce: strings.Repeat("d", 64), HadCommittedLink: true, PriorEffectNonce: r.MASQUELastEffectNonce, Resources: r.OwnedResources})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out, errOut bytes.Buffer
+			opts := &runtimeOptions{stateRoot: root, backends: []core.Backend{impl}}
+			code := linkReadCommand([]string{"status", string(desired.ID), "--json"}, &out, &errOut, opts)
+			if code != 0 {
+				t.Fatalf("local diagnostic failed: %s", errOut.String())
+			}
+			var resp linkStatusResponse
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			verified := tc.ready && tc.claims && !tc.pending
+			want := "unknown"
+			if verified {
+				want = "up"
+			}
+			if resp.Connectivity != "not_measured" || resp.InterfaceVerified != verified || resp.LocalActivation == nil || resp.LocalActivation.State != want ||
+				resp.MASQUEState == nil || resp.MASQUEState.RuntimeReady != tc.ready || resp.MASQUEState.InterfaceIndex != 17 {
+				t.Fatalf("status confused raw inventory and committed attachment: %+v", resp)
+			}
+			if strings.Contains(out.String(), "PRIVATE KEY") || strings.Contains(out.String(), "connected") {
+				t.Fatal("sensitive or unverified connectivity data")
+			}
+		})
 	}
 }
 

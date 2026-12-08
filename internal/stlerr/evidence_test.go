@@ -10,6 +10,7 @@ import (
 func TestInitiatingEvidenceSurvivesRollbackAndRedactsCauses(t *testing.T) {
 	secret := errors.New("secret initiating command output")
 	initial := WithInitiatingFailure(secret, "l2tp_address_write", "errno_17")
+	initial = WithInitiatingFailure(initial, "outer_boundary", "fallback")
 	rollback := errors.New("secret rollback output")
 	wrapped := Wrap(CodeRollback, "ensure", "id", "l2tpv3", "rollback incomplete", errors.Join(initial, rollback))
 	result := WithEvidence(wrapped, OperationEvidence{Stage: "apply", Rollback: "incomplete"})

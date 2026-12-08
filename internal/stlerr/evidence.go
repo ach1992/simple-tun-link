@@ -61,5 +61,11 @@ func WithInitiatingFailure(source error, stage, reason string) error {
 	if source == nil {
 		return nil
 	}
+	// A higher-level boundary can supply a fallback when the owning layer
+	// has no specific classification. Never overwrite the first one.
+	var initial *initiatingFailure
+	if errors.As(source, &initial) {
+		return source
+	}
 	return &initiatingFailure{cause: source, stage: stage, reason: reason}
 }

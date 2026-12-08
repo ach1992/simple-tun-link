@@ -287,6 +287,15 @@ probe checks the actual end-to-end Linux datapath. Success applies only
 to the selected Session and exact Source/Profile/Destination generation;
 a route switch invalidates earlier private-L3 evidence immediately, including
 in-flight results. Its failure is ICMP-specific, not a claim that TCP/UDP are necessarily blocked.
+Runtime reports also carry the current systemd invocation ID; the observer
+checks it against the exact live helper, not just its PID and report age.
+A pre-upgrade helper report without that identity is unverified peer
+evidence, not a reason to stop the service or invalidate a verified local
+attachment. Pause collects the selected helper and nonpersistent TUN,
+retains the original saved owner, settings and history, and prevents
+automatic Restore of that intent. Resume/Restart use the same Engine and
+journal, not a new supervisor. Cancellation joins the original helper's
+readers and private probe before closing their resources.
 Read-only `rp_filter` inspection calculates Linux effective
 `max(all, incoming NIC)`. A separate explicitly confirmed Engine-owned Spoof
 policy change can select Loose or Off, including global `all=0` when Off

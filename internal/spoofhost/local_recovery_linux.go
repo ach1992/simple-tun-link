@@ -20,6 +20,10 @@ func (h *Host) ObserveLocalRecovery(ctx context.Context, link domain.Link) (core
 	if err != nil {
 		return core.LocalRecoverySnapshot{}, err
 	}
+	return h.observeLocalRecoveryFrom(ctx, link, obs)
+}
+
+func (h *Host) observeLocalRecoveryFrom(ctx context.Context, link domain.Link, obs spoofbackend.HostObservation) (core.LocalRecoverySnapshot, error) {
 	if obs.UnitExists && !obs.UnitOwned || obs.InterfaceExists && !obs.InterfaceOwned {
 		return core.LocalRecoverySnapshot{}, fmt.Errorf("Spoof recovery host ownership differs")
 	}

@@ -16,7 +16,8 @@ func TrustedRuntimeStatus(root string, id domain.LinkID, host spoofbackend.HostO
 		return unknown
 	}
 	report, err := ReadRuntimeStatus(root, id)
-	if err != nil || report.PID != host.HelperPID || report.UpdatedAt.IsZero() {
+	if err != nil || report.PID != host.HelperPID || !validInvocationID(report.InvocationID) ||
+		report.InvocationID != host.HelperInvocationID || report.UpdatedAt.IsZero() {
 		return unknown
 	}
 	age := time.Since(report.UpdatedAt)

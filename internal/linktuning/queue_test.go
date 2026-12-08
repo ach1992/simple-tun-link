@@ -7,6 +7,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 func TestQueueIOApplyAndRestore(t *testing.T) {
@@ -61,5 +62,27 @@ func TestQueueIORejectsReplacementDuringRead(t *testing.T) {
 	_, err := q.ObserveQueue(context.Background(), identity, func(context.Context) (backend.LocalActivation, error) { return current, nil })
 	if !errors.Is(err, backend.ErrIndeterminateHostEffect) {
 		t.Fatalf("replacement: %v", err)
+	}
+	evidence := stlerr.EvidenceOf(stlerr.WithEvidence(err, stlerr.OperationEvidence{}))
+	if evidence.InitiatingStage != "tx_queue_owner_after_read" || evidence.InitiatingReason != "interface_generation_changed" {
+		t.Fatalf("lost readback generation evidence: %+v", evidence)
+	}
+}
+
+func TestQueueIORechecksGenerationEvenOnReadError(t *testing.T) {
+	identity := backend.LocalActivation{State: "up", IfIndex: 9}
+	current := identity
+	readErr := errors.New("queue attribute read failed")
+	q := QueueIO{Read: func(context.Context, int) (uint32, error) {
+		current.IfIndex++
+		return 0, readErr
+	}}
+	_, err := q.ObserveQueue(t.Context(), identity, func(context.Context) (backend.LocalActivation, error) { return current, nil })
+	if !errors.Is(err, readErr) || !errors.Is(err, backend.ErrIndeterminateHostEffect) {
+		t.Fatalf("failed read masked changed generation: %v", err)
+	}
+	evidence := stlerr.EvidenceOf(stlerr.WithEvidence(err, stlerr.OperationEvidence{}))
+	if evidence.InitiatingStage != "tx_queue_read" || evidence.InitiatingReason != "readback_unavailable" {
+		t.Fatalf("lost initiating read failure: %+v", evidence)
 	}
 }

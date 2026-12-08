@@ -90,6 +90,9 @@ func samplingRecord(s state.Snapshot, id domain.LinkID) (state.LinkRecord, *stat
 	if e := app.QUICActivationRecoveryRequired(s, id, "link_status_sample"); e != nil {
 		return r, nil, e
 	}
+	if e := app.LocalHostRecoveryRequired(s, id, "link_status_sample"); e != nil {
+		return r, nil, e
+	}
 	_, masquePending := s.FindMASQUEOperation(id)
 	_, ipsecPending := s.FindPendingIPsec(id)
 	_, viciPending := s.FindIPsecVICIOperation(id)

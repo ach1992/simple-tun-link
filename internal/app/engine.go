@@ -2072,7 +2072,29 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		if lockErr != nil {
 			return Result{}, e.rollbackFailureAtStage(ctx, request, link, undo, "spoof_queue_startup_lock", evidence.HostMutation, lockErr)
 		}
-		defer releaseQueue()
+		// Queue compensation itself must run under the startup gate, but
+		// a lifecycle rollback may reconstruct the prior helper, which
+		// acquires that SAME gate before creating its TUN. Release it
+		// after the indexed undo and before the runtime compensation.
+		// The canonical Link lock and journal still protect prior intent.
+		queueReleased := false
+		unlockQueue := func() error {
+			if queueReleased {
+				return nil
+			}
+			queueReleased = true
+			return releaseQueue()
+		}
+		defer unlockQueue()
+		if undo != nil {
+			runtimeUndo := undo
+			undo = func(c context.Context) error {
+				if err := unlockQueue(); err != nil {
+					return err
+				}
+				return runtimeUndo(c)
+			}
+		}
 		observer, ok := impl.(backend.LocalQueueObserver)
 		witness, witnessOK := verifiedObservation.(interface {
 			LocalActivation() backend.LocalActivation

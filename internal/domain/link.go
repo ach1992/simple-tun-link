@@ -64,7 +64,7 @@ func (b Backend) UsesKernelTXQueue() bool {
 // Managed helpers and other native adapters need their own qualified transition,
 // not a blanket interface-down assumption.
 func (b Backend) SupportsLocalActivation() bool {
-	return b == BackendGRE || b == BackendIPIP || b == BackendL2TPv3 || b == BackendWireGuard || b == BackendWireGuardWSS || b == BackendWireGuardQUIC || b == BackendMASQUE || b == BackendIPsec
+	return b == BackendGRE || b == BackendIPIP || b == BackendL2TPv3 || b == BackendWireGuard || b == BackendWireGuardWSS || b == BackendWireGuardQUIC || b == BackendMASQUE || b == BackendIPsec || b == BackendSpoof
 }
 
 // SupportsNativeRemoveMTURestore identifies adapters with exact native

@@ -20,7 +20,7 @@ import (
 type helperLifecycle struct {
 	observe func(context.Context, domain.Link) (spoofbackend.HostObservation, error)
 	start   func(context.Context, domain.Link, bool) error
-	stop    func(context.Context, domain.Link) error
+	stop    func(context.Context, domain.Link, spoofbackend.HostObservation) error
 }
 
 func helperVacant(o spoofbackend.HostObservation) bool {
@@ -61,9 +61,9 @@ func (h helperLifecycle) waitVacant(ctx context.Context, link domain.Link) (spoo
 	return spoofbackend.HostObservation{}, errors.New("helper/TUN vacancy not established")
 }
 
-func (h helperLifecycle) startOwned(ctx context.Context, link domain.Link, before spoofbackend.HostObservation) (core.Rollback, error) {
+func (h helperLifecycle) startOwned(ctx context.Context, link domain.Link, before spoofbackend.HostObservation) (spoofbackend.HostObservation, core.Rollback, error) {
 	if before.InterfaceExists || before.UnitExists && !before.UnitOwned || before.UnitActive {
-		return nil, errors.New("Spoof foreign/partial helper cannot be adopted")
+		return spoofbackend.HostObservation{}, nil, errors.New("Spoof foreign/partial helper cannot be adopted")
 	}
 	// Only a successful dispatch followed by a positive invocation observation
 	// establishes a generation for this in-process compensation. A lost ACK
@@ -88,7 +88,7 @@ func (h helperLifecycle) startOwned(ctx context.Context, link domain.Link, befor
 			(started.InterfaceExists && (!now.InterfaceExists || now.InterfaceIndex != started.InterfaceIndex)) {
 			return helperUncertain(link, "started helper/TUN generation uncertain", nil)
 		}
-		if err := h.stop(c, link); err != nil {
+		if err := h.stop(c, link, now); err != nil {
 			return helperUncertain(link, "started helper stop job outcome uncertain", err)
 		}
 		_, err = h.waitVacant(c, link)
@@ -103,33 +103,33 @@ func (h helperLifecycle) startOwned(ctx context.Context, link domain.Link, befor
 	// A failed command can leave a queued systemd job. A momentary vacant
 	// or unchanged observation is not a completed-job acknowledgement.
 	if err := h.start(ctx, link, before.UnitExists); err != nil {
-		return nil, helperUncertain(link, "Spoof start job outcome uncertain", err)
+		return spoofbackend.HostObservation{}, nil, helperUncertain(link, "Spoof start job outcome uncertain", err)
 	}
 	for i := 0; i < 50; i++ {
 		now, err := h.observe(ctx, link)
 		if err != nil {
-			return undo, err
+			return started, undo, err
 		}
 		if helperOwned(now) && now.UnitActive && now.HelperInvocationID != "" {
 			if started.HelperInvocationID != "" && (started.HelperInvocationID != now.HelperInvocationID || started.HelperPID != now.HelperPID ||
 				(started.InterfaceExists && (!now.InterfaceExists || now.InterfaceIndex != started.InterfaceIndex))) {
-				return nil, helperUncertain(link, "helper generation changed during start", nil)
+				return started, nil, helperUncertain(link, "helper generation changed during start", nil)
 			}
 			started = now
 			if now.RuntimeReady {
-				return undo, nil
+				return started, undo, nil
 			}
 		}
 		if now.UnitExists && !now.UnitOwned || now.InterfaceExists && !now.InterfaceOwned && !(now.UnitOwned && now.UnitActive) {
-			return nil, helperUncertain(link, "helper ownership changed during start", nil)
+			return started, nil, helperUncertain(link, "helper ownership changed during start", nil)
 		}
 		select {
 		case <-ctx.Done():
-			return undo, ctx.Err()
+			return started, undo, ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return undo, errors.New("Spoof helper did not produce owned TUN/route locally; peer reachability is not required")
+	return started, undo, errors.New("Spoof helper did not produce owned TUN/route locally; peer reachability is not required")
 }
 
 func (h helperLifecycle) stopOwned(ctx context.Context, link domain.Link, before spoofbackend.HostObservation) (core.Rollback, error) {
@@ -152,7 +152,7 @@ func (h helperLifecycle) stopOwned(ctx context.Context, link domain.Link, before
 		if !before.UnitActive {
 			return helperUncertain(link, "cannot restore inactive original transient unit by starting traffic", nil)
 		}
-		rollback, err := h.startOwned(c, link, now)
+		_, rollback, err := h.startOwned(c, link, now)
 		if err != nil {
 			if rollback != nil {
 				err = errors.Join(err, rollback(c))
@@ -165,7 +165,7 @@ func (h helperLifecycle) stopOwned(ctx context.Context, link domain.Link, before
 	if err != nil || !sameHelper(before, current) {
 		return nil, helperUncertain(link, "original helper changed before stop dispatch", err)
 	}
-	if err := h.stop(ctx, link); err != nil {
+	if err := h.stop(ctx, link, current); err != nil {
 		return nil, helperUncertain(link, "Spoof stop job outcome uncertain", err)
 	}
 	if _, err := h.waitVacant(ctx, link); err != nil {

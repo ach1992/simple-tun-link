@@ -22,6 +22,7 @@ import (
 	carrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 type Host struct{ root, executable string }
@@ -98,10 +99,10 @@ func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned,
 	if err != nil {
 		return true, false, false, 0, "", err
 	}
-	command := h.executable + " spoof-helper --config " + config
+	expectedArgs := []string{"spoof-helper", "--config", config}
 	owned = v["Id"] == name && v["LoadState"] == "loaded" && v["Transient"] == "yes" &&
 		v["FragmentPath"] == "/run/systemd/transient/"+name && v["Description"] == unitDescription(link.ID) &&
-		strings.Contains(v["ExecStart"], command)
+		systemdunit.MatchesExecStart(v["ExecStart"], h.executable, expectedArgs, false)
 	if !owned {
 		return true, false, false, 0, "", nil
 	}
@@ -127,12 +128,18 @@ func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned,
 		}
 	}
 	invocation = v["InvocationID"]
-	decoded, decodeErr := hex.DecodeString(invocation)
-	if decodeErr != nil || len(decoded) != 16 || strings.Trim(invocation, "0") == "" {
+	if !validInvocationID(invocation) {
 		return true, false, false, 0, "", errors.New("Spoof helper invocation identity unavailable")
 	}
 	return true, true, true, pid, invocation, nil
 }
+
+// Systemd assigns a fresh nonzero 128-bit identifier per invocation.
+func validInvocationID(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == 16 && strings.Trim(value, "0") != "" && hex.EncodeToString(decoded) == value
+}
+
 func (h *Host) inspectTUN(ctx context.Context, link domain.Link) (exists, owned, addressReady, route bool, index int, err error) {
 	name, err := carrier.TunnelName(link.ID)
 	if err != nil {
@@ -316,36 +323,95 @@ func (h *Host) helperLifecycle() helperLifecycle {
 				h.executable, "spoof-helper", "--config", path)
 			return err
 		},
-		stop: func(ctx context.Context, link domain.Link) error {
-			_, err := h.run(ctx, "systemctl", "--system", "stop", UnitName(link.ID), "--no-pager")
-			return err
-		},
+		stop: h.stopOriginalHelper,
 	}
 }
 
-func (h *Host) Start(ctx context.Context, link domain.Link) (core.Rollback, error) {
-	if err := h.Preflight(ctx, link, false); err != nil {
-		return nil, err
+// Stop only the original selected invocation. A locally unready helper
+// can still be stopped: process ownership is separate from peer or route
+// readiness. If it has a TUN, prove that exact descriptor.
+func (h *Host) stopOriginalHelper(ctx context.Context, link domain.Link, before spoofbackend.HostObservation) error {
+	var pin *systemdunit.ProcessPin
+	if before.UnitActive {
+		path, err := configPath(h.root, link.ID)
+		if err != nil {
+			return err
+		}
+		pin, err = systemdunit.PinHelperProcess(before.HelperPID, h.executable,
+			[]string{"spoof-helper", "--config", path}, "/system.slice/"+UnitName(link.ID))
+		if err != nil {
+			return err
+		}
+		defer pin.Close()
+		if before.InterfaceExists {
+			name, err := carrier.TunnelName(link.ID)
+			if err != nil {
+				return err
+			}
+			owned, err := linux.ProcessOwnsExclusiveTUN(before.HelperPID, name, before.InterfaceIndex)
+			if err != nil || !owned {
+				return errors.Join(errors.New("original Spoof TUN descriptor unverified"), err)
+			}
+		}
 	}
+	now, err := h.inspectRuntime(ctx, link)
+	if err != nil || !sameHelper(before, now) || pin != nil && !pin.Alive() {
+		return errors.Join(errors.New("original Spoof helper changed before stop"), err)
+	}
+	_, err = h.run(ctx, "systemctl", "--system", "stop", UnitName(link.ID), "--no-pager")
+	if err != nil {
+		return err
+	}
+	if pin != nil {
+		exited, err := pin.Exited()
+		if err != nil || !exited {
+			return errors.Join(errors.New("original Spoof helper exit unverified"), err)
+		}
+	}
+	return nil
+}
+
+// Keep the direct host entry points for existing lab/maintenance callers;
+// Engine Apply passes the previously locked observation instead.
+func (h *Host) Start(ctx context.Context, link domain.Link) (core.Rollback, error) {
 	before, err := h.Inspect(ctx, link)
 	if err != nil {
 		return nil, err
 	}
+	_, undo, err := h.StartObserved(ctx, link, before)
+	return undo, err
+}
+
+func (h *Host) StartObserved(ctx context.Context, link domain.Link, before spoofbackend.HostObservation) (spoofbackend.HostObservation, core.Rollback, error) {
+	if err := h.Preflight(ctx, link, false); err != nil {
+		return before, nil, err
+	}
+	fresh, err := h.Inspect(ctx, link)
+	if err != nil || fresh != before {
+		return fresh, nil, errors.Join(errors.New("Spoof original runtime changed before start"), err)
+	}
 	if before.RuntimeReady {
 		if !link.Spoof.ManageIngress || before.FirewallReady {
-			return nil, nil
+			return before, func(context.Context) error { return nil }, nil
 		}
-		return ensureIngress(ctx, link)
+		undo, err := ensureIngress(ctx, link)
+		if err != nil {
+			return before, undo, err
+		}
+		after, err := h.Inspect(ctx, link)
+		if err != nil || !sameHelper(before, after) {
+			return after, nil, errors.Join(core.ErrIndeterminateHostEffect, err)
+		}
+		return after, undo, nil
 	}
 	// Runtime and ingress have separate deltas. Never call ordinary Stop
-	// from this rollback: that would remove pre-existing owned INPUT rules
-	// that the failed Start did not create.
-	runtimeUndo, err := h.helperLifecycle().startOwned(ctx, link, before)
+	// from this rollback: that would remove pre-existing owned INPUT rules.
+	started, runtimeUndo, err := h.helperLifecycle().startOwned(ctx, link, before)
 	if err != nil {
-		return runtimeUndo, err
+		return started, runtimeUndo, err
 	}
 	ingressUndo, err := ensureIngress(ctx, link)
-	return func(c context.Context) error {
+	undo := func(c context.Context) error {
 		var ingressErr, runtimeErr error
 		if ingressUndo != nil {
 			ingressErr = ingressUndo(c)
@@ -354,7 +420,15 @@ func (h *Host) Start(ctx context.Context, link domain.Link) (core.Rollback, erro
 			runtimeErr = runtimeUndo(c)
 		}
 		return errors.Join(ingressErr, runtimeErr)
-	}, err
+	}
+	if err != nil {
+		return started, undo, err
+	}
+	after, err := h.Inspect(ctx, link)
+	if err != nil || !sameHelper(started, after) {
+		return after, nil, errors.Join(core.ErrIndeterminateHostEffect, err)
+	}
+	return after, undo, nil
 }
 
 func (h *Host) Stop(ctx context.Context, link domain.Link) (core.Rollback, error) {
@@ -362,8 +436,16 @@ func (h *Host) Stop(ctx context.Context, link domain.Link) (core.Rollback, error
 	if err != nil {
 		return nil, err
 	}
+	return h.StopObserved(ctx, link, before)
+}
+
+func (h *Host) StopObserved(ctx context.Context, link domain.Link, before spoofbackend.HostObservation) (core.Rollback, error) {
+	now, err := h.Inspect(ctx, link)
+	if err != nil || now != before {
+		return nil, errors.Join(errors.New("Spoof original runtime changed before stop"), err)
+	}
 	if helperVacant(before) && !before.FirewallExists {
-		return nil, nil
+		return func(context.Context) error { return nil }, nil
 	}
 	if before.UnitExists && !before.UnitOwned || before.InterfaceExists && !before.InterfaceOwned ||
 		before.InterfaceExists && !before.UnitExists {
@@ -388,6 +470,9 @@ func (h *Host) Stop(ctx context.Context, link domain.Link) (core.Rollback, error
 	if before.UnitExists {
 		runtimeUndo, err = h.helperLifecycle().stopOwned(ctx, link, before)
 		if err != nil {
+			if errors.Is(err, core.ErrIndeterminateHostEffect) {
+				return nil, err
+			}
 			return undo, err
 		}
 	}
