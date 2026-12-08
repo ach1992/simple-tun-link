@@ -16,8 +16,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/backend"
 	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"golang.org/x/sys/unix"
 )
 
@@ -493,6 +495,75 @@ func selectedTUNArtifactUnverified(sel tunnelOption, plan selectedPackagePreview
 		selectedArtifactStatus(plan.modules) != "verified"
 }
 
+// Only unknown metadata for the current running kernel may be supplemented
+// by positive live evidence, and only when no package preparation is needed.
+// A damaged, missing, unindexed or explicitly unsupported artifact is not
+// the same observation. Never use this exception in explicit PREPARE.
+func canObserveRunningTUN(sel tunnelOption, plan selectedPackagePreview) bool {
+	return selectedTUNArtifactUnverified(sel, plan) && plan.missing == "" &&
+		plan.kernelScope == "running" && plan.kernelRelease != "" &&
+		plan.kernelRelease == runningKernelRelease() &&
+		len(plan.modules) == 1 && plan.modules[0] == (selectedModuleObservation{Module: "tun", Status: "unknown"})
+}
+
+// A read-only witness is not a second admission engine. For Repair observe
+// only the selected, still-committed Link; for Create/Import any committed
+// live TUN can establish the running kernel facility, not the new Link's
+// ownership, credentials or readiness. The ordinary Engine revalidates
+// all operation-specific conditions after independent consent.
+func observeRunningTUN(ctx context.Context, options *runtimeOptions, saved *state.LinkRecord) bool {
+	snapshot, err := state.NewFileStore(createStateRoot(options)).Load(ctx)
+	if err != nil {
+		return false
+	}
+	records := snapshot.Links
+	if saved != nil {
+		fresh, ok := snapshot.Find(saved.Desired.ID)
+		if !ok || fresh.Desired != saved.Desired || fresh.Paused {
+			return false
+		}
+		records = []state.LinkRecord{fresh}
+	}
+	for _, record := range records {
+		if ctx.Err() != nil {
+			return false
+		}
+		kind := record.Desired.Backend
+		if record.Paused || (kind != domain.BackendMASQUE && kind != domain.BackendSpoof) {
+			continue
+		}
+		resolved := options
+		if resolved == nil {
+			// Assemble only the observed backend, without service
+			// provisioning, credential creation or restore registration.
+			resolved, err = assembleRuntimeBackendOptions(state.DefaultRoot, kind)
+			if err != nil {
+				continue
+			}
+		}
+		impl := selectReadBackend(resolved, kind)
+		var seen backend.LocalActivation
+		if kind == domain.BackendSpoof {
+			// Spoof's passive status alone is not the exclusive TUN fd
+			// witness. Reuse its stronger read-only queue-target observer.
+			observer, ok := impl.(backend.LocalQueueObserver)
+			if !ok {
+				continue
+			}
+			seen, err = observer.ObserveLocalQueue(ctx, record.Desired, record.OwnedResources)
+			if err != nil {
+				continue
+			}
+		} else {
+			seen = observeSavedLocalActivation(ctx, record, impl)
+		}
+		if ctx.Err() == nil && seen.State == "up" && seen.IfIndex > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func menuTUNArtifactFailure(out io.Writer, plan selectedPackagePreview) {
 	menuNotice(out, "WARNING", "Selected TUN kernel artifact is not verified; package presence alone is not readiness.")
 	for _, m := range plan.modules {
@@ -518,9 +589,10 @@ func (p menuPackagePreparation) approvedFor(selected tunnelOption) bool {
 // Private typed test seam. Production always uses canonical APT planning,
 // installed root/TTY admission, and the embedded installer.
 type menuPackagePreparationOps struct {
-	preview    func(context.Context, tunnelOption) (selectedPackagePreview, error)
-	canPrepare func(io.Reader, io.Writer) bool
-	install    func(context.Context, io.Writer, io.Writer, ...string) error
+	preview           func(context.Context, tunnelOption) (selectedPackagePreview, error)
+	canPrepare        func(io.Reader, io.Writer) bool
+	install           func(context.Context, io.Writer, io.Writer, ...string) error
+	observeRunningTUN func(context.Context) bool
 }
 
 func productionMenuPackageOps() menuPackagePreparationOps {
@@ -551,7 +623,15 @@ func selectedPackagePreviewForStreams(out, errOut io.Writer,
 
 func menuPrepareSelectedPackages(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
 	selected tunnelOption, options *runtimeOptions) menuPackagePreparation {
+	return menuPrepareSelectedPackagesForLink(input, reader, out, errOut, selected, options, nil)
+}
+
+func menuPrepareSelectedPackagesForLink(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
+	selected tunnelOption, options *runtimeOptions, saved *state.LinkRecord) menuPackagePreparation {
 	ops := productionMenuPackageOps()
+	ops.observeRunningTUN = func(ctx context.Context) bool {
+		return observeRunningTUN(ctx, options, saved)
+	}
 	ops.preview = selectedPackagePreviewForStreams(out, errOut, runEmbeddedInstaller)
 	if options != nil && options.packagePreview != nil {
 		ops.preview = options.packagePreview
@@ -601,8 +681,18 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 	}
 	if plan.missing == "" && !needsService {
 		if selectedTUNArtifactUnverified(selected, plan) {
-			menuTUNArtifactFailure(out, plan)
-			return menuPackagePreparation{}
+			verified := false
+			if canObserveRunningTUN(selected, plan) && ops.observeRunningTUN != nil {
+				ctx, stop := context.WithTimeout(context.Background(), 12*time.Second)
+				verified = ops.observeRunningTUN(ctx) && ctx.Err() == nil
+				stop()
+			}
+			if !verified {
+				menuTUNArtifactFailure(out, plan)
+				return menuPackagePreparation{}
+			}
+			menuField(out, "Kernel artifact", "tun: unknown")
+			menuNotice(out, "INFO", "Running TUN verified by a committed local runtime. No preparation performed; selected Link admission remains independent.")
 		}
 		return menuPackagePreparation{canContinue: true}
 	}

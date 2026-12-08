@@ -26,6 +26,13 @@ func savedRepairPrerequisiteSelection(record state.LinkRecord, editMTU bool) (tu
 // Automation has the equivalent explicit, versioned machine CLI.
 func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
 	options *runtimeOptions, record state.LinkRecord, editMTU bool) int {
+	return menuSavedLifecycleWithPreparationGate(input, reader, out, errOut, options, record, editMTU, menuCanUpdateNow)
+}
+
+// The private gate seam exercises the installed-root branch in PTY fixtures;
+// actual package effects still require the canonical installer/root gate.
+func menuSavedLifecycleWithPreparationGate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
+	options *runtimeOptions, record state.LinkRecord, editMTU bool, canPrepare func(io.Reader, io.Writer) bool) int {
 	selected := record.Desired
 	stdin, stdinOK := input.(*os.File)
 	stdout, stdoutOK := out.(*os.File)
@@ -36,8 +43,8 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 	// Every active committed mode can need selected package preparation.
 	// Explicit plain-module loads remain independently scoped by the
 	// shared preparer. Paused Links and MTU-only edits do not prepare.
-	if picked, eligible := savedRepairPrerequisiteSelection(record, editMTU); eligible && menuCanUpdateNow(input, out) {
-		if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options)); !ready {
+	if picked, eligible := savedRepairPrerequisiteSelection(record, editMTU); eligible && canPrepare(input, out) {
+		if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options), &record); !ready {
 			return 4
 		}
 	}

@@ -364,7 +364,7 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			// imports retain their existing explicit Engine-only semantics.
 			if menuCanUpdateNow(input, out) {
 				picked := tunnelOption{backend: preview.Backend, mode: preview.Encapsulation}
-				if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options)); !ready {
+				if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options), nil); !ready {
 					menuAcknowledge(input, reader, out)
 					return 4
 				}

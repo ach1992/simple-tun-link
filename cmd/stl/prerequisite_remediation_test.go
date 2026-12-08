@@ -4,14 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ach1992/simple-tun-link/internal/backend"
+	spoofbackend "github.com/ach1992/simple-tun-link/internal/backend/spoof"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -222,5 +226,203 @@ func TestQuickReceiverScopedRecoveryRequiresFreshPositiveObservation(t *testing.
 				}
 			}
 		})
+	}
+}
+
+// Unknown metadata and positive running capability are different facts.
+// The fallback is never used to bless damage, an absent selected provider,
+// another kernel, or failed post-install artifact verification.
+func TestGuidedRunningTUNWitnessDoesNotRelaxArtifactPreparation(t *testing.T) {
+	for _, sel := range []tunnelOption{
+		{backend: domain.BackendMASQUE, mode: domain.EncapTLS},
+		{backend: domain.BackendSpoof, mode: domain.EncapNative, managedIngress: true},
+	} {
+		for _, tc := range []struct {
+			name, scope, release, status, missing, after string
+			witness, want                                bool
+			observations, installs                       int
+		}{
+			{"unknown healthy running", "running", runningKernelRelease(), "unknown", "", "", true, true, 1, 0},
+			{"unknown unverified runtime", "running", runningKernelRelease(), "unknown", "", "", false, false, 1, 0},
+			{"unknown installed", "installed", "another-kernel", "unknown", "", "", true, false, 0, 0},
+			{"wrong running identity", "running", "another-kernel", "unknown", "", "", true, false, 0, 0},
+			{"damaged", "running", runningKernelRelease(), "artifact_unindexed", "", "", true, false, 0, 0},
+			{"absent provider", "running", runningKernelRelease(), "missing_modular_artifact", "", "", true, false, 0, 0},
+			{"not configured", "running", runningKernelRelease(), "not_configured", "", "", true, false, 0, 0},
+			{"built in", "running", runningKernelRelease(), "builtin", "", "", true, true, 0, 0},
+			{"missing provider still unverified", "running", runningKernelRelease(), "missing_modular_artifact", "linux-modules-extra-test kmod", "unknown", true, false, 0, 1},
+			{"damaged after inspection tooling", "running", runningKernelRelease(), "inspection_tool_missing", "kmod", "artifact_unindexed", true, false, 0, 1},
+			{"provider installed and verified", "running", runningKernelRelease(), "missing_modular_artifact", "linux-modules-extra-test kmod", "installed_artifact", true, true, 0, 1},
+		} {
+			t.Run(string(sel.backend)+"/"+tc.name, func(t *testing.T) {
+				plan := selectedPackagePreview{kernelRelease: tc.release, kernelScope: tc.scope, packages: "iproute2", missing: tc.missing,
+					modules: []selectedModuleObservation{{"tun", tc.status}}}
+				if tc.missing != "" {
+					plan.packages += " " + tc.missing
+					plan.aptInstall = tc.missing + "=1"
+					plan.aptDigest = "exact"
+				}
+				after := plan
+				after.missing, after.aptInstall = "", ""
+				after.modules = []selectedModuleObservation{{"tun", tc.after}}
+				observations, installs := 0, 0
+				ops := menuPackagePreparationOps{
+					preview: func(_ context.Context, got tunnelOption) (selectedPackagePreview, error) {
+						if got != sel {
+							t.Fatal("selection changed")
+						}
+						if installs != 0 {
+							return after, nil
+						}
+						return plan, nil
+					},
+					canPrepare: func(io.Reader, io.Writer) bool { return true },
+					install: func(_ context.Context, _, _ io.Writer, args ...string) error {
+						if !slices.Equal(args, selectedPackagePrepareArgs(sel, plan)) {
+							t.Fatal("exact consent changed")
+						}
+						installs++
+						return nil
+					},
+					observeRunningTUN: func(context.Context) bool { observations++; return tc.witness },
+				}
+				answer := "REPAIR\n"
+				if tc.missing != "" {
+					answer = "PREPARE\n" + answer
+				}
+				in := strings.NewReader(answer)
+				reader := bufio.NewReader(in)
+				var out, errs bytes.Buffer
+				got := menuPrepareSelectedPackagesWithOps(in, reader, &out, &errs, sel, nil, ops)
+				if got.canContinue != tc.want || observations != tc.observations || installs != tc.installs {
+					t.Fatalf("result=%+v runtime reads=%d installs=%d output=%s", got, observations, installs, out.String())
+				}
+				if tc.missing == "" && got.approvedFor(sel) {
+					t.Fatal("read-only runtime witness authorized preparation")
+				}
+				if answer, err := readMenuAnswer(reader); err != nil || answer != "REPAIR" {
+					t.Fatal("preparation consumed independent REPAIR")
+				}
+				if tc.status == "unknown" {
+					if p := makePrerequisitePlan(sel, plan, nil); p.ArtifactStatus != "unverified" || p.Modules[0].Status != "unknown" {
+						t.Fatal("machine artifact projection was promoted by live observation")
+					}
+					if tc.want && (!strings.Contains(out.String(), "tun: unknown") || !strings.Contains(out.String(), "Running TUN verified") || strings.Contains(out.String(), "Type PREPARE")) {
+						t.Fatalf("misleading readiness report: %s", out.String())
+					}
+				}
+			})
+		}
+	}
+}
+
+// Reuse the real Spoof backend's exact-claim validation and stronger
+// queue-target observer rather than trusting the passive name/alias status.
+type runningTUNSpoofHostFixture struct {
+	spoofbackend.HostObservation
+	witness      backend.LocalActivation
+	witnessErr   error
+	witnessCalls int
+}
+
+func (h *runningTUNSpoofHostFixture) Inspect(context.Context, domain.Link) (spoofbackend.HostObservation, error) {
+	return h.HostObservation, nil
+}
+func (*runningTUNSpoofHostFixture) Preflight(context.Context, domain.Link, bool) error {
+	return errors.New("unexpected mutation preflight")
+}
+func (*runningTUNSpoofHostFixture) Start(context.Context, domain.Link) (backend.Rollback, error) {
+	return nil, errors.New("unexpected start")
+}
+func (*runningTUNSpoofHostFixture) Stop(context.Context, domain.Link) (backend.Rollback, error) {
+	return nil, errors.New("unexpected stop")
+}
+func (h *runningTUNSpoofHostFixture) ObserveQueueTarget(context.Context, domain.Link) (backend.LocalActivation, error) {
+	h.witnessCalls++
+	return h.witness, h.witnessErr
+}
+
+func TestRunningTUNWitnessUsesOriginalCommittedOwnership(t *testing.T) {
+	ctx := t.Context()
+	f := newMenuMASQUEFixture(t, false)
+	s, err := f.store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := s.Find(f.id)
+	if !ok || !observeRunningTUN(ctx, f.options, &rec) || !observeRunningTUN(ctx, f.options, nil) {
+		t.Fatal("canonical MASQUE original runtime not recognized")
+	}
+	// Exact selected owner only, not a different healthy Link.
+	other := rec
+	other.Desired.ID = "lnk_99999999999999999999999999999999"
+	if observeRunningTUN(ctx, f.options, &other) {
+		t.Fatal("selected Repair borrowed a sibling witness")
+	}
+	f.host.observed.InterfaceOwned = false
+	if observeRunningTUN(ctx, f.options, &rec) || observeRunningTUN(ctx, f.options, nil) {
+		t.Fatal("foreign/unverified MASQUE TUN was accepted")
+	}
+	f.host.observed.InterfaceOwned = true
+	f.host.observed.RuntimeReady = false
+	if observeRunningTUN(ctx, f.options, &rec) {
+		t.Fatal("partial MASQUE runtime accepted")
+	}
+
+	key := make([]byte, 32)
+	key[0] = 1
+	spoof := domain.Link{
+		ID: "lnk_99999999999999999999999999999999", Backend: domain.BackendSpoof, Encapsulation: domain.EncapNative,
+		Underlay:  domain.Underlay{Local: netip.MustParseAddr("192.0.2.10"), Peer: netip.MustParseAddr("192.0.2.11")},
+		Addresses: domain.LinkAddresses{Local: netip.MustParsePrefix("10.71.10.1/32"), Peer: netip.MustParsePrefix("10.71.10.2/32")},
+		Spoof: domain.SpoofOptions{Role: "creator", SourceFile: "/root/stl/spoof/sources.txt", ListenPort: 42001, PeerPort: 42002,
+			BindIPv4: netip.MustParseAddr("192.0.2.10"), LocalPublicKey: base64.RawURLEncoding.EncodeToString(key),
+			MaterialSHA256: strings.Repeat("a", 64), OuterProtocol: "icmp", ManageIngress: true, IngressInterface: "eth0"},
+	}
+	h := &runningTUNSpoofHostFixture{HostObservation: spoofbackend.HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true,
+		InterfaceExists: true, InterfaceOwned: true, AddressReady: true, PeerRoute: true, RuntimeReady: true, InterfaceIndex: 21},
+		witness: backend.LocalActivation{State: "up", IfIndex: 21}}
+	b, err := spoofbackend.New(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := b.Inspect(ctx, spoof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := b.Plan(ctx, backend.Request{Operation: backend.OperationEnsure, Link: spoof}, obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store := state.NewFileStore(root)
+	saved := state.LinkRecord{Desired: spoof, OwnedResources: p.Resources()}
+	if err := store.Update(ctx, func(s *state.Snapshot) error { s.Upsert(saved); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: root, backends: []backend.Backend{b}}
+	if !observeRunningTUN(ctx, opts, &saved) || h.witnessCalls != 1 {
+		t.Fatal("strong original Spoof witness not consumed")
+	}
+	h.witnessErr = errors.New("helper descriptor not owned")
+	// Passive status remains positive; it cannot replace the strong witness.
+	if a, e := b.ObserveLocalActivation(ctx, spoof, saved.OwnedResources); e != nil || a.State != "up" {
+		t.Fatal("fixture passive status not positive")
+	}
+	if observeRunningTUN(ctx, opts, &saved) || h.witnessCalls != 2 {
+		t.Fatal("passive Spoof status substituted for fd proof")
+	}
+	h.witnessErr = nil
+	h.witness.IfIndex = 0
+	if observeRunningTUN(ctx, opts, &saved) {
+		t.Fatal("unverified interface generation accepted")
+	}
+	h.witness.IfIndex = 21
+	if err := store.Update(ctx, func(s *state.Snapshot) error { saved.OwnedResources = nil; s.Upsert(saved); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	calls := h.witnessCalls
+	if observeRunningTUN(ctx, opts, &saved) || h.witnessCalls != calls {
+		t.Fatal("unowned claims reached Spoof live witness")
 	}
 }

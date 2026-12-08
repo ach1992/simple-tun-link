@@ -12,6 +12,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/maintenance"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
 // The menu may only prepare explicitly selected, already-published plain-tunnel
@@ -82,9 +83,9 @@ func plainModuleCandidates(selected tunnelOption, report linux.CapabilityReport,
 // sequence. The final Link operation still has its own confirmation and
 // authoritative Engine admission. No global backend preparation is needed.
 func menuPrepareSelectedTunnel(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
-	options *runtimeOptions, selected tunnelOption, report linux.CapabilityReport,
+	options *runtimeOptions, selected tunnelOption, report linux.CapabilityReport, saved *state.LinkRecord,
 ) (bool, linux.CapabilityReport) {
-	prep := menuPrepareSelectedPackages(input, reader, out, errOut, selected, options)
+	prep := menuPrepareSelectedPackagesForLink(input, reader, out, errOut, selected, options, saved)
 	if !prep.canContinue {
 		return false, report
 	}

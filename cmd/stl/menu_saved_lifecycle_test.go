@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -489,5 +491,99 @@ func TestMenuMASQUEMTUUsesExistingPausedPreviewPTY(t *testing.T) {
 	want, editErr := original.Desired.WithLocalMTU(domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1200})
 	if err != nil || editErr != nil || !ok || !rec.Paused || rec.Desired != want || f.host.observed.UnitExists || f.retirement.calls != 0 {
 		t.Fatal("paused MASQUE MTU did not preserve original material and activation")
+	}
+}
+
+// Exercise the actual saved-Link preview/confirmation and canonical Engine
+// with a deterministic package inventory and the existing real MASQUE
+// backend over a simulated host. The installed-root gate alone is injected.
+func TestMASQUESavedRepairWithUnknownArtifactAndVerifiedLiveTUNPTY(t *testing.T) {
+	t.Setenv("TERM", "dumb")
+	t.Setenv("NO_COLOR", "1")
+	for _, tc := range []struct {
+		name                   string
+		healthy, cancel, stale bool
+		code                   int
+	}{
+		{"repair", true, false, false, 0},
+		{"decline", true, true, false, 0},
+		{"runtime unknown", false, false, false, 4},
+		{"changed saved intent after preview", true, false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMenuMASQUEFixture(t, false)
+			s, err := f.store.Load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, ok := s.Find(f.id)
+			if !ok {
+				t.Fatal("missing saved Link")
+			}
+			f.host.observed.RuntimeReady = tc.healthy
+			before := f.host.observed
+			f.options.packagePreview = func(_ context.Context, sel tunnelOption) (selectedPackagePreview, error) {
+				if sel.backend != domain.BackendMASQUE || sel.mode != rec.Desired.Encapsulation {
+					t.Error("wrong selection")
+				}
+				return selectedPackagePreview{packages: "iproute2", kernelScope: "running", kernelRelease: runningKernelRelease(), modules: []selectedModuleObservation{{"tun", "unknown"}}}, nil
+			}
+			master, slave := openMenuPTY(t)
+			done := make(chan int, 1)
+			go func() {
+				done <- menuSavedLifecycleWithPreparationGate(slave, bufio.NewReader(slave), slave, slave, f.options, rec, false, func(io.Reader, io.Writer) bool { return true })
+			}()
+			if tc.healthy {
+				output := readMenuPTYUntil(t, master, "tun: unknown", "Running TUN verified", "To confirm, type REPAIR")
+				if strings.Contains(output, "Type PREPARE") {
+					t.Fatal("working running TUN prompted for package/module preparation")
+				}
+				if tc.stale {
+					if err := f.store.Update(t.Context(), func(s *state.Snapshot) error {
+						prior, _ := s.Find(f.id)
+						changed := prior
+						changed.Desired.DisplayName = "changed after preview"
+						changed, err := changed.WithProviderIdentity(prior, false)
+						if err != nil {
+							return err
+						}
+						s.Upsert(changed)
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				answer := "REPAIR\n"
+				if tc.cancel {
+					answer = "\n"
+				}
+				if _, err := io.WriteString(master, answer); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				output := readMenuPTYUntil(t, master, "Selected TUN kernel artifact is not verified", "tun: unknown")
+				if strings.Contains(output, "To confirm, type REPAIR") {
+					t.Fatal("unknown runtime reached confirmation")
+				}
+			}
+			manageTTYDone(t, done, tc.code)
+			if tc.healthy && !tc.cancel && !tc.stale {
+				readMenuPTYUntil(t, master, "already matches saved local intent")
+			}
+			if f.host.observed != before || f.retirement.calls != 0 {
+				t.Fatal("healthy/denied Repair modified helper or retired credentials")
+			}
+			s, err = f.store.Load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			now, ok := s.Find(f.id)
+			if !ok || now.Paused || now.Desired.ID != rec.Desired.ID {
+				t.Fatal("saved ownership was changed")
+			}
+			if !tc.stale && now.Desired != rec.Desired {
+				t.Fatal("saved intent unexpectedly changed")
+			}
+		})
 	}
 }

@@ -2160,6 +2160,13 @@ For MASQUE and Spoof, a modular TUN that cannot be inspected because modinfo
 is missing may select kmod through the same signed package plan; built-in,
 loaded or already verified TUN does not require that extra package.
 An unindexed or damaged artifact is not equivalent to a missing inspector.
+Explicit artifact preparation and post-install verification still require
+positive selected-kernel artifact evidence. When only running-kernel metadata
+is unknown and no package is missing, a guided operation can reuse positive
+read-only proof of a committed live TUN (Repair checks the selected saved
+Link itself). The artifact remains unknown; this does not authorize module
+loading or skip independent Link confirmation and Engine admission. A failed
+or unavailable live witness does not establish readiness.
 
 For Spoof, `--manage-ingress` selects the optional firewall prerequisite;
 without it the unmanaged TUN path does not require that package.

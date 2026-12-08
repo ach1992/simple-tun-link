@@ -461,7 +461,7 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				continue
 			}
 		}
-		ready, refreshed := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, report)
+		ready, refreshed := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, report, nil)
 		if !ready {
 			report = menuCapabilitySnapshot(options)
 			menuAcknowledge(input, reader, out)
