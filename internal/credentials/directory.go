@@ -73,10 +73,24 @@ func OpenProtected(root string, create bool) (int, error) {
 
 // SameDirectory compares held directory descriptors, not merely pathnames.
 func SameDirectory(first, second int) bool {
+	return VerifySameDirectory(first, second) == nil
+}
+
+// VerifySameDirectory distinguishes positive directory identity drift from an
+// unavailable descriptor observation. The caller determines the error scope.
+func VerifySameDirectory(first, second int) error {
 	var a, b unix.Stat_t
-	return unix.Fstat(first, &a) == nil && unix.Fstat(second, &b) == nil &&
-		a.Mode&unix.S_IFMT == unix.S_IFDIR && b.Mode&unix.S_IFMT == unix.S_IFDIR &&
-		a.Dev == b.Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Uid == b.Uid
+	if err := unix.Fstat(first, &a); err != nil {
+		return fmt.Errorf("held directory inspection failed: %w", err)
+	}
+	if err := unix.Fstat(second, &b); err != nil {
+		return fmt.Errorf("current directory inspection failed: %w", err)
+	}
+	if a.Mode&unix.S_IFMT != unix.S_IFDIR || b.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		a.Dev != b.Dev || a.Ino != b.Ino || a.Mode != b.Mode || a.Uid != b.Uid {
+		return ErrEntryConflict
+	}
+	return nil
 }
 
 // ReopenSharedParent reattests the canonical protected root and backend

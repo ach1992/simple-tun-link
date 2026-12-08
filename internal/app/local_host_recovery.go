@@ -455,7 +455,7 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 		}
 		digest, err := observer.ObserveRestorePersistence(ctx)
 		if err != nil || digest != op.PersistenceBefore {
-			return blocked()
+			return s, errors.Join(LocalHostRecoveryRequired(s, id, "local_reconcile"), err)
 		}
 	}
 	impl, available := e.backends.Get(op.Intent.Backend)
@@ -647,14 +647,38 @@ func (e *Engine) restoreRetainedPaused(ctx context.Context, impl backend.Backend
 // It never treats unresolved same-kernel dispatch as proven vacancy.
 func (e *Engine) restoreLocalHostOperations(ctx context.Context, s state.Snapshot, perLink time.Duration) []error {
 	var failures []error
-	for _, op := range s.LocalHostOperations {
+	// Resolve shared persistence receipts before ordinary independent journal
+	// recovery. Preserve the existing order within each group.
+	operations := slices.Clone(s.LocalHostOperations)
+	slices.SortStableFunc(operations, func(a, b state.LocalHostOperation) int {
+		if a.PersistenceUncertain == b.PersistenceUncertain {
+			return 0
+		}
+		if a.PersistenceUncertain {
+			return -1
+		}
+		return 1
+	})
+	for _, op := range operations {
 		id := op.Intent.ID
 		c, cancel := restoreStepContext(ctx, perLink)
 		release, err := e.locks.Acquire(c, []domain.ResourceClaim{linkLock(id)})
 		if err == nil {
 			fresh, loadErr := e.store.Load(c)
 			if loadErr == nil {
-				_, err = e.reconcileLocalHostLocked(c, fresh, id)
+				reconciled, recoveryErr := e.reconcileLocalHostLocked(c, fresh, id)
+				err = recoveryErr
+				// Even an ordinary admission conflict can leave the shared
+				// persistence receipt unresolved. Stop here, before another
+				// journal can dispatch recovery effects or publish clearance.
+				if original, found := fresh.FindLocalHostOperation(id); found && original.PersistenceUncertain {
+					remaining, retained := reconciled.FindLocalHostOperation(id)
+					if recoveryErr != nil || (retained && remaining.PersistenceUncertain) {
+						err = stlerr.Wrap(stlerr.CodeState, "local_reconcile", string(id), string(op.Intent.Backend),
+							"shared restore-unit persistence remains unverified",
+							errors.Join(recoveryErr, LocalHostRecoveryRequired(fresh, id, "local_reconcile")))
+					}
+				}
 			} else {
 				err = &sharedRestoreFailure{cause: loadErr}
 			}

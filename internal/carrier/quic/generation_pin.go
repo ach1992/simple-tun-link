@@ -7,6 +7,8 @@ import (
 	"os"
 
 	"github.com/ach1992/simple-tun-link/internal/credentials"
+	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -78,24 +80,30 @@ func openPinnedGenerationMode(ctx context.Context, root string, plan Plan, port 
 		expected: expected, verify: verify, creds: -1, parent: -1, dir: -1, recordedOnly: recordedOnly}
 	defer func() {
 		if result != nil {
+			if p.parent >= 0 {
+				result = p.revalidateSharedParents(result)
+			}
 			_ = p.Close()
 		}
 	}()
 	var err error
 	p.creds, err = credentials.OpenProtected(root, false)
 	if err != nil {
-		return nil, err
+		return nil, p.sharedMaterialError(err)
 	}
 	p.parent, err = credentials.OpenOwnedPrivateDir(p.creds, "quic", false)
 	if err != nil {
-		return nil, err
+		return nil, p.sharedMaterialError(err)
 	}
 	p.dir, err = credentials.OpenOwnedPrivateDir(p.parent, string(plan.LinkID), false)
 	if err != nil {
 		return nil, err
 	}
-	if unix.Fstat(p.dir, &p.original) != nil || generationDirectoryPinned(p.parent, p.dir, string(plan.LinkID), p.original) != nil {
-		return nil, fmt.Errorf("QUIC generation directory changed before pin")
+	if err := unix.Fstat(p.dir, &p.original); err != nil {
+		return nil, err
+	}
+	if err := generationDirectoryPinned(p.parent, p.dir, string(plan.LinkID), p.original); err != nil {
+		return nil, err
 	}
 	if err := inspectGenerationReceiptFD(p.dir, plan, nonce, expected); err != nil {
 		return nil, err
@@ -117,13 +125,17 @@ func openPinnedGenerationMode(ctx context.Context, root string, plan Plan, port 
 		}
 		fd, err := unix.Openat(p.dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return nil, fmt.Errorf("QUIC generation pin unavailable")
+			return nil, credentials.EntryOpenError("QUIC generation pin unavailable", err)
 		}
 		f := os.NewFile(uintptr(fd), "quic-generation-pin")
 		var st unix.Stat_t
-		if unix.Fstat(fd, &st) != nil || uint64(st.Dev) != witness.Device || st.Ino != witness.Inode {
+		if err := unix.Fstat(fd, &st); err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("QUIC generation changed before pin")
+			return nil, err
+		}
+		if uint64(st.Dev) != witness.Device || st.Ino != witness.Inode {
+			_ = f.Close()
+			return nil, fmt.Errorf("QUIC generation changed before pin: %w", credentials.ErrEntryConflict)
 		}
 		p.files = append(p.files, pinnedMaterialFile{name: name, file: f, original: st})
 		if name == role[1] {
@@ -148,21 +160,27 @@ func (p *GenerationPin) Identity() MaterialIdentity {
 	return p.identity
 }
 
-func (p *GenerationPin) Verify(ctx context.Context) error {
+func (p *GenerationPin) Verify(ctx context.Context) (resultErr error) {
 	if p == nil || p.closed || p.dir < 0 || ctx == nil {
 		return errInvalidPinnedOperation
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	defer func() { resultErr = p.revalidateSharedParents(resultErr) }()
 	if err := generationDirectoryPinned(p.parent, p.dir, string(p.plan.LinkID), p.original); err != nil {
 		return err
 	}
 	for _, pin := range p.files {
 		var held, path unix.Stat_t
-		if unix.Fstat(int(pin.file.Fd()), &held) != nil || unix.Fstatat(p.dir, pin.name, &path, unix.AT_SYMLINK_NOFOLLOW) != nil ||
-			!samePinnedMaterial(pin.original, held) || !samePinnedMaterial(held, path) {
-			return fmt.Errorf("QUIC original material inode changed")
+		if err := unix.Fstat(int(pin.file.Fd()), &held); err != nil {
+			return err
+		}
+		if err := unix.Fstatat(p.dir, pin.name, &path, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return credentials.EntryOpenError("QUIC original material inode unavailable", err)
+		}
+		if !samePinnedMaterial(pin.original, held) || !samePinnedMaterial(held, path) {
+			return fmt.Errorf("QUIC original material inode changed: %w", credentials.ErrEntryConflict)
 		}
 	}
 	if err := inspectGenerationReceiptFD(p.dir, p.plan, p.nonce, p.expected); err != nil {
@@ -173,28 +191,48 @@ func (p *GenerationPin) Verify(ctx context.Context) error {
 			return err
 		}
 	}
-	// Re-resolve the canonical private parents to detect a directory swap
-	// even when our retained descriptors still expose an intact old tree.
-	creds, err := credentials.OpenProtected(p.root, false)
+	return ctx.Err()
+}
+
+// Revalidate the shared parents on both successful and rejected selected
+// reads. An intact old descriptor chain alone is not canonical ownership.
+func (p *GenerationPin) revalidateSharedParents(cause error) error {
+	parent, err := credentials.ReopenSharedParent(p.root, "quic", p.creds, p.parent)
 	if err != nil {
-		return fmt.Errorf("QUIC generation canonical private parent unavailable")
-	}
-	defer unix.Close(creds)
-	if !credentials.SameDirectory(p.creds, creds) {
-		return fmt.Errorf("QUIC generation canonical private parent changed")
-	}
-	parent, err := credentials.OpenOwnedPrivateDir(creds, "quic", false)
-	if err != nil {
-		return fmt.Errorf("QUIC generation canonical QUIC parent unavailable")
+		return p.sharedMaterialError(errors.Join(cause, err))
 	}
 	defer unix.Close(parent)
-	if !credentials.SameDirectory(p.parent, parent) {
-		return fmt.Errorf("QUIC generation canonical QUIC parent changed")
+	// Classify each observation before joining them; a selected mismatch
+	// must not mask a separate unclassified inspection failure.
+	cause = classifyGenerationMaterialError(p.plan.LinkID, cause)
+	if p.dir >= 0 && p.original.Ino != 0 {
+		observed := classifyGenerationMaterialError(p.plan.LinkID, generationDirectoryPinned(parent, p.dir, string(p.plan.LinkID), p.original))
+		return joinGenerationMaterialErrors(cause, observed)
 	}
-	if err := generationDirectoryPinned(parent, p.dir, string(p.plan.LinkID), p.original); err != nil {
-		return err
+	return cause
+}
+
+func classifyGenerationMaterialError(id domain.LinkID, cause error) error {
+	if cause == nil || stlerr.CodeOf(cause) == stlerr.CodeState || stlerr.CodeOf(cause) == stlerr.CodeConflict || errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
 	}
-	return ctx.Err()
+	if errors.Is(cause, credentials.ErrEntryConflict) {
+		return stlerr.Wrap(stlerr.CodeConflict, "quic_identity", string(id), "wireguard-quic", "selected original QUIC material differs or is absent", cause)
+	}
+	return stlerr.Wrap(stlerr.CodeState, "quic_identity", string(id), "wireguard-quic", "QUIC protected material inspection scope unverified", cause)
+}
+
+// Each cause has already been classified against its own observation.
+// Preserve both, giving a shared failure precedence in the public code.
+func joinGenerationMaterialErrors(first, second error) error {
+	if stlerr.CodeOf(second) == stlerr.CodeState {
+		return errors.Join(second, first)
+	}
+	return errors.Join(first, second)
+}
+
+func (p *GenerationPin) sharedMaterialError(cause error) error {
+	return stlerr.Wrap(stlerr.CodeState, "quic_identity", string(p.plan.LinkID), "wireguard-quic", "shared QUIC credential parent unverified", cause)
 }
 
 // VerifyForLaunch requires current TLS validity and the exact admitted helper
@@ -206,13 +244,19 @@ func (p *GenerationPin) VerifyForLaunch(ctx context.Context) error {
 	if !p.recordedOnly {
 		return nil
 	}
-	return p.verifyLaunch()
+	return p.revalidateSharedParents(p.verifyLaunch())
 }
 
 func (p *GenerationPin) verifyLaunch() error {
 	actual, err := inspectHelperConfigFD(p.dir, p.root, p.plan, p.port, p.binary, p.verify)
-	if err != nil || actual != p.expected {
-		return fmt.Errorf("QUIC pinned generation semantic drift or TLS validity failure")
+	if err != nil {
+		return err
+	}
+	if actual.Executable != p.expected.Executable {
+		return stlerr.New(stlerr.CodeState, "quic_identity", string(p.plan.LinkID), "wireguard-quic", "shared QUIC executable differs from original identity")
+	}
+	if actual != p.expected {
+		return fmt.Errorf("QUIC pinned generation semantic drift: %w", credentials.ErrEntryConflict)
 	}
 	return nil
 }

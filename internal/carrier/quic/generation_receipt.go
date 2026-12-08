@@ -223,7 +223,7 @@ func inspectJournalGeneration(root string, plan Plan, localWGUDPPort uint16, bin
 			return err
 		}
 		if got.Executable != expected.Executable {
-			return fmt.Errorf("QUIC shared executable differs from immutable journal")
+			return stlerr.New(stlerr.CodeState, "quic_identity", string(plan.LinkID), "wireguard-quic", "QUIC shared executable differs from immutable journal")
 		}
 		if got != expected {
 			return fmt.Errorf("QUIC generation semantic material differs from immutable journal: %w", credentials.ErrEntryConflict)
@@ -242,10 +242,6 @@ func inspectJournalGeneration(root string, plan Plan, localWGUDPPort uint16, bin
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, credentials.ErrEntryConflict) && stlerr.CodeOf(err) != stlerr.CodeState {
-			return HelperConfigIdentity{}, stlerr.Wrap(stlerr.CodeConflict, "quic_identity", string(plan.LinkID), "wireguard-quic",
-				"selected original QUIC credential generation is missing or differs; preserve committed identity and material", err)
-		}
 		return HelperConfigIdentity{}, err
 	}
 	return actual, nil
@@ -262,7 +258,7 @@ func withPinnedGenerationDir(root string, id domain.LinkID, inspect func(int) er
 	}
 	creds, err := credentials.OpenProtected(root, false)
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "quic_identity", string(id), "wireguard-quic", "shared QUIC credential root unverified", err)
 	}
 	defer unix.Close(creds)
 	parent, err := credentials.OpenOwnedPrivateDir(creds, "quic", false)
@@ -270,31 +266,35 @@ func withPinnedGenerationDir(root string, id domain.LinkID, inspect func(int) er
 		return stlerr.Wrap(stlerr.CodeState, "quic_identity", "", "wireguard-quic", "shared QUIC credential parent unverified", err)
 	}
 	defer unix.Close(parent)
-	fd, err := credentials.OpenOwnedPrivateDir(parent, string(id), false)
-	if err != nil {
-		if errors.Is(err, credentials.ErrEntryConflict) {
-			fresh, sharedErr := credentials.ReopenSharedParent(root, "quic", creds, parent)
-			if sharedErr != nil {
-				return stlerr.Wrap(stlerr.CodeState, "quic_identity", string(id), "wireguard-quic", "shared QUIC credential parent unverified", errors.Join(err, sharedErr))
-			}
-			unix.Close(fresh)
-		}
-		return err
-	}
-	defer unix.Close(fd)
+	fd, openErr := credentials.OpenOwnedPrivateDir(parent, string(id), false)
 	var original unix.Stat_t
-	if err := unix.Fstat(fd, &original); err != nil ||
-		generationDirectoryPinned(parent, fd, string(id), original) != nil {
-		return fmt.Errorf("QUIC generation directory was replaced before inspection")
+	var inspectErr error
+	originalVerified := false
+	if openErr != nil {
+		inspectErr = openErr
+	} else {
+		defer unix.Close(fd)
+		if err := unix.Fstat(fd, &original); err != nil {
+			inspectErr = err
+		} else {
+			originalVerified = true
+			inspectErr = generationDirectoryPinned(parent, fd, string(id), original)
+			if inspectErr == nil {
+				inspectErr = inspect(fd)
+			}
+		}
 	}
-	inspectErr := inspect(fd)
+	// Always reattest shared ownership, including an early selected-entry
+	// rejection. Classify the two observations separately before joining.
 	freshParent, err := credentials.ReopenSharedParent(root, "quic", creds, parent)
 	if err != nil {
 		return stlerr.Wrap(stlerr.CodeState, "quic_identity", string(id), "wireguard-quic", "shared QUIC credential parent unverified", errors.Join(inspectErr, err))
 	}
 	defer unix.Close(freshParent)
-	if err := generationDirectoryPinned(freshParent, fd, string(id), original); err != nil {
-		return err
+	inspectErr = classifyGenerationMaterialError(id, inspectErr)
+	if originalVerified {
+		currentErr := classifyGenerationMaterialError(id, generationDirectoryPinned(freshParent, fd, string(id), original))
+		return joinGenerationMaterialErrors(inspectErr, currentErr)
 	}
 	return inspectErr
 }
@@ -340,17 +340,21 @@ func inspectGenerationReceiptFD(fd int, plan Plan, nonce string, expected Helper
 // remain the exact inode opened immediately after exclusive mkdirat.
 func generationDirectoryPinned(parent, fd int, name string, created unix.Stat_t) error {
 	var open, child unix.Stat_t
-	if err := unix.Fstat(fd, &open); err != nil ||
-		open.Mode&unix.S_IFMT != unix.S_IFDIR || open.Mode&0o777 != 0o700 ||
+	if err := unix.Fstat(fd, &open); err != nil {
+		return fmt.Errorf("QUIC generation directory FD inspection failed: %w", err)
+	}
+	if open.Mode&unix.S_IFMT != unix.S_IFDIR || open.Mode&0o777 != 0o700 ||
 		open.Uid != uint32(os.Geteuid()) ||
 		open.Dev != created.Dev || open.Ino != created.Ino ||
 		open.Mode != created.Mode || open.Uid != created.Uid {
-		return fmt.Errorf("originating QUIC generation directory FD identity changed")
+		return fmt.Errorf("originating QUIC generation directory FD identity changed: %w", credentials.ErrEntryConflict)
 	}
-	if err := unix.Fstatat(parent, name, &child, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
-		child.Dev != created.Dev || child.Ino != created.Ino ||
+	if err := unix.Fstatat(parent, name, &child, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return credentials.EntryOpenError("QUIC generation directory path unavailable", err)
+	}
+	if child.Dev != created.Dev || child.Ino != created.Ino ||
 		child.Mode != created.Mode || child.Uid != created.Uid {
-		return fmt.Errorf("QUIC generation directory path was replaced")
+		return fmt.Errorf("QUIC generation directory path was replaced: %w", credentials.ErrEntryConflict)
 	}
 	return nil
 }

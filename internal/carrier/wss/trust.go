@@ -50,22 +50,19 @@ func InspectCredentials(link domain.Link, carrier composition.Carrier, stateRoot
 	if path.Kind != composition.WSS {
 		return CredentialIdentity{}, fmt.Errorf("TLS material inspection requires an explicit WSS Carrier")
 	}
-	rootfd, err := credentials.OpenProtected(stateRoot, false)
+	var result CredentialIdentity
+	err = withWSSMaterialDir(stateRoot, link, func(fd int) error {
+		var inspectErr error
+		result, inspectErr = inspectCredentialsFD(link, path, fd)
+		return inspectErr
+	})
 	if err != nil {
-		return CredentialIdentity{}, fmt.Errorf("protected credential state root is unavailable: %w", err)
+		return CredentialIdentity{}, err
 	}
-	defer unix.Close(rootfd)
-	folderfd, err := openOwnedPrivateDir(rootfd, "wss")
-	if err != nil {
-		return CredentialIdentity{}, fmt.Errorf("protected WSS credential directory is unavailable: %w", err)
-	}
-	defer unix.Close(folderfd)
-	linkfd, err := openOwnedPrivateDir(folderfd, string(link.ID))
-	if err != nil {
-		return CredentialIdentity{}, fmt.Errorf("this Link's protected TLS credential directory is unavailable: %w", err)
-	}
-	defer unix.Close(linkfd)
+	return result, nil
+}
 
+func inspectCredentialsFD(link domain.Link, path composition.Path, linkfd int) (CredentialIdentity, error) {
 	var caName, certName, keyName string
 	switch path.Role {
 	case composition.Dial:
@@ -75,19 +72,19 @@ func InspectCredentials(link domain.Link, carrier composition.Carrier, stateRoot
 	default:
 		return CredentialIdentity{}, fmt.Errorf("unsupported WSS role")
 	}
-	ca, err := readPrivateFile(linkfd, caName)
+	ca, err := credentials.ReadPrivateFile(linkfd, caName)
 	if err != nil {
-		return CredentialIdentity{}, err
+		return CredentialIdentity{}, wssSelectedMaterialError(link, err)
 	}
 	defer clear(ca)
-	certPEM, err := readPrivateFile(linkfd, certName)
+	certPEM, err := credentials.ReadPrivateFile(linkfd, certName)
 	if err != nil {
-		return CredentialIdentity{}, err
+		return CredentialIdentity{}, wssSelectedMaterialError(link, err)
 	}
 	defer clear(certPEM)
-	keyPEM, err := readPrivateFile(linkfd, keyName)
+	keyPEM, err := credentials.ReadPrivateFile(linkfd, keyName)
 	if err != nil {
-		return CredentialIdentity{}, err
+		return CredentialIdentity{}, wssSelectedMaterialError(link, err)
 	}
 	defer clear(keyPEM)
 
@@ -155,9 +152,9 @@ func InspectCredentials(link domain.Link, carrier composition.Carrier, stateRoot
 	if path.Role == composition.Listen {
 		authFile = "authorization-token"
 	}
-	auth, err := readPrivateFile(linkfd, authFile)
+	auth, err := credentials.ReadPrivateFile(linkfd, authFile)
 	if err != nil {
-		return CredentialIdentity{}, fmt.Errorf("protected per-Link WSS authorization material is unavailable: %w", err)
+		return CredentialIdentity{}, wssSelectedMaterialError(link, err)
 	}
 	defer clear(auth)
 	var token []byte

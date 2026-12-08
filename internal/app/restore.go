@@ -63,15 +63,15 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	// Recover exact extinct host effects before enumerating committed Links.
 	// Keep failures per Link and never block independent backends.
 	localRecoveryFailures := e.restoreLocalHostOperations(ctx, snapshot, perLink)
+	for _, failure := range localRecoveryFailures {
+		if sharedRestoreError(failure) {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify shared state, locks or persistence during local recovery", errors.Join(localRecoveryFailures...))
+		}
+	}
 	if len(snapshot.LocalHostOperations) != 0 {
 		snapshot, err = e.store.Load(ctx)
 		if err != nil {
-			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot reload local host recovery journals", err)
-		}
-	}
-	for _, failure := range localRecoveryFailures {
-		if sharedRestoreError(failure) {
-			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify shared state or locks during local recovery", failure)
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot reload local host recovery journals", errors.Join(err, errors.Join(localRecoveryFailures...)))
 		}
 	}
 	for _, op := range snapshot.LocalHostOperations {

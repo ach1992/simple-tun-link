@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -85,7 +86,53 @@ func TestRetainedGenerationRejectsParentReplacementAndCancellation(t *testing.T)
 	if err := os.Mkdir(filepath.Join(root, "credentials"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := pin.Verify(context.Background()); err == nil {
-		t.Fatal("canonical parent replacement accepted")
+	if err := pin.Verify(context.Background()); stlerr.CodeOf(err) != stlerr.CodeState {
+		t.Fatal("canonical parent replacement not classified as shared", err)
+	}
+}
+
+func TestRetainedGenerationClassifiesSelectedAndSharedAdmission(t *testing.T) {
+	for _, mode := range []string{"selected", "shared", "executable", "shared_during_semantic"} {
+		t.Run(mode, func(t *testing.T) {
+			root, plan, port, expected, nonce, dir := stageInspectionFixture(t, Dial)
+			ctx := context.Background()
+			verify := fixtureHysteriaAdmission
+			want := stlerr.CodeState
+			switch mode {
+			case "selected":
+				if err := os.Rename(dir, dir+"-retained"); err != nil {
+					t.Fatal(err)
+				}
+				want = stlerr.CodeConflict
+			case "shared":
+				parent := filepath.Dir(dir)
+				if err := os.Rename(parent, parent+"-retained"); err != nil {
+					t.Fatal(err)
+				}
+			case "executable":
+				verify = func(string) (pinnedexec.Identity, error) {
+					return pinnedexec.Identity{}, errors.New("fixture executable rejected")
+				}
+			case "shared_during_semantic":
+				verify = func(name string) (pinnedexec.Identity, error) {
+					parent := filepath.Dir(dir)
+					if err := os.Rename(parent, parent+"-retained"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(parent, 0700); err != nil {
+						t.Fatal(err)
+					}
+					return fixtureHysteriaAdmission(name)
+				}
+			}
+			pin, err := openPinnedGeneration(ctx, root, plan, port, fixtureHysteriaPath, nonce, expected, verify)
+			if pin != nil {
+				pin.Close()
+				t.Fatal("invalid retained generation admitted")
+			}
+			if stlerr.CodeOf(err) != want {
+				t.Fatalf("wrong retained scope: %v", err)
+			}
+		})
 	}
 }

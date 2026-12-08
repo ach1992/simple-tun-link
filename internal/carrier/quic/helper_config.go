@@ -9,6 +9,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/credentials"
 	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -231,7 +232,7 @@ func inspectHelperConfigFD(fd int, root string, plan Plan, localWGUDPPort uint16
 	}
 	executable, err := verify(binary)
 	if err != nil {
-		return HelperConfigIdentity{}, fmt.Errorf("QUIC official helper admission failed: %w", err)
+		return HelperConfigIdentity{}, stlerr.Wrap(stlerr.CodeState, "quic_identity", string(plan.LinkID), "wireguard-quic", "approved QUIC executable identity unverified", err)
 	}
 	expected, credID, err := renderHelperConfigFromFD(fd, root, plan, binary)
 	if err != nil {

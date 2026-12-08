@@ -1146,7 +1146,10 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 					return Result{}, fmt.Errorf("current-boot QUIC replacement cannot be adopted")
 				}
 				vacant, err := quicRuntime.QUICHostVacant(ctx, link)
-				if err != nil || !vacant {
+				if err != nil {
+					return Result{}, fmt.Errorf("QUIC post-reboot host vacancy unverified: %w", err)
+				}
+				if !vacant {
 					return Result{}, fmt.Errorf("QUIC post-reboot host vacancy unverified")
 				}
 			} else if index.QUICOriginalIfIndex() != prior.QUICGeneration.WGIfIndex {

@@ -3,11 +3,13 @@ package quic
 import (
 	"context"
 	"errors"
-	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
-	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ach1992/simple-tun-link/internal/credentials"
+	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 func stageInspectionFixture(t *testing.T, role Role) (string, Plan, uint16, HelperConfigIdentity, string, string) {
@@ -247,5 +249,21 @@ func TestQUICOriginalGenerationDistinguishesSelectedAndSharedFailure(t *testing.
 				t.Fatalf("wrong classification: %v", err)
 			}
 		})
+	}
+}
+
+func TestQUICGenerationInspectionPreservesCombinedSharedAndSelectedFailures(t *testing.T) {
+	root, plan, port, expected, nonce, dir := stageInspectionFixture(t, Dial)
+	executableErr := errors.New("fixture shared executable rejected")
+	verify := func(string) (pinnedexec.Identity, error) {
+		if err := os.Rename(dir, dir+"-original"); err != nil {
+			t.Fatal(err)
+		}
+		return pinnedexec.Identity{}, executableErr
+	}
+	_, err := inspectJournalGeneration(root, plan, port, fixtureHysteriaPath, nonce, expected, verify, nil)
+	if stlerr.CodeOf(err) != stlerr.CodeState || !errors.Is(err, executableErr) ||
+		!errors.Is(err, credentials.ErrEntryConflict) {
+		t.Fatalf("selected directory change masked shared executable error: %v", err)
 	}
 }
