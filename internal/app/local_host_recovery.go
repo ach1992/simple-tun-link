@@ -55,7 +55,7 @@ func LocalHostRecoveryRequired(s state.Snapshot, id domain.LinkID, operation str
 	return issue
 }
 
-func (e *Engine) prepareLocalHostOperation(ctx context.Context, req backend.Request, prior state.LinkRecord, resources []domain.ResourceClaim, baseline backend.LocalRecoverySnapshot) (state.LocalHostOperation, error) {
+func (e *Engine) prepareLocalHostOperation(ctx context.Context, req backend.Request, prior state.LinkRecord, resources []domain.ResourceClaim, baseline backend.LocalRecoverySnapshot) (prepared state.LocalHostOperation, resultErr error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return state.LocalHostOperation{}, err
@@ -92,7 +92,11 @@ func (e *Engine) prepareLocalHostOperation(ctx context.Context, req backend.Requ
 	if lockErr != nil {
 		return state.LocalHostOperation{}, lockErr
 	}
-	defer releaseRestore()
+	defer func() {
+		if unlockErr := releaseRestore(); unlockErr != nil && isRestoreAttempt(ctx) {
+			resultErr = &sharedRestoreFailure{cause: errors.Join(resultErr, unlockErr)}
+		}
+	}()
 	err := e.store.Update(ctx, func(s *state.Snapshot) error {
 		if _, pending := s.FindLocalHostOperation(req.Link.ID); pending {
 			return LocalHostRecoveryRequired(*s, req.Link.ID, "local_prepare")
@@ -161,7 +165,7 @@ func (e *Engine) publishLocalEffect(ctx context.Context, op *state.LocalHostOper
 	if visible, readErr := e.store.Load(readCtx); readErr == nil && localHostJournalMatches(visible, next) {
 		*op = next
 	}
-	return err
+	return &sharedRestoreFailure{cause: err}
 }
 
 func (e *Engine) withLocalEffects(ctx context.Context, op *state.LocalHostOperation) context.Context {
@@ -261,30 +265,72 @@ func (e *Engine) clearLocalHostOperation(ctx context.Context, op state.LocalHost
 func (e *Engine) settleLocalHostFailure(ctx context.Context, op state.LocalHostOperation, observer backend.LocalRecoveryObserver, link domain.Link, baseline backend.LocalRecoverySnapshot, original error, ev stlerr.OperationEvidence) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	// The batch may proceed after a qualified Link-local failure only when
+	// prior desired State and its reservation are durably confirmed. Do
+	// not add a second journal or treat visibility as publication proof.
+	restoring := isRestoreAttempt(ctx)
+	sharedFailure := func(cause error) error {
+		if !restoring {
+			return original
+		}
+		return &sharedRestoreFailure{cause: errors.Join(original, cause)}
+	}
 	fresh, err := e.store.Load(cleanup)
 	if err != nil {
-		return original
+		return sharedFailure(err)
 	}
 	if !localHostJournalMatches(fresh, op) {
 		// A failed issuing publication may still leave the prepared record.
 		// This invocation never dispatched Apply in that case.
 		if ev.HostMutation != "not_attempted" || op.Phase != state.LocalHostIssuing {
-			return original
+			return sharedFailure(fmt.Errorf("local host journal changed during failure settlement"))
 		}
 		op.Phase = state.LocalHostPrepared
 		if !localHostJournalMatches(fresh, op) {
-			return original
+			return sharedFailure(fmt.Errorf("local host preparation is not verified"))
 		}
 	}
 	old, present := fresh.Find(op.Intent.ID)
 	if !op.MatchesPrior(old, present) {
-		return localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+		guided := localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+		if restoring {
+			return &sharedRestoreFailure{cause: guided}
+		}
+		return guided
+	}
+	// The production adapters which participate in the existing
+	// local-effect protocol reserve their exact interfaces, kernel IDs,
+	// private addresses, receive mappings, rules and helper identities.
+	// Persistence and desired-state publication are shared boundaries.
+	// Never infer scope merely from the rollback error code.
+	var shared *sharedRestoreFailure
+	var publication *state.PublicationError
+	qualified := restoring && present && op.Operation == string(backend.OperationEnsure) &&
+		op.Intent == old.Desired && op.Phase == state.LocalHostIssuing &&
+		op.EffectProtocol != "" && !op.EffectActive && op.PersistenceBefore == "" &&
+		ev.DesiredState == "no_commit_attempted" &&
+		!errors.As(original, &shared) && !errors.As(original, &publication) &&
+		(stlerr.CodeOf(original) == stlerr.CodeApply || stlerr.CodeOf(original) == stlerr.CodeRollback || stlerr.CodeOf(original) == stlerr.CodeVerify)
+	switch ev.Stage {
+	case "apply", "mtu_apply", "mtu_verify", "verify", "tx_queue_apply", "spoof_queue_owner":
+	default:
+		qualified = false
+	}
+	isolate := func(err error) error {
+		if qualified {
+			return &isolatedRestoreFailure{cause: err}
+		}
+		return err
 	}
 	noEffect := ev.HostMutation == "not_attempted" && ev.DesiredState == "no_commit_attempted"
 	compensated := ev.Rollback == "completed_unverified" && stlerr.CodeOf(original) != stlerr.CodeRollback && !errors.Is(original, backend.ErrIndeterminateHostEffect) &&
 		(ev.DesiredState == "no_commit_attempted" || ev.DesiredState == "prior_verified")
 	if op.PersistenceUncertain {
-		return localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+		guided := localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+		if restoring {
+			return &sharedRestoreFailure{cause: guided}
+		}
+		return guided
 	}
 	if noEffect || compensated {
 		safe := noEffect
@@ -294,11 +340,31 @@ func (e *Engine) settleLocalHostFailure(ctx context.Context, op state.LocalHostO
 		}
 		if safe {
 			if err := e.clearLocalHostOperation(cleanup, op); err == nil {
-				return original
+				return isolate(original)
+			} else if restoring {
+				return sharedFailure(err)
 			}
 		}
 	}
-	return localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+	guided := localRecoveryGuidance(original, LocalHostRecoveryRequired(fresh, op.Intent.ID, op.Operation))
+	if !qualified {
+		return guided
+	}
+	// Re-publish the exact still-reserved operation through the ordinary
+	// validated atomic Store writer while the Link and resource locks are
+	// held. This also proves shared state is writable/durable, rather than
+	// trusting a potentially visible but unconfirmed rename. Do not clear
+	// uncertain effects or authorize retry of the failed Link.
+	if err := e.store.Update(cleanup, func(s *state.Snapshot) error {
+		prior, exists := s.Find(op.Intent.ID)
+		if !localHostJournalMatches(*s, op) || !op.MatchesPrior(prior, exists) {
+			return fmt.Errorf("local failure reservation or committed owner changed")
+		}
+		return nil
+	}); err != nil {
+		return sharedFailure(err)
+	}
+	return isolate(guided)
 }
 
 // Reconcile after positive dispatch settlement in the same trusted host
@@ -308,7 +374,7 @@ func (e *Engine) settleLocalHostFailure(ctx context.Context, op state.LocalHostO
 // desired-state adoption or replay of the interrupted request occurs here.
 // The existing ordinary Restore/Ensure may subsequently apply prior or
 // explicitly selected intent using its usual fresh admission.
-func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot, id domain.LinkID) (state.Snapshot, error) {
+func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot, id domain.LinkID) (recovered state.Snapshot, resultErr error) {
 	op, found := s.FindLocalHostOperation(id)
 	if !found {
 		return s, nil
@@ -338,7 +404,11 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 	if err != nil {
 		return s, err
 	}
-	defer release()
+	defer func() {
+		if unlockErr := release(); unlockErr != nil && isRestoreAttempt(ctx) {
+			resultErr = &sharedRestoreFailure{cause: errors.Join(resultErr, unlockErr)}
+		}
+	}()
 	fresh, err := e.store.Load(ctx)
 	if err != nil {
 		return s, err
@@ -367,9 +437,16 @@ func (e *Engine) reconcileLocalHostLocked(ctx context.Context, s state.Snapshot,
 	if op.PersistenceUncertain {
 		release, lockErr := e.locks.Acquire(ctx, []domain.ResourceClaim{restoreLockClaim()})
 		if lockErr != nil {
+			if isRestoreAttempt(ctx) {
+				return fresh, &sharedRestoreFailure{cause: lockErr}
+			}
 			return blocked()
 		}
-		defer release()
+		defer func() {
+			if unlockErr := release(); unlockErr != nil && isRestoreAttempt(ctx) {
+				resultErr = &sharedRestoreFailure{cause: errors.Join(resultErr, unlockErr)}
+			}
+		}()
 		observer, ok := e.restorePersistence.(interface {
 			ObserveRestorePersistence(context.Context) (string, error)
 		})
@@ -582,13 +659,18 @@ func (e *Engine) restoreLocalHostOperations(ctx context.Context, s state.Snapsho
 				err = loadErr
 			}
 			unlockErr := release()
-			if err == nil {
-				err = unlockErr
+			if unlockErr != nil {
+				err = &sharedRestoreFailure{cause: errors.Join(err, unlockErr)}
 			}
 		}
 		cancel()
 		if err != nil {
-			failures = append(failures, contextualize(err, stlerr.CodeState, "local_reconcile", op.Intent, "cannot reconcile original host transaction"))
+			failure := contextualize(err, stlerr.CodeState, "local_reconcile", op.Intent, "cannot reconcile original host transaction")
+			failures = append(failures, failure)
+			var shared *sharedRestoreFailure
+			if stlerr.CodeOf(failure) == stlerr.CodeState || errors.As(failure, &shared) {
+				break
+			}
 		}
 	}
 	return failures

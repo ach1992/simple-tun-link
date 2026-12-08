@@ -638,6 +638,7 @@ func buildRuntimeEngine(options runtimeOptions) (*app.Engine, error) {
 		linux.VerifyTrustedSTLExecutable(options.executable) == nil {
 		restorer := linux.CommittedTunnelModuleRestorer{Runner: linux.ExecRunner{}}
 		engine.SetRestoreModuleBootstrap(restorer.Prepare)
+		engine.SetRestoreAddressWait(linux.WaitForAssignedAddress)
 	}
 	if options.stateRoot == state.DefaultRoot {
 		// All default-root production mutations acquire a shared lock before
@@ -704,6 +705,10 @@ func restoreWithContext(ctx context.Context, options runtimeOptions, stdout, std
 				fmt.Fprintf(stderr, "  Evidence: stage=%s host_mutation=%s desired_state=%s rollback=%s\n",
 					failed.Evidence.Stage, failed.Evidence.HostMutation,
 					failed.Evidence.DesiredState, failed.Evidence.Rollback)
+				if failed.Evidence.InitiatingStage != "" {
+					fmt.Fprintf(stderr, "  Initiating failure: stage=%s reason=%s\n",
+						failed.Evidence.InitiatingStage, failed.Evidence.InitiatingReason)
+				}
 				if failed.Evidence.CredentialProvision != "" {
 					fmt.Fprintf(stderr, "  Credential provision: %s; exact protected key identity requires reconciliation\n",
 						failed.Evidence.CredentialProvision)

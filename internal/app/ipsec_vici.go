@@ -58,7 +58,7 @@ func (e *Engine) advanceIPsecVICIPhase(ctx context.Context, p ipsec.Profile, fro
 	if !valid {
 		return fmt.Errorf("invalid IPsec VICI journal phase transition")
 	}
-	return e.store.Update(ctx, func(s *state.Snapshot) error {
+	err := e.store.Update(ctx, func(s *state.Snapshot) error {
 		// New activation and committed-Link recovery have disjoint durable
 		// intent types. Only their exact authoritative transaction can
 		// advance an adjacent phase; neither name nor VICI reply grants it.
@@ -89,4 +89,8 @@ func (e *Engine) advanceIPsecVICIPhase(ctx context.Context, p ipsec.Profile, fro
 		}
 		return fmt.Errorf("IPsec committed-Link reapply journal disappeared")
 	})
+	if err != nil && isRestoreAttempt(ctx) {
+		return &sharedRestoreFailure{cause: stlerr.Wrap(stlerr.CodeState, "restore", string(p.Link.ID), "ipsec", "IPsec journal publication unverified", err)}
+	}
+	return err
 }

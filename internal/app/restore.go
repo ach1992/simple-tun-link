@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -25,14 +28,19 @@ func (e *Engine) RestoreAll(ctx context.Context) ([]Result, error) {
 // RestoreAllWithLinkTimeout gives each Link its own operation budget, rather
 // than making unrelated Links consume a single fixed startup deadline.
 // A zero budget leaves the caller's context as the only deadline.
-func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Duration) ([]Result, error) {
+func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Duration) (restored []Result, resultErr error) {
+	ctx = context.WithValue(ctx, restoreAttemptKey{}, true)
 	gateCtx, cancelGate := restoreStepContext(ctx, perLink)
 	maintenanceRelease, err := e.acquireMaintenance(gateCtx)
 	cancelGate()
 	if err != nil {
 		return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "maintenance gate unavailable; no restore attempted", err)
 	}
-	defer maintenanceRelease()
+	defer func() {
+		if unlockErr := maintenanceRelease(); unlockErr != nil {
+			resultErr = stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot release restore maintenance gate", errors.Join(resultErr, unlockErr))
+		}
+	}()
 
 	// A confirmed Link rp_filter policy is applied before restoring helpers.
 	// A crash, reboot or interrupted Remove can leave a durable host-setting
@@ -56,6 +64,17 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 		snapshot, err = e.store.Load(ctx)
 		if err != nil {
 			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot reload local host recovery journals", err)
+		}
+	}
+	for _, failure := range localRecoveryFailures {
+		var shared *sharedRestoreFailure
+		if stlerr.CodeOf(failure) == stlerr.CodeState || errors.As(failure, &shared) {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify shared state or locks during local recovery", failure)
+		}
+	}
+	for _, op := range snapshot.LocalHostOperations {
+		if op.PersistenceUncertain {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "shared restore-unit persistence remains unverified", LocalHostRecoveryRequired(snapshot, op.Intent.ID, "restore"))
 		}
 	}
 	// A committed Spoof Remove receipt is an authorization to resume only
@@ -154,11 +173,92 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	if rpReconcileErr != nil {
 		perLinkFailures = append(perLinkFailures, stlerr.Wrap(stlerr.CodeState, "restore", "", "spoof", "operator-confirmed rp_filter settings could not be reconciled; unrelated Links will still be attempted", rpReconcileErr))
 	}
+	// Wait for confirmed absent local addresses concurrently, but keep all
+	// effectful Engine calls serial. Ready independent siblings never wait
+	// behind an absent endpoint. Waiting and retry share the original Link
+	// operation deadline and do not hold Link or resource locks.
+	type delayedRestore struct {
+		record  state.LinkRecord
+		ctx     context.Context
+		cancel  context.CancelFunc
+		missing netip.Addr
+		failure error
+	}
+	type addressReady struct {
+		id  domain.LinkID
+		err error
+	}
+	pending := make(map[domain.LinkID]delayedRestore)
+	ready := make(chan addressReady, len(snapshot.Links))
+	var waiters sync.WaitGroup
+	defer func() {
+		for _, wait := range pending {
+			wait.cancel()
+		}
+		waiters.Wait()
+	}()
+	pendingFailures := func() error {
+		failures := append([]error(nil), perLinkFailures...)
+		for _, record := range snapshot.Links {
+			if wait, ok := pending[record.Desired.ID]; ok {
+				failures = append(failures, wait.failure)
+			}
+		}
+		return errors.Join(failures...)
+	}
+	attempt := func(record state.LinkRecord, linkCtx context.Context, cancel context.CancelFunc, observed netip.Addr) error {
+		result, present, err := e.restorePersisted(linkCtx, record.Desired.ID)
+		if err == nil {
+			cancel()
+			if present {
+				results = append(results, result)
+			}
+			return nil
+		}
+		failure := contextualize(err, stlerr.CodeApply, "restore", record.Desired, "cannot restore persisted Link")
+		if ctx.Err() != nil {
+			cancel()
+			return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), pendingFailures(), failure))
+		}
+		if !canContinueRestore(failure) {
+			cancel()
+			return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore halted after a shared or unrecoverable failure", errors.Join(pendingFailures(), failure))
+		}
+		missing, retry := missingRestoreAddress(failure)
+		if errors.Is(failure, hostaddress.ErrAmbiguous) {
+			failure = restoreAddressFailure(record.Desired, failure)
+		}
+		if retry {
+			// A second absence of the same address after the readiness
+			// observer found it is inconsistent/raced admission, not
+			// another reason to replay blindly. Distinct local bind
+			// addresses may independently become ready (e.g. Spoof).
+			failure = restoreAddressFailure(record.Desired, failure)
+			if missing != observed && e.restoreAddressWait != nil && linkCtx.Err() == nil {
+				fresh, loadErr := e.store.Load(linkCtx)
+				if loadErr != nil {
+					cancel()
+					return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify State before waiting for local address", errors.Join(pendingFailures(), failure, loadErr))
+				}
+				if current, found := fresh.Find(record.Desired.ID); found && !current.Paused &&
+					current.WSSSupersededBy == "" && !restoreRecoveryPending(fresh, record.Desired.ID) &&
+					!unavailableRestoreProducer(fresh, record.Desired.ID, missing) {
+					pending[record.Desired.ID] = delayedRestore{record, linkCtx, cancel, missing, failure}
+					waiters.Add(1)
+					go func(id domain.LinkID, c context.Context, addr netip.Addr) {
+						defer waiters.Done()
+						ready <- addressReady{id, e.restoreAddressWait(c, addr)}
+					}(record.Desired.ID, linkCtx, missing)
+					return nil
+				}
+			}
+		}
+		cancel()
+		perLinkFailures = append(perLinkFailures, failure)
+		return nil
+	}
 	for _, record := range restoreDependencyOrder(snapshot.Links) {
 		if record.WSSSupersededBy != "" {
-			// A superseded original is retained as protected State, not as a
-			// desired active service. This applies even after a trusted new
-			// kernel generation or a manual cold-boot witness.
 			continue
 		}
 		if _, pending := snapshot.FindLocalHostOperation(record.Desired.ID); pending {
@@ -173,27 +273,28 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(err, errors.Join(perLinkFailures...)))
+			return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(err, pendingFailures()))
 		}
 		linkCtx, cancel := restoreStepContext(ctx, perLink)
-		result, present, err := e.restorePersisted(linkCtx, record.Desired.ID)
-		cancel()
-		if err != nil {
-			failure := contextualize(err, stlerr.CodeApply, "restore", record.Desired, "cannot restore persisted Link")
-			// A failed backend is independent when rollback completed and the
-			// shared state/lock system remains trustworthy. A shared-state,
-			// unknown, or incomplete-rollback failure stops the batch.
-			if ctx.Err() != nil {
-				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), errors.Join(perLinkFailures...), failure))
-			}
-			if !canContinueRestore(failure) {
-				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore halted after a shared or unrecoverable failure", errors.Join(errors.Join(perLinkFailures...), failure))
-			}
-			perLinkFailures = append(perLinkFailures, failure)
-			continue
+		if err := attempt(record, linkCtx, cancel, netip.Addr{}); err != nil {
+			return results, err
 		}
-		if present {
-			results = append(results, result)
+	}
+	for len(pending) > 0 {
+		select {
+		case <-ctx.Done():
+			return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), pendingFailures()))
+		case event := <-ready:
+			wait := pending[event.id]
+			delete(pending, event.id)
+			if event.err != nil || wait.ctx.Err() != nil {
+				wait.cancel()
+				perLinkFailures = append(perLinkFailures, wait.failure)
+				continue
+			}
+			if err := attempt(wait.record, wait.ctx, wait.cancel, wait.missing); err != nil {
+				return results, err
+			}
 		}
 	}
 	if len(perLinkFailures) != 0 {
@@ -208,6 +309,61 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			fmt.Sprintf("%d independent Link(s) could not be restored", len(perLinkFailures)), errors.Join(perLinkFailures...))
 	}
 	return results, nil
+}
+
+// missingRestoreAddress deliberately excludes errors after any attempted
+// host effect or uncertain desired-State publication.
+func missingRestoreAddress(err error) (netip.Addr, bool) {
+	var missing *hostaddress.MissingAddress
+	ev := stlerr.EvidenceOf(err)
+	if ev != nil && ev.HostMutation == "not_attempted" && ev.DesiredState == "no_commit_attempted" &&
+		(ev.Stage == "plan" || ev.Stage == "validate") &&
+		errors.As(err, &missing) && missing.Address.IsValid() {
+		return missing.Address, true
+	}
+	return netip.Addr{}, false
+}
+
+func restoreAddressFailure(link domain.Link, err error) error {
+	public := stlerr.Wrap(stlerr.CodeOf(err), "restore", string(link.ID), string(link.Backend),
+		"committed local endpoint is not currently assigned or its readiness could not be verified", err)
+	public.ReasonCode = "restore_local_endpoint_unavailable"
+	public.NextStep = "Verify the saved local endpoint or local receiver bind and its address assignment with ip -json address show. Restore uses the committed endpoint; correct the host configuration if needed, then retry. Peer reachability is not required for local recovery."
+	public.Evidence = stlerr.EvidenceOf(err)
+	if errors.Is(err, hostaddress.ErrAmbiguous) {
+		public.ReasonCode = "restore_local_endpoint_ambiguous"
+		public.Detail = "committed local endpoint is assigned on multiple interfaces; unique local ownership is unverified"
+	}
+	return public
+}
+
+// A pending operation for the selected producer makes a partially present
+// local address insufficient proof of usable underlay ownership.
+func restoreRecoveryPending(s state.Snapshot, id domain.LinkID) bool {
+	_, local := s.FindLocalHostOperation(id)
+	_, masque := s.FindMASQUEOperation(id)
+	if local || masque || quicRestoreRecoveryRequired(s, id) != nil ||
+		WSSRecoveryRequired(s, id, "restore") != nil || ipsecRecoveryRequired(s, id) != nil {
+		return true
+	}
+	if op, exists := s.FindReplacement(id); exists {
+		return op.Phase != state.ReplacementTrial && op.Phase != state.ReplacementStaged && op.Phase != state.ReplacementCommitting
+	}
+	return false
+}
+
+// Do not wait for an absent address owned by a producer that Restore cannot
+// replay automatically. Paused intent is not a reason to reject an already
+// assigned underlay accepted by normal backend admission.
+func unavailableRestoreProducer(s state.Snapshot, child domain.LinkID, address netip.Addr) bool {
+	for _, parent := range s.Links {
+		if parent.Desired.ID != child && parent.WSSSupersededBy == "" &&
+			parent.Desired.Addresses.Local.Addr() == address &&
+			(parent.Paused || restoreRecoveryPending(s, parent.Desired.ID)) {
+			return true
+		}
+	}
+	return false
 }
 
 // A fresh deadline bounds one independent operation, not the collection.
@@ -225,22 +381,18 @@ func restoreStepContext(ctx context.Context, budget time.Duration) (context.Cont
 // Independent siblings retain their saved order. Impossible dependency cycles
 // are left to the normal per-Link validation rather than blocking siblings.
 func restoreDependencyOrder(saved []state.LinkRecord) []state.LinkRecord {
-	type endpoints struct {
-		local, peer string
-	}
-	parents := make(map[endpoints][]int, len(saved))
+	parents := make(map[string][]int, len(saved))
 	for i, record := range saved {
 		own := record.Desired.Addresses
-		if own.Local.IsValid() && own.Peer.IsValid() {
-			key := endpoints{local: own.Local.Addr().String(), peer: own.Peer.Addr().String()}
+		if own.Local.IsValid() {
+			key := own.Local.Addr().String()
 			parents[key] = append(parents[key], i)
 		}
 	}
 	degrees := make([]int, len(saved))
 	children := make([][]int, len(saved))
 	for i, record := range saved {
-		underlay := record.Desired.Underlay
-		key := endpoints{local: underlay.Local.String(), peer: underlay.Peer.String()}
+		key := record.Desired.Underlay.Local.String()
 		for _, producer := range parents[key] {
 			if producer == i || saved[producer].Paused || saved[producer].WSSSupersededBy != "" {
 				continue
@@ -324,7 +476,7 @@ func quicRestoreRecoveryRequired(snapshot state.Snapshot, id domain.LinkID) *stl
 // restorePersisted holds the per-Link lock while refreshing committed intent.
 // Unlike Ensure(userInput), it never replays stale intent captured before a
 // concurrent Remove or update. It calls the same normal executeLocked engine.
-func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result, bool, error) {
+func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (result Result, present bool, err error) {
 	release, err := e.locks.Acquire(ctx, []domain.ResourceClaim{linkLock(id)})
 	if err != nil {
 		// Only a positively observed deadline during exact Link-lock
@@ -341,7 +493,11 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		}
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot lock persisted Link", err)
 	}
-	defer release()
+	defer func() {
+		if unlockErr := release(); unlockErr != nil {
+			err = stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot release Link lock", errors.Join(err, unlockErr))
+		}
+	}()
 
 	fresh, err := e.store.Load(ctx)
 	if err != nil {
@@ -396,6 +552,21 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		return Result{}, true, contextualize(err, stlerr.CodeInvalid, "restore", record.Desired, "invalid persisted Link")
 	}
 
+	// The source address of this Link is itself owned by an unresolved
+	// local producer. A partially present interface/address is not proof
+	// that the producer is usable. Other Links keep ordinary admission.
+	for _, parent := range fresh.Links {
+		if parent.Desired.ID != id && parent.WSSSupersededBy == "" &&
+			parent.Desired.Addresses.Local.Addr() == record.Desired.Underlay.Local &&
+			restoreRecoveryPending(fresh, parent.Desired.ID) {
+			blocked := stlerr.New(stlerr.CodeConflict, "restore", string(id), string(record.Desired.Backend),
+				"committed underlay source belongs to an unresolved Link operation")
+			blocked.ReasonCode = "restore_underlay_dependency_unresolved"
+			blocked.NextStep = "Reconcile the original underlay-producing Link " + string(parent.Desired.ID) + " before restoring this dependent Link."
+			return Result{}, true, stlerr.WithEvidence(blocked, stlerr.OperationEvidence{
+				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
+		}
+	}
 	if e.restoreModules != nil {
 		if prepareErr := e.restoreModules(ctx, record.Desired); prepareErr != nil {
 			return Result{}, true, stlerr.Wrap(stlerr.CodeUnsupported, "restore", string(id), string(record.Desired.Backend),
@@ -403,7 +574,7 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 		}
 	}
 	prior := record.Desired
-	result, err := e.executeLocked(ctx, backend.Request{Operation: backend.OperationEnsure, Prior: &prior, Link: record.Desired}, record, "")
+	result, err = e.executeLocked(ctx, backend.Request{Operation: backend.OperationEnsure, Prior: &prior, Link: record.Desired}, record, "")
 	if err != nil || record.Desired.Backend != domain.BackendIPsec {
 		return result, true, err
 	}
@@ -422,7 +593,7 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (Result
 // per-Link lock. It never creates a Link, accepts pending Quick Link staging,
 // bypasses Engine transactions or adopts a daemon. Resource locks and
 // immutable committed ownership are re-checked before VICI initiation.
-func (e *Engine) reconnectRestoredIPsecLocked(ctx context.Context, desired domain.Link) error {
+func (e *Engine) reconnectRestoredIPsecLocked(ctx context.Context, desired domain.Link) (resultErr error) {
 	first, err := e.store.Load(ctx)
 	if err != nil {
 		return stlerr.New(stlerr.CodeState, "ipsec_restore_connect", string(desired.ID), "ipsec", "committed Link state unavailable after restore")
@@ -439,7 +610,11 @@ func (e *Engine) reconnectRestoredIPsecLocked(ctx context.Context, desired domai
 	if err != nil {
 		return stlerr.New(stlerr.CodeState, "ipsec_restore_connect", string(desired.ID), "ipsec", "cannot lock restored IPsec resources")
 	}
-	defer release()
+	defer func() {
+		if unlockErr := release(); unlockErr != nil {
+			resultErr = stlerr.Wrap(stlerr.CodeState, "ipsec_restore_connect", string(desired.ID), "ipsec", "cannot release restored IPsec resource locks", errors.Join(resultErr, unlockErr))
+		}
+	}()
 	fresh, err := e.store.Load(ctx)
 	if err != nil {
 		return stlerr.New(stlerr.CodeState, "ipsec_restore_connect", string(desired.ID), "ipsec", "cannot recheck committed IPsec state")
@@ -493,7 +668,83 @@ func (e *Engine) reconnectRestoredIPsecLocked(ctx context.Context, desired domai
 	return nil
 }
 
+// These are process-local classifications, not public error codes or
+// persistent ownership proofs. They survive the usual error wrapping.
+type restoreAttemptKey struct{}
+
+func isRestoreAttempt(ctx context.Context) bool {
+	attempt, _ := ctx.Value(restoreAttemptKey{}).(bool)
+	return attempt
+}
+
+type isolatedRestoreFailure struct{ cause error }
+
+func (e *isolatedRestoreFailure) Error() string { return e.cause.Error() }
+func (e *isolatedRestoreFailure) Unwrap() error { return e.cause }
+
+type sharedRestoreFailure struct{ cause error }
+
+func (e *sharedRestoreFailure) Error() string { return e.cause.Error() }
+func (e *sharedRestoreFailure) Unwrap() error { return e.cause }
+
+// Managed WSS/QUIC/MASQUE and scoped IPsec have existing immutable
+// reservations (IPsec phase journals bind its exact committed claims).
+// Confirm those reservations and the shared writer under the already held
+// resource locks. Retain all recovery obligations even after an apparently
+// successful rollback; this is isolation evidence, not clearance.
+func (e *Engine) settleReservedRestoreFailure(ctx context.Context, prior state.LinkRecord, planned, reserved []domain.ResourceClaim, original error, ev stlerr.OperationEvidence, matches func(state.Snapshot) bool) error {
+	if ev.HostMutation != "attempted" || ev.DesiredState != "no_commit_attempted" || sharedRestoreError(original) {
+		return original
+	}
+	switch stlerr.CodeOf(original) {
+	case stlerr.CodeApply, stlerr.CodeRollback, stlerr.CodeVerify:
+	default:
+		return original
+	}
+	switch ev.Stage {
+	case "apply", "verify", "mtu_apply", "mtu_verify", "tx_queue_apply", "quic_generation", "quic_boot":
+	default:
+		return original
+	}
+	for _, claim := range planned {
+		if !slices.ContainsFunc(reserved, func(r domain.ResourceClaim) bool { return r.Canonical() == claim.Canonical() }) {
+			return original // No positive reservation for all prospective effects.
+		}
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := e.store.Update(cleanup, func(s *state.Snapshot) error {
+		if !stateMatchesPrior(*s, prior.Desired.ID, prior) || !matches(*s) {
+			return fmt.Errorf("managed recovery reservation or committed owner changed")
+		}
+		return nil
+	}); err != nil {
+		return &sharedRestoreFailure{cause: errors.Join(original, err)}
+	}
+	return &isolatedRestoreFailure{cause: original}
+}
+
+func sharedRestoreError(err error) bool {
+	var shared *sharedRestoreFailure
+	var publication *state.PublicationError
+	if errors.As(err, &shared) || errors.As(err, &publication) || stlerr.CodeOf(err) == stlerr.CodeState {
+		return true
+	}
+	return false
+}
+
 func canContinueRestore(err error) bool {
+	if sharedRestoreError(err) {
+		return false
+	}
+	var local *isolatedRestoreFailure
+	if errors.As(err, &local) {
+		return true
+	}
+	if ev := stlerr.EvidenceOf(err); ev != nil && ev.HostMutation != "not_attempted" &&
+		ev.DesiredState != "committed" && (ev.Rollback == "incomplete" || ev.Rollback == "unavailable") {
+		return false
+	}
 	switch stlerr.CodeOf(err) {
 	case stlerr.CodeUnsupported, stlerr.CodeInvalid, stlerr.CodeConflict,
 		stlerr.CodeInspect, stlerr.CodePlan, stlerr.CodeValidate,

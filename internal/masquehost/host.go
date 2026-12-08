@@ -22,6 +22,7 @@ import (
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
@@ -237,8 +238,11 @@ func VerifyLocalUnderlay(ip netip.Addr) error {
 			}
 		}
 	}
+	if found == 0 {
+		return fmt.Errorf("MASQUE physical source address not assigned to this host: %w", &hostaddress.MissingAddress{Address: ip})
+	}
 	if found != 1 {
-		return errors.New("MASQUE physical source address not uniquely assigned to this host")
+		return fmt.Errorf("MASQUE physical source address not uniquely assigned to this host: %w", hostaddress.ErrAmbiguous)
 	}
 	return nil
 }

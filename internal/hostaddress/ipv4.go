@@ -119,6 +119,18 @@ var (
 	ErrAmbiguous   = errors.New("local IPv4 is assigned on multiple host interfaces")
 )
 
+// MissingAddress carries the exact local address whose absence was positively
+// observed. It is not a route failure or evidence of a remote peer problem.
+type MissingAddress struct{ Address netip.Addr }
+
+func (e *MissingAddress) Error() string {
+	if e.Address.Is4() {
+		return ErrNotAssigned.Error()
+	}
+	return "local IP address is not assigned to this host"
+}
+func (e *MissingAddress) Unwrap() error { return ErrNotAssigned }
+
 func Unique(endpoints []Endpoint, local netip.Addr, device string) (Endpoint, error) {
 	if !ValidIPv4(local) {
 		return Endpoint{}, fmt.Errorf("select a usable IPv4 address actually assigned on this host")
@@ -140,7 +152,7 @@ func Unique(endpoints []Endpoint, local netip.Addr, device string) (Endpoint, er
 				}
 			}
 		}
-		return Endpoint{}, fmt.Errorf("%w; inspect ip -json address show and choose an assigned local endpoint", ErrNotAssigned)
+		return Endpoint{}, fmt.Errorf("%w; inspect ip -json address show and choose an assigned local endpoint", &MissingAddress{Address: local})
 	}
 	if len(matches) > 1 {
 		return Endpoint{}, fmt.Errorf("%w; inspect ip -json address show and choose a unique local interface", ErrAmbiguous)

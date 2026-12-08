@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 func (b *Backend) command(ctx context.Context, args ...string) error {
@@ -72,6 +74,8 @@ func (b *Backend) createdState(ctx context.Context, l domain.Link, p progress) (
 	return validateCreatedState(l, p, raw.(observation))
 }
 
+var errUnexpectedCreatedAddress = errors.New("unexpected address during L2TPv3 creation")
+
 func validateCreatedState(l domain.Link, p progress, o observation) (observation, error) {
 	if !o.tunnelMatches(l) || !noForeignL2TPSessions(o) || !o.uniqueOwner() ||
 		p.sessionCreated && !o.sessionMatches() || !p.sessionCreated && (o.session != nil || o.iface != nil) {
@@ -79,7 +83,7 @@ func validateCreatedState(l domain.Link, p progress, o observation) (observation
 	}
 	if p.sessionCreated {
 		if o.foreignAddress {
-			return observation{}, fmt.Errorf("created L2TPv3 interface contains a foreign IPv6/unknown address")
+			return observation{}, fmt.Errorf("created L2TPv3 interface contains a foreign IPv6/unknown address: %w", errUnexpectedCreatedAddress)
 		}
 		if o.iface == nil || o.iface.IfIndex <= 0 || p.ifindex != 0 && o.iface.IfIndex != p.ifindex {
 			return observation{}, fmt.Errorf("created L2TPv3 Ethernet interface identity changed")
@@ -100,10 +104,10 @@ func validateCreatedState(l domain.Link, p progress, o observation) (observation
 			return observation{}, fmt.Errorf("created L2TPv3 interface unexpectedly gained an owner tag")
 		}
 		if p.addressWritten && (len(o.addresses) != 1 || o.addresses[0] != l.Addresses.Local) {
-			return observation{}, fmt.Errorf("created L2TPv3 Link Address changed")
+			return observation{}, fmt.Errorf("created L2TPv3 Link Address changed: %w", errUnexpectedCreatedAddress)
 		}
 		if !p.addressWritten && len(o.addresses) != 0 {
-			return observation{}, fmt.Errorf("unexpected address appeared during L2TPv3 creation")
+			return observation{}, errUnexpectedCreatedAddress
 		}
 		if p.upWritten != slicesUp(o.iface.Flags) {
 			return observation{}, fmt.Errorf("created L2TPv3 administrative state changed")
@@ -137,7 +141,46 @@ func correctNeighbor(o observation, l domain.Link) bool {
 func onlyManagedNeighbor(o observation, l domain.Link) bool {
 	return len(o.neighbors) == 1 && correctNeighbor(o, l)
 }
+
+// Preserve the initiating failure separately from any later rollback failure.
+// Classify typed errors without projecting arbitrary kernel or command text.
+func creationFailureReason(err error) string {
+	var errno syscall.Errno
+	var command *linux.CommandError
+	switch {
+	case errors.Is(err, errUnexpectedCreatedAddress):
+		return "unexpected_local_address"
+	case state.LocalEffectAcknowledged(err):
+		return "durable_completion_unverified"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &errno):
+		return "errno_" + strconv.FormatUint(uint64(errno), 10)
+	case errors.As(err, &command):
+		if command.TimedOut {
+			return "command_timeout"
+		}
+		if command.Canceled {
+			return "command_canceled"
+		}
+		if command.ExitCode >= 0 {
+			return "command_exit_" + strconv.Itoa(command.ExitCode)
+		}
+		return "command_failed"
+	default:
+		return "effect_or_observation_unverified"
+	}
+}
+
 func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, existingTunnel, up, neighborWanted bool) (p progress, err error) {
+	stage := "l2tp_tunnel_create"
+	defer func() {
+		if err != nil {
+			err = stlerr.WithInitiatingFailure(err, stage, creationFailureReason(err))
+		}
+	}()
 	if !existingTunnel {
 		p.tunnelAttempted = true
 		if err = b.addTunnel(ctx, l, id); err != nil {
@@ -146,9 +189,11 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		}
 		p.tunnelCreated = true
 	}
+	stage = "l2tp_tunnel_verify"
 	if _, err = b.createdState(ctx, l, p); err != nil {
 		return p, err
 	}
+	stage = "l2tp_session_create"
 	p.sessionAttempted = true
 	sessionErr := b.addSession(ctx, id)
 	if sessionErr != nil && !state.LocalEffectAcknowledged(sessionErr) {
@@ -161,6 +206,7 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		captureCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 	}
+	stage = "l2tp_session_identity"
 	raw, e := b.inspectKernelIdentity(captureCtx, l)
 	if e != nil {
 		return p, errors.Join(sessionErr, e)
@@ -173,10 +219,12 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	}
 	p.ifindex, p.initialMAC = o.iface.IfIndex, o.iface.Address
 	if sessionErr != nil {
+		stage = "l2tp_session_create"
 		return p, sessionErr
 	}
 	// Read addresses/neighbors only after capturing the exact acknowledged
 	// tunnel/session/device generation. Failures here remain compensable.
+	stage = "l2tp_session_verify"
 	raw, e = b.inspectKernelDetails(ctx, o)
 	if e != nil {
 		return p, e
@@ -184,6 +232,7 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	if _, e = validateCreatedState(l, p, raw.(observation)); e != nil {
 		return p, e
 	}
+	stage = "l2tp_mac_write"
 	p.macAttempted = true
 	if err = b.setMAC(ctx, p.ifindex, id.mac); err != nil {
 		if state.LocalEffectAcknowledged(err) {
@@ -192,9 +241,11 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		return p, fmt.Errorf("L2TPv3 MAC set not verified: %w", err)
 	}
 	p.macWritten = true
+	stage = "l2tp_mac_verify"
 	if _, err = b.createdState(ctx, l, p); err != nil {
 		return p, err
 	}
+	stage = "l2tp_owner_tag_write"
 	tag, err := linux.OwnerTag(l.ID)
 	if err != nil {
 		return p, err
@@ -207,9 +258,11 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		return p, err
 	}
 	p.aliasWritten = true
+	stage = "l2tp_owner_tag_verify"
 	if _, err = b.createdState(ctx, l, p); err != nil {
 		return p, err
 	}
+	stage = "l2tp_address_write"
 	p.addressAttempted = true
 	if err = b.addAddress(ctx, p.ifindex, l.Addresses.Local); err != nil {
 		if state.LocalEffectAcknowledged(err) {
@@ -218,6 +271,7 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		return p, err
 	}
 	p.addressWritten = true
+	stage = "l2tp_address_verify"
 	if _, err = b.createdState(ctx, l, p); err != nil {
 		return p, err
 	}
@@ -225,6 +279,7 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 	// administratively down interface. Install it before any activation.
 	// Reconstruction of an originally down Link never writes IFF_UP.
 	if up || neighborWanted {
+		stage = "l2tp_neighbor_write"
 		p.neighborAttempted = true
 		if err = b.setPermanentNeighbor(ctx, l, id, p.ifindex); err != nil {
 			if state.LocalEffectAcknowledged(err) {
@@ -233,11 +288,13 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 			return p, err
 		}
 		p.neighborWritten = true
+		stage = "l2tp_neighbor_verify"
 		if _, err = b.createdState(ctx, l, p); err != nil {
 			return p, err
 		}
 	}
 	if up {
+		stage = "l2tp_activate"
 		p.upAttempted = true
 		if err = b.setUp(ctx, p.ifindex); err != nil {
 			if state.LocalEffectAcknowledged(err) {
@@ -247,6 +304,7 @@ func (b *Backend) createKernel(ctx context.Context, l domain.Link, id identity, 
 		}
 		p.upWritten = true
 	}
+	stage = "l2tp_final_verify"
 	o, err = b.createdState(ctx, l, p)
 	if err != nil {
 		return p, err

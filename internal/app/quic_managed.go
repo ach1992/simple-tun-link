@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -224,7 +225,9 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 		s.QUICCrashOperations = append(s.QUICCrashOperations, op)
 		return nil
 	})
-	release()
+	if unlockErr := release(); unlockErr != nil && isRestoreAttempt(ctx) {
+		err = errors.Join(err, unlockErr)
+	}
 	if err != nil {
 		return nil, op, stlerr.Wrap(stlerr.CodeState, "quic_prepare", string(req.Link.ID), string(req.Link.Backend), "managed QUIC journal durability unverified; no host effect attempted", err)
 	}

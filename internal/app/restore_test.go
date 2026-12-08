@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -191,7 +192,7 @@ func TestRestoreDependencyOrderNestedParentBeforeChildren(t *testing.T) {
 	child := linkFor(t, "child", "10.80.182.0/31", "10.80.182.1/31")
 	child.ID = domain.LinkID("lnk_00000000000000000000000000000001")
 	child.Underlay.Local = parent.Addresses.Local.Addr()
-	child.Underlay.Peer = parent.Addresses.Peer.Addr()
+	child.Underlay.Peer = netip.MustParseAddr("198.18.88.88")
 	grandchild := linkFor(t, "grandchild", "10.80.183.0/31", "10.80.183.1/31")
 	grandchild.ID = domain.LinkID("lnk_00000000000000000000000000000002")
 	grandchild.Underlay.Local = child.Addresses.Local.Addr()

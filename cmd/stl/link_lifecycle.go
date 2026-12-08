@@ -832,6 +832,9 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 		if evidence != nil {
 			fmt.Fprintf(stderr, "Evidence: stage=%s host_mutation=%s desired_state=%s rollback=%s\n",
 				evidence.Stage, evidence.HostMutation, evidence.DesiredState, evidence.Rollback)
+			if evidence.InitiatingStage != "" {
+				fmt.Fprintf(stderr, "Initiating failure: stage=%s reason=%s\n", evidence.InitiatingStage, evidence.InitiatingReason)
+			}
 			if evidence.CredentialProvision != "" {
 				fmt.Fprintf(stderr, "Credential provision: %s (the exact protected key may remain)\n",
 					evidence.CredentialProvision)

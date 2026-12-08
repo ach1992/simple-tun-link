@@ -11,6 +11,9 @@ type OperationEvidence struct {
 	HostMutation string `json:"host_mutation"`
 	DesiredState string `json:"desired_state"`
 	Rollback     string `json:"rollback"`
+	// Secret-free evidence of the first backend failure, independent of compensation.
+	InitiatingStage  string `json:"initiating_stage,omitempty"`
+	InitiatingReason string `json:"initiating_reason,omitempty"`
 	// A protected credential may be staged before network Apply. Its
 	// attempted persistence is separate from the host backend mutation.
 	CredentialProvision string `json:"credential_provision,omitempty"`
@@ -19,6 +22,11 @@ type OperationEvidence struct {
 // WithEvidence records known Engine stage transitions without serializing
 // underlying operating-system errors, network observations or credentials.
 func WithEvidence(source error, observation OperationEvidence) error {
+	var initial *initiatingFailure
+	if errors.As(source, &initial) {
+		observation.InitiatingStage = initial.stage
+		observation.InitiatingReason = initial.reason
+	}
 	var original *Error
 	if !errors.As(source, &original) {
 		original = Wrap(CodeInternal, "", "", "", "operation failed", source)
@@ -38,4 +46,20 @@ func EvidenceOf(source error) *OperationEvidence {
 	}
 	copy := *typed.Evidence
 	return &copy
+}
+
+// Only authored identifiers, never raw subprocess output or argument values.
+type initiatingFailure struct {
+	cause         error
+	stage, reason string
+}
+
+func (f *initiatingFailure) Error() string { return f.cause.Error() }
+func (f *initiatingFailure) Unwrap() error { return f.cause }
+
+func WithInitiatingFailure(source error, stage, reason string) error {
+	if source == nil {
+		return nil
+	}
+	return &initiatingFailure{cause: source, stage: stage, reason: reason}
 }

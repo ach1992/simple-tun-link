@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -20,7 +21,7 @@ import (
 // lock across durable State publication before any backend Apply.
 // A prepared record is a fail-closed reservation, NOT host ownership proof.
 func (e *Engine) prepareWSSCrash(ctx context.Context, request backend.Request,
-	prior state.LinkRecord, claims []domain.ResourceClaim, consumeColdBootRestore bool, activationIndex int) (state.WSSCrashOperation, error) {
+	prior state.LinkRecord, claims []domain.ResourceClaim, consumeColdBootRestore bool, activationIndex int) (prepared state.WSSCrashOperation, resultErr error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return state.WSSCrashOperation{}, stlerr.New(stlerr.CodeState, "wss_prepare", string(request.Link.ID),
@@ -47,7 +48,11 @@ func (e *Engine) prepareWSSCrash(ctx context.Context, request backend.Request,
 			string(request.Link.ID), string(request.Link.Backend),
 			"cannot serialize WSS journal with restore persistence")
 	}
-	defer releaseRestore()
+	defer func() {
+		if unlockErr := releaseRestore(); unlockErr != nil && isRestoreAttempt(ctx) {
+			resultErr = &sharedRestoreFailure{cause: errors.Join(resultErr, unlockErr)}
+		}
+	}()
 	err := e.store.Update(ctx, func(s *state.Snapshot) error {
 		if _, exists := s.FindWSSCrashOperation(request.Link.ID); exists {
 			return fmt.Errorf("existing WSS crash journal requires reconciliation")

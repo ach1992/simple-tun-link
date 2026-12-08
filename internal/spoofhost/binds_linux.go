@@ -8,6 +8,7 @@ import (
 	"net/netip"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 )
 
 // receiveBindEndpoint is LOCAL only; it is never used in pairing, Noise
@@ -59,7 +60,7 @@ func validateReceiveBindings(link domain.Link) error {
 	}
 	for _, endpoint := range endpoints {
 		if !local[endpoint.Addr()] {
-			return fmt.Errorf("Spoof receiver bind %s is not locally assigned (advertised NAT IP may differ; use --bind-ipv4 and --bind-port for the post-DNAT destination)", endpoint)
+			return fmt.Errorf("Spoof receiver bind %s is not locally assigned (advertised NAT IP may differ; use --bind-ipv4 and --bind-port for the post-DNAT destination): %w", endpoint, &hostaddress.MissingAddress{Address: endpoint.Addr()})
 		}
 	}
 	return nil
