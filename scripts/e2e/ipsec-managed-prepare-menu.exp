@@ -23,7 +23,7 @@ expect {
   timeout { puts stderr "IPSEC_MENU_E2E=PREPARE_GATE_TIMEOUT"; exit 23 }
 }
 expect {
-  -re {Selected prerequisites verified; continuing the same tunnel Create} {
+  -re {Selected prerequisites verified; continuing the selected Link operation \(Link confirmation is separate\)\.} {
     puts "IPSEC_MANAGED_SINGLE_PREPARE=PASS"
   }
   timeout { puts stderr "IPSEC_MENU_E2E=PREPARE_NOT_VERIFIED"; exit 24 }

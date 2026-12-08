@@ -75,8 +75,8 @@ func (h *combinedPrepareHost) packageOps() menuPackagePreparationOps {
 		canPrepare: func(io.Reader, io.Writer) bool { return true },
 		install: func(_ context.Context, _, _ io.Writer, args ...string) error {
 			h.packages++
-			expected := []string{"prepare", "--backends", selectedPackageBackends(h.selected),
-				"--expected-missing", "iproute2", "--expected-apt-plan", "iproute2=6.0.0-1"}
+			expected := append(selectedPackageArgs("prepare", h.selected),
+				"--expected-missing", "iproute2", "--expected-apt-plan", "iproute2=6.0.0-1")
 			if !slices.Equal(args, expected) {
 				h.t.Fatalf("unscoped APT plan: %v", args)
 			}

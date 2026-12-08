@@ -164,15 +164,15 @@ func TestOnDemandKernelModuleTargetsUseOnlySelectedBackend(t *testing.T) {
 		selected tunnelOption
 		want     []string
 	}{
-		{"GRE native", tunnelOption{domain.BackendGRE, domain.EncapNative, false}, []string{"ip_gre"}},
-		{"GRE FOU", tunnelOption{domain.BackendGRE, domain.EncapFOU, false}, []string{"ip_gre", "fou"}},
-		{"GRE GUE", tunnelOption{domain.BackendGRE, domain.EncapGUE, false}, []string{"ip_gre", "fou"}},
-		{"IPIP native", tunnelOption{domain.BackendIPIP, domain.EncapNative, false}, []string{"ipip"}},
-		{"IPIP FOU", tunnelOption{domain.BackendIPIP, domain.EncapFOU, false}, []string{"ipip", "fou"}},
-		{"IPIP GUE", tunnelOption{domain.BackendIPIP, domain.EncapGUE, false}, []string{"ipip", "fou"}},
-		{"WireGuard", tunnelOption{domain.BackendWireGuard, domain.EncapUDP, false}, nil},
-		{"IPsec", tunnelOption{domain.BackendIPsec, domain.EncapESP, false}, nil},
-		{"invalid", tunnelOption{domain.BackendGRE, domain.EncapESP, false}, nil},
+		{"GRE native", tunnelOption{domain.BackendGRE, domain.EncapNative, false, false}, []string{"ip_gre"}},
+		{"GRE FOU", tunnelOption{domain.BackendGRE, domain.EncapFOU, false, false}, []string{"ip_gre", "fou"}},
+		{"GRE GUE", tunnelOption{domain.BackendGRE, domain.EncapGUE, false, false}, []string{"ip_gre", "fou"}},
+		{"IPIP native", tunnelOption{domain.BackendIPIP, domain.EncapNative, false, false}, []string{"ipip"}},
+		{"IPIP FOU", tunnelOption{domain.BackendIPIP, domain.EncapFOU, false, false}, []string{"ipip", "fou"}},
+		{"IPIP GUE", tunnelOption{domain.BackendIPIP, domain.EncapGUE, false, false}, []string{"ipip", "fou"}},
+		{"WireGuard", tunnelOption{domain.BackendWireGuard, domain.EncapUDP, false, false}, nil},
+		{"IPsec", tunnelOption{domain.BackendIPsec, domain.EncapESP, false, false}, nil},
+		{"invalid", tunnelOption{domain.BackendGRE, domain.EncapESP, false, false}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := plainRequiredModules(tc.selected); !slices.Equal(got, tc.want) {
@@ -183,8 +183,8 @@ func TestOnDemandKernelModuleTargetsUseOnlySelectedBackend(t *testing.T) {
 }
 
 func TestOnDemandKernelModulePlanningRequiresObservedFailureAndOnDiskProof(t *testing.T) {
-	greFOU := tunnelOption{domain.BackendGRE, domain.EncapFOU, false}
-	ipipNative := tunnelOption{domain.BackendIPIP, domain.EncapNative, false}
+	greFOU := tunnelOption{domain.BackendGRE, domain.EncapFOU, false, false}
+	ipipNative := tunnelOption{domain.BackendIPIP, domain.EncapNative, false, false}
 	for _, tc := range []struct {
 		name        string
 		selected    tunnelOption
@@ -202,7 +202,7 @@ func TestOnDemandKernelModulePlanningRequiresObservedFailureAndOnDiskProof(t *te
 			linux.CapabilityReport{
 				linux.CapabilityIPIPNative: {ReasonCode: "ipip_probe_unconfirmed"},
 			}, map[string]bool{"ipip": true}, []string{"ipip"}, false},
-		{"IPIP FOU with two independently loadable missing drivers", tunnelOption{domain.BackendIPIP, domain.EncapFOU, false},
+		{"IPIP FOU with two independently loadable missing drivers", tunnelOption{domain.BackendIPIP, domain.EncapFOU, false, false},
 			linux.CapabilityReport{
 				linux.CapabilityIPIPNative: {ReasonCode: "ipip_probe_unconfirmed"},
 				linux.CapabilityIPIPFOU:    {ReasonCode: "base_link_probe_unconfirmed"},
@@ -266,7 +266,7 @@ func (r *recordedModuleRunner) Run(_ context.Context, name string, args ...strin
 }
 
 func TestOnDemandKernelLoadingUsesOnlyExactFixedArgsAndStopsAfterFailure(t *testing.T) {
-	selected := tunnelOption{domain.BackendGRE, domain.EncapFOU, false}
+	selected := tunnelOption{domain.BackendGRE, domain.EncapFOU, false, false}
 	runner := &recordedModuleRunner{}
 	load := func(ctx context.Context, name string) error {
 		_, err := runner.Run(ctx, "/sbin/modprobe", name)

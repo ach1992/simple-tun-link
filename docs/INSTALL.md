@@ -66,7 +66,8 @@ Releases, PRs and dated Issue evidence, not this current operator runbook.
 - The installer selects only approved genuinely missing packages from the
   configured signed distro repositories. The default native GRE/IPIP
   set needs `iproute2`, `iptables` and `kmod`; WireGuard adds
-  `wireguard-tools`; IPsec may need `charon-systemd`,
+  `wireguard-tools`; WSS and QUIC additionally select `nftables` for
+  their ingress guards; IPsec may need `charon-systemd`,
   `strongswan-swanctl` and
   `libstrongswan-standard-plugins`. `--backends all`
   selects prerequisites, **not** permission to bypass existing
@@ -100,6 +101,25 @@ Releases, PRs and dated Issue evidence, not this current operator runbook.
   scoped approval and safely restored for a committed Link; STL
   does not globally install a persistent modules-load rule or
   auto-unload drivers potentially used by other software.
+- On Ubuntu, the selected GRE/IPIP mode, L2TPv3 or WireGuard family
+  can require modular features omitted from a minimal running kernel.
+  The selected inventory examines the actual running release, its readable
+  kernel configuration, loaded modules and module tree. A configured modular
+  feature missing its artifact may select the exact matching
+  `linux-modules-extra-$(uname -r)` candidate through the existing signed APT
+  planner. It is not a generic package-name rule for other distributions.
+  The complete dependency plan requires the normal fresh PREPARE consent.
+  Existing artifacts (including unloaded modules) are reused; an installed
+  but incomplete provider or a missing trusted candidate requires diagnosis,
+  not a blind reinstall. Package installation is followed by exact-kernel
+  module-artifact verification and the backend's independent runtime check.
+  No unrelated kernel release is selected automatically.
+  For an already installed next kernel, inspect its actual release separately
+  with `modinfo -k <release> <module>`, its `/boot/config-<release>`,
+  and the matching signed provider's `apt-cache policy` before reboot.
+  Running-kernel preparation does not establish readiness of that next kernel.
+  Restore never implicitly runs APT; if the committed module cannot be loaded,
+  reconcile the selected prerequisite and retry the saved Link.
 - Signed package-manager mutations can persist after an interrupted
   transaction. No whole-host upgrade, APT trust bypass or repository
   rewriting is permitted. `uninstall` does **not** remove distro
@@ -126,6 +146,7 @@ installer's `prepare` action for selected **supported** prerequisites:
 
 ~~~sh
 bash scripts/install.sh requirements --backends all
+bash scripts/install.sh requirements --backends native --kernel-modules l2tp_ip,l2tp_eth
 sudo bash /path/to/verified/install.sh prepare --backends wireguard
 ~~~
 

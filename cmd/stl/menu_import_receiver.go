@@ -23,6 +23,7 @@ const (
 	importReceiverAssigned
 	importReceiverNotAssigned
 	importReceiverAmbiguous
+	importReceiverInspectionToolMissing
 )
 
 // inspectLocalReceiverBinding is read-only and shared by interactive Import,
@@ -51,6 +52,8 @@ func inspectImportReceiver(ctx context.Context, runner linux.Runner, receiver st
 		return importReceiverAssigned
 	case errors.Is(err, linux.ErrUnderlayLocalNotAssigned):
 		return importReceiverNotAssigned
+	case errors.Is(err, linux.ErrUnderlayInspectionToolMissing):
+		return importReceiverInspectionToolMissing
 	case errors.Is(err, linux.ErrUnderlayLocalAmbiguous):
 		return importReceiverAmbiguous
 	default:
@@ -91,18 +94,41 @@ func admitCLIImportReceiver(out, errOut io.Writer, jsonOutput bool, operation st
 	return false, rc
 }
 
+// Quick Import may recover only a positively missing inspection executable.
+// The callback performs the exact scoped PREPARE, not Link or backend
+// admission. Always observe the receiver afresh afterwards.
+func reviewQuickImportReceiver(out io.Writer, runner linux.Runner, preview ImportPreviewResponse,
+	prepareInspection func() bool) (status importReceiverStatus, preparationFailed bool) {
+	status = reviewImportReceiverStatus(out, runner, preview.LocalUnderlay)
+	if status != importReceiverInspectionToolMissing || prepareInspection == nil {
+		return status, false
+	}
+	if !prepareInspection() {
+		return status, true
+	}
+	menuQuickImportReview(out, preview)
+	return reviewImportReceiverStatus(out, runner, preview.LocalUnderlay), false
+}
+
 // Shared read-only preflight for ALL interactive Setup Link Import methods.
 // IPsec NAT-T also requires the configured LOCAL underlay to be assigned to
 // this host; NAT's translated public peer address is not that local binding.
 // Canonical Engine Plan/Validate independently rechecks it before host Apply.
 func reviewImportReceiver(out io.Writer, runner linux.Runner, receiver string) bool {
+	return reviewImportReceiverStatus(out, runner, receiver) == importReceiverAssigned
+}
+
+func reviewImportReceiverStatus(out io.Writer, runner linux.Runner, receiver string) importReceiverStatus {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	switch inspectImportReceiver(ctx, runner, receiver) {
+	status := inspectImportReceiver(ctx, runner, receiver)
+	switch status {
 	case importReceiverAssigned:
 		menuHealthLine(out, "Receiver on THIS host", "OK", "Receiver IPv4 assigned to exactly one local interface")
 		menuProse(out, "This local assignment does not verify the sender's endpoint, the offer's intended recipient or remote reachability. Verify BOTH endpoint IPs on the source server.")
-		return true
+	case importReceiverInspectionToolMissing:
+		menuNotice(out, "WARNING", "The iproute2 inspection tool is missing; receiver assignment is unverified.")
+		menuProse(out, "Only prepare the missing inspection dependency, then repeat local receiver observation before Import.")
 	case importReceiverNotAssigned:
 		menuNotice(out, "WARNING", "The Setup Link's receiver IPv4 is not assigned to THIS server.")
 		menuProse(out, "This may target another server or use a wrong local endpoint. Even with NAT-T, the LOCAL underlay must be assigned here, not merely translated to a public IP. Inspect ip -json address show, verify BOTH endpoints on the sender, then share a corrected Setup Link. No import was attempted.")
@@ -113,5 +139,5 @@ func reviewImportReceiver(out io.Writer, runner linux.Runner, receiver string) b
 		menuNotice(out, "WARNING", "The Setup Link's receiver IPv4 could not be verified on this server.")
 		menuProse(out, "Local read-only inventory is unavailable or incomplete; this does NOT prove a wrong recipient. Inspect ip -json address show, verify this server's assigned receiver IPv4 and retry. No import was attempted.")
 	}
-	return false
+	return status
 }

@@ -144,7 +144,17 @@ encapsulations/IPsec remain discoverable.
   encapsulation/ports, endpoint-local MTU and effects. Selected missing
   trusted prerequisites can be prepared through one scoped, freshly
   confirmed `PREPARE` plan; actual Create/Import still needs a separate
-  `YES`. A real existing official `strongswan.service` may be
+  `YES`. The installed root-terminal Quick Link import reuses the same
+  selected preparation after receiver validation, and repeats the redacted
+  Link review before YES. If the receiver inspection executable is positively
+  missing, only signed iproute2 preparation is offered first; fresh positive
+  receiver assignment is still required before any backend preparation or
+  Import. Active saved-Link Repair reuses selected PREPARE for every committed
+  mode (including the saved Spoof ingress choice) before its separate REPAIR
+  confirmation; paused Links and MTU-only edits do not trigger preparation.
+  Restore does not install packages or provision private services unattended;
+  resolve missing prerequisites through selected PREPARE/Repair and retry. A real existing official
+  `strongswan.service` may be
   stopped/disabled only through the **separate** exact
   `STOP strongswan.service` prompt, warning about immediate VPN
   disruption and independently verified ownership. Foreign or unknown
@@ -2123,6 +2133,47 @@ prerequisite observations (native advisory probe only, not full runtime admissio
 installed readiness or peer reachability; an unlisted mode is not advertised.
 Managed-carrier Ensure requires the existing protected material and original
 generation admission. Spoof retains its own protected setup/import lifecycle.
+
+Each advertised mode includes a `prerequisite_plan_command` for exact selected
+package and kernel inventory, using the same canonical planner as guided PREPARE.
+
+```sh
+stl link prerequisites --backend l2tpv3 --encapsulation native --json
+sudo stl link prepare-prerequisites --backend l2tpv3 --encapsulation native --confirm PLAN_SHA256 --json
+```
+
+Use the returned `confirmation_sha256` from the preview; a changed plan,
+selection or kernel scope requires fresh consent. The prepare command is
+installer-owned/root-only and rechecks the exact signed package plan before
+effects. A selected plain native module load is independently admitted and
+verified, under the installed maintenance lease. Preparation never creates
+a Link, changes peer credentials or authorizes foreign service interruption.
+
+For an already installed non-running kernel, use `--kernel-release RELEASE`
+on both commands. The response distinguishes `kernel_scope=installed` from
+`running`, and reports artifacts rather than live readiness. It never changes
+boot order, loads that kernel's modules or reboots. Missing, unindexed and
+unknown artifacts are not proof of readiness. An installed kernel that is
+not currently running is not necessarily the kernel selected by the bootloader.
+
+For MASQUE and Spoof, a modular TUN that cannot be inspected because modinfo
+is missing may select kmod through the same signed package plan; built-in,
+loaded or already verified TUN does not require that extra package.
+An unindexed or damaged artifact is not equivalent to a missing inspector.
+Explicit artifact preparation and post-install verification still require
+positive selected-kernel artifact evidence. When only running-kernel metadata
+is unknown and no package is missing, a guided operation can reuse positive
+read-only proof of a committed live TUN (Repair checks the selected saved
+Link itself). The artifact remains unknown; this does not authorize module
+loading or skip independent Link confirmation and Engine admission. A failed
+or unavailable live witness does not establish readiness.
+
+For Spoof, `--manage-ingress` selects the optional firewall prerequisite;
+without it the unmanaged TUN path does not require that package.
+Helper provenance, IPsec service ownership/STOP consent, systemd/TUN and
+backend-specific runtime admission remain separate from package/artifact
+preparation. In particular, `requires_backend_admission` is not operational
+success. Use existing companion and service workflows for those actions.
 
 Intent reads one committed snapshot without native inspection or State
 publication. `saved_state` is committed, pending or absent in local State,

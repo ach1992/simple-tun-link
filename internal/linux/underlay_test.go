@@ -269,3 +269,19 @@ func TestConfiguredUnderlayDistinguishesObservedReceiverMistakes(t *testing.T) {
 		t.Fatalf("incomplete inventory falsely diagnosed a wrong receiver: %v", err)
 	}
 }
+
+func TestLocalInventoryMissingInspectionExecutable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	_, err := ListLocalIPv4Endpoints(context.Background(), ExecRunner{})
+	if !errors.Is(err, ErrUnderlayInspectionToolMissing) {
+		t.Fatalf("missing executable not classified: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte("#!/bin/sh\nexit 127\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ListLocalIPv4Endpoints(context.Background(), ExecRunner{})
+	if err == nil || errors.Is(err, ErrUnderlayInspectionToolMissing) {
+		t.Fatalf("failed executable misclassified as missing: %v", err)
+	}
+}

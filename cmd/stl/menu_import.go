@@ -234,7 +234,7 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			// asking the receiver to paste sensitive credentials. The same
 			// on-demand install/reuse paths serve Create and Import.
 			kind := menuCompanionWSS
-			picked := tunnelOption{backend: domain.BackendWireGuard, mode: domain.EncapUDP}
+			picked := tunnelOption{backend: domain.BackendWireGuardWSS, mode: domain.EncapUDP}
 			inspect := func() error {
 				_, err := wss.InspectPinnedExecutableForOperator(wss.Host{StateRoot: createStateRoot(options)})
 				return err
@@ -334,33 +334,46 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			if mode == "2" && !preview.Sensitive && !preview.HasCredential {
 				menuProse(out, "This is an ordinary plaintext GRE/IPIP/L2TPv3 setup link; importing it in protected mode is also supported.")
 			}
-			menuScreen(out, "Import / review before applying")
-			menuField(out, "Type", fmt.Sprintf("%s / %s", preview.Backend, preview.Encapsulation))
-			menuField(out, "Local endpoint", preview.LocalUnderlay)
-			menuField(out, "Local tunnel IP", preview.LocalAddress)
-			menuField(out, "Remote endpoint", preview.PeerUnderlay)
-			menuField(out, "Remote tunnel IP", preview.PeerAddress)
-			if preview.WireGuardRouting != nil {
-				menuField(out, "Local routed prefixes", fmt.Sprint(preview.WireGuardRouting.Local.Values()))
-				menuField(out, "Peer routed prefixes", fmt.Sprint(preview.WireGuardRouting.Peer.Values()))
-			}
-			if preview.HasCredential || preview.Sensitive {
-				menuNotice(out, "WARNING", "SENSITIVE receiver credential present but HIDDEN. Share only privately.")
-			} else if preview.GRE != nil {
-				menuNotice(out, "WARNING", "GRE is unencrypted; its key is only an identifier.")
-			}
+			menuQuickImportReview(out, preview)
 			if preview.ImportConfirmation == "" {
 				menuProse(out, "This offer is preview-only on this STL version. Nothing was changed; use a supported newer offer.")
 				continue
 			}
-			if preview.Backend == "ipsec" {
-				menuProse(out, "IPsec needs a verified STL-owned strongSwan service before import. Import alone does not connect IKE.")
-			}
 			// All Setup Link backends use the same read-only local receiver
 			// binding review before any Import approval. This is not proof of
 			// an authenticated intended recipient or a successful peer route.
-			if !reviewImportReceiver(out, createRunner(options), preview.LocalUnderlay) {
+			var prepareInspection func() bool
+			if menuCanUpdateNow(input, out) {
+				prepareInspection = func() bool {
+					// No backend preparation, credential staging or Import
+					// is authorized by a missing inspection executable.
+					inspection := tunnelOption{backend: receiverInspectionBackend}
+					return menuPrepareSelectedPackages(input, reader, out, errOut, inspection, options).canContinue
+				}
+			}
+			status, preparationFailed := reviewQuickImportReceiver(out, createRunner(options), preview, prepareInspection)
+			if preparationFailed {
+				menuAcknowledge(input, reader, out)
+				return 4
+			}
+			if status != importReceiverAssigned {
 				continue
+			}
+			// On the installed root terminal, use the same scoped PREPARE
+			// as Create only after validating this receiver. Scripted/fixture
+			// imports retain their existing explicit Engine-only semantics.
+			if menuCanUpdateNow(input, out) {
+				picked := tunnelOption{backend: preview.Backend, mode: preview.Encapsulation}
+				if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options), nil); !ready {
+					menuAcknowledge(input, reader, out)
+					return 4
+				}
+				// PREPARE may redraw the terminal. Repeat the redacted review
+				// and receiver binding before the independent Import consent.
+				menuQuickImportReview(out, preview)
+				if !reviewImportReceiver(out, createRunner(options), preview.LocalUnderlay) {
+					continue
+				}
 			}
 			menuProse(out, "Check that the underlay IPs and both tunnel IPs are correct. Import changes THIS server's configuration.")
 			if err := clearQueuedMenuConfirmation(input, reader); err != nil {
@@ -377,7 +390,7 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				continue
 			}
 			if !strings.EqualFold(confirm, "yes") {
-				fmt.Fprintln(out, "Import cancelled. No changes applied.")
+				fmt.Fprintln(out, "Import cancelled. No tunnel imported. Separately approved prerequisite changes may remain.")
 				return 0
 			}
 			menuScreen(out, "Applying / importing tunnel")
@@ -411,5 +424,26 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			}
 			return code
 		}
+	}
+}
+
+func menuQuickImportReview(out io.Writer, preview ImportPreviewResponse) {
+	menuScreen(out, "Import / review before applying")
+	menuField(out, "Type", fmt.Sprintf("%s / %s", preview.Backend, preview.Encapsulation))
+	menuField(out, "Local endpoint", preview.LocalUnderlay)
+	menuField(out, "Local tunnel IP", preview.LocalAddress)
+	menuField(out, "Remote endpoint", preview.PeerUnderlay)
+	menuField(out, "Remote tunnel IP", preview.PeerAddress)
+	if preview.WireGuardRouting != nil {
+		menuField(out, "Local routed prefixes", fmt.Sprint(preview.WireGuardRouting.Local.Values()))
+		menuField(out, "Peer routed prefixes", fmt.Sprint(preview.WireGuardRouting.Peer.Values()))
+	}
+	if preview.HasCredential || preview.Sensitive {
+		menuNotice(out, "WARNING", "SENSITIVE receiver credential present but HIDDEN. Share only privately.")
+	} else if preview.GRE != nil {
+		menuNotice(out, "WARNING", "GRE is unencrypted; its key is only an identifier.")
+	}
+	if preview.Backend == domain.BackendIPsec {
+		menuProse(out, "IPsec needs a verified STL-owned strongSwan service before import. Import alone does not connect IKE.")
 	}
 }

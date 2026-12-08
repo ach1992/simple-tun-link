@@ -88,9 +88,10 @@ func chooseManagedMTU(p createPrompts, mtu *domain.MTUPolicy) error {
 }
 
 type tunnelOption struct {
-	backend domain.Backend
-	mode    domain.Encapsulation
-	manual  bool
+	backend        domain.Backend
+	mode           domain.Encapsulation
+	manual         bool
+	managedIngress bool
 }
 
 // Capability hints are observational snapshots, not authorization to load
@@ -298,22 +299,22 @@ func menuCapabilityHelp(out io.Writer, report linux.CapabilityReport) {
 // Keep common choices on one screen. Preserve existing numeric options for
 // backwards-compatible workflows; add L2TPv3 as option 8.
 var basicTunnelOptions = map[string]tunnelOption{
-	"1": {domain.BackendGRE, domain.EncapNative, false},
-	"2": {domain.BackendWireGuard, domain.EncapUDP, false},
-	"3": {domain.BackendIPIP, domain.EncapNative, false},
-	"8": {domain.BackendL2TPv3, domain.EncapNative, false},
+	"1": {domain.BackendGRE, domain.EncapNative, false, false},
+	"2": {domain.BackendWireGuard, domain.EncapUDP, false, false},
+	"3": {domain.BackendIPIP, domain.EncapNative, false, false},
+	"8": {domain.BackendL2TPv3, domain.EncapNative, false, false},
 }
 var manualTunnelOptions = map[string]tunnelOption{
-	"1": {domain.BackendGRE, domain.EncapNative, true},
-	"2": {domain.BackendIPIP, domain.EncapNative, true},
+	"1": {domain.BackendGRE, domain.EncapNative, true, false},
+	"2": {domain.BackendIPIP, domain.EncapNative, true, false},
 }
 var advancedTunnelOptions = map[string]tunnelOption{
-	"1": {domain.BackendGRE, domain.EncapFOU, false},
-	"2": {domain.BackendGRE, domain.EncapGUE, false},
-	"3": {domain.BackendIPIP, domain.EncapFOU, false},
-	"4": {domain.BackendIPIP, domain.EncapGUE, false},
-	"5": {domain.BackendIPsec, domain.EncapESP, false},
-	"6": {domain.BackendIPsec, domain.EncapNATT, false},
+	"1": {domain.BackendGRE, domain.EncapFOU, false, false},
+	"2": {domain.BackendGRE, domain.EncapGUE, false, false},
+	"3": {domain.BackendIPIP, domain.EncapFOU, false, false},
+	"4": {domain.BackendIPIP, domain.EncapGUE, false, false},
+	"5": {domain.BackendIPsec, domain.EncapESP, false, false},
+	"6": {domain.BackendIPsec, domain.EncapNATT, false, false},
 }
 
 // Only menu-visible selections; live capability admission still belongs to
@@ -430,8 +431,8 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			return menuCreateQUIC(input, reader, out, errOut, options)
 		}
 		if value == "6" {
-			// Same kernel WireGuard packages, separately admitted optional WSS.
-			picked := basicTunnelOptions["2"]
+			// WSS uses WireGuard plus the nftables ingress guard.
+			picked := tunnelOption{backend: domain.BackendWireGuardWSS, mode: domain.EncapUDP}
 			prep := menuPrepareSelectedPackages(input, reader, out, errOut, picked, options)
 			if !prep.canContinue {
 				report = menuCapabilitySnapshot(options)
@@ -460,22 +461,14 @@ func menuCreate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 				continue
 			}
 		}
-		packagePrep := menuPrepareSelectedPackages(input, reader, out, errOut, picked, options)
-		if !packagePrep.canContinue {
+		ready, refreshed := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, report, nil)
+		if !ready {
 			report = menuCapabilitySnapshot(options)
 			menuAcknowledge(input, reader, out)
 			continue
 		}
-		if picked.backend == domain.BackendGRE || picked.backend == domain.BackendIPIP || picked.backend == domain.BackendL2TPv3 {
-			ready, refreshed := menuPrepareSelectedModules(input, reader, out, options, picked, report, packagePrep)
-			if !ready {
-				report = menuCapabilitySnapshot(options)
-				menuAcknowledge(input, reader, out)
-				continue
-			}
-			if refreshed != nil {
-				report = refreshed
-			}
+		if refreshed != nil {
+			report = refreshed
 		}
 		menuScreen(out, "New tunnel / setup")
 		switch picked.backend {

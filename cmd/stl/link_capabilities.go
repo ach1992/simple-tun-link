@@ -12,24 +12,25 @@ import (
 )
 
 type providerMode struct {
-	Backend             domain.Backend       `json:"backend"`
-	Encapsulation       domain.Encapsulation `json:"encapsulation"`
-	Implementation      string               `json:"implementation"`
-	UnderlayFamilies    []string             `json:"underlay_families"`
-	LinkAddressFamilies []string             `json:"link_address_families"`
-	RoleSemantics       string               `json:"role_semantics"`
-	EnsureSchemas       []int                `json:"ensure_schema_versions"`
-	CreateCommand       string               `json:"create_command"`
-	CreateSchemas       []int                `json:"create_schema_versions"`
-	PairingFormat       string               `json:"pairing_format"`
-	PairingSchemas      []int                `json:"pairing_schema_versions"`
-	RoutedPeerPrefixes  bool                 `json:"routed_peer_prefixes"`
-	LocalActivation     bool                 `json:"local_activation"`
-	LocalMTUEdit        bool                 `json:"local_mtu_edit"`
-	LocalTXQueueEdit    bool                 `json:"local_tx_queue_edit"`
-	LocalPrerequisites  string               `json:"local_prerequisites"`
-	PrerequisiteScope   string               `json:"prerequisite_scope,omitempty"`
-	PrerequisiteReason  string               `json:"prerequisite_reason,omitempty"`
+	Backend                 domain.Backend       `json:"backend"`
+	Encapsulation           domain.Encapsulation `json:"encapsulation"`
+	Implementation          string               `json:"implementation"`
+	UnderlayFamilies        []string             `json:"underlay_families"`
+	LinkAddressFamilies     []string             `json:"link_address_families"`
+	RoleSemantics           string               `json:"role_semantics"`
+	EnsureSchemas           []int                `json:"ensure_schema_versions"`
+	CreateCommand           string               `json:"create_command"`
+	CreateSchemas           []int                `json:"create_schema_versions"`
+	PairingFormat           string               `json:"pairing_format"`
+	PairingSchemas          []int                `json:"pairing_schema_versions"`
+	RoutedPeerPrefixes      bool                 `json:"routed_peer_prefixes"`
+	LocalActivation         bool                 `json:"local_activation"`
+	LocalMTUEdit            bool                 `json:"local_mtu_edit"`
+	LocalTXQueueEdit        bool                 `json:"local_tx_queue_edit"`
+	LocalPrerequisites      string               `json:"local_prerequisites"`
+	PrerequisiteScope       string               `json:"prerequisite_scope,omitempty"`
+	PrerequisiteReason      string               `json:"prerequisite_reason,omitempty"`
+	PrerequisitePlanCommand string               `json:"prerequisite_plan_command"`
 }
 
 func providerModes() []providerMode {
@@ -42,6 +43,7 @@ func providerModes() []providerMode {
 			LocalActivation: b.SupportsLocalActivation(), LocalMTUEdit: b.SupportsLocalMTUEdit(),
 			LocalTXQueueEdit: b.SupportsLocalTXQueueEdit()}
 		cap(&m)
+		m.PrerequisitePlanCommand = "stl link prerequisites --backend " + string(b) + " --encapsulation " + string(e) + " --json"
 		modes = append(modes, m)
 	}
 	plain := func(m *providerMode) {

@@ -135,7 +135,11 @@ func readyGuidedPackagePreview(_ context.Context, selected tunnelOption) (select
 	if selectedPackageBackends(selected) == "" {
 		return selectedPackagePreview{}, errors.New("invalid guided test package selection")
 	}
-	return selectedPackagePreview{}, nil // no prerequisites missing in the fixture
+	plan := selectedPackagePreview{}
+	for _, module := range selectedKernelModules(selected) {
+		plan.modules = append(plan.modules, selectedModuleObservation{Module: module, Status: "builtin"})
+	}
+	return plan, nil // no prerequisites missing in the fixture
 }
 
 func guidedTestOptions(root string, host *guidedTestRunner, fake *guidedTestBackend) *runtimeOptions {

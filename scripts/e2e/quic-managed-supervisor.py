@@ -22,6 +22,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,52 @@ RECOVERY_WAIT_SECONDS = 60
 
 def reject(message):
     raise RuntimeError(message)
+
+
+# Linux WireGuard netdevice counters include authenticated handshake and empty
+# keepalive RX (drivers/net/wireguard/receive.c:update_rx_stats). They are not
+# a private-L3 packet witness. AF_PACKET at the selected virtual interface
+# observes actual ingress/egress packets, before encryption / after decryption.
+# Use ETH_P_ALL, without protocol/address filtering or payload logging.
+def private_packet_socket(interface, index):
+    observer = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC,
+                             socket.htons(3))  # ETH_P_ALL (Linux if_ether.h)
+    try:
+        observer.bind((interface, 3))
+        if socket.if_nametoindex(interface) != index:
+            reject("private packet observer interface identity changed")
+        observer.setblocking(False)
+        return observer
+    except BaseException:
+        observer.close()
+        raise
+
+
+def packet_observation_stats(observer):
+    # Linux UAPI: SOL_PACKET=263, PACKET_STATISTICS=6, struct tpacket_stats.
+    # Reading resets the counters; tp_packets includes drops. A dropped packet
+    # is never evidence of vacancy. No ring or filter is installed.
+    return struct.unpack("=II", observer.getsockopt(263, 6, 8))
+
+
+def verify_private_packet_observer(observer, interface, index, exercise):
+    # Positive control brackets the quiet window. A real successful private
+    # ping must be visible in BOTH directions to this exact observer.
+    if socket.if_nametoindex(interface) != index:
+        reject("private packet observer interface identity changed")
+    exercise()
+    directions = set()
+    while True:
+        try:
+            _, address = observer.recvfrom(1)
+        except BlockingIOError:
+            break
+        if address[0] != interface:
+            reject("private packet observer received an unrelated interface")
+        directions.add("tx" if address[2] == socket.PACKET_OUTGOING else "rx")
+    packets, drops = packet_observation_stats(observer)
+    if drops or packets < 2 or directions != {"rx", "tx"}:
+        reject("private packet observer positive control failed")
 
 
 def active_helper_identity(observed):
@@ -830,7 +877,7 @@ def run_lab():
                 reject("private throughput selection unavailable")
             return summary["throughput_revision"], iface, meta["ifindex"]
 
-        def private_packets(peer, iface):
+        def kernel_packet_counters(peer, iface):
             meta = json.loads(command(peer, ["ip", "-s", "-j", "link", "show", "dev", iface]).stdout)[0]
             stats = meta.get("stats64", meta.get("stats"))
             return stats["rx"]["packets"], stats["tx"]["packets"]
@@ -901,25 +948,33 @@ def run_lab():
                 reject("actual Engine same-ID transition or fresh revision unavailable")
             _, peer_iface, _ = selection("beta", link)
             port = 45201
-            before = private_packets("alpha", iface)
-            stale = cli("alpha", request_args(link, old_revision, old_index, port) + ["--json"], succeeds=False)
-            after = private_packets("alpha", iface)
-            if (stale["error"]["reason_code"] != "throughput_expected_link_changed" or
-                    stale["attempt"]["expected_link_revision"] != old_revision or
-                    stale["attempt"]["active_preflight"] != "not_attempted" or
-                    stale["attempt"]["payload_client"] != "not_started" or before != after):
-                # Keep every admission predicate and the zero-packet assertion.
-                # Distinguish a wrong error/stage from actual counter movement.
-                reject("stale selection proof failed: " + json.dumps({
-                    "backend": label,
-                    "reason": stale["error"]["reason_code"],
-                    "expected_revision_matches": stale["attempt"]["expected_link_revision"] == old_revision,
-                    "active_preflight": stale["attempt"]["active_preflight"],
-                    "payload_client": stale["attempt"]["payload_client"],
-                    "rx_delta": after[0] - before[0],
-                    "tx_delta": after[1] - before[1]}))
+            with private_packet_socket(iface, index) as observer:
+                exercise = lambda: ping("alpha", subnet + ".1", subnet + ".2")
+                verify_private_packet_observer(observer, iface, index, exercise)
+                before = kernel_packet_counters("alpha", iface)
+                stale = cli("alpha", request_args(link, old_revision, old_index, port) + ["--json"], succeeds=False)
+                after = kernel_packet_counters("alpha", iface)
+                packets, drops = packet_observation_stats(observer)
+                if (stale["error"]["reason_code"] != "throughput_expected_link_changed" or
+                        stale["attempt"]["expected_link_revision"] != old_revision or
+                        stale["attempt"]["active_preflight"] != "not_attempted" or
+                        stale["attempt"]["payload_client"] != "not_started" or
+                        packets or drops or socket.if_nametoindex(iface) != index):
+                    reject("stale selection proof failed: " + json.dumps({
+                        "backend": label,
+                        "reason": stale["error"]["reason_code"],
+                        "expected_revision_matches": stale["attempt"]["expected_link_revision"] == old_revision,
+                        "active_preflight": stale["attempt"]["active_preflight"],
+                        "payload_client": stale["attempt"]["payload_client"],
+                        "private_packets": packets, "observer_drops": drops,
+                        "kernel_rx_delta": after[0] - before[0],
+                        "kernel_tx_delta": after[1] - before[1]}))
+                verify_private_packet_observer(observer, iface, index, exercise)
             print("THROUGHPUT_SAME_ID_ENGINE_STALE_ZERO_PRIVATE_PACKETS=" + label +
-                  " revision_changed=true id_retained=true ifindex_retained=true rx_delta=0 tx_delta=0", flush=True)
+                  " revision_changed=true id_retained=true ifindex_retained=true" +
+                  " private_packets=0 observer_drops=0 bilateral_positive_controls=pass" +
+                  " kernel_rx_delta=" + str(after[0] - before[0]) +
+                  " kernel_tx_delta=" + str(after[1] - before[1]), flush=True)
             for protocol, direction in (("tcp", "send"), ("udp", "receive")):
                 listener = start_native_server(subnet, peer_iface, port)
                 try:

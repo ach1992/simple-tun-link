@@ -13,16 +13,40 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 )
 
+// Derive the exact selected scope from committed intent, not capability hints
+// or a new operator selection. Managed Spoof ingress is endpoint-local.
+func savedRepairPrerequisiteSelection(record state.LinkRecord, editMTU bool) (tunnelOption, bool) {
+	l := record.Desired
+	picked := tunnelOption{backend: l.Backend, mode: l.Encapsulation,
+		managedIngress: l.Backend == domain.BackendSpoof && l.Spoof.ManageIngress}
+	return picked, !editMTU && !record.Paused && validPrerequisiteSelection(picked)
+}
+
 // Only a real interactive confirmation may mutate a selected saved Link.
 // Automation has the equivalent explicit, versioned machine CLI.
 func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
 	options *runtimeOptions, record state.LinkRecord, editMTU bool) int {
+	return menuSavedLifecycleWithPreparationGate(input, reader, out, errOut, options, record, editMTU, menuCanUpdateNow)
+}
+
+// The private gate seam exercises the installed-root branch in PTY fixtures;
+// actual package effects still require the canonical installer/root gate.
+func menuSavedLifecycleWithPreparationGate(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
+	options *runtimeOptions, record state.LinkRecord, editMTU bool, canPrepare func(io.Reader, io.Writer) bool) int {
 	selected := record.Desired
 	stdin, stdinOK := input.(*os.File)
 	stdout, stdoutOK := out.(*os.File)
 	if !stdinOK || !stdoutOK || !terminalIsInteractive(stdin) || !terminalIsInteractive(stdout) {
 		fmt.Fprintln(errOut, "Repair and Edit require an interactive terminal; use stl link repair or stl link set-mtu with --confirm for automation. No changes made.")
 		return 2
+	}
+	// Every active committed mode can need selected package preparation.
+	// Explicit plain-module loads remain independently scoped by the
+	// shared preparer. Paused Links and MTU-only edits do not prepare.
+	if picked, eligible := savedRepairPrerequisiteSelection(record, editMTU); eligible && canPrepare(input, out) {
+		if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options), &record); !ready {
+			return 4
+		}
 	}
 	title, operation, confirmation := "Repair tunnel / preview", "link_repair", "REPAIR"
 	if editMTU {
@@ -92,7 +116,7 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 	fmt.Fprintf(out, "To confirm, type %s (Enter cancels): ", menuActionToken(out, confirmation))
 	answer, err := readMenuAnswer(reader)
 	if errors.Is(err, io.EOF) || err == nil && answer != confirmation {
-		menuNotice(out, "INFO", "Operation cancelled. No changes made.")
+		menuNotice(out, "INFO", "Operation cancelled. No Link changes made; separately approved prerequisite changes may remain.")
 		return 0
 	}
 	if err != nil {

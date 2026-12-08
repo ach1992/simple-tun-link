@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os/exec"
 
 	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 )
@@ -53,6 +54,9 @@ func ListLocalIPv4Endpoints(ctx context.Context, runner Runner) ([]LocalIPv4Endp
 		if errors.Is(err, context.Canceled) {
 			return nil, fmt.Errorf("local IPv4 inventory canceled: %w", context.Canceled)
 		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, ErrUnderlayInspectionToolMissing
+		}
 		return nil, fmt.Errorf("cannot inspect this host's assigned IPv4 interfaces")
 	}
 	if len(result.Stderr) != 0 || len(result.Stdout) > localIPv4StdoutLimit {
@@ -66,6 +70,9 @@ func ListLocalIPv4Endpoints(ctx context.Context, runner Runner) ([]LocalIPv4Endp
 // be proven. It is only used to select safe, local operator guidance.
 var (
 	ErrUnderlaySourceMismatch = errors.New("kernel route selected another local source")
+	// A positively missing executable is not evidence of receiver absence.
+	// Keep other execution/permission/parse failures unverified.
+	ErrUnderlayInspectionToolMissing = errors.New("iproute2 address inspection tool unavailable")
 	// These diagnoses require a successfully parsed, bounded local inventory:
 	// failed captures cannot establish the recipient's identity.
 	ErrUnderlayLocalNotAssigned = hostaddress.ErrNotAssigned

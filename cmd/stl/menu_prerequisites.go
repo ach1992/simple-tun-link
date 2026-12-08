@@ -12,34 +12,15 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/maintenance"
+	"github.com/ach1992/simple-tun-link/internal/state"
 )
 
-// The menu may only prepare explicitly selected, already-published GRE/IPIP
+// The menu may only prepare explicitly selected, already-published plain-tunnel
 // kernel drivers. It must never use arbitrary user-provided module names.
 // Loading a module is a host-wide side effect, but does not install packages,
 // create a tunnel, change State, edit systemd, or establish host support.
 func plainRequiredModules(selected tunnelOption) []string {
-	switch selected.backend {
-	case domain.BackendL2TPv3:
-		if selected.mode == domain.EncapNative {
-			return []string{"l2tp_ip", "l2tp_eth"}
-		}
-	case domain.BackendGRE:
-		switch selected.mode {
-		case domain.EncapNative:
-			return []string{"ip_gre"}
-		case domain.EncapFOU, domain.EncapGUE:
-			return []string{"ip_gre", "fou"}
-		}
-	case domain.BackendIPIP:
-		switch selected.mode {
-		case domain.EncapNative:
-			return []string{"ipip"}
-		case domain.EncapFOU, domain.EncapGUE:
-			return []string{"ipip", "fou"}
-		}
-	}
-	return nil
+	return linux.CommittedLinkKernelModules(domain.Link{Backend: selected.backend, Encapsulation: selected.mode})
 }
 
 // A failed capability query never justifies speculative modprobe. Examine
@@ -96,6 +77,22 @@ func plainModuleCandidates(selected tunnelOption, report linux.CapabilityReport,
 		return nil, "Failed host inspection cannot safely be repaired by module loading"
 	}
 	return missing, ""
+}
+
+// Guided operations share the selected package and native module preparation
+// sequence. The final Link operation still has its own confirmation and
+// authoritative Engine admission. No global backend preparation is needed.
+func menuPrepareSelectedTunnel(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
+	options *runtimeOptions, selected tunnelOption, report linux.CapabilityReport, saved *state.LinkRecord,
+) (bool, linux.CapabilityReport) {
+	prep := menuPrepareSelectedPackagesForLink(input, reader, out, errOut, selected, options, saved)
+	if !prep.canContinue {
+		return false, report
+	}
+	if len(plainRequiredModules(selected)) != 0 {
+		return menuPrepareSelectedModules(input, reader, out, options, selected, report, prep)
+	}
+	return true, report
 }
 
 // Consent is consumed once for the whole selected plan. A successful
@@ -257,59 +254,75 @@ func menuPrepareSelectedModulesWithOps(input io.Reader, reader *bufio.Reader, ou
 	if !menuConfirmSelectedModules(input, reader, out, approvedSelectedPlan) {
 		return false, report
 	}
-	// Wait for the installed maintenance lease BEFORE the last preflight.
-	// Acquisition re-attests /proc/self/exe after any installer/update wait,
-	// so a stale, replaced executable cannot mutate the host. RestoreAll
-	// already holds this same shared lease for committed Links.
+	now, failure := applySelectedModulePlan(options, selected, modules, ops)
+	if failure != nil {
+		menuNotice(out, "WARNING", failure.message)
+		if failure.module != "" {
+			menuField(out, "Module", failure.module)
+		}
+		if failure.cause != nil {
+			menuField(out, "Cause", safeMenuText(failure.cause.Error()))
+		}
+		if failure.next != "" {
+			menuField(out, "NEXT ACTION", failure.next)
+		}
+		return false, now
+	}
+	menuNotice(out, "OK", "Selected kernel prerequisite now passes. Continuing to tunnel setup.")
+	return true, now
+}
+
+type selectedModuleFailure struct {
+	reason, message, module, next string
+	cause                         error
+}
+
+// Both the interactive and explicitly confirmed machine preparation call
+// this same mutation path. No caller can load a module outside the selected
+// plan or bypass its installed ownership lease and independent readback.
+func applySelectedModulePlan(options *runtimeOptions, selected tunnelOption, modules []string,
+	ops menuKernelPreparationOps) (linux.CapabilityReport, *selectedModuleFailure) {
 	loadCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer stop()
 	release, lockErr := ops.acquire(loadCtx)
 	if lockErr != nil {
-		menuNotice(out, "WARNING", "Installed STL maintenance identity unavailable or busy; no module loaded.")
-		menuField(out, "NEXT ACTION", "Check installed STL ownership and active maintenance/update operations; retry only after the competing operation has finished.")
-		return false, ops.snapshot(options)
+		return ops.snapshot(options), &selectedModuleFailure{
+			reason: "installed_maintenance_unavailable", message: "Installed STL maintenance identity unavailable or busy; no module loaded.",
+			next: "Check installed STL ownership and active maintenance/update operations; retry only after the competing operation has finished."}
 	}
 	defer release()
-	// Recheck the exact module absence/loadability under the installed lease.
 	latest := ops.snapshot(options)
 	verifyCtx, done := context.WithTimeout(loadCtx, 8*time.Second)
 	defer done()
-	modulesAgain, blocked := plainModuleCandidates(selected, latest, func(name string) linux.KernelModuleState {
+	again, blocked := plainModuleCandidates(selected, latest, func(name string) linux.KernelModuleState {
 		return ops.observe(verifyCtx, name)
 	})
-	if len(modulesAgain) != len(modules) || blocked != "" {
-		menuNotice(out, "WARNING", "Host preconditions changed after confirmation. No modules loaded.")
-		return false, latest
+	if len(again) != len(modules) || blocked != "" {
+		return latest, &selectedModuleFailure{reason: "kernel_plan_changed", message: "Host preconditions changed after confirmation. No modules loaded."}
 	}
 	for i := range modules {
-		if modules[i] != modulesAgain[i] {
-			menuNotice(out, "WARNING", "Kernel module prerequisites changed. No modules loaded.")
-			return false, latest
+		if modules[i] != again[i] {
+			return latest, &selectedModuleFailure{reason: "kernel_plan_changed", message: "Kernel module prerequisites changed. No modules loaded."}
 		}
 	}
 	if err := loadSelectedKernelModules(loadCtx, ops.load, selected, modules); err != nil {
-		menuNotice(out, "WARNING", "Kernel module load failed or is incomplete. Inspect host state before retrying.")
-		menuField(out, "Cause", safeMenuText(err.Error()))
-		menuField(out, "NEXT ACTION", "Run lsmod and modinfo for the selected module(s) and Create tunnel -> Availability details (read-only); prior loads may persist.")
-		return false, ops.snapshot(options)
+		return ops.snapshot(options), &selectedModuleFailure{reason: "kernel_module_load_incomplete",
+			message: "Kernel module load failed or is incomplete. Inspect host state before retrying.",
+			cause:   err, next: "Run lsmod and modinfo for the selected module(s) and Create tunnel -> Availability details (read-only); prior loads may persist."}
 	}
 	now := ops.snapshot(options)
-	// Do not treat a successful modprobe exit or iproute2 query as enough:
-	// verify every dependency is actually loaded after preparation.
 	postCtx, postDone := context.WithTimeout(loadCtx, 8*time.Second)
 	defer postDone()
 	for _, module := range plainRequiredModules(selected) {
 		observed := ops.observe(postCtx, module)
 		if observed != linux.KernelModuleLoaded && observed != linux.KernelModuleBuiltin {
-			menuNotice(out, "WARNING", "Module loading ended, but a selected dependency is not verified ready. No tunnel was created.")
-			menuField(out, "Module", module)
-			return false, now
+			return now, &selectedModuleFailure{reason: "kernel_module_readback_unverified", module: module,
+				message: "Module loading ended, but a selected dependency is not verified ready. No tunnel was created."}
 		}
 	}
-	if checked, ok := now[capability]; !ok || !checked.Available {
-		menuNotice(out, "WARNING", "Module load completed, but kernel capability is still unverified. No tunnel was created.")
-		return false, now
+	if checked, ok := now[plainBackendCapability(selected.backend, selected.mode)]; !ok || !checked.Available {
+		return now, &selectedModuleFailure{reason: "kernel_runtime_unverified",
+			message: "Module load completed, but kernel capability is still unverified. No tunnel was created."}
 	}
-	menuNotice(out, "OK", "Selected kernel prerequisite now passes. Continuing to tunnel setup.")
-	return true, now
+	return now, nil
 }
