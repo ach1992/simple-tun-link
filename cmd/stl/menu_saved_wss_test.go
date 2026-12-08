@@ -113,7 +113,7 @@ func TestWSSMenuSenderCanShowOriginalExternalCLIFileAfterFreshTTYSHOW(t *testing
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("3")
+	tty.send("4")
 	tty.expect("Type SHOW to confirm")
 	if strings.Contains(tty.all, raw) {
 		t.Fatal("WSS credential disclosed before fresh SHOW")
@@ -151,7 +151,7 @@ func TestWSSMenuDeleteMissingOfferDoesNotChangeWorkingLinkOrCreateSecrets(t *tes
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("6")
+	tty.send("7")
 	tty.expect("Type DELETE to confirm")
 	tty.send("DELETE")
 	tty.expect("No original receiver offer was saved by the menu")

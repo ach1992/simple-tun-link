@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -157,6 +158,36 @@ func menuNarrowProse(out io.Writer, indent, value, role string) {
 	for _, line := range lines {
 		fmt.Fprintln(out, indent+menuPaint(out, role, line))
 	}
+}
+
+// Numbered choices are the ordered, visible choices for one rendered frame.
+// The same slice resolves human input to semantic actions; indices are not
+// command identifiers or a stable automation API.
+type numberedMenuChoice struct {
+	action, title, description, confirmation, shortcut string
+}
+
+type numberedMenuChoices []numberedMenuChoice
+
+func (choices numberedMenuChoices) render(out io.Writer, backDescription string) {
+	for i, choice := range choices {
+		number := strconv.Itoa(i + 1)
+		if choice.confirmation == "" {
+			menuOption(out, number, choice.title, choice.description)
+		} else {
+			menuActionOption(out, number, choice.title, choice.description, choice.confirmation)
+		}
+	}
+	menuOption(out, "0", "Back", backDescription)
+}
+
+func (choices numberedMenuChoices) resolve(answer string) (numberedMenuChoice, bool) {
+	for i, choice := range choices {
+		if answer == strconv.Itoa(i+1) || (choice.shortcut != "" && strings.EqualFold(answer, choice.shortcut)) {
+			return choice, true
+		}
+	}
+	return numberedMenuChoice{}, false
 }
 
 func menuOption(out io.Writer, number, title, description string) {

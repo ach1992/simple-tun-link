@@ -197,6 +197,7 @@ encapsulations/IPsec remain discoverable.
   `partial_result.removed=true`, without claiming the private file vanished.
   Status, diagnostics, noninteractive/JSON output and cancellation never
   disclose the private Setup Link.
+- Selected-tunnel and replacement-progress action numbers follow the current visible list in display order, from 1 without gaps; 0 returns. Choose by the displayed label and current number. Numeric menu choices are not an automation interface.
 - My tunnels offers local Status, Link-scoped Test, Share, details and
   identity-bound Remove. For saved IPsec Links only, **Connect IPsec**
   starts IKEv2 through the canonical locked `connect-ipsec` Engine after
@@ -1154,7 +1155,7 @@ may omit unverified counters rather than reporting false zeros.
 
 ### Passive traffic sample
 
-Since v0.1.39, from a selected tunnel choose **15 — Live traffic**, or choose
+Since v0.1.39, from a selected tunnel choose **Live traffic**, or choose
 **Local status**, then **S — Sample traffic**. Enter a duration (default `3s`, for example `30s` or `1m`).
 Enter repeats the default at the duration prompt; `0` returns without
 sampling. Ctrl+C cancels an ongoing sample. After a result, sample again
