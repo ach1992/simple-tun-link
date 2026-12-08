@@ -5,13 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
-	"strings"
 	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
-	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
-	"github.com/ach1992/simple-tun-link/internal/carrier/wss"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -26,88 +22,40 @@ type WSSLinkDiagnostics struct {
 	PublicTLS                  bool          `json:"public_tls"`
 	WSSHelperActive            bool          `json:"wss_helper_active"`
 	WGIngressGuardActive       bool          `json:"wg_ingress_guard_active"`
+	IfIndex                    int           `json:"ifindex,omitempty"`
 	KernelWireGuardPresent     bool          `json:"kernel_wireguard_present"`
 	WireGuardHandshakeObserved bool          `json:"wireguard_handshake_observed"`
-	LastHandshakeUnix          int64         `json:"last_handshake_unix,omitempty"`
-	RXBytes                    uint64        `json:"rx_bytes"`
-	TXBytes                    uint64        `json:"tx_bytes"`
+	LastHandshakeUnix          *int64        `json:"last_handshake_unix,omitempty"`
+	RXBytes                    *uint64       `json:"rx_bytes,omitempty"`
+	TXBytes                    *uint64       `json:"tx_bytes,omitempty"`
 	AuthenticationObservation  string        `json:"authentication_observation"`
 	TrafficObservation         string        `json:"traffic_observation"`
 }
 
-func readR1PeerValue(ctx context.Context, runner linux.Runner, iface, field, expectedPeer string) ([]string, error) {
-	out, err := runner.Run(ctx, "wg", "show", iface, field)
-	if err != nil {
-		return nil, fmt.Errorf("WireGuard %s inspection unavailable: %w", field, err)
+func observeWSSLink(ctx context.Context, link domain.Link, selected core.Backend) (WSSLinkDiagnostics, error) {
+	d := WSSLinkDiagnostics{SchemaVersion: 1, LinkID: link.ID, Carrier: "wss-tls", Role: link.WSS.Role, PublicTLS: link.WSS.PublicTLS,
+		AuthenticationObservation: "not_observable_from_process_state", TrafficObservation: "not_tested_by_read_only_diagnostics"}
+	observer, ok := selected.(interface {
+		WSSDiagnostic(context.Context, domain.Link) (core.ManagedWGDiagnostic, error)
+	})
+	if !ok {
+		return d, fmt.Errorf("managed WSS diagnostic adapter unavailable")
 	}
-	parts := strings.Fields(strings.TrimSpace(string(out.Stdout)))
-	if len(parts) != 2 || parts[0] != expectedPeer {
-		return nil, fmt.Errorf("WireGuard peer identity or %s readback changed", field)
-	}
-	return parts, nil
-}
-
-func observeWSSLink(ctx context.Context, root string, runner linux.BoundedRunner, link domain.Link) (WSSLinkDiagnostics, error) {
-	d := WSSLinkDiagnostics{SchemaVersion: 1, LinkID: link.ID, Carrier: "wss-tls",
-		Role: link.WSS.Role, PublicTLS: link.WSS.PublicTLS, AuthenticationObservation: "not_observable_from_process_state",
-		TrafficObservation: "not_tested_by_read_only_diagnostics"}
-	if link.Backend != domain.BackendWireGuardWSS {
-		return d, fmt.Errorf("not a WSS Link")
-	}
-	host := wss.Host{StateRoot: root, Runner: runner}
-	var err error
-	d.WGIngressGuardActive, err = host.GuardPresent(ctx, link)
-	if err != nil {
-		return d, fmt.Errorf("scoped WSS firewall guard inspection unavailable: %w", err)
-	}
-	d.WSSHelperActive, err = host.HelperPresent(ctx, link)
-	if err != nil {
-		return d, fmt.Errorf("WSS helper inspection unavailable: %w", err)
-	}
-	name, err := wgbackend.InterfaceName(link.ID)
+	observed, err := observer.WSSDiagnostic(ctx, link)
 	if err != nil {
 		return d, err
 	}
-	current, err := runner.Run(ctx, "ip", "-json", "link", "show", "dev", name)
-	if err != nil {
-		return d, fmt.Errorf("cannot inspect kernel Link identity: %w", err)
+	d.IfIndex, d.KernelWireGuardPresent = observed.IfIndex, observed.KernelPresent
+	d.WGIngressGuardActive, d.WSSHelperActive = observed.GuardActive, observed.HelperActive
+	if !observed.KernelPresent {
+		return d, fmt.Errorf("original WSS WireGuard identity unverified")
 	}
-	// The canonical Engine's public desired-state identity is rechecked by
-	// backend Ensure; this read-only command never adopts host resources.
-	if len(current.Stdout) == 0 || current.Stdout[0] != '[' {
-		return d, fmt.Errorf("WireGuard interface inventory incomplete")
-	}
-	d.KernelWireGuardPresent = true
-	parts, err := readR1PeerValue(ctx, runner, name, "latest-handshakes", link.WireGuard.PeerPublicKey)
-	if err != nil {
-		return d, err
-	}
-	handshake, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || handshake < 0 || handshake > time.Now().Add(5*time.Minute).Unix() {
-		return d, fmt.Errorf("invalid kernel WireGuard handshake timestamp")
-	}
-	d.WireGuardHandshakeObserved = handshake > 0
-	d.LastHandshakeUnix = handshake
-	out, err := runner.Run(ctx, "wg", "show", name, "transfer")
-	if err != nil {
-		return d, fmt.Errorf("WireGuard transfer inspection unavailable: %w", err)
-	}
-	fields := strings.Fields(string(out.Stdout))
-	if len(fields) != 3 || fields[0] != link.WireGuard.PeerPublicKey {
-		return d, fmt.Errorf("WireGuard transfer peer changed")
-	}
-	d.RXBytes, err = strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
-		return d, fmt.Errorf("invalid WireGuard RX counters")
-	}
-	d.TXBytes, err = strconv.ParseUint(fields[2], 10, 64)
-	if err != nil {
-		return d, fmt.Errorf("invalid WireGuard TX counters")
-	}
+	d.LastHandshakeUnix, d.RXBytes, d.TXBytes = observed.LatestHandshakeUnix, observed.RXBytes, observed.TXBytes
+	d.WireGuardHandshakeObserved = d.LastHandshakeUnix != nil && *d.LastHandshakeUnix > 0
 	if d.WireGuardHandshakeObserved {
 		d.AuthenticationObservation = "kernel WireGuard peer authenticated; WSS TLS and bearer not individually attested"
 	}
-	if d.RXBytes > 0 && d.TXBytes > 0 {
+	if d.RXBytes != nil && d.TXBytes != nil && *d.RXBytes > 0 && *d.TXBytes > 0 {
 		d.TrafficObservation = "kernel WireGuard RX/TX bytes observed; application traffic not tested by this command"
 	}
 	return d, nil
@@ -155,20 +103,7 @@ func linkWSSDiagnoseCommand(args []string, out, errOut io.Writer, opts *runtimeO
 	if !ok || record.Desired.Backend != domain.BackendWireGuardWSS {
 		return readCommandError(out, errOut, isJSON, stlerr.CodeInvalid, "diagnose_wss", "requested identity is not a saved WSS Link")
 	}
-	runner := opts.probeRunner
-	if runner == nil {
-		runner = linux.ExecRunner{}
-	}
-	bounded, ok := runner.(linux.BoundedRunner)
-	if !ok {
-		return readCommandError(out, errOut, isJSON, stlerr.CodeInspect, "diagnose_wss", "bounded host inspection unavailable")
-	}
-	ctx, err = core.WithWSSOrigin(ctx, record.WSSOrigin)
-	if err != nil {
-		return readCommandError(out, errOut, isJSON, stlerr.CodeInspect, "diagnose_wss",
-			"original committed WSS host-object provenance unavailable")
-	}
-	details, err := observeWSSLink(ctx, opts.stateRoot, bounded, record.Desired)
+	details, _, err := trustedWSSObservation(ctx, record.Desired, *opts)
 	if err != nil {
 		public := stlerr.New(stlerr.CodeInspect, "diagnose_wss", string(id), "wireguard-wss",
 			"cannot establish trustworthy WSS host observations; original disappearance and peer health are unverified")
@@ -184,9 +119,14 @@ func linkWSSDiagnoseCommand(args []string, out, errOut io.Writer, opts *runtimeO
 		fmt.Fprintf(out, "WSS Link %s (%s)\n", id, details.Role)
 		fmt.Fprintf(out, "Helper active: %t, scoped WG ingress guard active: %t, kernel WG present: %t\n",
 			details.WSSHelperActive, details.WGIngressGuardActive, details.KernelWireGuardPresent)
-		fmt.Fprintf(out, "Kernel WG handshake observed: %t, last Unix timestamp: %d\n",
-			details.WireGuardHandshakeObserved, details.LastHandshakeUnix)
-		fmt.Fprintf(out, "WireGuard counters: RX %d bytes, TX %d bytes\n", details.RXBytes, details.TXBytes)
+		fmt.Fprintf(out, "Kernel WG handshake observed: %t", details.WireGuardHandshakeObserved)
+		if details.LastHandshakeUnix != nil {
+			fmt.Fprintf(out, ", last Unix timestamp: %d", *details.LastHandshakeUnix)
+		} else {
+			fmt.Fprint(out, ", timestamp unavailable")
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "WireGuard counters:", (linux.InterfaceCounters{RXBytes: details.RXBytes, TXBytes: details.TXBytes}).ByteSummary())
 		fmt.Fprintf(out, "Authentication evidence: %s; traffic evidence: %s\n",
 			details.AuthenticationObservation, details.TrafficObservation)
 		fmt.Fprintln(out, "Helper active does not prove WSS authentication or actual application delivery; run explicit connectivity tests.")

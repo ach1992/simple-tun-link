@@ -67,8 +67,8 @@ func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string)
 	case "ip -json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
 	case "ip -4 -json address show dev " + r.name:
-		row := fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":31}]}]`,
-			r.observedIndex, r.name, r.link.Addresses.Local.Addr().String())
+		row := fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":%d}]}]`,
+			r.observedIndex, r.name, r.link.Addresses.Local.Addr().String(), r.link.Addresses.Local.Bits())
 		return linux.CommandResult{Stdout: []byte(row)}, nil
 	default:
 		if name != "env" {
@@ -100,7 +100,7 @@ func fixtureDiagnose(t *testing.T) (string, domain.Link, *readGREDiagnosticBacke
 		t.Fatal(err)
 	}
 	inspector := &readGREDiagnosticBackend{capability: linux.CapabilityStatus{Available: true}, state: grebackend.DiagnosticState{
-		Interface: name, IfIndex: 77, Encapsulation: domain.EncapNative, RXPackets: 17, TXPackets: 22,
+		Interface: name, IfIndex: 77, Encapsulation: domain.EncapNative, InterfaceCounters: linux.InterfaceCounters{RXPackets: new(uint64(17)), TXPackets: new(uint64(22))},
 	}}
 	return root, link, inspector, &readGREProbeRunner{link: link, name: name, observedIndex: 77}
 }
@@ -126,7 +126,7 @@ func TestCLIDiagnoseGREProvidesVersionedMeasuredLinkReport(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.SchemaVersion != 1 || payload.LinkID != link.ID || payload.State.RXPackets != 17 ||
+	if payload.SchemaVersion != 1 || payload.LinkID != link.ID || (payload.State.RXPackets == nil || *payload.State.RXPackets != 17) ||
 		!payload.MTU.Verified || payload.MTU.SelectedMTU != 1396 ||
 		!payload.Quality.Reachable || payload.Quality.PacketsReceived != 5 {
 		t.Fatalf("incorrect measured GRE diagnostic response: %+v", payload)
@@ -363,5 +363,45 @@ func TestCLIDiagnoseRouteAndNetworkFailuresAcrossSurfaces(t *testing.T) {
 				t.Fatalf("menu lost guidance, fabricated loss or probed unverified route: %d %q", code, normalized)
 			}
 		})
+	}
+}
+
+func TestFOUReceiveFailureSurvivesPublicReadPaths(t *testing.T) {
+	root, link, inspector, probe := fixtureDiagnose(t)
+	link.Encapsulation = domain.EncapFOU
+	link.GRE.UDPPort = 5555
+	storeReadLinks(t, root, link)
+	for _, reason := range []string{"fou_receive_mapping_missing", "fou_receive_mapping_conflict", "fou_receive_mapping_unverified"} {
+		t.Run(reason, func(t *testing.T) {
+			e := stlerr.New(stlerr.CodeInspect, "receive_mapping", string(link.ID), string(link.Backend), "receiver unverified")
+			e.ReasonCode = reason
+			e.NextStep = "inspect receiver"
+			inspector.err = e
+			for _, args := range [][]string{{"link", "status", string(link.ID), "--json"}, {"link", "diagnose", string(link.ID), "--json"}, {"link", "diagnose", "--all", "--json"}} {
+				code, out, stderr := execDiagnose(t, root, inspector, probe, args...)
+				if !strings.Contains(out, reason) || probe.probes != 0 || stderr != "" || (args[2] != "--all" && code == 0) {
+					t.Fatalf("receiver failure lost: %v code=%d out=%s stderr=%s probes=%d", args, code, out, stderr, probe.probes)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeUnknownCountersDoNotBecomeMeasuredZero(t *testing.T) {
+	root, link, inspector, probe := fixtureDiagnose(t)
+	inspector.state.InterfaceCounters = linux.InterfaceCounters{RXPackets: new(uint64(0))}
+	code, out, errOut := execDiagnose(t, root, inspector, probe, "link", "status", string(link.ID), "--json")
+	var status linkStatusResponse
+	if code != 0 || errOut != "" || json.Unmarshal([]byte(out), &status) != nil || !status.InterfaceVerified || status.GREState == nil ||
+		status.GREState.RXPackets == nil || *status.GREState.RXPackets != 0 || status.GREState.TXPackets != nil {
+		t.Fatalf("status fabricated or lost counters: %d %s", code, out)
+	}
+	code, out, errOut = execDiagnose(t, root, inspector, probe, "link", "diagnose", string(link.ID), "--json")
+	var report diagnostics.GREReport
+	if code != 0 || errOut != "" || json.Unmarshal([]byte(out), &report) != nil || report.State.TXPackets != nil || report.Quality.PacketsReceived != 5 {
+		t.Fatalf("optional counter prevented real diagnosis: %d %s", code, out)
+	}
+	if v := nativePacketHealthProjection(linkDiagnostic{}, inspector.state.InterfaceCounters); v.counterUnit != "" {
+		t.Fatal("incomplete counter pair represented as measured")
 	}
 }

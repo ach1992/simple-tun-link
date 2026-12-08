@@ -2,7 +2,6 @@ package ipip
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
@@ -13,15 +12,11 @@ import (
 // DiagnosticState is the backend-specific, secret-free state/counter view used
 // by common diagnostics. It is observational and cannot mutate or repair a Link.
 type DiagnosticState struct {
-	Interface     string               `json:"interface"`
-	IfIndex       int                  `json:"ifindex"`
-	Encapsulation domain.Encapsulation `json:"encapsulation"`
-	RXPackets     uint64               `json:"rx_packets"`
-	RXBytes       uint64               `json:"rx_bytes"`
-	RXErrors      uint64               `json:"rx_errors"`
-	TXPackets     uint64               `json:"tx_packets"`
-	TXBytes       uint64               `json:"tx_bytes"`
-	TXErrors      uint64               `json:"tx_errors"`
+	Interface              string               `json:"interface"`
+	IfIndex                int                  `json:"ifindex"`
+	Encapsulation          domain.Encapsulation `json:"encapsulation"`
+	ReceiveMappingVerified bool                 `json:"receive_mapping_verified,omitempty"`
+	linux.InterfaceCounters
 }
 
 func (b *Backend) Capability(ctx context.Context, link domain.Link) (linux.CapabilityStatus, error) {
@@ -40,74 +35,63 @@ func (b *Backend) Capability(ctx context.Context, link domain.Link) (linux.Capab
 			ReasonCode: "ipip_kernel_inventory_unverified"}, nil
 	}
 	if link.Encapsulation == domain.EncapFOU || link.Encapsulation == domain.EncapGUE {
-		if _, err := b.runner.Run(ctx, b.ipBinary, "-json", "fou", "show"); err != nil {
+		if _, err := b.inspectFOU(ctx); err != nil {
 			if ctx.Err() != nil {
 				return linux.CapabilityStatus{}, ctx.Err()
 			}
-			if b.moduleProbe(ctx, "fou") {
-				return linux.CapabilityStatus{Reason: "FOU kernel module is available on disk but not loaded",
-					ReasonCode: "kernel_module_not_loaded"}, nil
+			if stlerr.Public(err).ReasonCode == "kernel_module_not_loaded" {
+				return linux.CapabilityStatus{Reason: "FOU kernel module is available on disk but not loaded", ReasonCode: "kernel_module_not_loaded"}, nil
 			}
-			return linux.CapabilityStatus{Reason: "IPIP FOU/GUE support is unavailable"}, nil
+			return linux.CapabilityStatus{Reason: "FOU/GUE receive mapping inventory is unverified", ReasonCode: "fou_receive_mapping_unverified"}, nil
 		}
 	}
 	return linux.CapabilityStatus{Available: true}, nil
 }
 
-func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (DiagnosticState, error) {
+func (b *Backend) inspectOperational(ctx context.Context, link domain.Link) (observedLink, error) {
 	observed, err := b.Inspect(ctx, link)
 	if err != nil {
-		return DiagnosticState{}, err
+		return observedLink{}, linux.FOUInventoryDiagnosticError(link, err)
 	}
-	state := observed.(observation).Target
+	obs := observed.(observation)
+	state := obs.Target
 	name, err := InterfaceName(link.ID)
 	if err != nil {
-		return DiagnosticState{}, err
+		return observedLink{}, err
 	}
 	if !state.matches(link, name) {
-		return DiagnosticState{}, fmt.Errorf("IPIP Link is not in the requested operational state")
+		return observedLink{}, fmt.Errorf("IPIP Link is not in the requested operational state")
 	}
-	result, err := b.runner.Run(ctx, b.ipBinary, "-s", "-json", "link", "show", "dev", name)
+	port, err := UDPPort(link)
 	if err != nil {
-		return DiagnosticState{}, fmt.Errorf("read IPIP counters: %w", err)
+		return observedLink{}, err
 	}
-	counters, err := parseCounters(result.Stdout, name, state.IfIndex)
+	if err := linux.VerifyObservedFOUReceiveMapping(ctx, link, b.routes, b.runner, obs.Mappings, port, ipipProtocol); err != nil {
+		return observedLink{}, err
+	}
+	return state, ctx.Err()
+}
+
+func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (DiagnosticState, error) {
+	state, err := b.inspectOperational(ctx, link)
 	if err != nil {
 		return DiagnosticState{}, err
 	}
-	counters.Encapsulation = link.Encapsulation
-	return counters, nil
-}
-
-type counterJSON struct {
-	IfIndex int    `json:"ifindex"`
-	IfName  string `json:"ifname"`
-	Stats64 struct {
-		RX struct {
-			Bytes   uint64 `json:"bytes"`
-			Packets uint64 `json:"packets"`
-			Errors  uint64 `json:"errors"`
-		} `json:"rx"`
-		TX struct {
-			Bytes   uint64 `json:"bytes"`
-			Packets uint64 `json:"packets"`
-			Errors  uint64 `json:"errors"`
-		} `json:"tx"`
-	} `json:"stats64"`
-}
-
-func parseCounters(raw []byte, name string, ifindex int) (DiagnosticState, error) {
-	var rows []counterJSON
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		return DiagnosticState{}, fmt.Errorf("parse IPIP counters: %w", err)
+	name := state.Name
+	counters, err := linux.ObserveLinkCounters(ctx, b.runner, b.ipBinary, "-s", name, state.IfIndex, func() error {
+		current, err := b.inspectOperational(ctx, link)
+		if err != nil {
+			return err
+		}
+		if current.IfIndex != state.IfIndex {
+			return fmt.Errorf("IPIP interface changed during counter observation")
+		}
+		return nil
+	})
+	if err != nil {
+		return DiagnosticState{}, err
 	}
-	if len(rows) != 1 || rows[0].IfName != name || rows[0].IfIndex != ifindex {
-		return DiagnosticState{}, fmt.Errorf("IPIP counter identity changed during observation")
-	}
-	row := rows[0]
-	return DiagnosticState{
-		Interface: name, IfIndex: ifindex,
-		RXPackets: row.Stats64.RX.Packets, RXBytes: row.Stats64.RX.Bytes, RXErrors: row.Stats64.RX.Errors,
-		TXPackets: row.Stats64.TX.Packets, TXBytes: row.Stats64.TX.Bytes, TXErrors: row.Stats64.TX.Errors,
-	}, nil
+	return DiagnosticState{Interface: name, IfIndex: state.IfIndex, Encapsulation: link.Encapsulation,
+		ReceiveMappingVerified: link.Encapsulation == domain.EncapFOU || link.Encapsulation == domain.EncapGUE,
+		InterfaceCounters:      counters}, nil
 }

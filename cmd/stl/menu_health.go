@@ -183,20 +183,15 @@ func menuReadLocalStatus(id domain.LinkID, options *runtimeOptions) (linkStatusR
 func menuStatusTraffic(status linkStatusResponse) (rx, tx *uint64, unit string, handshake *int64) {
 	switch {
 	case status.GREState != nil:
-		a, b := status.GREState.RXPackets, status.GREState.TXPackets
-		return &a, &b, "packets", nil
+		return status.GREState.RXPackets, status.GREState.TXPackets, "packets", nil
 	case status.IPIPState != nil:
-		a, b := status.IPIPState.RXPackets, status.IPIPState.TXPackets
-		return &a, &b, "packets", nil
+		return status.IPIPState.RXPackets, status.IPIPState.TXPackets, "packets", nil
 	case status.WSSState != nil:
-		a, b, last := status.WSSState.RXBytes, status.WSSState.TXBytes, status.WSSState.LastHandshakeUnix
-		return &a, &b, "bytes", &last
+		return status.WSSState.RXBytes, status.WSSState.TXBytes, "bytes", status.WSSState.LastHandshakeUnix
 	case status.QUICState != nil:
-		a, b, last := status.QUICState.RXBytes, status.QUICState.TXBytes, status.QUICState.LastHandshakeUnix
-		return &a, &b, "bytes", &last
+		return status.QUICState.RXBytes, status.QUICState.TXBytes, "bytes", status.QUICState.LastHandshakeUnix
 	case status.WireGuardState != nil:
-		a, b, last := status.WireGuardState.RXBytes, status.WireGuardState.TXBytes, status.WireGuardState.LatestHandshakeUnix
-		return &a, &b, "bytes", &last
+		return status.WireGuardState.RXBytes, status.WireGuardState.TXBytes, "bytes", status.WireGuardState.LatestHandshakeUnix
 	case status.IPsecState != nil:
 		return status.IPsecState.RXPackets, status.IPsecState.TXPackets, status.IPsecState.CounterUnit, nil
 	}

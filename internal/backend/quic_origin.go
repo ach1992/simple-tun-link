@@ -100,17 +100,3 @@ type ManagedQUICBackend interface {
 	AttestQUICPaused(context.Context, domain.Link) (state.QUICGeneration, error)
 	QUICHostVacant(context.Context, domain.Link) (bool, error)
 }
-
-type QUICDiagnostic struct {
-	LocalActivation     *LocalActivation `json:"local_activation,omitempty"`
-	ObservedTXQueue     *uint32          `json:"observed_tx_queue,omitempty"`
-	Interface           string           `json:"interface"`
-	IfIndex             int              `json:"ifindex"`
-	KernelPresent       bool             `json:"kernel_present"`
-	GuardActive         bool             `json:"guard_active"`
-	HelperActive        bool             `json:"helper_active"`
-	HelperLoaded        bool             `json:"helper_loaded"`
-	LatestHandshakeUnix int64            `json:"latest_handshake_unix"`
-	RXBytes             uint64           `json:"rx_bytes"`
-	TXBytes             uint64           `json:"tx_bytes"`
-}

@@ -22,7 +22,7 @@ type linkDiagnostic struct {
 	quality        diagnostics.QualityResult
 	rx, tx         uint64
 	counterUnit    string
-	handshakeUTC   int64
+	handshakeUTC   *int64
 }
 
 // inspectLinkDiagnostic has no mutation-capable backend method in its
@@ -70,8 +70,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
+		return nativePacketHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.InterfaceCounters), nil
 	case domain.BackendIPIP:
 		inspector, ok := selected.(diagnostics.IPIPInspector)
 		if !ok {
@@ -82,8 +81,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
+		return nativePacketHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.InterfaceCounters), nil
 	case domain.BackendL2TPv3:
 		inspector, ok := selected.(diagnostics.L2TPv3Inspector)
 		if !ok {
@@ -94,8 +92,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
+		return nativePacketHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.InterfaceCounters), nil
 	case domain.BackendWireGuard:
 		inspector, ok := selected.(diagnostics.WireGuardInspector)
 		if !ok {
@@ -106,9 +103,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXBytes, tx: m.State.TXBytes, counterUnit: "bytes",
-			handshakeUTC: m.State.LatestHandshakeUnix}, nil
+		return wireGuardHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.RXBytes, m.State.TXBytes, m.State.LatestHandshakeUnix), nil
 	case domain.BackendSpoof:
 		return inspectSpoofQuality(ctx, link, options, sampleInner)
 	case domain.BackendMASQUE:
@@ -132,5 +127,20 @@ func ipsecHealthProjection(measured diagnostics.IPsecReport) linkDiagnostic {
 	if state.RXPackets != nil && state.TXPackets != nil && state.CounterUnit == "packets" {
 		result.rx, result.tx, result.counterUnit = *state.RXPackets, *state.TXPackets, "packets"
 	}
+	return result
+}
+
+func nativePacketHealthProjection(result linkDiagnostic, counters linux.InterfaceCounters) linkDiagnostic {
+	if rx, tx, ok := counters.PacketPair(); ok {
+		result.rx, result.tx, result.counterUnit = rx, tx, "packets"
+	}
+	return result
+}
+
+func wireGuardHealthProjection(result linkDiagnostic, rx, tx *uint64, handshake *int64) linkDiagnostic {
+	if a, b, ok := (linux.InterfaceCounters{RXBytes: rx, TXBytes: tx}).BytePair(); ok {
+		result.rx, result.tx, result.counterUnit = a, b, "bytes"
+	}
+	result.handshakeUTC = handshake
 	return result
 }

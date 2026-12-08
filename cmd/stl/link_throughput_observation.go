@@ -16,15 +16,15 @@ const throughputObservationSnapshotBudget = 2 * time.Second
 // every probe was taken at steady-state offered load. Kernel deltas include
 // all traffic on this Link, including the explicit probes.
 type throughputLoadObservation struct {
-	Window              string                         `json:"window"`
-	ClientWindowSeconds float64                        `json:"client_window_seconds"`
-	PreflightQuality    diagnostics.QualityResult      `json:"preflight_quality"`
-	Quality             *diagnostics.QualityResult     `json:"quality,omitempty"`
-	EffectiveMTU        *int                           `json:"effective_link_mtu,omitempty"`
-	CounterStatus       string                         `json:"counter_status"`
-	CounterDeltas       *diagnostics.InterfaceCounters `json:"local_interface_counter_deltas,omitempty"`
-	Traffic             *diagnostics.InterfaceTraffic  `json:"local_interface_traffic,omitempty"`
-	Reason              string                         `json:"reason,omitempty"`
+	Window              string                        `json:"window"`
+	ClientWindowSeconds float64                       `json:"client_window_seconds"`
+	PreflightQuality    diagnostics.QualityResult     `json:"preflight_quality"`
+	Quality             *diagnostics.QualityResult    `json:"quality,omitempty"`
+	EffectiveMTU        *int                          `json:"effective_link_mtu,omitempty"`
+	CounterStatus       string                        `json:"counter_status"`
+	CounterDeltas       *linux.InterfaceCounters      `json:"local_interface_counter_deltas,omitempty"`
+	Traffic             *diagnostics.InterfaceTraffic `json:"local_interface_traffic,omitempty"`
+	Reason              string                        `json:"reason,omitempty"`
 }
 
 type throughputObserver struct {

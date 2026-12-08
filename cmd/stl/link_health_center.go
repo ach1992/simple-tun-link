@@ -17,6 +17,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -49,8 +50,7 @@ type healthLinkObservation struct {
 	MTU     diagnostics.MTUResult     `json:"mtu"`
 	Quality diagnostics.QualityResult `json:"quality"`
 	// A measured zero is distinct from a backend that did not verify
-	// counters at all. Previously supported GRE/IPIP/WireGuard emit both
-	// fields even when zero; IPsec without a reader omits them.
+	// counters at all. Only verified pairs carry a unit and numeric values.
 	RX                  *uint64 `json:"rx,omitempty"`
 	TX                  *uint64 `json:"tx,omitempty"`
 	CounterUnit         string  `json:"counter_unit,omitempty"`
@@ -327,6 +327,9 @@ func healthDiagnosticFailure(link domain.Link, err error) healthLinkCheck {
 			return healthUnavailable(link, observation.ReasonCode, observation.Detail, observation.NextStep)
 		}
 	}
+	if known := linux.FOUReceiveObservationError(err); known != nil {
+		return healthUnavailable(link, known.ReasonCode, known.Detail, known.NextStep)
+	}
 	if link.Backend == domain.BackendIPsec && stlerr.Public(err).ReasonCode == "ipsec_sa_not_established" {
 		return healthBlocked(link, "ipsec_sa_not_established",
 			"IPsec is locally configured but has no matching security association; no peer ping was attempted.",
@@ -376,9 +379,7 @@ func healthFromMeasurement(link domain.Link, measurement linkDiagnostic) healthL
 		rx, tx := measurement.rx, measurement.tx
 		observed.RX, observed.TX, observed.CounterUnit = &rx, &tx, measurement.counterUnit
 	}
-	if measurement.handshakeUTC > 0 {
-		observed.LatestHandshakeUnix = &measurement.handshakeUTC
-	}
+	observed.LatestHandshakeUnix = measurement.handshakeUTC
 	switch {
 	case measurement.quality.Status == diagnostics.QualityMeasured && measurement.quality.Reachable:
 		next := "No automatic action; use per-Link diagnosis for counters and detailed PMTU/quality evidence."

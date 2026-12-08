@@ -36,9 +36,9 @@ type QUICLinkDiagnostics struct {
 	WGIngressGuardActive       bool                          `json:"wg_ingress_guard_active"`
 	KernelWireGuardPresent     bool                          `json:"kernel_wireguard_present"`
 	WireGuardHandshakeObserved bool                          `json:"wireguard_handshake_observed"`
-	LastHandshakeUnix          int64                         `json:"last_handshake_unix,omitempty"`
-	RXBytes                    uint64                        `json:"rx_bytes"`
-	TXBytes                    uint64                        `json:"tx_bytes"`
+	LastHandshakeUnix          *int64                        `json:"last_handshake_unix,omitempty"`
+	RXBytes                    *uint64                       `json:"rx_bytes,omitempty"`
+	TXBytes                    *uint64                       `json:"tx_bytes,omitempty"`
 	AuthenticationObservation  string                        `json:"authentication_observation"`
 	TrafficObservation         string                        `json:"traffic_observation"`
 	Helper                     *quichelper.HelperDiagnostics `json:"helper,omitempty"`
@@ -82,7 +82,7 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 	}
 	name, nameErr := wgbackend.InterfaceName(link.ID)
 	if nameErr != nil || (observed.KernelPresent && (observed.Interface != name || observed.IfIndex <= 0)) ||
-		observed.LatestHandshakeUnix < 0 || observed.LatestHandshakeUnix > time.Now().Add(5*time.Minute).Unix() {
+		(observed.LatestHandshakeUnix != nil && (*observed.LatestHandshakeUnix < 0 || *observed.LatestHandshakeUnix > time.Now().Add(5*time.Minute).Unix())) {
 		return d, nil, quicHealthError(link, "quic_original_unverified", "QUIC public observation is inconsistent")
 	}
 	d.Interface, d.IfIndex = observed.Interface, observed.IfIndex
@@ -94,7 +94,7 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 	d.QUICHelperActive, d.QUICHelperLoaded = observed.HelperActive, observed.HelperLoaded
 	d.WGIngressGuardActive, d.KernelWireGuardPresent = observed.GuardActive, observed.KernelPresent
 	d.LastHandshakeUnix, d.RXBytes, d.TXBytes = observed.LatestHandshakeUnix, observed.RXBytes, observed.TXBytes
-	d.WireGuardHandshakeObserved = observed.LatestHandshakeUnix > 0
+	d.WireGuardHandshakeObserved = observed.LatestHandshakeUnix != nil && *observed.LatestHandshakeUnix > 0
 	if d.WireGuardHandshakeObserved {
 		if link.QUIC.PublicHTTP3 {
 			d.AuthenticationObservation = "kernel WireGuard peer authenticated; QUIC password authorization is not individually attested by this command"
@@ -102,7 +102,7 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 			d.AuthenticationObservation = "kernel WireGuard peer authenticated; QUIC mTLS is not individually attested by this command"
 		}
 	}
-	if d.RXBytes > 0 && d.TXBytes > 0 {
+	if d.RXBytes != nil && d.TXBytes != nil && *d.RXBytes > 0 && *d.TXBytes > 0 {
 		d.TrafficObservation = "kernel WireGuard RX/TX bytes observed; application traffic was not measured by this command"
 	}
 	helper, partial, helperErr := observeQUICHelperDetails(ctx, link, record, observed, options)
@@ -150,8 +150,7 @@ func measureQUICQuality(ctx context.Context, link domain.Link, observed QUICLink
 		}
 		return linkDiagnostic{}, quicHealthError(link, "quic_quality_unverified", "private QUIC peer quality observation is unavailable")
 	}
-	return linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality,
-		rx: observed.RXBytes, tx: observed.TXBytes, counterUnit: "bytes", handshakeUTC: observed.LastHandshakeUnix}, nil
+	return wireGuardHealthProjection(linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality}, observed.RXBytes, observed.TXBytes, observed.LastHandshakeUnix), nil
 }
 
 // The dedicated diagnostic is read-only. Generic `link diagnose` performs
@@ -187,10 +186,14 @@ func linkQUICDiagnoseCommand(args []string, out, errOut io.Writer, opts *runtime
 			return 1
 		}
 	} else {
-		fmt.Fprintf(out, "QUIC Link %s (obfuscation=%s): helper=%t guard=%t kernel=%t WG-handshake=%t, RX=%d TX=%d bytes; private connectivity not measured.\n",
+		fmt.Fprintf(out, "QUIC Link %s (obfuscation=%s): helper=%t guard=%t kernel=%t WG-handshake=%t, %s; private connectivity not measured.\n",
 			observed.LinkID, observed.Obfuscation, observed.QUICHelperActive, observed.WGIngressGuardActive, observed.KernelWireGuardPresent,
-			observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
+			observed.WireGuardHandshakeObserved, observed.counterSummary())
 		writeQUICHelperDetails(out, observed.Helper, observed.HelperObservationReason)
 	}
 	return 0
+}
+
+func (d QUICLinkDiagnostics) counterSummary() string {
+	return (linux.InterfaceCounters{RXBytes: d.RXBytes, TXBytes: d.TXBytes}).ByteSummary()
 }

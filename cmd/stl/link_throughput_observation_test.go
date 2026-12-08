@@ -166,7 +166,7 @@ func TestWSSThroughputObservationUsesCommittedActivationWitness(t *testing.T) {
 			witness := &activationStatusFixture{kind: link.Backend, expectedClaim: claim, seen: backend.LocalActivation{State: "up", IfIndex: tc.index}}
 			opts.backends = []backend.Backend{witness}
 			opts.wssObserver = func(context.Context, string, linux.BoundedRunner, domain.Link) (WSSLinkDiagnostics, error) {
-				return WSSLinkDiagnostics{KernelWireGuardPresent: true, WGIngressGuardActive: true, WSSHelperActive: true}, nil
+				return WSSLinkDiagnostics{IfIndex: 33, KernelWireGuardPresent: true, WGIngressGuardActive: true, WSSHelperActive: true}, nil
 			}
 			r := &wssLoadTestRunner{localWSSHealthRunner: &localWSSHealthRunner{addr: link.Addresses.Local.Addr().String(), peer: link.Addresses.Peer.Addr().String(), iface: iface, pubkey: link.WireGuard.LocalPublicKey, listenPort: link.WireGuard.ListenPort}, sampled: make(chan struct{}, 1)}
 			tool := &throughputFakeTool{output: goodIperfJSON, versionOutput: "iperf 3.16 (cJSON 1.7.15)\n"}

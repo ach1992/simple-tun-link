@@ -68,7 +68,7 @@ func TestIPIPCLIStatusAndDiagnoseAllEncapsulations(t *testing.T) {
 			inspector := &readIPIPDiagnosticBackend{
 				capability: linux.CapabilityStatus{Available: true},
 				state: ipipbackend.DiagnosticState{
-					Interface: name, IfIndex: 77, Encapsulation: tc.encap, RXPackets: 11, TXPackets: 13,
+					Interface: name, IfIndex: 77, Encapsulation: tc.encap, InterfaceCounters: linux.InterfaceCounters{RXPackets: new(uint64(11)), TXPackets: new(uint64(13))},
 				},
 			}
 			prober := &readGREProbeRunner{link: link, name: name, observedIndex: 77}
@@ -82,7 +82,7 @@ func TestIPIPCLIStatusAndDiagnoseAllEncapsulations(t *testing.T) {
 				t.Fatal(err)
 			}
 			if status.SchemaVersion != 1 || !status.InterfaceVerified || status.Connectivity != "not_measured" ||
-				status.GREState != nil || status.IPIPState == nil || status.IPIPState.TXPackets != 13 ||
+				status.GREState != nil || status.IPIPState == nil || (status.IPIPState.TXPackets == nil || *status.IPIPState.TXPackets != 13) ||
 				status.IPIPState.Encapsulation != tc.encap {
 				t.Fatalf("bad IPIP status projection: %+v", status)
 			}

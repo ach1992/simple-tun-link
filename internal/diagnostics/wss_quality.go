@@ -9,16 +9,6 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 )
 
-// VerifyPrivateLinkIdentity confirms the address, interface and route of an
-// already owner-verified private Link without sending traffic.
-func VerifyPrivateLinkIdentity(ctx context.Context, link domain.Link, iface string, runner linux.Runner) (int, error) {
-	a, err := ObservePrivateLinkAttachment(ctx, link, iface, runner)
-	if err != nil {
-		return 0, err
-	}
-	return a.MTU, nil
-}
-
 // PrivateLinkAttachment is a passive exact-address and route observation.
 // It is not a backend ownership proof or a path MTU measurement.
 type PrivateLinkAttachment struct {

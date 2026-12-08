@@ -23,7 +23,7 @@ func (b *Backend) ObserveLocalRecovery(ctx context.Context, link domain.Link) (b
 		return backend.LocalRecoverySnapshot{}, err
 	}
 
-	var mappings []fouMapping
+	var mappings []linux.FOUMapping
 	if link.Encapsulation == domain.EncapFOU || link.Encapsulation == domain.EncapGUE {
 		for _, m := range o.Mappings {
 			if m.Port == link.GRE.UDPPort {
@@ -54,6 +54,6 @@ func (b *Backend) ObserveLocalRecovery(ctx context.Context, link domain.Link) (b
 	return backend.MakeLocalRecoverySnapshot(vacant, index, struct {
 		Target   observedLink
 		Firewall linux.InboundFirewallObservation
-		Mappings []fouMapping
+		Mappings []linux.FOUMapping
 	}{target, firewall, mappings})
 }

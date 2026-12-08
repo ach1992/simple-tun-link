@@ -115,7 +115,7 @@ func (*Backend) Kind() domain.Backend { return domain.BackendGRE }
 type observation struct {
 	Target   observedLink
 	Links    []observedLink
-	Mappings []fouMapping
+	Mappings []linux.FOUMapping
 }
 
 func (o observation) ObservedResources() []domain.ResourceClaim {
@@ -137,8 +137,8 @@ type plan struct {
 	name             string
 	route            linux.Route
 	firewallRule     linux.InboundFirewallRule
-	fouMapping       fouMapping
-	fouStaleMapping  fouMapping
+	fouMapping       linux.FOUMapping
+	fouStaleMapping  linux.FOUMapping
 	fouRebind        bool
 	fouManaged       bool
 	fouPresent       bool
@@ -302,13 +302,13 @@ func (b *Backend) Plan(ctx context.Context, req core.Request, observed core.Obse
 	}
 	p := plan{link: req.Link, name: name, route: route, firewallRule: rule}
 	if mapping, managed := desiredFOUMapping(req.Link, route); managed {
-		exact, collision := mappingAtPort(obs.Mappings, mapping)
+		exact, collision := linux.FOUMappingAtPort(obs.Mappings, mapping)
 		if collision {
 			// Never infer ownership from a matching UDP port or peer pair:
 			// only a previously committed STL Link may retire its old
 			// dead-ifindex mapping before rebinding to the new parent TUN.
 			if err := linux.RequireOwned(req.Link.ID, fouResourceClaim(req.Link), req.OwnedResources); err == nil {
-				stale, admissible, staleErr := staleFOUMappingAtPort(obs.Mappings, mapping)
+				stale, admissible, staleErr := linux.StaleFOUMappingAtPort(obs.Mappings, mapping)
 				if staleErr != nil {
 					return nil, fmt.Errorf("inspect old FOU/GUE interface index: %w", staleErr)
 				}
@@ -517,9 +517,8 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 			return nil, fmt.Errorf("GRE Link verification failed")
 		}
 		if mapping, managed := desiredFOUMapping(req.Link, route); managed {
-			exact, collision := mappingAtPort(obs.Mappings, mapping)
-			if !exact || collision {
-				return nil, fmt.Errorf("GRE FOU/GUE receive mapping verification failed")
+			if err := linux.RequireFOUReceiveMapping(req.Link, obs.Mappings, mapping, stlerr.CodeVerify); err != nil {
+				return nil, err
 			}
 		}
 	case core.OperationRemove:

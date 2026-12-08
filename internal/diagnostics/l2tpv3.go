@@ -99,6 +99,6 @@ func ObserveL2TPv3(ctx context.Context, link domain.Link, inspector L2TPv3Inspec
 // Summary reflects exactly the measured report, not an optimistic estimate of
 // Link quality or automatically applied MTU.
 func (r L2TPv3Report) Summary() string {
-	return fmt.Sprintf("%s; L2TPv3 interface %s RX %d packets / TX %d packets",
-		r.Report.Summary(), r.State.Interface, r.State.RXPackets, r.State.TXPackets)
+	return fmt.Sprintf("%s; L2TPv3 interface %s %s",
+		r.Report.Summary(), r.State.Interface, r.State.PacketSummary())
 }

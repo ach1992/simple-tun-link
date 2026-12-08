@@ -71,7 +71,7 @@ func greFixture() (domain.Link, *fakeGREInspector, *fakeGREProbeRunner) {
 	name, _ := grebackend.InterfaceName(link.ID)
 	inspector := &fakeGREInspector{
 		cap:   linux.CapabilityStatus{Available: true},
-		state: grebackend.DiagnosticState{Interface: name, IfIndex: 77, Encapsulation: link.Encapsulation, RXPackets: 7, TXPackets: 11},
+		state: grebackend.DiagnosticState{Interface: name, IfIndex: 77, Encapsulation: link.Encapsulation, InterfaceCounters: linux.InterfaceCounters{RXPackets: new(uint64(7)), TXPackets: new(uint64(11))}},
 	}
 	return link, inspector, &fakeGREProbeRunner{name: name, addressIndex: 77}
 }
@@ -83,7 +83,7 @@ func TestObserveGREComposesIdentityCheckedCountersAndMeasuredLinkMTU(t *testing.
 		t.Fatal(err)
 	}
 	if report.SchemaVersion != 1 || report.LinkID != link.ID || report.Backend != domain.BackendGRE ||
-		report.State.IfIndex != 77 || report.State.RXPackets != 7 || report.State.TXPackets != 11 ||
+		report.State.IfIndex != 77 || (report.State.RXPackets == nil || *report.State.RXPackets != 7) || (report.State.TXPackets == nil || *report.State.TXPackets != 11) ||
 		report.MTU.SelectedMTU != 1396 || !report.MTU.Verified || report.Quality.PacketsReceived != 5 {
 		t.Fatalf("measured GRE report is invalid: %+v", report)
 	}

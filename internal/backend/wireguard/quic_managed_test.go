@@ -79,3 +79,30 @@ func TestManagedQUICDoesNotExposeNativePhysicalOverheadOrUnboundDiagnostics(t *t
 		t.Fatal("unbound current shape granted managed QUIC diagnostic ownership")
 	}
 }
+
+func TestManagedQUICDiagnosticCounterPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		exists, up bool
+	}{
+		{"active", true, true},
+		{"down", true, false},
+		{"absent", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, link, k, ctx := ordinaryQUICFixture(t)
+			k.target.Exists, k.target.Up = tc.exists, tc.up
+			d, err := b.QUICDiagnostic(ctx, link)
+			if err != nil || d.KernelPresent != tc.exists {
+				t.Fatalf("unexpected local observation: %+v %v", d, err)
+			}
+			if tc.up {
+				if d.RXBytes == nil || *d.RXBytes != 1234 || d.TXBytes == nil || *d.TXBytes != 5678 {
+					t.Fatalf("measured counters lost: %+v", d)
+				}
+			} else if d.RXBytes != nil || d.TXBytes != nil {
+				t.Fatalf("unmeasured counters published: %+v", d)
+			}
+		})
+	}
+}

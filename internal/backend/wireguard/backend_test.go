@@ -22,6 +22,8 @@ import (
 )
 
 type fakeKernel struct {
+	requiredReadError error
+	telemetryRead     func(string) (linux.CommandResult, error)
 	localUnderlay     netip.Addr
 	target            observedLink
 	others            []observedLink
@@ -130,6 +132,12 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		var value string
 		switch field {
 		case "public-key":
+			if f.fail == "required-public-key" {
+				if f.requiredReadError != nil {
+					return linux.CommandResult{}, f.requiredReadError
+				}
+				return linux.CommandResult{}, errors.New("injected required identity failure")
+			}
 			value = f.target.PublicKey
 			if value == "" {
 				value = "(none)"
@@ -178,10 +186,16 @@ func (f *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 				value = f.target.Peers[0] + "\t" + keepalive
 			}
 		case "latest-handshakes":
+			if f.telemetryRead != nil {
+				return f.telemetryRead(field)
+			}
 			if len(f.target.Peers) == 1 {
 				value = f.target.Peers[0] + "\t1700000000"
 			}
 		case "transfer":
+			if f.telemetryRead != nil {
+				return f.telemetryRead(field)
+			}
 			if len(f.target.Peers) == 1 {
 				value = f.target.Peers[0] + "\t1234\t5678"
 			}
@@ -533,7 +547,7 @@ func TestWireGuardDiagnosticsIdentityBoundAndSecretFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Interface == "" || got.PeerPublicKey != link.WireGuard.PeerPublicKey ||
-		got.LatestHandshakeUnix != 1700000000 || got.RXBytes != 1234 || got.TXBytes != 5678 || kernel.exposedSecret {
+		(got.LatestHandshakeUnix == nil || *got.LatestHandshakeUnix != 1700000000) || (got.RXBytes == nil || *got.RXBytes != 1234) || (got.TXBytes == nil || *got.TXBytes != 5678) || kernel.exposedSecret {
 		t.Fatalf("WireGuard status invalid or leaked sensitive material: %+v", got)
 	}
 	kernel.target.Peers = []string{link.WireGuard.LocalPublicKey}

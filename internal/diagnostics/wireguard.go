@@ -74,7 +74,7 @@ func ObserveWireGuard(ctx context.Context, link domain.Link, inspector WireGuard
 		state.LocalPublicKey != link.WireGuard.LocalPublicKey ||
 		state.PeerPublicKey != link.WireGuard.PeerPublicKey ||
 		state.ListenPort != link.WireGuard.ListenPort ||
-		state.LatestHandshakeUnix < 0 {
+		(state.LatestHandshakeUnix != nil && *state.LatestHandshakeUnix < 0) {
 		return WireGuardReport{}, stlerr.New(stlerr.CodeInspect, "diagnose_wireguard", string(link.ID), string(link.Backend), "WireGuard diagnostic identity changed")
 	}
 	measurements, err := ObserveLinux(ctx, link, LinuxProbeOptions{
@@ -92,9 +92,11 @@ func ObserveWireGuard(ctx context.Context, link domain.Link, inspector WireGuard
 
 func (r WireGuardReport) Summary() string {
 	handshake := "no handshake observed at pre-probe inspection"
-	if r.State.LatestHandshakeUnix > 0 {
-		handshake = "last observed handshake " + time.Unix(r.State.LatestHandshakeUnix, 0).UTC().Format(time.RFC3339)
+	if r.State.LatestHandshakeUnix == nil {
+		handshake = "handshake timestamp unavailable"
+	} else if *r.State.LatestHandshakeUnix > 0 {
+		handshake = "last observed handshake " + time.Unix(*r.State.LatestHandshakeUnix, 0).UTC().Format(time.RFC3339)
 	}
-	return fmt.Sprintf("%s; WireGuard interface %s RX %d bytes / TX %d bytes; %s",
-		r.Report.Summary(), r.State.Interface, r.State.RXBytes, r.State.TXBytes, handshake)
+	return fmt.Sprintf("%s; WireGuard interface %s %s; %s",
+		r.Report.Summary(), r.State.Interface, (linux.InterfaceCounters{RXBytes: r.State.RXBytes, TXBytes: r.State.TXBytes}).ByteSummary(), handshake)
 }
