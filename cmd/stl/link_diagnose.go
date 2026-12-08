@@ -11,6 +11,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -116,6 +117,11 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 	if err != nil {
 		if public := diagnostics.RoutePreflightError(err); ctx.Err() == nil && public != nil {
 			public.Operation = "link_diagnose"
+			return readCommandPublicError(stdout, stderr, jsonOutput, public)
+		}
+		if known := linux.FOUReceiveObservationError(err); ctx.Err() == nil && known != nil {
+			public := stlerr.New(stlerr.CodeInspect, "link_diagnose", string(id), string(record.Desired.Backend), known.Detail)
+			public.ReasonCode, public.NextStep = known.ReasonCode, known.NextStep
 			return readCommandPublicError(stdout, stderr, jsonOutput, public)
 		}
 		code := stlerr.CodeOf(err)

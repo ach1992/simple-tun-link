@@ -2,8 +2,7 @@ package main
 
 import (
 	"context"
-	"strconv"
-	"strings"
+	"time"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
@@ -44,36 +43,18 @@ func trustedWSSObservation(ctx context.Context, link domain.Link, options runtim
 	if runner == nil {
 		runner = linux.ExecRunner{}
 	}
-	bounded, ok := runner.(linux.BoundedRunner)
-	if !ok {
-		return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeUnsupported, "wss_health", string(link.ID), "", "bounded WSS host observer unavailable")
-	}
-	observer := observeWSSLink
+	var observed WSSLinkDiagnostics
 	if options.wssObserver != nil {
-		observer = options.wssObserver
+		bounded, ok := runner.(linux.BoundedRunner)
+		if !ok {
+			return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeUnsupported, "wss_health", string(link.ID), "", "bounded WSS host observer unavailable")
+		}
+		observed, err = options.wssObserver(ctx, options.stateRoot, bounded, link)
+	} else {
+		observed, err = observeWSSLink(ctx, link, selectReadBackend(&options, link.Backend))
 	}
-	observed, err := observer(ctx, options.stateRoot, bounded, link)
-	if err != nil {
+	if err != nil || !observed.KernelWireGuardPresent || observed.IfIndex <= 0 || observed.LastHandshakeUnix < 0 || observed.LastHandshakeUnix > time.Now().Add(5*time.Minute).Unix() {
 		return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeInspect, "wss_health", string(link.ID), "", "original WSS helper/guard/WireGuard identity unverified")
-	}
-	if !observed.KernelWireGuardPresent {
-		return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeInspect, "wss_health", string(link.ID), "", "kernel WSS WireGuard interface not verified")
-	}
-	iface, err := wgbackend.InterfaceName(link.ID)
-	if err != nil {
-		return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeInvalid, "wss_health", string(link.ID), "", "invalid WSS interface identity")
-	}
-	// The separately admitted WSS observer attests the owned carrier and
-	// exact configured PEER. Confirm our own kernel WG public identity and
-	// per-Link UDP listen port too before declaring the interface local.
-	// Neither value is a secret. No private-key read is attempted.
-	public, publicErr := runner.Run(ctx, "wg", "show", iface, "public-key")
-	port, portErr := runner.Run(ctx, "wg", "show", iface, "listen-port")
-	parsedPort, parseErr := strconv.ParseUint(strings.TrimSpace(string(port.Stdout)), 10, 16)
-	if publicErr != nil || portErr != nil || parseErr != nil ||
-		strings.TrimSpace(string(public.Stdout)) != link.WireGuard.LocalPublicKey ||
-		uint16(parsedPort) != link.WireGuard.ListenPort {
-		return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeInspect, "wss_health", string(link.ID), "", "kernel WireGuard local public identity or owned UDP port changed")
 	}
 	return observed, runner, nil
 }
@@ -92,11 +73,11 @@ func inspectWSSQuality(ctx context.Context, link domain.Link, options runtimeOpt
 	}
 	// The selected interface owns the expected local address and private
 	// route. No TCP/TLS/underlay path-MTU claim is made by these five echoes.
-	report, err := diagnostics.ObservePrivateLinkQuality(ctx, link, iface, runner, sampleInner)
+	report, err := diagnostics.ObservePrivateLinkQualityAtIndex(ctx, link, iface, runner, sampleInner, observed.IfIndex)
 	if err != nil {
 		return linkDiagnostic{}, stlerr.Wrap(stlerr.CodeInspect, "wss_health", string(link.ID), "", "WSS private peer quality observation unverified", err)
 	}
-	return linkDiagnostic{report: report, mtu: report.MTU, quality: report.Quality,
+	return linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality,
 		rx: observed.RXBytes, tx: observed.TXBytes, counterUnit: "bytes",
 		handshakeUTC: observed.LastHandshakeUnix}, nil
 }

@@ -37,8 +37,8 @@ type QUICLinkDiagnostics struct {
 	KernelWireGuardPresent     bool                          `json:"kernel_wireguard_present"`
 	WireGuardHandshakeObserved bool                          `json:"wireguard_handshake_observed"`
 	LastHandshakeUnix          int64                         `json:"last_handshake_unix,omitempty"`
-	RXBytes                    uint64                        `json:"rx_bytes"`
-	TXBytes                    uint64                        `json:"tx_bytes"`
+	RXBytes                    *uint64                       `json:"rx_bytes,omitempty"`
+	TXBytes                    *uint64                       `json:"tx_bytes,omitempty"`
 	AuthenticationObservation  string                        `json:"authentication_observation"`
 	TrafficObservation         string                        `json:"traffic_observation"`
 	Helper                     *quichelper.HelperDiagnostics `json:"helper,omitempty"`
@@ -102,7 +102,7 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 			d.AuthenticationObservation = "kernel WireGuard peer authenticated; QUIC mTLS is not individually attested by this command"
 		}
 	}
-	if d.RXBytes > 0 && d.TXBytes > 0 {
+	if d.RXBytes != nil && d.TXBytes != nil && *d.RXBytes > 0 && *d.TXBytes > 0 {
 		d.TrafficObservation = "kernel WireGuard RX/TX bytes observed; application traffic was not measured by this command"
 	}
 	helper, partial, helperErr := observeQUICHelperDetails(ctx, link, record, observed, options)
@@ -150,8 +150,11 @@ func measureQUICQuality(ctx context.Context, link domain.Link, observed QUICLink
 		}
 		return linkDiagnostic{}, quicHealthError(link, "quic_quality_unverified", "private QUIC peer quality observation is unavailable")
 	}
-	return linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality,
-		rx: observed.RXBytes, tx: observed.TXBytes, counterUnit: "bytes", handshakeUTC: observed.LastHandshakeUnix}, nil
+	result := linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality, handshakeUTC: observed.LastHandshakeUnix}
+	if observed.RXBytes != nil && observed.TXBytes != nil {
+		result.rx, result.tx, result.counterUnit = *observed.RXBytes, *observed.TXBytes, "bytes"
+	}
+	return result, nil
 }
 
 // The dedicated diagnostic is read-only. Generic `link diagnose` performs
@@ -187,10 +190,17 @@ func linkQUICDiagnoseCommand(args []string, out, errOut io.Writer, opts *runtime
 			return 1
 		}
 	} else {
-		fmt.Fprintf(out, "QUIC Link %s (obfuscation=%s): helper=%t guard=%t kernel=%t WG-handshake=%t, RX=%d TX=%d bytes; private connectivity not measured.\n",
+		fmt.Fprintf(out, "QUIC Link %s (obfuscation=%s): helper=%t guard=%t kernel=%t WG-handshake=%t, %s; private connectivity not measured.\n",
 			observed.LinkID, observed.Obfuscation, observed.QUICHelperActive, observed.WGIngressGuardActive, observed.KernelWireGuardPresent,
-			observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
+			observed.WireGuardHandshakeObserved, observed.counterSummary())
 		writeQUICHelperDetails(out, observed.Helper, observed.HelperObservationReason)
 	}
 	return 0
+}
+
+func (d QUICLinkDiagnostics) counterSummary() string {
+	if d.RXBytes == nil || d.TXBytes == nil {
+		return "byte counters not measured"
+	}
+	return fmt.Sprintf("RX=%d TX=%d bytes", *d.RXBytes, *d.TXBytes)
 }

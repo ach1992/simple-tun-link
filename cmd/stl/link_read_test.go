@@ -21,6 +21,7 @@ import (
 	l2tpbackend "github.com/ach1992/simple-tun-link/internal/backend/l2tpv3"
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -115,7 +116,7 @@ func TestLinkStatusProvesLiveGREBeforeClaimingOperational(t *testing.T) {
 	storeReadLinks(t, root, link)
 	name, _ := grebackend.InterfaceName(link.ID)
 	inspector := &readTestBackend{state: grebackend.DiagnosticState{
-		Interface: name, IfIndex: 77, Encapsulation: domain.EncapNative, RXPackets: 5, TXPackets: 6,
+		Interface: name, IfIndex: 77, Encapsulation: domain.EncapNative, InterfaceCounters: linux.InterfaceCounters{RXPackets: new(uint64(5)), TXPackets: new(uint64(6))},
 	}}
 	code, stdout, stderr := readCLI(t, root, []backend.Backend{inspector}, "link", "status", string(link.ID), "--json")
 	if code != 0 || stderr != "" || inspector.calls != 1 || strings.Contains(stdout, "private_key") {
@@ -126,7 +127,7 @@ func TestLinkStatusProvesLiveGREBeforeClaimingOperational(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.SchemaVersion != 1 || !got.InterfaceVerified || got.Link.ID != link.ID || got.GREState == nil ||
-		got.GREState.Interface != name || got.GREState.TXPackets != 6 || got.Connectivity != "not_measured" {
+		got.GREState.Interface != name || (got.GREState.TXPackets == nil || *got.GREState.TXPackets != 6) || got.Connectivity != "not_measured" {
 		t.Fatalf("unverified operational claim: %+v", got)
 	}
 	code, stdout, stderr = readCLI(t, root, []backend.Backend{inspector}, "link", "status", string(link.ID))

@@ -3,6 +3,7 @@ package gre
 import (
 	"context"
 	"errors"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -113,7 +114,7 @@ func TestNativeRemoveRollbackPreservesAdministrativeState(t *testing.T) {
 			Local: sibling.Underlay.Local, Peer: sibling.Underlay.Peer, Encapsulation: sibling.Encapsulation,
 		}}}
 		// A distinct receive mapping must survive any selected-Link rollback.
-		runner.mappings = []fouMapping{{Port: 5556, Encapsulation: domain.EncapGUE, Local: link.Underlay.Local,
+		runner.mappings = []linux.FOUMapping{{Port: 5556, Encapsulation: domain.EncapGUE, Local: link.Underlay.Local,
 			Peer: sibling.Underlay.Peer, PeerPort: 5556, Device: "eth0"}}
 		firewall := &fakeFirewall{}
 		b := newTestBackend(t, runner, firewall, fakeCollisions{})
@@ -139,7 +140,7 @@ func TestNativeRemoveRollbackPreservesAdministrativeState(t *testing.T) {
 		}
 		var before observedLink
 		var siblingBefore []observedLink
-		var mappingsBefore []fouMapping
+		var mappingsBefore []linux.FOUMapping
 		return backendtest.RemoveRollbackFixture{
 			Backend: b, Link: link, Sibling: sibling,
 			Arm: func(failCleanup, failReconstruction bool) {
@@ -166,7 +167,7 @@ func TestNativeRemoveRollbackPreservesAdministrativeState(t *testing.T) {
 					t.Fatalf("selected or sibling resources changed: target=%+v before=%+v", runner.state, before)
 				}
 				for _, original := range mappingsBefore {
-					if !slices.ContainsFunc(runner.mappings, func(m fouMapping) bool { return m.equal(original) }) {
+					if !slices.ContainsFunc(runner.mappings, func(m linux.FOUMapping) bool { return m.Equal(original) }) {
 						t.Fatal("original receive mapping was not restored")
 					}
 				}

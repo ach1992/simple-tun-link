@@ -193,3 +193,39 @@ func TestWSSOrdinaryVerifyRejectsPSKAndAddressDrift(t *testing.T) {
 		})
 	}
 }
+
+func TestWSSDiagnosticUsesExactOriginalAndPreservesRoaming(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		drift func(*fakeKernel)
+	}{
+		{"healthy roaming", nil},
+		{"foreign original nonce", func(k *fakeKernel) {
+			k.target.Alias, _ = linux.WSSOwnerTag(k.target.Owner, "fedcba9876543210fedcba9876543210")
+		}},
+		{"foreign local key", func(k *fakeKernel) { k.target.PublicKey = k.target.Peers[0] }},
+		{"foreign UDP port", func(k *fakeKernel) { k.target.ListenPort++ }},
+		{"foreign AllowedIPs", func(k *fakeKernel) { k.target.AllowedIPs = "0.0.0.0/0" }},
+		{"foreign fwmark", func(k *fakeKernel) { k.target.FwMark = 77 }},
+		{"foreign PSK", func(k *fakeKernel) { k.presharedDrift = true }},
+		{"foreign IPv6", func(k *fakeKernel) { k.extraIPV6 = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, link, k, h, ctx := ordinaryWSSFixture(t)
+			if tc.drift != nil {
+				tc.drift(k)
+			}
+			d, err := b.WSSDiagnostic(ctx, link)
+			if tc.drift == nil {
+				if err != nil || !d.KernelPresent || d.IfIndex != 17 || !d.HelperActive || !d.GuardActive || d.RXBytes == nil || *d.RXBytes != 1234 || d.TXBytes == nil || *d.TXBytes != 5678 {
+					t.Fatalf("valid original not observed: %+v %v", d, err)
+				}
+			} else if err == nil {
+				t.Fatalf("accepted changed original: %+v", d)
+			}
+			if k.deletedInterfaces != 0 || h.deleted != 0 || !h.guard {
+				t.Fatal("diagnosis changed runtime")
+			}
+		})
+	}
+}

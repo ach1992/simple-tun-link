@@ -35,13 +35,14 @@ func testLink() domain.Link {
 
 type fakeRunner struct {
 	failFOUDeleteAfterEffect bool
+	failFOUInventory         bool
 	failCreateBefore         string
 	failCreateAfter          string
 	link                     domain.Link
 	name                     string
 	state                    observedLink
 	extra                    []observedLink
-	mappings                 []fouMapping
+	mappings                 []linux.FOUMapping
 	commands                 []string
 	addressIndexOverride     int
 }
@@ -77,6 +78,10 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 		raw, _ := json.Marshal(rows)
 		return linux.CommandResult{Stdout: raw}, nil
 	case joined == "-json fou show":
+		if r.failFOUInventory {
+			return linux.CommandResult{}, errors.New("unavailable receiver inventory")
+		}
+
 		rows := make([]map[string]any, 0, len(r.mappings))
 		for _, mapping := range r.mappings {
 			row := map[string]any{
@@ -92,6 +97,10 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 		}
 		raw, _ := json.Marshal(rows)
 		return linux.CommandResult{Stdout: raw}, nil
+	case strings.HasPrefix(joined, "-s -json link show dev "):
+		raw := fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"stats64":{"rx":{"packets":0,"bytes":0,"errors":0},"tx":{"packets":7,"bytes":1024,"errors":0}}}]`, r.state.IfIndex, r.state.Name)
+		return linux.CommandResult{Stdout: []byte(raw)}, nil
+
 	case strings.HasPrefix(joined, "-json address show dev "):
 		if !r.state.Exists {
 			return linux.CommandResult{}, errors.New("interface not found")
@@ -133,7 +142,7 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 		return linux.CommandResult{}, nil
 	case strings.HasPrefix(joined, "fou del port "):
 		port, _ := UDPPort(r.link)
-		r.mappings = slices.DeleteFunc(r.mappings, func(m fouMapping) bool { return m.Port == port })
+		r.mappings = slices.DeleteFunc(r.mappings, func(m linux.FOUMapping) bool { return m.Port == port })
 		if r.failFOUDeleteAfterEffect {
 			return linux.CommandResult{}, errors.New("simulated receive mapping delete ACK failure after effect")
 		}
@@ -494,7 +503,7 @@ func TestIPIPRejectsDuplicateIdentityAndForeignReceivePort(t *testing.T) {
 	link.Encapsulation = domain.EncapFOU
 	runner.link, runner.extra = link, nil
 	port, _ := UDPPort(link)
-	runner.mappings = []fouMapping{{
+	runner.mappings = []linux.FOUMapping{{
 		Port: port, Encapsulation: domain.EncapGUE, Local: link.Underlay.Local,
 		Peer: link.Underlay.Peer, PeerPort: port, Device: "eth0",
 	}}

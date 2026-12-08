@@ -70,8 +70,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
+		return nativePacketHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.InterfaceCounters), nil
 	case domain.BackendIPIP:
 		inspector, ok := selected.(diagnostics.IPIPInspector)
 		if !ok {
@@ -82,8 +81,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
+		return nativePacketHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.InterfaceCounters), nil
 	case domain.BackendL2TPv3:
 		inspector, ok := selected.(diagnostics.L2TPv3Inspector)
 		if !ok {
@@ -94,8 +92,7 @@ func inspectLinkDiagnostic(ctx context.Context, link domain.Link, options runtim
 		if err != nil {
 			return linkDiagnostic{}, err
 		}
-		return linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality,
-			rx: m.State.RXPackets, tx: m.State.TXPackets, counterUnit: "packets"}, nil
+		return nativePacketHealthProjection(linkDiagnostic{report: m, interfaceIndex: m.State.IfIndex, mtu: m.MTU, quality: m.Quality}, m.State.InterfaceCounters), nil
 	case domain.BackendWireGuard:
 		inspector, ok := selected.(diagnostics.WireGuardInspector)
 		if !ok {
@@ -131,6 +128,13 @@ func ipsecHealthProjection(measured diagnostics.IPsecReport) linkDiagnostic {
 	state := measured.State
 	if state.RXPackets != nil && state.TXPackets != nil && state.CounterUnit == "packets" {
 		result.rx, result.tx, result.counterUnit = *state.RXPackets, *state.TXPackets, "packets"
+	}
+	return result
+}
+
+func nativePacketHealthProjection(result linkDiagnostic, counters linux.InterfaceCounters) linkDiagnostic {
+	if rx, tx, ok := counters.PacketPair(); ok {
+		result.rx, result.tx, result.counterUnit = rx, tx, "packets"
 	}
 	return result
 }

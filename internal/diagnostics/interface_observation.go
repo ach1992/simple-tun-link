@@ -152,21 +152,21 @@ type TrafficFinding struct {
 // optional benchmark observation. Counter timing is separate from queue
 // readback timing and from the benchmark's client/sender/receiver clocks.
 type InterfaceTraffic struct {
-	Scope                  string             `json:"scope"`
-	CounterStatus          string             `json:"counter_status"`
-	RateStatus             string             `json:"rate_status"`
-	StartUTC               *time.Time         `json:"start_utc,omitempty"`
-	EndUTC                 *time.Time         `json:"end_utc,omitempty"`
-	ElapsedSeconds         *float64           `json:"elapsed_seconds,omitempty"`
-	EarliestElapsedSeconds *float64           `json:"earliest_elapsed_seconds,omitempty"`
-	LatestElapsedSeconds   *float64           `json:"latest_elapsed_seconds,omitempty"`
-	MTU                    *int               `json:"effective_mtu,omitempty"`
-	TXQueuePackets         *uint32            `json:"tx_queue_packets,omitempty"`
-	Totals                 *InterfaceCounters `json:"totals,omitempty"`
-	Deltas                 *InterfaceCounters `json:"deltas,omitempty"`
-	Rates                  *InterfaceRates    `json:"rates,omitempty"`
-	Qdisc                  QueueSnapshot      `json:"qdisc"`
-	Findings               []TrafficFinding   `json:"findings,omitempty"`
+	Scope                  string                   `json:"scope"`
+	CounterStatus          string                   `json:"counter_status"`
+	RateStatus             string                   `json:"rate_status"`
+	StartUTC               *time.Time               `json:"start_utc,omitempty"`
+	EndUTC                 *time.Time               `json:"end_utc,omitempty"`
+	ElapsedSeconds         *float64                 `json:"elapsed_seconds,omitempty"`
+	EarliestElapsedSeconds *float64                 `json:"earliest_elapsed_seconds,omitempty"`
+	LatestElapsedSeconds   *float64                 `json:"latest_elapsed_seconds,omitempty"`
+	MTU                    *int                     `json:"effective_mtu,omitempty"`
+	TXQueuePackets         *uint32                  `json:"tx_queue_packets,omitempty"`
+	Totals                 *linux.InterfaceCounters `json:"totals,omitempty"`
+	Deltas                 *linux.InterfaceCounters `json:"deltas,omitempty"`
+	Rates                  *InterfaceRates          `json:"rates,omitempty"`
+	Qdisc                  QueueSnapshot            `json:"qdisc"`
+	Findings               []TrafficFinding         `json:"findings,omitempty"`
 }
 
 func ProjectPrivateInterfaceTraffic(before, after PrivateInterfaceSample) InterfaceTraffic {

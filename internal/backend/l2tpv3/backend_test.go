@@ -388,7 +388,7 @@ func TestBackendLifecycleAndOwnership(t *testing.T) {
 		t.Fatal("L2TP creation missing expected state")
 	}
 	ds, err := b.DiagnosticState(context.Background(), l)
-	if err != nil || ds.RXPackets != 5 || ds.TXBytes != 2048 {
+	if err != nil || (ds.RXPackets == nil || *ds.RXPackets != 5) || (ds.TXBytes == nil || *ds.TXBytes != 2048) {
 		t.Fatalf("incorrect read-only state: %+v %v", ds, err)
 	}
 	p2, _, err := exercise(t, b, core.Request{Operation: core.OperationEnsure, Prior: &l, Link: l, OwnedResources: p.Resources()})

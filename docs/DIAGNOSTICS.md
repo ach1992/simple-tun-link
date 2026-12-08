@@ -8,8 +8,22 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
 ## What observations can prove
 
 - `link list`: saved **desired** Links, not live connectivity.
-- `link status`: a matching, STL-owned local interface and supported
-  public counters/identity, not remote packets.
+- `link status`: a matching, STL-owned local interface and required
+  backend-specific local runtime evidence, not remote packets. Administrative
+  activation, owned configuration, optional counters and peer connectivity
+  remain separate. Local verification does not attest effective firewall
+  policy or end-to-end delivery.
+- GRE/IPIP FOU and GUE: the lifecycle verifier and diagnostics use the same
+  exact receive-tuple check (mode/protocol, local/peer IPv4 and UDP ports,
+  assigned local device). A missing or conflicting mapping is not verified
+  even if the interface is administratively up. An unavailable inventory
+  or assigned-device observation is unknown, not an empty inventory.
+  An offline peer does not prevent verification of a locally assigned device.
+- GRE/IPIP/L2TPv3 and passive interface statistics share the Linux counter
+  decoder. A missing, null or invalid optional metric is omitted, while a
+  measured zero remains zero. Neither the absence of counters nor their
+  presence proves peer reachability. A contradictory interface identity
+  invalidates the observation.
 - `link diagnose <id>`: bounded probes **to the peer Link Address**
   and observed quality/MTU data, not a durable health guarantee.
 - `link diagnose --all [--timeout 10m] [--parallel <positive-count>] [--json]`: one
@@ -26,8 +40,8 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   sending peer echo packets, STL independently verifies the **exact saved
   WSS Link identity**, original per-Link provenance, absence of unresolved
   crash/supersession, its scoped WSS helper and firewall guard, its
-  private WireGuard device, local IPv4 address and exact private peer
-  route. A verified active WSS peer echo is a **time-local ICMP
+  private WireGuard device using the lifecycle original-ownership verifier,
+  local IPv4 address and exact private peer route bound to that ifindex. A verified active WSS peer echo is a **time-local ICMP
   observation**, not a promise of continuous connectivity or proof that
   every TLS/Bearer authentication scenario was tested.
 - WSS `link status` includes read-only `wss_state` with helper,
@@ -56,7 +70,9 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   guard and kernel WireGuard identity. Helper restart/exit information and
   attributed current-invocation authentication events remain distinct from
   application traffic. Missing journal events remain unavailable; a running
-  process never implies successful peer authentication. Generic
+  process never implies successful peer authentication. Status binds the private route to the same observed ifindex. When a QUIC
+  interface is absent or its counters have not been read, byte counter fields
+  are omitted rather than filled with zeros. Generic
   `link diagnose` and the all-Link inventory use five bounded private ICMP
   probes only after exact ownership and private-route verification.
   Unresolved QUIC operations remain quarantined and are not actively probed.

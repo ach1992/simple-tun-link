@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,7 +129,7 @@ func TestQUICReadOnlyDiagnosticsSeparatesLocalStateFromPeerProof(t *testing.T) {
 		t.Fatal("read-only QUIC diagnostics failed")
 	}
 	var result QUICLinkDiagnostics
-	if json.Unmarshal(out.Bytes(), &result) != nil || !result.QUICHelperActive || result.WireGuardHandshakeObserved ||
+	if json.Unmarshal(out.Bytes(), &result) != nil || !result.QUICHelperActive || result.WireGuardHandshakeObserved || result.RXBytes != nil || result.TXBytes != nil ||
 		result.AuthenticationObservation != "not_observable_from_process_state" || result.TrafficObservation != "not_tested_by_read_only_diagnostics" {
 		t.Fatal("local process observation became a peer traffic/authentication claim")
 	}
@@ -265,5 +266,36 @@ func TestQUICAbandonmentReceiptBlocksUninstallUntilFullyRetired(t *testing.T) {
 	snapshot.QUICAbandonmentReceipts[0].ReconciledKernelBootID = g.KernelBootID
 	if uninstallSnapshotReady(snapshot) {
 		t.Fatal("retired flag bypassed missing kernel extinction proof")
+	}
+}
+
+func TestQUICStatusBindsPrivateAttachmentToObservedIfIndex(t *testing.T) {
+	for _, idx := range []int{33, 34} {
+		t.Run(fmt.Sprint(idx), func(t *testing.T) {
+			options, offer, _, _ := quicSavedUIFixture(t)
+			link := offer.Sender
+			name, _ := wg.InterfaceName(link.ID)
+			options.quicObserver = func(context.Context, domain.LinkID) (app.QUICInspection, error) {
+				return app.QUICInspection{Interface: name, IfIndex: 33, KernelPresent: true, GuardActive: true, HelperActive: true, HelperLoaded: true}, nil
+			}
+			options.quicHelperObserver = func(context.Context, domain.Link) (quichelper.HelperDiagnostics, error) {
+				return quichelper.HelperDiagnostics{GuardObserved: true, HelperObserved: true, GuardPresent: true, HelperPresent: true, HelperLoaded: true, State: "active", JournalState: "observed"}, nil
+			}
+			runner := &localWSSHealthRunner{addr: link.Addresses.Local.Addr().String(), peer: link.Addresses.Peer.Addr().String(), iface: name, attachmentIndex: idx}
+			options.probeRunner = runner
+			var out, stderr bytes.Buffer
+			code := runWithRuntime([]string{"link", "status", string(link.ID), "--json"}, &out, &stderr, options)
+			if idx == 33 {
+				var status linkStatusResponse
+				if code != 0 || json.Unmarshal(out.Bytes(), &status) != nil || !status.InterfaceVerified {
+					t.Fatalf("matching interface not verified: %d %s %s", code, out.String(), stderr.String())
+				}
+			} else if code == 0 || strings.Contains(out.String(), "\"interface_verified\":true") {
+				t.Fatalf("replacement interface verified: %d %s", code, out.String())
+			}
+			if runner.probes != 0 {
+				t.Fatal("status sent peer traffic")
+			}
+		})
 	}
 }

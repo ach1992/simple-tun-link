@@ -50,12 +50,18 @@ func ObserveGRE(ctx context.Context, link domain.Link, inspector GREInspector, r
 	}
 	capability, err := inspector.Capability(ctx, link)
 	if err != nil {
+		if known := linux.FOUReceiveObservationError(err); known != nil {
+			return GREReport{}, known
+		}
 		if ctx.Err() != nil {
 			return GREReport{}, ctx.Err()
 		}
 		return GREReport{}, stlerr.Wrap(stlerr.CodeInspect, "diagnose_gre", string(link.ID), string(link.Backend), "cannot inspect GRE capability", err)
 	}
 	if !capability.Available {
+		if capability.ReasonCode == "fou_receive_mapping_unverified" {
+			return GREReport{}, linux.FOUInventoryDiagnosticError(link, linux.ErrFOUInventoryUnverified)
+		}
 		unsupported := stlerr.New(stlerr.CodeUnsupported, "diagnose_gre", string(link.ID), string(link.Backend), "GRE capability is not available")
 		if capability.ReasonCode == "kernel_module_not_loaded" {
 			unsupported.ReasonCode = capability.ReasonCode
@@ -67,6 +73,9 @@ func ObserveGRE(ctx context.Context, link domain.Link, inspector GREInspector, r
 	if err != nil {
 		if ctx.Err() != nil {
 			return GREReport{}, ctx.Err()
+		}
+		if known := linux.FOUReceiveObservationError(err); known != nil {
+			return GREReport{}, known
 		}
 		wrapped := stlerr.Wrap(stlerr.CodeInspect, "diagnose_gre", string(link.ID), string(link.Backend),
 			"cannot verify GRE operational state and counters", err)
@@ -98,6 +107,6 @@ func ObserveGRE(ctx context.Context, link domain.Link, inspector GREInspector, r
 // Summary reflects exactly the measured report, not an optimistic estimate of
 // Link quality or automatically applied MTU.
 func (r GREReport) Summary() string {
-	return fmt.Sprintf("%s; GRE interface %s RX %d packets / TX %d packets",
-		r.Report.Summary(), r.State.Interface, r.State.RXPackets, r.State.TXPackets)
+	return fmt.Sprintf("%s; GRE interface %s %s",
+		r.Report.Summary(), r.State.Interface, r.State.PacketSummary())
 }

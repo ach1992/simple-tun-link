@@ -10,7 +10,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
-type QUICInspection = backend.QUICDiagnostic
+type QUICInspection = backend.ManagedWGDiagnostic
 
 // InspectQUIC binds read-only evidence to the exact protected committed owner
 // under normal Engine locks. A missing object is a current observation, never
@@ -73,7 +73,7 @@ func (e *Engine) InspectQUIC(ctx context.Context, id domain.LinkID) (QUICInspect
 	}
 	observer, ok := impl.(interface {
 		BeginQUIC(context.Context, domain.Link, *state.QUICGeneration) (context.Context, func() error, error)
-		QUICDiagnostic(context.Context, domain.Link) (backend.QUICDiagnostic, error)
+		QUICDiagnostic(context.Context, domain.Link) (backend.ManagedWGDiagnostic, error)
 	})
 	if !ok {
 		return QUICInspection{}, fmt.Errorf("managed QUIC observation unavailable")

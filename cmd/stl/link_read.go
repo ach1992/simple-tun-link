@@ -23,6 +23,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/maintenance"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -84,7 +85,8 @@ type linkListResponse struct {
 	Links         []linkSummary        `json:"links"`
 }
 
-// InterfaceVerified is true only after a live identity/counter check.
+// InterfaceVerified requires live backend-specific local identity evidence.
+// Optional counters remain independent of that evidence.
 // It does not assert Link Address reachability or firewall effectiveness.
 type linkStatusResponse struct {
 	SavedObservationConsistency string                        `json:"saved_observation_consistency,omitempty"`
@@ -598,7 +600,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			return readQUICInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 		}
 		if observed.KernelWireGuardPresent {
-			if _, inspectErr := diagnostics.VerifyPrivateLinkIdentity(ctx, record.Desired, observed.Interface, runner); inspectErr != nil {
+			if attachment, inspectErr := diagnostics.ObservePrivateLinkAttachment(ctx, record.Desired, observed.Interface, runner); inspectErr != nil || attachment.IfIndex != observed.IfIndex {
+				if inspectErr == nil {
+					inspectErr = diagnostics.ErrSelectedPrivateLinkChanged
+				}
 				return readQUICInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 			}
 		}
@@ -610,9 +615,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				return 1
 			}
 		} else {
-			fmt.Fprintf(stdout, "Link %s: managed QUIC helper=%t guard=%t kernel=%t WG-handshake=%t, RX=%d TX=%d bytes (connectivity not measured)\n",
+			fmt.Fprintf(stdout, "Link %s: managed QUIC helper=%t guard=%t kernel=%t WG-handshake=%t, %s (connectivity not measured)\n",
 				id, observed.QUICHelperActive, observed.WGIngressGuardActive, observed.KernelWireGuardPresent,
-				observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
+				observed.WireGuardHandshakeObserved, observed.counterSummary())
 			writeLocalActivationSummary(stdout, response)
 			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 		}
@@ -630,7 +635,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if err != nil {
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_status", "WSS interface identity unverified")
 		}
-		if _, err := diagnostics.VerifyPrivateLinkIdentity(ctx, record.Desired, iface, runner); err != nil {
+		if attachment, err := diagnostics.ObservePrivateLinkAttachment(ctx, record.Desired, iface, runner); err != nil || attachment.IfIndex != observed.IfIndex {
+			if err == nil {
+				err = diagnostics.ErrSelectedPrivateLinkChanged
+			}
 			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, selectReadBackend(options, record.Desired.Backend), statusInspectionPublicError(ctx, err))
 		}
 		selected := selectReadBackend(options, record.Desired.Backend)
@@ -667,6 +675,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	}
 	var interfaceName, kindLabel string
 	var rxPackets, txPackets uint64
+	var packetPair bool
 	counterUnit := "packets"
 	switch record.Desired.Backend {
 	case domain.BackendIPsec:
@@ -708,7 +717,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		response.GREState = &observed
 		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "GRE"
-		rxPackets, txPackets = observed.RXPackets, observed.TXPackets
+		rxPackets, txPackets, packetPair = observed.PacketPair()
+		if !packetPair {
+			counterUnit = ""
+		}
 	case domain.BackendIPIP:
 		inspector, ok := selected.(interface {
 			DiagnosticState(context.Context, domain.Link) (ipipbackend.DiagnosticState, error)
@@ -730,7 +742,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		response.IPIPState = &observed
 		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "IPIP"
-		rxPackets, txPackets = observed.RXPackets, observed.TXPackets
+		rxPackets, txPackets, packetPair = observed.PacketPair()
+		if !packetPair {
+			counterUnit = ""
+		}
 	case domain.BackendL2TPv3:
 		inspector, ok := selected.(interface {
 			DiagnosticState(context.Context, domain.Link) (l2tpbackend.DiagnosticState, error)
@@ -752,7 +767,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		response.L2TPv3State = &observed
 		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: observed.IfIndex}
 		interfaceName, kindLabel = observed.Interface, "L2TPv3"
-		rxPackets, txPackets = observed.RXPackets, observed.TXPackets
+		rxPackets, txPackets, packetPair = observed.PacketPair()
+		if !packetPair {
+			counterUnit = ""
+		}
 	case domain.BackendWireGuard:
 		inspector, ok := selected.(interface {
 			DiagnosticState(context.Context, domain.Link) (wgbackend.DiagnosticState, error)
@@ -799,6 +817,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			id, record.Desired.Encapsulation, interfaceName, response.IPsecState.SecurityAssociationPresent)
 		return 0
 	}
+	if counterUnit == "" {
+		fmt.Fprintf(stdout, "Link %s: %s/%s interface verified on %s; connectivity not measured (packet counters not measured)\n", id, kindLabel, record.Desired.Encapsulation, interfaceName)
+		return 0
+	}
 	fmt.Fprintf(stdout, "Link %s: %s/%s interface verified on %s; connectivity not measured (RX %d %s, TX %d %s)\n",
 		id, kindLabel, record.Desired.Encapsulation, interfaceName, rxPackets, counterUnit, txPackets, counterUnit)
 	return 0
@@ -818,6 +840,11 @@ func statusInspectionPublicError(ctx context.Context, observed error) *stlerr.Er
 	}
 	if ctx.Err() != nil || errors.Is(observed, context.Canceled) || errors.Is(observed, context.DeadlineExceeded) {
 		return stlerr.WithGuidance(stlerr.New(stlerr.CodeInspect, "link_status", "", "", "live diagnostic inspection was interrupted"))
+	}
+	if known := linux.FOUReceiveObservationError(observed); known != nil {
+		public := stlerr.New(stlerr.CodeInspect, "link_status", known.ObjectID, known.Backend, known.Detail)
+		public.ReasonCode, public.NextStep = known.ReasonCode, known.NextStep
+		return public
 	}
 	if isIPIPInventoryUnverified(observed) {
 		return ipipInventoryReadPublicError("link_status", "")

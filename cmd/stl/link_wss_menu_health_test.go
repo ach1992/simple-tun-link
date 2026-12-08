@@ -19,6 +19,7 @@ import (
 type localWSSHealthRunner struct {
 	addr, peer, iface, pubkey string
 	listenPort                uint16
+	attachmentIndex           int
 	probes                    int
 	allowFullSample           bool
 }
@@ -31,7 +32,11 @@ func (r *localWSSHealthRunner) Run(ctx context.Context, name string, args ...str
 	case cmd == "wg show "+r.iface+" listen-port":
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf("%d\n", r.listenPort))}, nil
 	case cmd == "ip -4 -json address show dev "+r.iface:
-		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":33,"ifname":%q,"mtu":1420,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":30}]}]`, r.iface, r.addr))}, nil
+		index := r.attachmentIndex
+		if index == 0 {
+			index = 33
+		}
+		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"mtu":1420,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":30}]}]`, index, r.iface, r.addr))}, nil
 	case cmd == "ip -4 -json route get "+r.peer+" from "+r.addr:
 		return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"dst":%q,"dev":%q,"from":%q}]`, r.peer, r.iface, r.addr))}, nil
 	case name == "env":
@@ -60,8 +65,8 @@ func TestWSSStatusAndMenuFivePingUseSameCanonicalActiveDiagnostics(t *testing.T)
 	opts.probeRunner = r
 	observation := WSSLinkDiagnostics{SchemaVersion: 1, LinkID: sender.ID,
 		Carrier: "wss-tls", Role: sender.WSS.Role, WSSHelperActive: true,
-		WGIngressGuardActive: true, KernelWireGuardPresent: true,
-		WireGuardHandshakeObserved: true, LastHandshakeUnix: 1800000000, RXBytes: 120, TXBytes: 345}
+		WGIngressGuardActive: true, IfIndex: 33, KernelWireGuardPresent: true,
+		WireGuardHandshakeObserved: true, LastHandshakeUnix: 1700000000, RXBytes: 120, TXBytes: 345}
 	opts.wssObserver = func(_ context.Context, _ string, _ linux.BoundedRunner, link domain.Link) (WSSLinkDiagnostics, error) {
 		if link != sender {
 			t.Fatal("WSS identity drifted")
@@ -144,7 +149,7 @@ func TestWSSHealthRefusesActivePingIfOriginalGuardNotReady(t *testing.T) {
 	r := &localWSSHealthRunner{addr: link.Addresses.Local.Addr().String(), peer: link.Addresses.Peer.Addr().String(), iface: iface, pubkey: link.WireGuard.LocalPublicKey, listenPort: link.WireGuard.ListenPort}
 	opts.probeRunner = r
 	opts.wssObserver = func(_ context.Context, _ string, _ linux.BoundedRunner, link domain.Link) (WSSLinkDiagnostics, error) {
-		return WSSLinkDiagnostics{LinkID: link.ID, KernelWireGuardPresent: true,
+		return WSSLinkDiagnostics{LinkID: link.ID, IfIndex: 33, KernelWireGuardPresent: true,
 			WSSHelperActive: true, WGIngressGuardActive: false}, nil
 	}
 	var out, stderr bytes.Buffer
@@ -154,13 +159,12 @@ func TestWSSHealthRefusesActivePingIfOriginalGuardNotReady(t *testing.T) {
 	}
 }
 
-func TestWSSDiagnosticRejectsForeignLocalPublicIdentityOrPort(t *testing.T) {
+func TestWSSDiagnosticRejectsForeignPrivateAttachment(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		breakRunner func(*localWSSHealthRunner)
 	}{
-		{"different local WireGuard public key", func(r *localWSSHealthRunner) { r.pubkey = "unexpected-public-key" }},
-		{"different WireGuard listen port", func(r *localWSSHealthRunner) { r.listenPort++ }},
+		{"different kernel interface index", func(r *localWSSHealthRunner) { r.attachmentIndex = 34 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, link, _, _, _ := savedExternalWSSFixture(t)
@@ -172,13 +176,19 @@ func TestWSSDiagnosticRejectsForeignLocalPublicIdentityOrPort(t *testing.T) {
 			opts.probeRunner = runner
 			opts.wssObserver = func(_ context.Context, _ string, _ linux.BoundedRunner, _ domain.Link) (WSSLinkDiagnostics, error) {
 				return WSSLinkDiagnostics{LinkID: link.ID,
-					KernelWireGuardPresent: true, WSSHelperActive: true, WGIngressGuardActive: true}, nil
+					IfIndex: 33, KernelWireGuardPresent: true, WSSHelperActive: true, WGIngressGuardActive: true}, nil
 			}
 			var out, errs bytes.Buffer
 			code := runWithRuntime([]string{"link", "diagnose", string(link.ID), "--json"}, &out, &errs, opts)
 			if code == 0 || runner.probes != 0 || strings.Contains(out.String(), "link_peer_replied") {
 				t.Fatalf("foreign WSS local identity was incorrectly pinged code=%d probes=%d response=%q", code, runner.probes, out.String())
 			}
+			out.Reset()
+			errs.Reset()
+			if code := runWithRuntime([]string{"link", "status", string(link.ID), "--json"}, &out, &errs, opts); code == 0 || runner.probes != 0 {
+				t.Fatal("status accepted a different interface index")
+			}
+
 		})
 	}
 }
@@ -198,8 +208,8 @@ func TestManagedWSSActualTTYMenuStatusAndConnectionResult(t *testing.T) {
 			t.Fatal("wrong WSS identity in menu")
 		}
 		return WSSLinkDiagnostics{SchemaVersion: 1, LinkID: sender.ID, Role: "listen",
-			WSSHelperActive: true, WGIngressGuardActive: true, KernelWireGuardPresent: true,
-			WireGuardHandshakeObserved: true, LastHandshakeUnix: 1800000000, RXBytes: 120, TXBytes: 345}, nil
+			WSSHelperActive: true, WGIngressGuardActive: true, IfIndex: 33, KernelWireGuardPresent: true,
+			WireGuardHandshakeObserved: true, LastHandshakeUnix: 1700000000, RXBytes: 120, TXBytes: 345}, nil
 	}
 	tty, done := startManageTTY(t, opts)
 	tty.expect("Choose a task: ")

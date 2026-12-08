@@ -163,9 +163,9 @@ func (b *managedQUICBackend) ObserveLocalActivation(_ context.Context, link doma
 	}
 	return b.owners[link.ID].LocalActivation(), nil
 }
-func (b *managedQUICBackend) QUICDiagnostic(ctx context.Context, link domain.Link) (backend.QUICDiagnostic, error) {
+func (b *managedQUICBackend) QUICDiagnostic(ctx context.Context, link domain.Link) (backend.ManagedWGDiagnostic, error) {
 	a, err := b.ObserveLocalActivation(ctx, link, nil)
-	return backend.QUICDiagnostic{IfIndex: a.IfIndex, KernelPresent: a.IfIndex > 0}, err
+	return backend.ManagedWGDiagnostic{IfIndex: a.IfIndex, KernelPresent: a.IfIndex > 0}, err
 }
 
 func (b *managedQUICBackend) BeginQUIC(ctx context.Context, link domain.Link, _ *state.QUICGeneration) (context.Context, func() error, error) {

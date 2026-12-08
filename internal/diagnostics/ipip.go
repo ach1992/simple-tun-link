@@ -67,6 +67,9 @@ func ObserveIPIP(ctx context.Context, link domain.Link, inspector IPIPInspector,
 	}
 	capability, err := inspector.Capability(ctx, link)
 	if err != nil {
+		if known := linux.FOUReceiveObservationError(err); known != nil {
+			return IPIPReport{}, known
+		}
 		if ctx.Err() != nil {
 			return IPIPReport{}, ctx.Err()
 		}
@@ -80,6 +83,9 @@ func ObserveIPIP(ctx context.Context, link domain.Link, inspector IPIPInspector,
 		return IPIPReport{}, wrapped
 	}
 	if !capability.Available {
+		if capability.ReasonCode == "fou_receive_mapping_unverified" {
+			return IPIPReport{}, linux.FOUInventoryDiagnosticError(link, linux.ErrFOUInventoryUnverified)
+		}
 		unsupported := stlerr.New(stlerr.CodeUnsupported, "diagnose_ipip", string(link.ID), string(link.Backend), "IPIP capability is not available")
 		if capability.ReasonCode == ipipInventoryUnknownReason {
 			uncertain := stlerr.New(stlerr.CodeInspect, "diagnose_ipip", string(link.ID), string(link.Backend),
@@ -97,6 +103,9 @@ func ObserveIPIP(ctx context.Context, link domain.Link, inspector IPIPInspector,
 	if err != nil {
 		if ctx.Err() != nil {
 			return IPIPReport{}, ctx.Err()
+		}
+		if known := linux.FOUReceiveObservationError(err); known != nil {
+			return IPIPReport{}, known
 		}
 		wrapped := stlerr.Wrap(stlerr.CodeInspect, "diagnose_ipip", string(link.ID), string(link.Backend),
 			"cannot verify IPIP operational state and counters", err)
@@ -131,6 +140,6 @@ func ObserveIPIP(ctx context.Context, link domain.Link, inspector IPIPInspector,
 // Summary reflects exactly the measured report, not an optimistic estimate of
 // Link quality or automatically applied MTU.
 func (r IPIPReport) Summary() string {
-	return fmt.Sprintf("%s; IPIP interface %s RX %d packets / TX %d packets",
-		r.Report.Summary(), r.State.Interface, r.State.RXPackets, r.State.TXPackets)
+	return fmt.Sprintf("%s; IPIP interface %s %s",
+		r.Report.Summary(), r.State.Interface, r.State.PacketSummary())
 }

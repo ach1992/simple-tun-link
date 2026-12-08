@@ -142,11 +142,11 @@ func TestOptionalQueueVerificationDistinguishesUnavailableFromConflict(t *testin
 func TestTrafficProjectionRetainsTimingAndFindings(t *testing.T) {
 	u := func(v uint64) *uint64 { return &v }
 	now := time.Now()
-	before := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner", CaptureStart: now, CaptureEnd: now.Add(time.Millisecond), Counters: InterfaceCounters{RXBytes: u(1000), TXDropped: u(0)}}
+	before := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner", CaptureStart: now, CaptureEnd: now.Add(time.Millisecond), Counters: linux.InterfaceCounters{RXBytes: u(1000), TXDropped: u(0)}}
 	after := before
 	after.CaptureStart = now.Add(time.Second)
 	after.CaptureEnd = now.Add(time.Second + time.Millisecond)
-	after.Counters = InterfaceCounters{RXBytes: u(2000), TXDropped: u(5)}
+	after.Counters = linux.InterfaceCounters{RXBytes: u(2000), TXDropped: u(5)}
 	r := ProjectPrivateInterfaceTraffic(before, after)
 	if r.Rates == nil || r.Rates.RXBitsPerSecond == nil || *r.Rates.RXBitsPerSecond != 8000 || r.Rates.TXBitsPerSecond != nil ||
 		r.ElapsedSeconds == nil || *r.ElapsedSeconds != 1 || r.Deltas == nil || *r.Deltas.TXDropped != 5 || len(r.Findings) != 1 || r.Findings[0].Reason != "local_interface_drop_or_error_increase" {

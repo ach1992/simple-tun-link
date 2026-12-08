@@ -17,6 +17,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -326,6 +327,9 @@ func healthDiagnosticFailure(link domain.Link, err error) healthLinkCheck {
 		case "spoof_local_helper_unverified", "spoof_bilateral_unconfirmed", "spoof_private_icmp_unverified":
 			return healthUnavailable(link, observation.ReasonCode, observation.Detail, observation.NextStep)
 		}
+	}
+	if known := linux.FOUReceiveObservationError(err); known != nil {
+		return healthUnavailable(link, known.ReasonCode, known.Detail, known.NextStep)
 	}
 	if link.Backend == domain.BackendIPsec && stlerr.Public(err).ReasonCode == "ipsec_sa_not_established" {
 		return healthBlocked(link, "ipsec_sa_not_established",

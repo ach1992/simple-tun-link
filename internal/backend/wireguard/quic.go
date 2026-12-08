@@ -311,37 +311,9 @@ func (b *Backend) removeQUIC(ctx context.Context, req core.Request, obs observat
 	return undo, nil
 }
 
-func (b *Backend) QUICDiagnostic(ctx context.Context, link domain.Link) (core.QUICDiagnostic, error) {
-	if b.quicHost == nil {
-		return core.QUICDiagnostic{}, fmt.Errorf("managed QUIC host unavailable")
+func (b *Backend) QUICDiagnostic(ctx context.Context, link domain.Link) (core.ManagedWGDiagnostic, error) {
+	if b.quicHost == nil || link.Backend != domain.BackendWireGuardQUIC {
+		return core.ManagedWGDiagnostic{}, fmt.Errorf("managed QUIC host unavailable")
 	}
-	o, err := b.Inspect(ctx, link)
-	if err != nil {
-		return core.QUICDiagnostic{}, err
-	}
-	obs := o.(observation)
-	name, _ := InterfaceName(link.ID)
-	d := core.QUICDiagnostic{Interface: name, IfIndex: obs.Target.IfIndex, KernelPresent: obs.Target.Exists, GuardActive: obs.GuardPresent, HelperActive: obs.HelperPresent, HelperLoaded: obs.HelperLoaded}
-	if !obs.Target.Exists {
-		return d, nil
-	}
-	if err := b.requireCompleteQUICOriginal(ctx, link, obs.Target, name); err != nil {
-		return core.QUICDiagnostic{}, err
-	}
-	if !obs.Target.Up {
-		return d, nil
-	}
-	wg, err := b.DiagnosticState(ctx, link)
-	if err != nil {
-		return core.QUICDiagnostic{}, err
-	}
-	after, err := b.Inspect(ctx, link)
-	if err != nil {
-		return core.QUICDiagnostic{}, err
-	}
-	if err := b.requireCompleteQUICOriginal(ctx, link, after.(observation).Target, name); err != nil || wg.IfIndex != obs.Target.IfIndex || after.(observation).Target.IfIndex != obs.Target.IfIndex {
-		return core.QUICDiagnostic{}, fmt.Errorf("QUIC original changed during diagnostic observation")
-	}
-	d.LatestHandshakeUnix, d.RXBytes, d.TXBytes = wg.LatestHandshakeUnix, wg.RXBytes, wg.TXBytes
-	return d, nil
+	return b.managedDiagnostic(ctx, link)
 }

@@ -99,12 +99,12 @@ func TestInterfaceDeltasDoNotFabricateMissingCountersOrReset(t *testing.T) {
 		{PrivateInterfaceSample{IfIndex: 8, MTU: 1400, Alias: "original"}, "interface_identity_changed"},
 		{PrivateInterfaceSample{IfIndex: 7, MTU: 1500, Alias: "original"}, "interface_identity_changed"},
 		{PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "replacement"}, "interface_identity_changed"},
-		{PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "original", Counters: InterfaceCounters{RXBytes: new(uint64)}}, "interface_counters_reset"},
+		{PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "original", Counters: linux.InterfaceCounters{RXBytes: new(uint64)}}, "interface_counters_reset"},
 		{PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "original"}, "interface_counters_unavailable"},
 	} {
 		interval := ComparePrivateInterfaceSamples(before, v.sample)
 		got, reason := interval.CounterDeltas, interval.CounterStatus
-		if reason != v.reason || got != (InterfaceCounters{}) {
+		if reason != v.reason || got != (linux.InterfaceCounters{}) {
 			t.Fatalf("invalid delta reported: %s %+v", reason, got)
 		}
 	}
@@ -118,11 +118,11 @@ func TestInterfaceIntervalUsesObservationTimeAndPreservesUnknown(t *testing.T) {
 	now := time.Now()
 	counter := func(n uint64) *uint64 { return &n }
 	before := PrivateInterfaceSample{IfIndex: 7, MTU: 1400, Alias: "owner", CaptureStart: now, CaptureEnd: now.Add(100 * time.Millisecond),
-		Counters: InterfaceCounters{RXBytes: counter(100), TXBytes: counter(200), RXPackets: counter(10), TXPackets: counter(5), RXDropped: counter(0)}}
+		Counters: linux.InterfaceCounters{RXBytes: counter(100), TXBytes: counter(200), RXPackets: counter(10), TXPackets: counter(5), RXDropped: counter(0)}}
 	after := before
 	after.CaptureStart = now.Add(2 * time.Second)
 	after.CaptureEnd = now.Add(2100 * time.Millisecond)
-	after.Counters = InterfaceCounters{RXBytes: counter(1100), TXBytes: counter(200), RXPackets: counter(30), RXDropped: counter(0)}
+	after.Counters = linux.InterfaceCounters{RXBytes: counter(1100), TXBytes: counter(200), RXPackets: counter(30), RXDropped: counter(0)}
 	r := ComparePrivateInterfaceSamples(before, after)
 	if r.Elapsed != 2*time.Second || r.EarliestElapsed != 1900*time.Millisecond || r.LatestElapsed != 2100*time.Millisecond ||
 		r.CounterStatus != "partial" || r.RateStatus != "partial" || r.Rates.RXBitsPerSecond == nil || *r.Rates.RXBitsPerSecond != 4000 ||
@@ -143,7 +143,7 @@ func TestInterfaceIntervalUsesObservationTimeAndPreservesUnknown(t *testing.T) {
 	after.CaptureStart = now.Add(2 * time.Second)
 	after.Counters.RXBytes = counter(99)
 	r = ComparePrivateInterfaceSamples(before, after)
-	if r.CounterStatus != "interface_counters_reset" || r.RateStatus != "interface_counters_reset" || r.Rates != (InterfaceRates{}) || r.CounterDeltas != (InterfaceCounters{}) {
+	if r.CounterStatus != "interface_counters_reset" || r.RateStatus != "interface_counters_reset" || r.Rates != (InterfaceRates{}) || r.CounterDeltas != (linux.InterfaceCounters{}) {
 		t.Fatal("counter reset fabricated measurement")
 	}
 	after.IfIndex++

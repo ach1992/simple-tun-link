@@ -868,7 +868,13 @@ the error response also includes its `link` summary, `interface_verified:
 false`, `connectivity: "not_measured"`, and ownership-verified
 `local_activation` (down, absent, up, or unknown). Unknown is not evidence
 of absence; an observed administrative-up interface alone is not operational
-verification. This allows consumers to recognize interrupted transitions
+verification. For GRE/IPIP FOU/GUE, the backend state includes
+`receive_mapping_verified: true` only after exact local receiver verification.
+Failures report `fou_receive_mapping_missing`, `fou_receive_mapping_conflict`,
+or `fou_receive_mapping_unverified`; the administrative interface may still
+be up. GRE/IPIP/L2TPv3 omit unobserved optional counters rather than reporting
+false zeros. WSS/QUIC private-route evidence is bound to the observed
+original interface index. This allows consumers to recognize interrupted transitions
 without treating a failed status as healthy or launching peer probes.
 For Spoof, an observed `local_activation.state: up` is based on the
 exact committed claims, original helper invocation and exclusive private

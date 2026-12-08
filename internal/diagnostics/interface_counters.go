@@ -10,27 +10,6 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 )
 
-// InterfaceCounters are local kernel interface totals, not benchmark-only
-// bytes, peer counters, or evidence of packet delivery. Missing fields are
-// unknown, including on drivers that do not export a particular metric.
-type InterfaceCounters struct {
-	RXBytes   *uint64 `json:"rx_bytes,omitempty"`
-	TXBytes   *uint64 `json:"tx_bytes,omitempty"`
-	RXPackets *uint64 `json:"rx_packets,omitempty"`
-	TXPackets *uint64 `json:"tx_packets,omitempty"`
-	RXDropped *uint64 `json:"rx_dropped,omitempty"`
-	TXDropped *uint64 `json:"tx_dropped,omitempty"`
-	RXErrors  *uint64 `json:"rx_errors,omitempty"`
-	TXErrors  *uint64 `json:"tx_errors,omitempty"`
-}
-
-type interfaceCounterDirection struct {
-	Bytes   *uint64 `json:"bytes"`
-	Packets *uint64 `json:"packets"`
-	Dropped *uint64 `json:"dropped"`
-	Errors  *uint64 `json:"errors"`
-}
-
 // PrivateInterfaceSample is a process-local observation of an already
 // backend-verified interface. Keep identity separate from public counters.
 type PrivateInterfaceSample struct {
@@ -39,7 +18,7 @@ type PrivateInterfaceSample struct {
 	Alias          string
 	TXQueuePackets *uint32
 	Queues         QueueSnapshot
-	Counters       InterfaceCounters
+	Counters       linux.InterfaceCounters
 	// Bracket the kernel statistics read, excluding the subsequent route
 	// check. The exact instant inside this window is not exported by ip.
 	// time.Time preserves the process-local monotonic clock.
@@ -63,10 +42,7 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	var rows []struct {
 		linuxProbeInterfaceJSON
 		TXQueue json.RawMessage `json:"txqlen"`
-		Stats   *struct {
-			RX interfaceCounterDirection `json:"rx"`
-			TX interfaceCounterDirection `json:"tx"`
-		} `json:"stats64"`
+		Stats   json.RawMessage `json:"stats64"`
 	}
 	if json.Unmarshal(r.Stdout, &rows) != nil || len(rows) != 1 {
 		return PrivateInterfaceSample{}, fmt.Errorf("private interface statistics invalid")
@@ -86,13 +62,7 @@ func ReadPrivateInterfaceSample(ctx context.Context, link domain.Link, iface str
 	if json.Unmarshal(row.TXQueue, &queue) == nil {
 		s.TXQueuePackets = queue
 	}
-	if row.Stats != nil {
-		a, b := row.Stats.RX, row.Stats.TX
-		s.Counters = InterfaceCounters{
-			RXBytes: a.Bytes, TXBytes: b.Bytes, RXPackets: a.Packets, TXPackets: b.Packets,
-			RXDropped: a.Dropped, TXDropped: b.Dropped, RXErrors: a.Errors, TXErrors: b.Errors,
-		}
-	}
+	s.Counters = linux.ParseInterfaceCounters(row.Stats)
 	return s, nil
 }
 
@@ -134,7 +104,7 @@ type InterfaceRates struct {
 // Elapsed is the midpoint-to-midpoint duration (monotonic when available);
 // EarliestElapsed and LatestElapsed bound the actual interval.
 type PrivateInterfaceInterval struct {
-	CounterDeltas                           InterfaceCounters
+	CounterDeltas                           linux.InterfaceCounters
 	CounterStatus                           string
 	Rates                                   InterfaceRates
 	RateStatus                              string
@@ -207,12 +177,12 @@ func ComparePrivateInterfaceSamples(before, after PrivateInterfaceSample) Privat
 
 // Reject an observed replacement, changed MTU, or counter reset. Missing
 // counters stay absent individually. Equal counters yield measured zero.
-func comparePrivateInterfaceCounters(before, after PrivateInterfaceSample) (InterfaceCounters, string) {
+func comparePrivateInterfaceCounters(before, after PrivateInterfaceSample) (linux.InterfaceCounters, string) {
 	if before.IfIndex <= 0 || before.IfIndex != after.IfIndex || before.Alias != after.Alias || before.MTU != after.MTU {
-		return InterfaceCounters{}, "interface_identity_changed"
+		return linux.InterfaceCounters{}, "interface_identity_changed"
 	}
 	a, b := before.Counters, after.Counters
-	var out InterfaceCounters
+	var out linux.InterfaceCounters
 	fields := []struct {
 		before, after *uint64
 		target        **uint64
@@ -228,14 +198,14 @@ func comparePrivateInterfaceCounters(before, after PrivateInterfaceSample) (Inte
 			continue
 		}
 		if *f.after < *f.before {
-			return InterfaceCounters{}, "interface_counters_reset"
+			return linux.InterfaceCounters{}, "interface_counters_reset"
 		}
 		d := *f.after - *f.before
 		*f.target = &d
 		available++
 	}
 	if available == 0 {
-		return InterfaceCounters{}, "interface_counters_unavailable"
+		return linux.InterfaceCounters{}, "interface_counters_unavailable"
 	}
 	if available != len(fields) {
 		return out, "partial"
