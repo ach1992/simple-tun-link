@@ -573,22 +573,22 @@ func (b *OperationalBackend) applyEnsure(ctx context.Context, p operationalPlan)
 			return nil, fmt.Errorf("IPsec Engine phase journal unavailable")
 		}
 		if err = b.phaseJournal(ctx, profile, "prepared", "issuing-shared"); err != nil {
-			return nil, fmt.Errorf("cannot durably prepare IPsec shared credential load")
+			return nil, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(profile.Link.ID), "ipsec", "cannot durably prepare IPsec shared credential load", err)
 		}
 		if err = b.Writer.LoadShared(ctx, profile, &key); err != nil {
 			return nil, fmt.Errorf("IPsec key load uncertain; preserve resources for reconciliation")
 		}
 		if err = b.phaseJournal(ctx, profile, "issuing-shared", "shared-observed"); err != nil {
-			return nil, fmt.Errorf("cannot durably observe IPsec shared credential")
+			return nil, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(profile.Link.ID), "ipsec", "cannot durably observe IPsec shared credential", err)
 		}
 		if err = b.phaseJournal(ctx, profile, "shared-observed", "issuing-connection"); err != nil {
-			return nil, fmt.Errorf("cannot durably prepare IPsec connection load")
+			return nil, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(profile.Link.ID), "ipsec", "cannot durably prepare IPsec connection load", err)
 		}
 		if err = b.Writer.LoadConnection(ctx, profile); err != nil {
 			return nil, fmt.Errorf("IPsec connection load uncertain; preserve resources for reconciliation")
 		}
 		if err = b.phaseJournal(ctx, profile, "issuing-connection", "connection-observed"); err != nil {
-			return nil, fmt.Errorf("cannot durably observe created IPsec connection")
+			return nil, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(profile.Link.ID), "ipsec", "cannot durably observe created IPsec connection", err)
 		}
 	}
 	return undo, nil
@@ -700,7 +700,7 @@ func (b *OperationalBackend) createDevice(ctx context.Context, p Profile) (ipsec
 	// crash occurs before the returned ifindex can be fsynced, the identity
 	// remains unknown and must never be adopted/deleted by name alone.
 	if err = b.advanceDevice(ctx, p, "prepared", "issuing-create", 0); err != nil {
-		return progress, fmt.Errorf("cannot journal XFRM create before kernel effect")
+		return progress, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(p.Link.ID), "ipsec", "cannot journal XFRM create before kernel effect", err)
 	}
 	_, err = b.Runner.RunBounded(ctx, CaptureLimits{Stdout: 4096, Stderr: 1024},
 		b.IPBinary, "link", "add", "name", p.InterfaceName, "type", "xfrm",
@@ -721,7 +721,7 @@ func (b *OperationalBackend) createDevice(ctx context.Context, p Profile) (ipsec
 	// This durable identity is the sole authority to recover the unaliased
 	// device after a process crash. It must precede the separate alias call.
 	if err = b.advanceDevice(ctx, p, "issuing-create", "indexed", idx); err != nil {
-		return progress, fmt.Errorf("XFRM original ifindex was not durably published")
+		return progress, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(p.Link.ID), "ipsec", "XFRM original ifindex was not durably published", err)
 	}
 	tag, _ := domain.OwnerTag(p.Link.ID)
 	if err = b.SetAlias(ctx, idx, tag); err != nil {
@@ -732,7 +732,7 @@ func (b *OperationalBackend) createDevice(ctx context.Context, p Profile) (ipsec
 		return progress, fmt.Errorf("XFRM ownership marking incomplete")
 	}
 	if err = b.advanceDevice(ctx, p, "indexed", "aliased", idx); err != nil {
-		return progress, fmt.Errorf("XFRM owner alias journal unconfirmed")
+		return progress, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(p.Link.ID), "ipsec", "XFRM owner alias journal unconfirmed", err)
 	}
 	if err = b.AddAddr(ctx, idx, p.Link.Addresses.Local); err != nil {
 		return progress, fmt.Errorf("cannot assign IPsec Link Address")
@@ -745,7 +745,7 @@ func (b *OperationalBackend) createDevice(ctx context.Context, p Profile) (ipsec
 		return progress, fmt.Errorf("created IPsec XFRM device differs from exact intent")
 	}
 	if err = b.advanceDevice(ctx, p, "aliased", "configured", idx); err != nil {
-		return progress, fmt.Errorf("XFRM configured journal unconfirmed")
+		return progress, stlerr.Wrap(stlerr.CodeState, "ipsec_apply", string(p.Link.ID), "ipsec", "XFRM configured journal unconfirmed", err)
 	}
 	return progress, nil
 }

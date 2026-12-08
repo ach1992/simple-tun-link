@@ -190,7 +190,7 @@ func (h Host) inspectUnit(ctx context.Context, link domain.Link) (unitState, err
 	// Require the exact non-secret argv AND TLS trust-root environment.
 	cmd, err := h.command(link)
 	if err != nil {
-		return unitState{}, fmt.Errorf("cannot inspect the protected WSS unit identity")
+		return unitState{}, fmt.Errorf("cannot inspect the protected WSS unit identity: %w", err)
 	}
 	defer clear(cmd.ServerRestrictions)
 	if !matchesExactWSSExecStart(values["ExecStart"], cmd) ||
@@ -292,7 +292,7 @@ func (h Host) HelperLoaded(ctx context.Context, link domain.Link) (bool, error) 
 func (h Host) verifiedSiblingGuards(ctx context.Context, exclude domain.LinkID) ([]linux.WSSWGIngressPlan, []linux.QUICWGIngressPlan, error) {
 	snapshot, err := state.NewFileStore(h.StateRoot).Load(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cannot verify protected carrier sibling State: %w", err)
+		return nil, nil, stlerr.Wrap(stlerr.CodeState, "wss_guard_admission", string(exclude), "wireguard-wss", "cannot verify protected carrier sibling State", err)
 	}
 	return linux.VerifiedManagedWGIngressSiblings(ctx, h.runner(), snapshot, exclude)
 }
@@ -307,7 +307,7 @@ func (h Host) Preflight(ctx context.Context, link domain.Link, guardPresent bool
 		return fmt.Errorf("WSS credentials: %w", err)
 	}
 	if _, err := InspectPinnedExecutable(h.binary(), h.digest()); err != nil {
-		return fmt.Errorf("WSS approved helper: %w", err)
+		return stlerr.Wrap(stlerr.CodeState, "wss_helper_admission", string(link.ID), "wireguard-wss", "approved WSS helper identity unverified", err)
 	}
 	if err := h.preflightGuard(ctx, link, guardPresent); err != nil {
 		return err
@@ -493,41 +493,35 @@ func (h Host) RemoveGuard(ctx context.Context, link domain.Link) (core.Rollback,
 // The secret is read from a descriptor-verified Link-owned directory, then
 // cleared after constructing the never-logged restricted server policy.
 func (h Host) token(link domain.Link) (string, error) {
-	fd, err := credentials.OpenProtected(h.StateRoot, false)
-	if err != nil {
-		return "", err
-	}
-	defer unix.Close(fd)
-	folder, err := openOwnedPrivateDir(fd, "wss")
-	if err != nil {
-		return "", err
-	}
-	defer unix.Close(folder)
-	owned, err := openOwnedPrivateDir(folder, string(link.ID))
-	if err != nil {
-		return "", err
-	}
-	defer unix.Close(owned)
-	name := "authorization-token"
-	if link.WSS.Role == "dial" {
-		name = "authorization-headers"
-	}
-	raw, err := readPrivateFile(owned, name)
-	if err != nil {
-		return "", err
-	}
-	defer clear(raw)
-	if name == "authorization-token" {
-		if len(raw) != 65 || raw[64] != '\n' {
-			return "", fmt.Errorf("invalid private authorization token")
+	var token string
+	err := withWSSMaterialDir(h.StateRoot, link, func(fd int) error {
+		name := "authorization-token"
+		if link.WSS.Role == "dial" {
+			name = "authorization-headers"
 		}
-		return string(raw[:64]), nil
+		raw, err := credentials.ReadPrivateFile(fd, name)
+		if err != nil {
+			return wssSelectedMaterialError(link, err)
+		}
+		defer clear(raw)
+		if name == "authorization-token" {
+			if len(raw) != 65 || raw[64] != '\n' {
+				return fmt.Errorf("invalid private authorization token")
+			}
+			token = string(raw[:64])
+			return nil
+		}
+		const prefix = "Authorization: Bearer "
+		if !bytes.HasPrefix(raw, []byte(prefix)) || len(raw) != len(prefix)+65 || raw[len(raw)-1] != '\n' {
+			return fmt.Errorf("invalid private authorization header")
+		}
+		token = string(raw[len(prefix) : len(raw)-1])
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
-	const prefix = "Authorization: Bearer "
-	if !bytes.HasPrefix(raw, []byte(prefix)) || len(raw) != len(prefix)+65 || raw[len(raw)-1] != '\n' {
-		return "", fmt.Errorf("invalid private authorization header")
-	}
-	return string(raw[len(prefix) : len(raw)-1]), nil
+	return token, nil
 }
 
 // Write generated restrictions once, without replacing an existing secret.
@@ -577,7 +571,7 @@ func (h Host) StartHelper(ctx context.Context, link domain.Link) (core.Rollback,
 	}
 	// Revalidate immediately before handing over execution to systemd.
 	if _, err := InspectPinnedExecutable(h.binary(), h.digest()); err != nil {
-		return nil, err
+		return nil, stlerr.Wrap(stlerr.CodeState, "wss_helper_admission", string(link.ID), "wireguard-wss", "approved WSS helper identity unverified", err)
 	}
 	if unit.loaded {
 		// Reinspect immediately before the destructive restart dispatch.

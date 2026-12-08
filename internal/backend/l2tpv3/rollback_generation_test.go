@@ -41,7 +41,7 @@ func TestAcknowledgedSessionInspectionFailureRollsBackWithoutSiblingLoss(t *test
 			}
 			_, err = engine.Ensure(context.Background(), l)
 			evidence := stlerr.EvidenceOf(err)
-			if err == nil || evidence == nil || evidence.Stage != "apply" || evidence.Rollback != "completed_unverified" {
+			if err == nil || evidence == nil || evidence.Stage != "apply" || evidence.Rollback != "completed_unverified" || evidence.InitiatingStage != "l2tp_session_verify" || evidence.InitiatingReason == "" {
 				t.Fatalf("unexpected failure or compensation evidence: %v %+v", err, evidence)
 			}
 			if k.ifc != nil || len(k.tunnels) != 1 || k.tunnels[0] != st || len(k.sessions) != 1 || k.sessions[0] != ss ||

@@ -253,17 +253,17 @@ func (h *Host) verifyStoredAdmission(ctx context.Context, s *managedScope) error
 	if s.hasOperation {
 		actual, ok := snapshot.FindQUICCrashOperation(s.link.ID)
 		if !ok || !reflect.DeepEqual(actual, s.operation) {
-			return fmt.Errorf("managed QUIC durable journal changed or is absent")
+			return managedError(s.link, "admission", "state_changed", "managed QUIC durable journal changed or is absent", nil, false)
 		}
 	}
 	if s.prior.Version != 0 {
 		record, ok := snapshot.Find(s.link.ID)
 		if !ok || record.Desired != s.link || record.QUICGeneration != s.prior ||
 			s.hasOperation && record.Paused != s.operation.Managed.PriorPaused {
-			return fmt.Errorf("managed QUIC committed owner changed")
+			return managedError(s.link, "admission", "state_changed", "managed QUIC committed owner changed", nil, false)
 		}
 	} else if _, exists := snapshot.Find(s.link.ID); exists {
-		return fmt.Errorf("fresh managed QUIC attempt overlaps a committed Link")
+		return managedError(s.link, "admission", "state_changed", "fresh managed QUIC attempt overlaps a committed Link", nil, false)
 	}
 	return nil
 }
@@ -740,6 +740,8 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 	mutation := "not_attempted"
 	if changed {
 		code, mutation = stlerr.CodeApply, "outcome_uncertain"
+	} else if reason == "state_unavailable" || reason == "state_changed" || reason == "executable_drift" || stlerr.CodeOf(cause) == stlerr.CodeState {
+		code = stlerr.CodeState
 	}
 	err := stlerr.Wrap(code, "quic_"+stage, string(link.ID), string(domain.BackendWireGuardQUIC), detail, cause)
 	err.ReasonCode = "quic_" + reason
@@ -751,7 +753,7 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 		err.NextStep = "verify the installed pinned Hysteria release and original executable identity; preserve the Link generation"
 	case "material_drift", "material_invalid":
 		err.NextStep = "inspect original protected material and certificate lifetime; do not overwrite or re-pair the active generation"
-	case "state_unavailable":
+	case "state_unavailable", "state_changed":
 		err.NextStep = "restore access to the original protected State location before any Link mutation"
 	case "host_identity":
 		err.NextStep = "run from the original host namespaces and verify the local PID1 system manager"

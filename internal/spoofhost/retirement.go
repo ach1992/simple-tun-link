@@ -14,6 +14,7 @@ import (
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -40,7 +41,7 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 	store := state.NewFileStore(h.root)
 	snapshot, err := store.Load(ctx)
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "spoof_retire", string(link.ID), "spoof", "cannot load shared original removal receipt", err)
 	}
 	receipt, ok := snapshot.FindSpoofRemovalReceipt(link.ID)
 	if !ok || receipt.Link != link {
@@ -50,12 +51,18 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 		return errors.New("Spoof Link still committed; cannot delete protected material")
 	}
 	unit, _, _, _, _, err := h.unitStatus(ctx, link)
-	if err != nil || unit {
-		return errors.New("Spoof original service not proven absent")
+	if err != nil {
+		return fmt.Errorf("Spoof original service absence unverified: %w", err)
+	}
+	if unit {
+		return stlerr.New(stlerr.CodeConflict, "spoof_retire", string(link.ID), "spoof", "Spoof original service not proven absent")
 	}
 	tun, _, _, _, _, err := h.inspectTUN(ctx, link)
-	if err != nil || tun {
-		return errors.New("Spoof original TUN not proven absent")
+	if err != nil {
+		return fmt.Errorf("Spoof original TUN absence unverified: %w", err)
+	}
+	if tun {
+		return stlerr.New(stlerr.CodeConflict, "spoof_retire", string(link.ID), "spoof", "Spoof original TUN not proven absent")
 	}
 	dir, err := MaterialFile(h.root, link.ID)
 	if err != nil {
@@ -74,7 +81,7 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 	targetInfo, targetErr := os.Lstat(quarantine)
 	if originalErr == nil {
 		if targetErr == nil {
-			return errors.New("Spoof original and quarantine both exist; refusing unsafe cleanup")
+			return stlerr.New(stlerr.CodeConflict, "spoof_retire", string(link.ID), "spoof", "Spoof original and quarantine both exist; refusing unsafe cleanup")
 		}
 		if !errors.Is(targetErr, fs.ErrNotExist) {
 			return errors.New("Spoof retirement quarantine cannot be inspected")
@@ -235,7 +242,7 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 	if receipt.Retired {
 		return nil
 	}
-	return store.Update(ctx, func(s *state.Snapshot) error {
+	err = store.Update(ctx, func(s *state.Snapshot) error {
 		r, ok := s.FindSpoofRemovalReceipt(link.ID)
 		if !ok || r.Link != link {
 			return errors.New("Spoof retirement authorization changed")
@@ -248,6 +255,10 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 		}
 		return errors.New("Spoof retirement receipt missing")
 	})
+	if err != nil {
+		return stlerr.Wrap(stlerr.CodeState, "spoof_retire", string(link.ID), "spoof", "shared retirement receipt publication unverified", err)
+	}
+	return nil
 }
 
 // spoofRetireMarker is an Engine-receipt-derived owned inode written and

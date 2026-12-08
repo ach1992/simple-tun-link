@@ -285,3 +285,32 @@ func TestLocalInventoryMissingInspectionExecutable(t *testing.T) {
 		t.Fatalf("failed executable misclassified as missing: %v", err)
 	}
 }
+
+type sourcePolicyRoutes struct {
+	unboundCalls, boundCalls int
+	peer, local              netip.Addr
+	route                    Route
+	err                      error
+}
+
+func (r *sourcePolicyRoutes) Resolve(context.Context, netip.Addr) (Route, error) {
+	r.unboundCalls++
+	return Route{}, errors.New("unbound route should not determine committed source")
+}
+func (r *sourcePolicyRoutes) ResolveFrom(_ context.Context, peer, local netip.Addr) (Route, error) {
+	r.boundCalls++
+	r.peer, r.local = peer, local
+	return r.route, r.err
+}
+func TestConfiguredUnderlayUsesSavedSourcePolicyWithoutChangingIngress(t *testing.T) {
+	local, peer := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("198.51.100.20")
+	host := &fakeRunner{result: CommandResult{Stdout: []byte(`[{"ifname":"other0","addr_info":[{"family":"inet","local":"203.0.113.2"}]},{"ifname":"ens3","addr_info":[{"family":"inet","local":"192.0.2.11"},{"family":"inet","local":"192.0.2.10"}]}]`)}}
+	for _, dev := range []string{"ens3", "other0"} {
+		r := &sourcePolicyRoutes{route: Route{Source: local, Peer: peer, Device: dev, MTU: 1410}}
+		got, err := ResolveConfiguredUnderlay(context.Background(), r, host, local, peer)
+		if err != nil || r.unboundCalls != 0 || r.boundCalls != 1 || r.local != local || r.peer != peer ||
+			got.Source != local || got.Device != "ens3" || (dev == "ens3" && got.MTU != 1410) || (dev != "ens3" && got.MTU != 0) {
+			t.Fatalf("invalid explicit route/ingress result: %+v %v", got, err)
+		}
+	}
+}

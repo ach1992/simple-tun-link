@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
 	"strconv"
 
@@ -96,20 +95,10 @@ func expectedClaims(link domain.Link) ([]domain.ResourceClaim, error) {
 	// Otherwise two Links with different post-DNAT ports could falsely
 	// collide or a real same-bind collision could be missed.
 	profile := link.Spoof.OuterProtocol
-	bind := link.Spoof.BindIPv4
-	if !bind.IsValid() {
-		bind = link.Underlay.Local
-	}
-	port := link.Spoof.BindPort
-	if port == 0 {
-		port = link.Spoof.ListenPort
-	}
-	primary := netip.AddrPortFrom(bind, port)
-	otherEndpoints, err := domain.ParseSpoofAlternates(link.Spoof.BindAlternates, primary)
+	allEndpoints, err := link.SpoofReceiveBindings()
 	if err != nil {
 		return nil, err
 	}
-	allEndpoints := append([]netip.AddrPort{primary}, otherEndpoints...)
 	for _, ep := range allEndpoints {
 		port := strconv.Itoa(int(ep.Port()))
 		if profile == "" || profile == "udp" || profile == "auto" {

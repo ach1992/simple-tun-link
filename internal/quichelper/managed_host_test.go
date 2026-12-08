@@ -16,16 +16,20 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
 type managedMemoryStore struct {
 	root     string
 	snapshot state.Snapshot
+	loadErr  error
 }
 
-func (s *managedMemoryStore) RootDir() string                              { return s.root }
-func (s *managedMemoryStore) Load(context.Context) (state.Snapshot, error) { return s.snapshot, nil }
+func (s *managedMemoryStore) RootDir() string { return s.root }
+func (s *managedMemoryStore) Load(context.Context) (state.Snapshot, error) {
+	return s.snapshot, s.loadErr
+}
 func (s *managedMemoryStore) Update(_ context.Context, fn func(*state.Snapshot) error) error {
 	return fn(&s.snapshot)
 }
@@ -632,5 +636,52 @@ func TestManagedQUICHelperAdmissionChecksReleasedSocket(t *testing.T) {
 	}
 	if _, err := f.host.StartHelper(ctx, f.link); err == nil || calls != 2 || f.starts != 0 {
 		t.Fatal("start did not independently check socket")
+	}
+}
+
+func TestManagedBeginPreservesSharedAdmissionScope(t *testing.T) {
+	for _, mode := range []string{"state_read", "journal_changed", "parent", "selected", "executable"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newManagedHostFixture(t)
+			_, closeScope := f.beginCommitted(t, "ensure")
+			if err := closeScope(); err != nil {
+				t.Fatal(err)
+			}
+			prior := f.op.Managed.OriginalGeneration
+			ctx := core.WithQUICGeneration(f.context(t), prior)
+			failure := errors.New("fixture private diagnostic")
+			want := stlerr.CodeState
+			switch mode {
+			case "state_read":
+				f.store.loadErr = failure
+			case "journal_changed":
+				f.store.snapshot.QUICCrashOperations = nil
+			case "parent", "selected":
+				code := stlerr.CodeState
+				if mode == "selected" {
+					code = stlerr.CodeConflict
+					want = stlerr.CodeInspect
+				}
+				f.host.ops.material = func(context.Context, string, quic.Plan, uint16, string, string, quic.HelperConfigIdentity, bool) (retainedMaterial, error) {
+					return nil, stlerr.Wrap(code, "quic_identity", "", "wireguard-quic", "fixture rejected original material", failure)
+				}
+			case "executable":
+				f.host.ops.inspectExecutable = func(string) (pinnedexec.Identity, error) { return pinnedexec.Identity{}, failure }
+			}
+			_, release, err := f.host.Begin(ctx, f.link, &prior)
+			if release != nil {
+				release()
+				t.Fatal("failed admission returned a retained scope")
+			}
+			if stlerr.CodeOf(err) != want || f.starts != 0 || f.stops != 0 {
+				t.Fatalf("wrong admission classification: %v", err)
+			}
+			if mode != "journal_changed" && !errors.Is(err, failure) {
+				t.Fatal("initiating cause lost", err)
+			}
+			if strings.Contains(err.Error(), failure.Error()) {
+				t.Fatal("private diagnostic exposed")
+			}
+		})
 	}
 }

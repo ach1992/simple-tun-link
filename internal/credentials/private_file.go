@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,18 @@ import (
 )
 
 const MaxPrivateFileBytes = 1 << 20
+
+// ErrEntryConflict distinguishes a proven missing or incompatible selected
+// entry from I/O, shared parent, and publication errors. The caller owns the
+// scope: failure of a shared parent is NOT a Link-local conflict.
+var ErrEntryConflict = errors.New("protected credential entry differs or is absent")
+
+func EntryOpenError(detail string, err error) error {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+		return fmt.Errorf("%s: %w", detail, ErrEntryConflict)
+	}
+	return fmt.Errorf("%s: %w", detail, err)
+}
 
 func safeChild(name string) bool {
 	return name != "" && name != "." && name != ".." &&
@@ -34,14 +47,17 @@ func OpenOwnedPrivateDir(parent int, name string, create bool) (int, error) {
 	}
 	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, fmt.Errorf("private credential directory unavailable")
+		return -1, EntryOpenError("private credential directory unavailable", err)
 	}
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil ||
-		st.Mode&unix.S_IFMT != unix.S_IFDIR ||
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("private credential directory inspection failed: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR ||
 		st.Uid != uint32(os.Geteuid()) || st.Mode&0o777 != 0o700 {
 		unix.Close(fd)
-		return -1, fmt.Errorf("private credential directory identity or permissions invalid")
+		return -1, fmt.Errorf("private credential directory identity or permissions invalid: %w", ErrEntryConflict)
 	}
 	return fd, nil
 }
@@ -77,16 +93,19 @@ func openCheckedPrivateFile(dirfd int, name string) (*os.File, []byte, error) {
 	}
 	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("protected credential is not readable")
+		return nil, nil, EntryOpenError("protected credential is not readable", err)
 	}
 	f := os.NewFile(uintptr(fd), "protected-credential")
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil ||
-		st.Mode&unix.S_IFMT != unix.S_IFREG ||
+	if err := unix.Fstat(fd, &st); err != nil {
+		f.Close()
+		return nil, nil, fmt.Errorf("credential inode inspection failed: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG ||
 		st.Uid != uint32(os.Geteuid()) || st.Mode&0o777 != 0o600 ||
 		st.Nlink != 1 || st.Size < 1 || st.Size > MaxPrivateFileBytes {
 		f.Close()
-		return nil, nil, fmt.Errorf("credential inode/mode/size invalid")
+		return nil, nil, fmt.Errorf("credential inode/mode/size invalid: %w", ErrEntryConflict)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, MaxPrivateFileBytes+1))
 	if err != nil || len(raw) < 1 || len(raw) > MaxPrivateFileBytes {
