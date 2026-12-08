@@ -66,7 +66,7 @@ func TestWSSStatusAndMenuFivePingUseSameCanonicalActiveDiagnostics(t *testing.T)
 	observation := WSSLinkDiagnostics{SchemaVersion: 1, LinkID: sender.ID,
 		Carrier: "wss-tls", Role: sender.WSS.Role, WSSHelperActive: true,
 		WGIngressGuardActive: true, IfIndex: 33, KernelWireGuardPresent: true,
-		WireGuardHandshakeObserved: true, LastHandshakeUnix: 1700000000, RXBytes: 120, TXBytes: 345}
+		WireGuardHandshakeObserved: true, LastHandshakeUnix: new(int64(1700000000)), RXBytes: new(uint64(120)), TXBytes: new(uint64(345))}
 	opts.wssObserver = func(_ context.Context, _ string, _ linux.BoundedRunner, link domain.Link) (WSSLinkDiagnostics, error) {
 		if link != sender {
 			t.Fatal("WSS identity drifted")
@@ -87,7 +87,7 @@ func TestWSSStatusAndMenuFivePingUseSameCanonicalActiveDiagnostics(t *testing.T)
 	var status linkStatusResponse
 	if code != 0 || statusErr != "" || json.Unmarshal([]byte(statusRaw), &status) != nil ||
 		!status.InterfaceVerified || status.Link.ID != sender.ID || status.Connectivity != "not_measured" ||
-		status.WSSState == nil || !status.WSSState.WSSHelperActive || status.WSSState.RXBytes != 120 ||
+		status.WSSState == nil || !status.WSSState.WSSHelperActive || (status.WSSState.RXBytes == nil || *status.WSSState.RXBytes != 120) ||
 		status.WireGuardState != nil || r.probes != 0 {
 		t.Fatalf("WSS read-only local status failed: code=%d status=%+v error=%q", code, status, statusErr)
 	}
@@ -209,7 +209,7 @@ func TestManagedWSSActualTTYMenuStatusAndConnectionResult(t *testing.T) {
 		}
 		return WSSLinkDiagnostics{SchemaVersion: 1, LinkID: sender.ID, Role: "listen",
 			WSSHelperActive: true, WGIngressGuardActive: true, IfIndex: 33, KernelWireGuardPresent: true,
-			WireGuardHandshakeObserved: true, LastHandshakeUnix: 1700000000, RXBytes: 120, TXBytes: 345}, nil
+			WireGuardHandshakeObserved: true, LastHandshakeUnix: new(int64(1700000000)), RXBytes: new(uint64(120)), TXBytes: new(uint64(345))}, nil
 	}
 	tty, done := startManageTTY(t, opts)
 	tty.expect("Choose a task: ")

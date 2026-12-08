@@ -67,8 +67,8 @@ func (r *readGREProbeRunner) Run(_ context.Context, name string, args ...string)
 	case "ip -json link show dev eth0":
 		return linux.CommandResult{Stdout: []byte(`[{"ifindex":3,"ifname":"eth0","mtu":1500,"flags":["UP"]}]`)}, nil
 	case "ip -4 -json address show dev " + r.name:
-		row := fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":31}]}]`,
-			r.observedIndex, r.name, r.link.Addresses.Local.Addr().String())
+		row := fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"mtu":1400,"flags":["UP"],"addr_info":[{"family":"inet","local":%q,"prefixlen":%d}]}]`,
+			r.observedIndex, r.name, r.link.Addresses.Local.Addr().String(), r.link.Addresses.Local.Bits())
 		return linux.CommandResult{Stdout: []byte(row)}, nil
 	default:
 		if name != "env" {

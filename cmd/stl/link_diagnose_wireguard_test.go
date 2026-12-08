@@ -57,7 +57,7 @@ func fixtureWireGuardDiagnose(t *testing.T) (string, domain.Link, *readWireGuard
 		state: wgbackend.DiagnosticState{
 			Interface: name, IfIndex: 77, LocalPublicKey: link.WireGuard.LocalPublicKey,
 			PeerPublicKey: link.WireGuard.PeerPublicKey, ListenPort: link.WireGuard.ListenPort,
-			LatestHandshakeUnix: 1700000000, RXBytes: 1234, TXBytes: 5678,
+			LatestHandshakeUnix: new(int64(1700000000)), RXBytes: new(uint64(1234)), TXBytes: new(uint64(5678)),
 		},
 	}
 	return root, link, inspector, &readGREProbeRunner{link: link, name: name, observedIndex: 77}
@@ -82,9 +82,9 @@ func TestWireGuardDiagnoseVersionedReadOnlyMeasuredResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	if report.SchemaVersion != 1 || report.LinkID != link.ID || report.Backend != domain.BackendWireGuard ||
-		report.State.RXBytes != 1234 || report.State.TXBytes != 5678 ||
+		(report.State.RXBytes == nil || *report.State.RXBytes != 1234) || (report.State.TXBytes == nil || *report.State.TXBytes != 5678) ||
 		report.State.PeerPublicKey != link.WireGuard.PeerPublicKey ||
-		report.State.LatestHandshakeUnix != 1700000000 || !report.MTU.Verified ||
+		(report.State.LatestHandshakeUnix == nil || *report.State.LatestHandshakeUnix != 1700000000) || !report.MTU.Verified ||
 		report.MTU.SelectedMTU != 1360 || report.MTU.CeilingMTU != 1360 ||
 		!report.Quality.Reachable || report.Quality.PacketsReceived != 5 ||
 		b.capCalls != 1 || b.statusCalls != 1 || runner.probes != 6 {
@@ -132,7 +132,9 @@ func TestWireGuardDiagnoseFailsClosedBeforeProbeOnIdentityOrCapabilityDrift(t *t
 			b.state.PeerPublicKey = b.state.LocalPublicKey
 		}},
 		{"wrong listen port", func(b *readWireGuardDiagnosticBackend, _ *readGREProbeRunner) { b.state.ListenPort++ }},
-		{"invalid handshake timestamp", func(b *readWireGuardDiagnosticBackend, _ *readGREProbeRunner) { b.state.LatestHandshakeUnix = -1 }},
+		{"invalid handshake timestamp", func(b *readWireGuardDiagnosticBackend, _ *readGREProbeRunner) {
+			b.state.LatestHandshakeUnix = new(int64(-1))
+		}},
 		{"interface recycled before probe", func(_ *readWireGuardDiagnosticBackend, p *readGREProbeRunner) { p.observedIndex = 81 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,7 +162,7 @@ func TestWireGuardDiagnoseDoesNotInventManualMTUCeiling(t *testing.T) {
 
 func TestWireGuardDiagnoseUnobservedHandshakeNotClaimed(t *testing.T) {
 	root, link, b, runner := fixtureWireGuardDiagnose(t)
-	b.state.LatestHandshakeUnix = 0
+	b.state.LatestHandshakeUnix = new(int64(0))
 	code, out, _ := runWireGuardDiagnose(t, root, b, runner, link.ID)
 	if code != 0 || !strings.Contains(out, "no handshake observed at pre-probe inspection") {
 		t.Fatalf("unobserved WireGuard handshake was overstated: %d %q", code, out)

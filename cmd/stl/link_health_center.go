@@ -50,8 +50,7 @@ type healthLinkObservation struct {
 	MTU     diagnostics.MTUResult     `json:"mtu"`
 	Quality diagnostics.QualityResult `json:"quality"`
 	// A measured zero is distinct from a backend that did not verify
-	// counters at all. Previously supported GRE/IPIP/WireGuard emit both
-	// fields even when zero; IPsec without a reader omits them.
+	// counters at all. Only verified pairs carry a unit and numeric values.
 	RX                  *uint64 `json:"rx,omitempty"`
 	TX                  *uint64 `json:"tx,omitempty"`
 	CounterUnit         string  `json:"counter_unit,omitempty"`
@@ -380,9 +379,7 @@ func healthFromMeasurement(link domain.Link, measurement linkDiagnostic) healthL
 		rx, tx := measurement.rx, measurement.tx
 		observed.RX, observed.TX, observed.CounterUnit = &rx, &tx, measurement.counterUnit
 	}
-	if measurement.handshakeUTC > 0 {
-		observed.LatestHandshakeUnix = &measurement.handshakeUTC
-	}
+	observed.LatestHandshakeUnix = measurement.handshakeUTC
 	switch {
 	case measurement.quality.Status == diagnostics.QualityMeasured && measurement.quality.Reachable:
 		next := "No automatic action; use per-Link diagnosis for counters and detailed PMTU/quality evidence."

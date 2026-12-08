@@ -1,7 +1,9 @@
 package linux
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -73,4 +75,56 @@ func (c InterfaceCounters) PacketSummary() string {
 		return "packet counters not measured"
 	}
 	return fmt.Sprintf("RX %d packets / TX %d packets", rx, tx)
+}
+
+// SupplementaryReadInterruption separates operation cancellation from
+// an individually timed-out optional subprocess while the caller remains
+// active. Other explicit interruptions are not treated as missing telemetry.
+// Required verification must still succeed under the original context.
+func SupplementaryReadInterruption(ctx context.Context, err error) error {
+	if interrupted := ctx.Err(); interrupted != nil {
+		return interrupted
+	}
+	var command *CommandError
+	if errors.As(err, &command) && command.TimedOut && errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
+// ObserveLinkCounters separates optional acquisition from required identity.
+// On an unavailable command, retain the verified identity only after the
+// caller's canonical verifier independently confirms the same instance.
+// A successful but contradictory inventory is never treated as unavailable.
+func ObserveLinkCounters(ctx context.Context, runner Runner, binary, statsFlag, name string, ifindex int, revalidate func() error) (InterfaceCounters, error) {
+	result, err := runner.Run(ctx, binary, statsFlag, "-json", "link", "show", "dev", name)
+	if interrupted := SupplementaryReadInterruption(ctx, err); interrupted != nil {
+		return InterfaceCounters{}, interrupted
+	}
+	if err == nil {
+		return ParseLinkCounters(result.Stdout, name, ifindex)
+	}
+	if err := revalidate(); err != nil {
+		return InterfaceCounters{}, err
+	}
+	return InterfaceCounters{}, ctx.Err()
+}
+
+// BytePair and ByteSummary are shared by native and managed WireGuard
+// projections. Neither an incomplete pair nor a failed observation is zero.
+func (c InterfaceCounters) BytePair() (uint64, uint64, bool) {
+	if c.RXBytes == nil || c.TXBytes == nil {
+		return 0, 0, false
+	}
+	return *c.RXBytes, *c.TXBytes, true
+}
+func (c InterfaceCounters) ByteSummary() string {
+	rx, tx, ok := c.BytePair()
+	if !ok {
+		return "byte counters not measured"
+	}
+	return fmt.Sprintf("RX %d bytes / TX %d bytes", rx, tx)
 }

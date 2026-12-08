@@ -48,32 +48,46 @@ func (b *Backend) Capability(ctx context.Context, link domain.Link) (linux.Capab
 	return linux.CapabilityStatus{Available: true}, nil
 }
 
-func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (DiagnosticState, error) {
+func (b *Backend) inspectOperational(ctx context.Context, link domain.Link) (observedLink, error) {
 	observed, err := b.Inspect(ctx, link)
 	if err != nil {
-		return DiagnosticState{}, linux.FOUInventoryDiagnosticError(link, err)
+		return observedLink{}, linux.FOUInventoryDiagnosticError(link, err)
 	}
 	obs := observed.(observation)
 	state := obs.Target
 	name, err := InterfaceName(link.ID)
 	if err != nil {
-		return DiagnosticState{}, err
+		return observedLink{}, err
 	}
 	if !state.matches(link, name) {
-		return DiagnosticState{}, fmt.Errorf("IPIP Link is not in the requested operational state")
+		return observedLink{}, fmt.Errorf("IPIP Link is not in the requested operational state")
 	}
 	port, err := UDPPort(link)
 	if err != nil {
-		return DiagnosticState{}, err
+		return observedLink{}, err
 	}
 	if err := linux.VerifyObservedFOUReceiveMapping(ctx, link, b.routes, b.runner, obs.Mappings, port, ipipProtocol); err != nil {
+		return observedLink{}, err
+	}
+	return state, ctx.Err()
+}
+
+func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (DiagnosticState, error) {
+	state, err := b.inspectOperational(ctx, link)
+	if err != nil {
 		return DiagnosticState{}, err
 	}
-	result, err := b.runner.Run(ctx, b.ipBinary, "-s", "-json", "link", "show", "dev", name)
-	if err != nil {
-		return DiagnosticState{}, fmt.Errorf("read IPIP counters: %w", err)
-	}
-	counters, err := linux.ParseLinkCounters(result.Stdout, name, state.IfIndex)
+	name := state.Name
+	counters, err := linux.ObserveLinkCounters(ctx, b.runner, b.ipBinary, "-s", name, state.IfIndex, func() error {
+		current, err := b.inspectOperational(ctx, link)
+		if err != nil {
+			return err
+		}
+		if current.IfIndex != state.IfIndex {
+			return fmt.Errorf("IPIP interface changed during counter observation")
+		}
+		return nil
+	})
 	if err != nil {
 		return DiagnosticState{}, err
 	}

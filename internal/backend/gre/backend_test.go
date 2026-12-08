@@ -39,6 +39,8 @@ func testLink() domain.Link {
 }
 
 type fakeRunner struct {
+	requiredReadError        error
+	counterRead              func() (linux.CommandResult, error)
 	failFOUDeleteAfterEffect bool
 	failFOUInventory         bool
 	failCreateBefore         string
@@ -57,6 +59,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 	r.commands = append(r.commands, strings.Join(append([]string{name}, args...), " "))
 	joined := strings.Join(args, " ")
 	if r.failCreateBefore != "" && strings.HasPrefix(joined, r.failCreateBefore) {
+		if r.requiredReadError != nil {
+			return linux.CommandResult{}, r.requiredReadError
+		}
 		return linux.CommandResult{}, errors.New("injected pre-effect creation failure")
 	}
 	switch {
@@ -110,6 +115,9 @@ func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (linux.
 		raw, _ := json.Marshal(rows)
 		return linux.CommandResult{Stdout: raw}, nil
 	case strings.HasPrefix(joined, "-s -json link show dev "):
+		if r.counterRead != nil {
+			return r.counterRead()
+		}
 		raw := fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"stats64":{"rx":{"packets":0,"bytes":0,"errors":0},"tx":{"packets":7,"bytes":1024,"errors":0}}}]`, r.state.IfIndex, r.state.Name)
 		return linux.CommandResult{Stdout: []byte(raw)}, nil
 

@@ -53,7 +53,7 @@ func trustedWSSObservation(ctx context.Context, link domain.Link, options runtim
 	} else {
 		observed, err = observeWSSLink(ctx, link, selectReadBackend(&options, link.Backend))
 	}
-	if err != nil || !observed.KernelWireGuardPresent || observed.IfIndex <= 0 || observed.LastHandshakeUnix < 0 || observed.LastHandshakeUnix > time.Now().Add(5*time.Minute).Unix() {
+	if err != nil || !observed.KernelWireGuardPresent || observed.IfIndex <= 0 || (observed.LastHandshakeUnix != nil && (*observed.LastHandshakeUnix < 0 || *observed.LastHandshakeUnix > time.Now().Add(5*time.Minute).Unix())) {
 		return WSSLinkDiagnostics{}, nil, stlerr.New(stlerr.CodeInspect, "wss_health", string(link.ID), "", "original WSS helper/guard/WireGuard identity unverified")
 	}
 	return observed, runner, nil
@@ -77,7 +77,5 @@ func inspectWSSQuality(ctx context.Context, link domain.Link, options runtimeOpt
 	if err != nil {
 		return linkDiagnostic{}, stlerr.Wrap(stlerr.CodeInspect, "wss_health", string(link.ID), "", "WSS private peer quality observation unverified", err)
 	}
-	return linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality,
-		rx: observed.RXBytes, tx: observed.TXBytes, counterUnit: "bytes",
-		handshakeUTC: observed.LastHandshakeUnix}, nil
+	return wireGuardHealthProjection(linkDiagnostic{report: report, interfaceIndex: observed.IfIndex, mtu: report.MTU, quality: report.Quality}, observed.RXBytes, observed.TXBytes, observed.LastHandshakeUnix), nil
 }

@@ -873,7 +873,11 @@ verification. For GRE/IPIP FOU/GUE, the backend state includes
 Failures report `fou_receive_mapping_missing`, `fou_receive_mapping_conflict`,
 or `fou_receive_mapping_unverified`; the administrative interface may still
 be up. GRE/IPIP/L2TPv3 omit unobserved optional counters rather than reporting
-false zeros. WSS/QUIC private-route evidence is bound to the observed
+false zeros, including failed supplementary acquisitions when required
+runtime reinspection succeeds. WireGuard/WSS/QUIC similarly omit unavailable
+public handshake/transfer values; measured values keep their numeric types.
+Contradictory identity or failed/interrupted required verification is an
+inspection failure, not optional telemetry. WSS/QUIC private-route evidence is bound to the observed
 original interface index. This allows consumers to recognize interrupted transitions
 without treating a failed status as healthy or launching peer probes.
 For Spoof, an observed `local_activation.state: up` is based on the

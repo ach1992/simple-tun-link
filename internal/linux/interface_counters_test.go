@@ -1,7 +1,9 @@
 package linux
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -44,5 +46,33 @@ func TestLinkCountersPreserveUnknownAndMeasuredZero(t *testing.T) {
 		if _, err := ParseLinkCounters([]byte(raw), "test0", 7); err == nil {
 			t.Fatalf("accepted incorrect identity %s", raw)
 		}
+	}
+}
+
+// A command-local timeout is optional only if the operation remains active
+// and the required same-instance witness is independently re-established.
+func TestOptionalCounterTimeoutAndRevalidation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	commandTimeout := &CommandError{Command: "ip", TimedOut: true, Canceled: true, cause: context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantInterrupted bool
+	}{
+		{"unavailable", errors.New("read unavailable"), false},
+		{"local subprocess timeout", commandTimeout, false},
+		{"unattributed deadline", context.DeadlineExceeded, true},
+		{"canceled", context.Canceled, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SupplementaryReadInterruption(ctx, tc.err); (got != nil) != tc.wantInterrupted {
+				t.Fatalf("wrong interruption classification: %v", got)
+			}
+		})
+	}
+	cancel()
+	if err := SupplementaryReadInterruption(ctx, commandTimeout); !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller cancellation lost: %v", err)
 	}
 }

@@ -84,7 +84,7 @@ func fixtureHealthCenter(t *testing.T) (string, []backend.Backend, *healthRunner
 		&readWireGuardDiagnosticBackend{capability: linux.CapabilityStatus{Available: true}, state: wgbackend.DiagnosticState{
 			Interface: wgName, IfIndex: 77, LocalPublicKey: wg.WireGuard.LocalPublicKey,
 			PeerPublicKey: wg.WireGuard.PeerPublicKey, ListenPort: wg.WireGuard.ListenPort,
-			LatestHandshakeUnix: 1700000000, RXBytes: 41, TXBytes: 42}},
+			LatestHandshakeUnix: new(int64(1700000000)), RXBytes: new(uint64(41)), TXBytes: new(uint64(42))}},
 	}
 	probe := &healthRunner{links: map[string]domain.Link{greName: gre, ipipName: ipip, wgName: wg}, probes: make(map[string]int)}
 	return root, implementations, probe, []domain.Link{gre, ipip, wg, ipsec}

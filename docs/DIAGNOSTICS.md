@@ -23,7 +23,20 @@ syntax see [CLI.md](CLI.md); for changing a saved Link see the
   decoder. A missing, null or invalid optional metric is omitted, while a
   measured zero remains zero. Neither the absence of counters nor their
   presence proves peer reachability. A contradictory interface identity
-  invalidates the observation.
+  invalidates the observation. If the supplementary statistics command
+  fails, STL repeats the canonical backend runtime inspection and retains
+  local evidence only for the same verified instance; counters stay unknown.
+  A command-local timeout can be unavailable telemetry while the overall
+  observation remains active.
+  Cancellation, interruption or failed required verification cannot be
+  converted into a successful observation.
+- WireGuard, WSS and QUIC: public handshake/transfer observations are
+  independently optional. Missing values are omitted; measured numeric
+  zero stays zero. A failed supplementary read does not defeat verified
+  original identity when canonical reinspection succeeds. A conflicting
+  peer row or changed/unverified original still invalidates the observation.
+  Managed helper/guard readiness and the selected private route remain
+  separate from these metrics.
 - `link diagnose <id>`: bounded probes **to the peer Link Address**
   and observed quality/MTU data, not a durable health guarantee.
 - `link diagnose --all [--timeout 10m] [--parallel <positive-count>] [--json]`: one

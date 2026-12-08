@@ -314,7 +314,7 @@ func (wireguardImportFake) DiagnosticState(_ context.Context, link domain.Link) 
 	}
 	return wireguard.DiagnosticState{Interface: name, IfIndex: 82, LocalPublicKey: link.WireGuard.LocalPublicKey,
 		PeerPublicKey: link.WireGuard.PeerPublicKey, ListenPort: link.WireGuard.ListenPort,
-		LatestHandshakeUnix: 1700000000, RXBytes: 128, TXBytes: 256}, nil
+		LatestHandshakeUnix: new(int64(1700000000)), RXBytes: new(uint64(128)), TXBytes: new(uint64(256))}, nil
 }
 
 func TestWireGuardV3ImportProtectedIdempotentAndRedacted(t *testing.T) {
@@ -374,7 +374,7 @@ func TestWireGuardV3ImportProtectedIdempotentAndRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if statusCode != 0 || statusErr.Len() != 0 || !status.InterfaceVerified || status.Connectivity != "not_measured" ||
-		status.WireGuardState == nil || status.WireGuardState.RXBytes != 128 ||
+		status.WireGuardState == nil || (status.WireGuardState.RXBytes == nil || *status.WireGuardState.RXBytes != 128) ||
 		status.GREState != nil || status.IPIPState != nil ||
 		strings.Contains(statusOut.String(), receiverKey) || strings.Contains(statusOut.String(), url) {
 		t.Fatalf("WireGuard status leaked or lost backend projection: code=%d status=%+v", statusCode, status)

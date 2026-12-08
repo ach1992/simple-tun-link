@@ -9,6 +9,7 @@ import (
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -24,9 +25,9 @@ type WSSLinkDiagnostics struct {
 	IfIndex                    int           `json:"ifindex,omitempty"`
 	KernelWireGuardPresent     bool          `json:"kernel_wireguard_present"`
 	WireGuardHandshakeObserved bool          `json:"wireguard_handshake_observed"`
-	LastHandshakeUnix          int64         `json:"last_handshake_unix,omitempty"`
-	RXBytes                    uint64        `json:"rx_bytes"`
-	TXBytes                    uint64        `json:"tx_bytes"`
+	LastHandshakeUnix          *int64        `json:"last_handshake_unix,omitempty"`
+	RXBytes                    *uint64       `json:"rx_bytes,omitempty"`
+	TXBytes                    *uint64       `json:"tx_bytes,omitempty"`
 	AuthenticationObservation  string        `json:"authentication_observation"`
 	TrafficObservation         string        `json:"traffic_observation"`
 }
@@ -46,15 +47,15 @@ func observeWSSLink(ctx context.Context, link domain.Link, selected core.Backend
 	}
 	d.IfIndex, d.KernelWireGuardPresent = observed.IfIndex, observed.KernelPresent
 	d.WGIngressGuardActive, d.WSSHelperActive = observed.GuardActive, observed.HelperActive
-	if !observed.KernelPresent || observed.RXBytes == nil || observed.TXBytes == nil {
-		return d, fmt.Errorf("original WSS WireGuard counters unverified")
+	if !observed.KernelPresent {
+		return d, fmt.Errorf("original WSS WireGuard identity unverified")
 	}
-	d.LastHandshakeUnix, d.RXBytes, d.TXBytes = observed.LatestHandshakeUnix, *observed.RXBytes, *observed.TXBytes
-	d.WireGuardHandshakeObserved = d.LastHandshakeUnix > 0
+	d.LastHandshakeUnix, d.RXBytes, d.TXBytes = observed.LatestHandshakeUnix, observed.RXBytes, observed.TXBytes
+	d.WireGuardHandshakeObserved = d.LastHandshakeUnix != nil && *d.LastHandshakeUnix > 0
 	if d.WireGuardHandshakeObserved {
 		d.AuthenticationObservation = "kernel WireGuard peer authenticated; WSS TLS and bearer not individually attested"
 	}
-	if d.RXBytes > 0 && d.TXBytes > 0 {
+	if d.RXBytes != nil && d.TXBytes != nil && *d.RXBytes > 0 && *d.TXBytes > 0 {
 		d.TrafficObservation = "kernel WireGuard RX/TX bytes observed; application traffic not tested by this command"
 	}
 	return d, nil
@@ -118,9 +119,14 @@ func linkWSSDiagnoseCommand(args []string, out, errOut io.Writer, opts *runtimeO
 		fmt.Fprintf(out, "WSS Link %s (%s)\n", id, details.Role)
 		fmt.Fprintf(out, "Helper active: %t, scoped WG ingress guard active: %t, kernel WG present: %t\n",
 			details.WSSHelperActive, details.WGIngressGuardActive, details.KernelWireGuardPresent)
-		fmt.Fprintf(out, "Kernel WG handshake observed: %t, last Unix timestamp: %d\n",
-			details.WireGuardHandshakeObserved, details.LastHandshakeUnix)
-		fmt.Fprintf(out, "WireGuard counters: RX %d bytes, TX %d bytes\n", details.RXBytes, details.TXBytes)
+		fmt.Fprintf(out, "Kernel WG handshake observed: %t", details.WireGuardHandshakeObserved)
+		if details.LastHandshakeUnix != nil {
+			fmt.Fprintf(out, ", last Unix timestamp: %d", *details.LastHandshakeUnix)
+		} else {
+			fmt.Fprint(out, ", timestamp unavailable")
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "WireGuard counters:", (linux.InterfaceCounters{RXBytes: details.RXBytes, TXBytes: details.TXBytes}).ByteSummary())
 		fmt.Fprintf(out, "Authentication evidence: %s; traffic evidence: %s\n",
 			details.AuthenticationObservation, details.TrafficObservation)
 		fmt.Fprintln(out, "Helper active does not prove WSS authentication or actual application delivery; run explicit connectivity tests.")

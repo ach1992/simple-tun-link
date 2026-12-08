@@ -100,6 +100,8 @@ func TestIdentityPairingAndValidation(t *testing.T) {
 }
 
 type fakeKernel struct {
+	requiredReadError error
+	counterRead       func() (linux.CommandResult, error)
 	link              domain.Link
 	id                identity
 	tunnels           []tunnel
@@ -177,6 +179,9 @@ func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 		return linux.CommandResult{}, errors.New("injected transient inspection failure")
 	}
 	if h.fail != "" && strings.Contains(joined, h.fail) {
+		if h.requiredReadError != nil {
+			return linux.CommandResult{}, h.requiredReadError
+		}
 		return linux.CommandResult{}, errors.New("injected command failure")
 	}
 	encode := func(v any) (linux.CommandResult, error) {
@@ -211,6 +216,9 @@ func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 	case strings.HasPrefix(joined, "-json neigh show dev "):
 		return encode(h.neigh)
 	case strings.HasPrefix(joined, "-statistics -json link show dev "):
+		if h.counterRead != nil {
+			return h.counterRead()
+		}
 		return encode([]map[string]any{{"ifindex": h.ifc.IfIndex, "ifname": h.ifc.IfName, "stats64": map[string]any{
 			"rx": map[string]any{"packets": uint64(5), "bytes": uint64(1024), "errors": uint64(0)},
 			"tx": map[string]any{"packets": uint64(7), "bytes": uint64(2048), "errors": uint64(0)},
@@ -530,5 +538,66 @@ func TestL2TPv3RemoveOwnedTunnelWithoutUnderlayRoute(t *testing.T) {
 	}
 	if fw.active || k.ifc != nil || len(k.tunnels) != 0 || len(k.sessions) != 0 {
 		t.Fatal("L2TPv3 owned resources remained")
+	}
+}
+
+func TestOptionalCounterAcquisitionRevalidatesRuntime(t *testing.T) {
+	for _, scenario := range []string{"unavailable", "zero", "contradiction", "replaced", "required unavailable", "neighbor missing", "canceled", "interrupted", "interrupted revalidation"} {
+		t.Run(scenario, func(t *testing.T) {
+			l := testLink()
+			k := newFakeKernel(t, l)
+			b := testBackend(t, l, k, &fakeFirewall{}, fakeCollisions{})
+			if _, _, err := exercise(t, b, core.Request{Operation: core.OperationEnsure, Link: l}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			index := k.ifc.IfIndex
+			k.counterRead = func() (linux.CommandResult, error) {
+				switch scenario {
+				case "zero", "contradiction":
+					i := index
+					if scenario == "contradiction" {
+						i++
+					}
+					return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"stats64":{"rx":{"packets":0},"tx":{"packets":0}}}]`, i, k.ifc.IfName))}, nil
+				case "replaced":
+					k.ifc.IfIndex++
+				case "required unavailable":
+					k.fail = "-json l2tp show tunnel"
+				case "neighbor missing":
+					k.neigh = nil
+				case "canceled":
+					cancel()
+				case "interrupted":
+					return linux.CommandResult{}, context.DeadlineExceeded
+				case "interrupted revalidation":
+					k.fail = "-json l2tp show tunnel"
+					k.requiredReadError = context.DeadlineExceeded
+				}
+				return linux.CommandResult{}, errors.New("injected supplementary statistics failure")
+			}
+			writes := len(k.adminWrites)
+			got, err := b.DiagnosticState(ctx, l)
+			switch scenario {
+			case "unavailable", "zero":
+				if err != nil || got.IfIndex != index {
+					t.Fatalf("verified runtime discarded: %+v %v", got, err)
+				}
+				if scenario == "unavailable" && (got.RXPackets != nil || got.TXPackets != nil) {
+					t.Fatal("invented statistics")
+				}
+				if scenario == "zero" && (got.RXPackets == nil || *got.RXPackets != 0 || got.TXPackets == nil || *got.TXPackets != 0) {
+					t.Fatal("measured zero lost")
+				}
+			default:
+				if err == nil || got.IfIndex != 0 {
+					t.Fatalf("unverified runtime accepted: %+v %v", got, err)
+				}
+			}
+			if len(k.adminWrites) != writes {
+				t.Fatal("diagnostic mutated runtime")
+			}
+		})
 	}
 }

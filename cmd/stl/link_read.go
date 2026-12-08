@@ -652,8 +652,8 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 				return 1
 			}
 		} else {
-			fmt.Fprintf(stdout, "Link %s: managed WSS WireGuard interface %s verified; helper=%t guard=%t handshake=%t, RX=%d TX=%d bytes (connectivity not measured)\n",
-				id, iface, observed.WSSHelperActive, observed.WGIngressGuardActive, observed.WireGuardHandshakeObserved, observed.RXBytes, observed.TXBytes)
+			fmt.Fprintf(stdout, "Link %s: managed WSS WireGuard interface %s verified; helper=%t guard=%t handshake=%t, %s (connectivity not measured)\n",
+				id, iface, observed.WSSHelperActive, observed.WGIngressGuardActive, observed.WireGuardHandshakeObserved, (linux.InterfaceCounters{RXBytes: observed.RXBytes, TXBytes: observed.TXBytes}).ByteSummary())
 			fmt.Fprintln(stdout, "TX Queue:", queue.Summary())
 		}
 		return 0
@@ -792,8 +792,11 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		response.WireGuardState = &measured
 		response.LocalActivation = &backend.LocalActivation{State: "up", IfIndex: measured.IfIndex}
 		interfaceName, kindLabel = measured.Interface, "WireGuard"
-		rxPackets, txPackets = measured.RXBytes, measured.TXBytes
+		rxPackets, txPackets, packetPair = (linux.InterfaceCounters{RXBytes: measured.RXBytes, TXBytes: measured.TXBytes}).BytePair()
 		counterUnit = "bytes"
+		if !packetPair {
+			counterUnit = ""
+		}
 	default:
 		return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeUnsupported, "link_status", "live status is unavailable for this backend")
 	}
@@ -818,7 +821,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		return 0
 	}
 	if counterUnit == "" {
-		fmt.Fprintf(stdout, "Link %s: %s/%s interface verified on %s; connectivity not measured (packet counters not measured)\n", id, kindLabel, record.Desired.Encapsulation, interfaceName)
+		fmt.Fprintf(stdout, "Link %s: %s/%s interface verified on %s; connectivity not measured (counters not measured)\n", id, kindLabel, record.Desired.Encapsulation, interfaceName)
 		return 0
 	}
 	fmt.Fprintf(stdout, "Link %s: %s/%s interface verified on %s; connectivity not measured (RX %d %s, TX %d %s)\n",

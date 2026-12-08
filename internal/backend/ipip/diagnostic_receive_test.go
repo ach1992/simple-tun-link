@@ -3,6 +3,7 @@ package ipip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -133,4 +134,92 @@ func TestDiagnosticExactReceiveMapping(t *testing.T) {
 func mutateReceiver(m linux.FOUMapping, edit func(*linux.FOUMapping)) linux.FOUMapping {
 	edit(&m)
 	return m
+}
+
+func TestOptionalCounterAcquisitionRevalidatesRuntime(t *testing.T) {
+	for _, mode := range []domain.Encapsulation{domain.EncapNative, domain.EncapFOU, domain.EncapGUE} {
+		for _, scenario := range []string{"unavailable", "zero", "contradiction", "replaced", "required unavailable", "receiver missing", "canceled", "counter interrupted", "interrupted revalidation"} {
+			if mode == domain.EncapNative && scenario == "receiver missing" {
+				continue
+			}
+			t.Run(string(mode)+"/"+scenario, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				link := testLink()
+				link.Encapsulation = mode
+				if mode != domain.EncapNative {
+					link.IPIP.UDPPort = 65535
+				}
+				name, _ := InterfaceName(link.ID)
+				r, fw := &fakeRunner{link: link, name: name}, &fakeFirewall{}
+				b := newTestBackend(t, r, fw, fakeCollisions{})
+				req := core.Request{Operation: core.OperationEnsure, Link: link}
+				obs, err := b.Inspect(ctx, link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := b.Plan(ctx, req, obs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = b.Validate(ctx, req, obs, p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = b.Apply(ctx, req, obs, p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = b.Verify(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				index := r.state.IfIndex
+				r.counterRead = func() (linux.CommandResult, error) {
+					switch scenario {
+					case "zero", "contradiction":
+						i := index
+						if scenario == "contradiction" {
+							i++
+						}
+						return linux.CommandResult{Stdout: []byte(fmt.Sprintf(`[{"ifindex":%d,"ifname":%q,"stats64":{"rx":{"packets":0},"tx":{"packets":0}}}]`, i, name))}, nil
+					case "replaced":
+						r.state.IfIndex++
+					case "required unavailable":
+						r.failCreateBefore = "-details -json link show type"
+					case "receiver missing":
+						r.mappings = nil
+					case "canceled":
+						cancel()
+					case "counter interrupted":
+						return linux.CommandResult{}, context.DeadlineExceeded
+					case "interrupted revalidation":
+						r.failCreateBefore = "-details -json link show type"
+						r.requiredReadError = context.DeadlineExceeded
+					}
+					return linux.CommandResult{}, errors.New("injected supplementary statistics failure")
+				}
+				r.commands = nil
+				got, err := b.DiagnosticState(ctx, link)
+				switch scenario {
+				case "unavailable", "zero":
+					if err != nil || got.IfIndex != index || got.ReceiveMappingVerified != (mode != domain.EncapNative) {
+						t.Fatalf("verified runtime discarded: %+v %v", got, err)
+					}
+					if scenario == "unavailable" && (got.RXPackets != nil || got.TXPackets != nil) {
+						t.Fatal("invented statistics")
+					}
+					if scenario == "zero" && (got.RXPackets == nil || *got.RXPackets != 0 || got.TXPackets == nil || *got.TXPackets != 0) {
+						t.Fatal("measured zero lost")
+					}
+				default:
+					if err == nil || got.IfIndex != 0 {
+						t.Fatalf("unverified runtime accepted: %+v %v", got, err)
+					}
+				}
+				for _, cmd := range r.commands {
+					if strings.Contains(cmd, " link set ") || strings.Contains(cmd, " fou add ") || strings.Contains(cmd, " fou del ") {
+						t.Fatalf("unexpected effect %s", cmd)
+					}
+				}
+			})
+		}
+	}
 }

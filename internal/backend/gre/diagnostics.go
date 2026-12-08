@@ -47,28 +47,42 @@ func (b *Backend) Capability(ctx context.Context, link domain.Link) (linux.Capab
 	return linux.CapabilityStatus{Available: true}, nil
 }
 
-func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (DiagnosticState, error) {
+func (b *Backend) inspectOperational(ctx context.Context, link domain.Link) (observedLink, error) {
 	observed, err := b.Inspect(ctx, link)
 	if err != nil {
-		return DiagnosticState{}, linux.FOUInventoryDiagnosticError(link, err)
+		return observedLink{}, linux.FOUInventoryDiagnosticError(link, err)
 	}
 	obs := observed.(observation)
 	state := obs.Target
 	name, err := InterfaceName(link.ID)
 	if err != nil {
-		return DiagnosticState{}, err
+		return observedLink{}, err
 	}
 	if !state.matches(link, name) {
-		return DiagnosticState{}, fmt.Errorf("GRE Link is not in the requested operational state")
+		return observedLink{}, fmt.Errorf("GRE Link is not in the requested operational state")
 	}
 	if err := linux.VerifyObservedFOUReceiveMapping(ctx, link, b.routes, b.runner, obs.Mappings, link.GRE.UDPPort, greProtocol); err != nil {
+		return observedLink{}, err
+	}
+	return state, ctx.Err()
+}
+
+func (b *Backend) DiagnosticState(ctx context.Context, link domain.Link) (DiagnosticState, error) {
+	state, err := b.inspectOperational(ctx, link)
+	if err != nil {
 		return DiagnosticState{}, err
 	}
-	result, err := b.runner.Run(ctx, b.ipBinary, "-s", "-json", "link", "show", "dev", name)
-	if err != nil {
-		return DiagnosticState{}, fmt.Errorf("read GRE counters: %w", err)
-	}
-	counters, err := linux.ParseLinkCounters(result.Stdout, name, state.IfIndex)
+	name := state.Name
+	counters, err := linux.ObserveLinkCounters(ctx, b.runner, b.ipBinary, "-s", name, state.IfIndex, func() error {
+		current, err := b.inspectOperational(ctx, link)
+		if err != nil {
+			return err
+		}
+		if current.IfIndex != state.IfIndex {
+			return fmt.Errorf("GRE interface changed during counter observation")
+		}
+		return nil
+	})
 	if err != nil {
 		return DiagnosticState{}, err
 	}
