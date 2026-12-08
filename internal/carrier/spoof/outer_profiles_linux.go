@@ -130,6 +130,7 @@ type MultiProfileReceiver struct {
 	packets  chan receivedProfileFrame
 	stop     chan struct{}
 	once     sync.Once
+	closeErr error
 	wg       sync.WaitGroup
 }
 
@@ -167,6 +168,11 @@ func OpenMultiProfileReceiver(local netip.AddrPort, device string) (*MultiProfil
 	if len(r.parts) == 0 {
 		return nil, fmt.Errorf("no STL Spoof receive profiles available: %v", r.failed)
 	}
+	r.startReaders()
+	return r, nil
+}
+
+func (r *MultiProfileReceiver) startReaders() {
 	for _, part := range r.parts {
 		r.wg.Add(1)
 		go func(part ProfileFrameReceiver) {
@@ -178,7 +184,13 @@ func OpenMultiProfileReceiver(local netip.AddrPort, device string) (*MultiProfil
 					return
 				default:
 				}
-				_ = part.SetReadDeadline(time.Now().Add(350 * time.Millisecond))
+				if err := part.SetReadDeadline(time.Now().Add(350 * time.Millisecond)); err != nil {
+					select {
+					case r.packets <- receivedProfileFrame{err: fmt.Errorf("Spoof profile receiver deadline: %w", err)}:
+					case <-r.stop:
+					}
+					return
+				}
 				n, source, profile, err := part.ReadProfileFrame(buf)
 				if err != nil {
 					if e, ok := err.(net.Error); ok && e.Timeout() {
@@ -202,7 +214,6 @@ func OpenMultiProfileReceiver(local netip.AddrPort, device string) (*MultiProfil
 			}
 		}(part)
 	}
-	return r, nil
 }
 func (r *MultiProfileReceiver) AvailableProfiles() []string {
 	names := append([]string(nil), r.opened...)
@@ -257,14 +268,19 @@ func (r *MultiProfileReceiver) ReadProfileFrame(p []byte) (int, netip.AddrPort, 
 	}
 }
 func (r *MultiProfileReceiver) Close() error {
-	r.once.Do(func() { close(r.stop); r.wg.Wait() })
-	var first error
-	for _, p := range r.parts {
-		if err := p.Close(); err != nil && first == nil {
-			first = err
+	r.once.Do(func() {
+		close(r.stop)
+		// Keep child descriptor ownership with its reader until the
+		// bounded read returns. Serialize the entire cleanup, not just
+		// cancellation, for repeated or concurrent Close calls.
+		r.wg.Wait()
+		for _, p := range r.parts {
+			if err := p.Close(); err != nil && r.closeErr == nil {
+				r.closeErr = err
+			}
 		}
-	}
-	return first
+	})
+	return r.closeErr
 }
 
 func (r *udpFrameReceiver) ReadProfileFrame(p []byte) (int, netip.AddrPort, string, error) {

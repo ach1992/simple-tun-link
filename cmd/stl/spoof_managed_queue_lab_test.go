@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -687,6 +688,88 @@ func TestSpoofManagedLocalQueueLab(t *testing.T) {
 	}
 	if observe(b) != sibling || queue(sibling) != siblingQueue || mtu(sibling) != siblingMTU {
 		t.Fatal("selected removal affected sibling")
+	}
+	// The receiver shutdown fix must reach the real canonical helper
+	// lifecycle with multiple local endpoints, not just socket fixtures.
+	// Reuse the same isolated veth and empty inventory; no carrier traffic.
+	for i, profile := range []string{"gre", "icmp", "auto"} {
+		multiID, err := domain.NewLinkID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := seedSpoofLocalLink(t, ctx, engine, multiID, source, i+3, domain.MTUPolicy{Mode: domain.MTUAuto}, func(l *domain.Link) {
+			l.Spoof.OuterProtocol = profile
+			if profile != "auto" {
+				l.Encapsulation = domain.EncapNative
+			}
+			l.Spoof.IngressInterface = localIF
+			l.Spoof.BindAlternates = net.JoinHostPort(l.Underlay.Local.String(), strconv.Itoa(48403+i))
+		})
+		t.Cleanup(func() {
+			if t.Failed() {
+				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, err := host.Stop(c, l); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		original := record(l.ID)
+		endpoints, err := l.SpoofReceiveBindings()
+		if err != nil || len(endpoints) != 2 {
+			t.Fatalf("multi-endpoint fixture: %v %v", endpoints, err)
+		}
+		verifyMulti := func(previous spoofbackend.HostObservation) spoofbackend.HostObservation {
+			t.Helper()
+			h := observe(l)
+			r := waitReport(l, h, time.Time{})
+			if previous.HelperPID != 0 && (h.HelperInvocationID == previous.HelperInvocationID || h.InterfaceIndex == previous.InterfaceIndex) {
+				t.Fatal("multi-endpoint lifecycle did not recreate the selected runtime")
+			}
+			for _, ep := range endpoints {
+				required := []string{profile}
+				if profile == "auto" {
+					required = []string{"udp", "gre", "icmp"}
+				}
+				for _, p := range required {
+					if !slices.Contains(r.ActiveReceiveProfiles, ep.String()+"/"+p) {
+						t.Fatalf("missing recreated listener %s/%s", ep, p)
+					}
+				}
+			}
+			current := record(l.ID)
+			if current.Desired != original.Desired || current.ProviderIdentity.Incarnation != original.ProviderIdentity.Incarnation ||
+				!reflect.DeepEqual(current.OwnedResources, original.OwnedResources) ||
+				!reflect.DeepEqual(record(b.ID), bSaved) || observe(b) != sibling {
+				t.Fatal("multi-endpoint lifecycle changed selected identity or independent sibling")
+			}
+			return h
+		}
+		previous := verifyMulti(spoofbackend.HostObservation{})
+		for _, action := range []string{"pause", "resume", "restart", "pause"} {
+			r, err := engine.ActivateSaved(ctx, l.ID, app.ActivationRequest{Action: action})
+			if err != nil || r.LocalActivation == nil || !r.Changed {
+				t.Fatalf("multi-endpoint %s/%s failed: %+v %v", profile, action, r, err)
+			}
+			if action == "pause" {
+				h, err := host.Inspect(ctx, l)
+				report, reportErr := spoofhost.ReadRuntimeStatus(state.DefaultRoot, l.ID)
+				if err != nil || reportErr != nil || r.LocalActivation.State != "absent" || h.UnitExists || h.InterfaceExists ||
+					report.State != "STOPPED" || report.InvocationID != previous.HelperInvocationID ||
+					!record(l.ID).Paused {
+					t.Fatalf("multi-endpoint %s pause not collected: %v %v", profile, err, reportErr)
+				}
+			} else {
+				previous = verifyMulti(previous)
+			}
+			if !reflect.DeepEqual(record(b.ID), bSaved) || observe(b) != sibling {
+				t.Fatal("multi-endpoint selected transition changed sibling")
+			}
+		}
+		if _, err := engine.Remove(ctx, l.ID); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("SPOOF_MULTI_ENDPOINT_%s_REAL_HELPER_LIFECYCLE=PASS", profile)
 	}
 	if _, err := engine.Remove(ctx, b.ID); err != nil {
 		t.Fatal(err)

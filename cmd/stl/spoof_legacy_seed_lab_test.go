@@ -95,7 +95,7 @@ func TestSpoofLegacyProviderSeedLab(t *testing.T) {
 		if i == 1 {
 			mtu = domain.MTUPolicy{Mode: domain.MTUManual, Bytes: 1320}
 		}
-		link := seedSpoofLocalLink(t, ctx, engine, id, source, i+1, mtu)
+		link := seedSpoofLocalLink(t, ctx, engine, id, source, i+1, mtu, nil)
 		t.Cleanup(func() {
 			if t.Failed() {
 				c, stop := context.WithTimeout(context.Background(), 15*time.Second)
@@ -112,7 +112,7 @@ func TestSpoofLegacyProviderSeedLab(t *testing.T) {
 	t.Log("SPOOF_LEGACY_V11_ENGINE_SEEDED=PASS")
 }
 
-func seedSpoofLocalLink(t *testing.T, ctx context.Context, engine *app.Engine, id domain.LinkID, source string, n int, mtu domain.MTUPolicy) domain.Link {
+func seedSpoofLocalLink(t *testing.T, ctx context.Context, engine *app.Engine, id domain.LinkID, source string, n int, mtu domain.MTUPolicy, configure func(*domain.Link)) domain.Link {
 	t.Helper()
 	var err error
 	var private, bootstrap [32]byte
@@ -139,6 +139,9 @@ func seedSpoofLocalLink(t *testing.T, ctx context.Context, engine *app.Engine, i
 		Addresses: domain.LinkAddresses{Local: netip.MustParsePrefix(fmt.Sprintf("10.245.%d.1/32", 220+n)), Peer: netip.MustParsePrefix(fmt.Sprintf("10.245.%d.2/32", 220+n))},
 		Spoof: domain.SpoofOptions{Role: "creator", OuterProtocol: "udp", SourceFile: source, ListenPort: uint16(48200 + n), PeerPort: uint16(48300 + n),
 			LocalPublicKey: base64.RawURLEncoding.EncodeToString(pub[:]), MaterialSHA256: digest, PrivateMTU: mtu}}
+	if configure != nil {
+		configure(&l)
+	}
 	if err := l.Validate(); err != nil {
 		t.Fatal(err)
 	}

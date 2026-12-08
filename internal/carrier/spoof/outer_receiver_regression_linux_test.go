@@ -5,10 +5,13 @@ package spoof
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -88,4 +91,74 @@ func TestPrivilegedAutoUDPReceiverHonorsIngressDevice(t *testing.T) {
 		return
 	}
 	t.Fatal("Auto receiver did not open its UDP listener")
+}
+
+// Recreate actual Linux listeners in a disposable loopback-only namespace.
+// No packets are sent; the existing deadlines exercise real idle reads.
+func TestPrivilegedMultiEndpointReceiverRecreation(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("STL_SPOOF_RECEIVER_ACCEPTANCE") != "1" {
+		t.Skip("requires explicit root acceptance in a disposable network namespace")
+	}
+	endpoints := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:49001"), netip.MustParseAddrPort("127.0.0.2:49002")}
+	var assertClosed func(FrameReceiver)
+	assertClosed = func(r FrameReceiver) {
+		t.Helper()
+		if m, ok := r.(*MultiProfileReceiver); ok {
+			for _, p := range m.parts {
+				assertClosed(p)
+			}
+			return
+		}
+		if err := r.SetReadDeadline(time.Now()); !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("child listener not closed: %T: %v", r, err)
+		}
+	}
+	for _, policy := range []string{ProfileGRE, ProfileICMP, ProfileAuto} {
+		t.Run(policy, func(t *testing.T) {
+			for cycle := 0; cycle < 3; cycle++ {
+				r, err := OpenMultiEndpointReceiver(endpoints, policy, "lo")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(r.parts) != len(endpoints) {
+					_ = r.Close()
+					t.Fatalf("only %d of %d endpoints opened: %v", len(r.parts), len(endpoints), r.FailedProfiles())
+				}
+				for _, ep := range endpoints {
+					required := []string{policy}
+					if policy == ProfileAuto {
+						required = []string{ProfileUDP, ProfileGRE, ProfileICMP}
+					}
+					for _, p := range required {
+						if !slices.Contains(r.AvailableProfiles(), ep.String()+"/"+p) {
+							_ = r.Close()
+							t.Fatalf("required listener missing: %s/%s (%v)", ep, p, r.FailedProfiles())
+						}
+					}
+				}
+				if err = r.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+					_ = r.Close()
+					t.Fatal(err)
+				}
+				if _, _, _, _, err = r.ReadPathFrame(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
+					_ = r.Close()
+					t.Fatalf("unexpected idle receive: %v", err)
+				}
+				start := time.Now()
+				done := make(chan struct{})
+				go func() { err = r.Close(); close(done) }()
+				awaitShutdownEvent(t, done, "real receiver shutdown")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Close(); err != nil {
+					t.Fatal(err)
+				}
+				for _, part := range r.parts {
+					assertClosed(part.receiver)
+				}
+				t.Logf("cycle %d: all child listeners released in %v", cycle+1, time.Since(start))
+			}
+		})
+	}
 }

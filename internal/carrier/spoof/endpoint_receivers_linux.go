@@ -40,6 +40,7 @@ type MultiEndpointReceiver struct {
 	frames         chan pathRead
 	stop           chan struct{}
 	once           sync.Once
+	closeErr       error
 	wg             sync.WaitGroup
 	deadline       time.Time
 }
@@ -77,6 +78,11 @@ func OpenMultiEndpointReceiver(endpoints []netip.AddrPort, policy, device string
 	if len(r.parts) == 0 {
 		return nil, fmt.Errorf("all configured Spoof listeners failed: %v", r.failed)
 	}
+	r.startReaders(policy)
+	return r, nil
+}
+
+func (r *MultiEndpointReceiver) startReaders(policy string) {
 	for _, part := range r.parts {
 		r.wg.Add(1)
 		go func(part endpointPart) {
@@ -88,7 +94,13 @@ func OpenMultiEndpointReceiver(endpoints []netip.AddrPort, policy, device string
 					return
 				default:
 				}
-				_ = part.receiver.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+				if err := part.receiver.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
+					select {
+					case r.frames <- pathRead{err: fmt.Errorf("listener %s deadline: %w", part.endpoint, err)}:
+					case <-r.stop:
+					}
+					return
+				}
 				var n int
 				var source netip.AddrPort
 				var profile string
@@ -124,7 +136,6 @@ func OpenMultiEndpointReceiver(endpoints []netip.AddrPort, policy, device string
 			}
 		}(part)
 	}
-	return r, nil
 }
 
 func (r *MultiEndpointReceiver) SetReadDeadline(t time.Time) error { r.deadline = t; return nil }
@@ -173,17 +184,29 @@ func (r *MultiEndpointReceiver) ReadFrame(dst []byte) (int, netip.AddrPort, erro
 	return n, s, err
 }
 func (r *MultiEndpointReceiver) Close() error {
-	var first error
 	r.once.Do(func() {
 		close(r.stop)
-		for _, part := range r.parts {
-			if err := part.receiver.Close(); err != nil && first == nil {
-				first = err
+		// Each worker owns its child's read/deadline operations until
+		// it exits. The existing bounded read deadlines and cancellable
+		// channel sends let us join before releasing any descriptor.
+		r.wg.Wait()
+		// Nested Auto receivers have their own bounded readers. Close
+		// independent children concurrently so their existing deadlines
+		// do not accumulate with the number of configured endpoints.
+		errs := make([]error, len(r.parts))
+		var children sync.WaitGroup
+		for i, part := range r.parts {
+			children.Go(func() { errs[i] = part.receiver.Close() })
+		}
+		children.Wait()
+		for _, err := range errs {
+			if err != nil {
+				r.closeErr = err
+				break
 			}
 		}
-		r.wg.Wait()
 	})
-	return first
+	return r.closeErr
 }
 
 var _ PathFrameReceiver = (*MultiEndpointReceiver)(nil)
