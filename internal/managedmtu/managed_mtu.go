@@ -107,7 +107,10 @@ func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead 
 		// TLS/TCP segmentation is independent of the forwarded datagram.
 		peer, source = netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1")
 	}
-	route, err := (linux.RouteResolver{Runner: m.Runner}).Resolve(ctx, peer)
+	// The kernel default source may be another valid address on the same
+	// NIC, or may use a different policy-routing table. Derive the ceiling
+	// from the actual committed source, not that default suggestion.
+	route, err := (linux.RouteResolver{Runner: m.Runner}).ResolveFrom(ctx, peer, source)
 	if err != nil || route.Source != source {
 		return 0, fmt.Errorf("MTU underlay route/source is unverified")
 	}
