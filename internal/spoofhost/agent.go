@@ -32,6 +32,7 @@ type RuntimeStatus struct {
 	SchemaVersion            int           `json:"schema_version"`
 	LinkID                   domain.LinkID `json:"link_id"`
 	PID                      int           `json:"pid"`
+	InvocationID             string        `json:"invocation_id,omitempty"`
 	State                    string        `json:"state"`
 	SelectedSource           string        `json:"selected_source,omitempty"`
 	SelectedProfile          string        `json:"selected_profile,omitempty"`
@@ -113,8 +114,12 @@ type Agent struct {
 }
 
 func newAgent(root string, link domain.Link, material Material, bind func(*carrier.Session) error) *Agent {
+	invocation := os.Getenv("INVOCATION_ID")
+	if !validInvocationID(invocation) {
+		invocation = ""
+	}
 	return &Agent{root: root, link: link, material: material, bindPeer: bind,
-		status: RuntimeStatus{SchemaVersion: 1, LinkID: link.ID, PID: os.Getpid(), State: "WAITING_FOR_PEER", PrivateL3Status: "UNVERIFIED"}}
+		status: RuntimeStatus{SchemaVersion: 1, LinkID: link.ID, PID: os.Getpid(), InvocationID: invocation, State: "WAITING_FOR_PEER", PrivateL3Status: "UNVERIFIED"}}
 }
 func (a *Agent) localEndpoint() netip.AddrPort {
 	return a.link.SpoofReceiveBind()
@@ -255,7 +260,7 @@ func (a *Agent) publishStatus() {
 func (a *Agent) publishStoppedStatus() {
 	a.connected = false
 	prior := a.status
-	a.status = RuntimeStatus{SchemaVersion: prior.SchemaVersion, LinkID: prior.LinkID, PID: prior.PID,
+	a.status = RuntimeStatus{SchemaVersion: prior.SchemaVersion, LinkID: prior.LinkID, PID: prior.PID, InvocationID: prior.InvocationID,
 		State: "STOPPED", PrivateL3Status: "UNVERIFIED", RecentWorkingPaths: len(a.historicalPaths),
 		ScannedProbes: prior.ScannedProbes, SentPrivatePackets: prior.SentPrivatePackets,
 		ReceivedPrivatePackets: prior.ReceivedPrivatePackets, LastError: prior.LastError,

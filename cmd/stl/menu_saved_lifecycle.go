@@ -152,6 +152,8 @@ func menuSavedActivation(input io.Reader, reader *bufio.Reader, out, errOut io.W
 	if action == "pause" {
 		if l.Backend == domain.BackendMASQUE {
 			menuProse(out, "Pause stops the owned MASQUE helper and releases its nonpersistent TUN. Automatic restore stays disabled until explicit Resume.")
+		} else if l.Backend == domain.BackendSpoof {
+			menuProse(out, "Pause stops the owned Spoof helper and releases its nonpersistent TUN. Automatic restore stays disabled until explicit Resume.")
 		} else {
 			menuProse(out, "Pause brings the owned interface down and prevents automatic restore until explicit Resume.")
 		}
@@ -159,6 +161,8 @@ func menuSavedActivation(input io.Reader, reader *bufio.Reader, out, errOut io.W
 	if action == "restart" {
 		if l.Backend == domain.BackendMASQUE {
 			menuProse(out, "Restart stops and recreates the owned MASQUE helper and TUN from saved configuration; the interface index may change.")
+		} else if l.Backend == domain.BackendSpoof {
+			menuProse(out, "Restart stops and recreates the owned Spoof helper and TUN from saved configuration; the interface index may change.")
 		} else {
 			menuProse(out, "Restart briefly disables and enables the owned interface; an absent interface is restored from saved intent.")
 		}

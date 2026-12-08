@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,11 +26,13 @@ func TestTrustedRuntimeStatusNeedsSameLiveHelperAndFreshAttestedReport(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	invocation := strings.Repeat("a", 32)
 	report := RuntimeStatus{SchemaVersion: 1, LinkID: id, PID: 1001,
 		State: "CONNECTED", Authenticated: true, BilateralConfirmed: true,
 		UpdatedAt: time.Now().UTC()}
 	write := func() {
 		t.Helper()
+		report.InvocationID = invocation
 		raw, err := json.Marshal(report)
 		if err != nil {
 			t.Fatal(err)
@@ -39,7 +42,7 @@ func TestTrustedRuntimeStatusNeedsSameLiveHelperAndFreshAttestedReport(t *testin
 		}
 	}
 	write()
-	host := spoofbackend.HostObservation{UnitOwned: true, UnitActive: true, RuntimeReady: true, HelperPID: 1001}
+	host := spoofbackend.HostObservation{UnitOwned: true, UnitActive: true, RuntimeReady: true, HelperPID: 1001, HelperInvocationID: invocation}
 	if got := TrustedRuntimeStatus(root, id, host); got.State != "CONNECTED" {
 		t.Fatalf("matching original report rejected: %+v", got)
 	}
@@ -47,7 +50,9 @@ func TestTrustedRuntimeStatusNeedsSameLiveHelperAndFreshAttestedReport(t *testin
 		name   string
 		mutate func()
 	}{
-		{"wrong PID", func() { host.HelperPID = 1002 }},
+		{"same PID but replaced invocation", func() { host.HelperInvocationID = strings.Repeat("b", 32) }},
+		{"legacy report lacks generation", func() { host.HelperInvocationID = strings.Repeat("a", 32); invocation = ""; write() }},
+		{"wrong PID", func() { invocation = host.HelperInvocationID; write(); host.HelperPID = 1002 }},
 		{"stopped service", func() { host.HelperPID = 1001; host.RuntimeReady = false }},
 		{"future timestamp", func() { host.RuntimeReady = true; report.UpdatedAt = time.Now().Add(20 * time.Second); write() }},
 		{"stale timestamp", func() { report.UpdatedAt = time.Now().Add(-20 * time.Second); write() }},

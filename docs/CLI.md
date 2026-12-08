@@ -876,7 +876,10 @@ TUN descriptor, not a peer response or an inferred interface name.
 The interface name is the committed `link.throughput_interface` in that
 same status envelope; use its observed ifindex together with
 `link.provider_identity` and `saved_observation_consistency`. This is a
-point-in-time witness, not a persistent kernel generation token. A
+point-in-time witness, not a persistent kernel generation token. Peer
+reports require the same current helper invocation ID, PID and freshness.
+A report from a pre-upgrade helper without the invocation ID is unverified
+peer evidence; this does not disable its tunnel or invalidate local ownership. A
 pending local-host recovery yields a typed error and unknown local
 activation rather than positive attachment or passive traffic evidence.
 Single-Link diagnose and throughput reject paused intent with

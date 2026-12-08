@@ -128,12 +128,18 @@ func (h *Host) unitStatus(ctx context.Context, link domain.Link) (exists, owned,
 		}
 	}
 	invocation = v["InvocationID"]
-	decoded, decodeErr := hex.DecodeString(invocation)
-	if decodeErr != nil || len(decoded) != 16 || strings.Trim(invocation, "0") == "" {
+	if !validInvocationID(invocation) {
 		return true, false, false, 0, "", errors.New("Spoof helper invocation identity unavailable")
 	}
 	return true, true, true, pid, invocation, nil
 }
+
+// Systemd assigns a fresh nonzero 128-bit identifier per invocation.
+func validInvocationID(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == 16 && strings.Trim(value, "0") != "" && hex.EncodeToString(decoded) == value
+}
+
 func (h *Host) inspectTUN(ctx context.Context, link domain.Link) (exists, owned, addressReady, route bool, index int, err error) {
 	name, err := carrier.TunnelName(link.ID)
 	if err != nil {

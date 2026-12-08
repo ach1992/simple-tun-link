@@ -5,6 +5,7 @@ package spoofhost
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	carrier "github.com/ach1992/simple-tun-link/internal/carrier/spoof"
@@ -33,6 +34,8 @@ func TestSpoofStatusReportsNoOutgoingSourcesEvenWithStaleHandshake(t *testing.T)
 }
 
 func TestSpoofStoppedStatusDoesNotReassertPreviousRuntime(t *testing.T) {
+	invocation := strings.Repeat("a", 32)
+	t.Setenv("INVOCATION_ID", invocation)
 	id, err := domain.NewLinkID()
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +55,7 @@ func TestSpoofStoppedStatusDoesNotReassertPreviousRuntime(t *testing.T) {
 	a.status.SelectedSource = "192.0.2.2"
 	a.publishStoppedStatus()
 	got, err := ReadRuntimeStatus(root, id)
-	if err != nil || got.State != "STOPPED" || got.Authenticated || got.BilateralConfirmed || got.PrivateL3Status != "UNVERIFIED" || got.VerifiedMTU != 0 || got.SelectedSource != "" || got.SentPrivatePackets != 10 {
+	if err != nil || got.State != "STOPPED" || got.InvocationID != invocation || got.Authenticated || got.BilateralConfirmed || got.PrivateL3Status != "UNVERIFIED" || got.VerifiedMTU != 0 || got.SelectedSource != "" || got.SentPrivatePackets != 10 {
 		t.Fatalf("stopped status retained live claims: %+v %v", got, err)
 	}
 }

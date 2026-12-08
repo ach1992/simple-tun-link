@@ -34,11 +34,14 @@ func (q QueueIO) ObserveQueue(ctx context.Context, expected backend.LocalActivat
 	if err := check(); err != nil {
 		return 0, err
 	}
-	value, err := q.Read(ctx, expected.IfIndex)
-	if err != nil {
-		return 0, fmt.Errorf("TX queue readback unavailable: %w", err)
+	value, readErr := q.Read(ctx, expected.IfIndex)
+	// An unavailable kernel attribute does not establish that the original
+	// interface survived the read. Preserve both causes if it did not.
+	generationErr := check()
+	if readErr != nil {
+		readErr = fmt.Errorf("TX queue readback unavailable: %w", readErr)
 	}
-	if err := check(); err != nil {
+	if err := errors.Join(readErr, generationErr); err != nil {
 		return 0, err
 	}
 	return value, nil

@@ -481,6 +481,10 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 		if inspectErr != nil {
 			return readStatusInspectionError(ctx, stdout, stderr, jsonOutput, inspectErr)
 		}
+		// Read the generation-tagged report before the final live attachment
+		// witness. Neither a reused PID nor a replacement during the report
+		// read can promote old peer evidence.
+		runtime := spoofhost.TrustedRuntimeStatus(root, id, host)
 		selected := selectReadBackend(options, record.Desired.Backend)
 		target := backend.LocalActivation{State: "unknown"}
 		queue := diagnostics.ProjectTXQueue(record.Desired.TXQueue, nil)
@@ -508,11 +512,9 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			}
 		}
 		// The report cannot attest connectivity for an unverified attachment.
-		reportHost := host
 		if target.State != "up" {
-			reportHost = spoofbackend.HostObservation{}
+			runtime = spoofhost.TrustedRuntimeStatus(root, id, spoofbackend.HostObservation{})
 		}
-		runtime := spoofhost.TrustedRuntimeStatus(root, id, reportHost)
 		connectivity := "not_confirmed"
 		if runtime.State == "CONNECTED" && runtime.Authenticated && runtime.BilateralConfirmed {
 			connectivity = "authenticated_bilateral"
@@ -567,9 +569,12 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 			UnitActive: observed.UnitActive, InterfaceExists: observed.InterfaceExists,
 			InterfaceOwned: observed.InterfaceOwned, InterfaceIndex: observed.InterfaceIndex,
 			LocalAddress: private, PeerRoute: observed.PeerRoute, RuntimeReady: observed.RuntimeReady}
-		activation := masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
+		activation := backend.LocalActivation{State: "unknown"}
+		if !pending {
+			activation = masquebackend.LocalActivationForClaims(record.Desired, record.OwnedResources, observed)
+		}
 		response := linkStatusResponse{SchemaVersion: jsonSchemaVersion, Link: summarizeRecord(record),
-			InterfaceVerified: observed.RuntimeReady, Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue, MASQUEMTU: projectMASQUEMTU(record, observed, !pending)}
+			InterfaceVerified: activation.State == "up", Connectivity: "not_measured", MASQUEState: &projection, LocalActivation: &activation, TXQueue: &queue, MASQUEMTU: projectMASQUEMTU(record, observed, !pending)}
 		if jsonOutput {
 			if json.NewEncoder(stdout).Encode(response) != nil {
 				fmt.Fprintln(stderr, "cannot encode MASQUE status")
