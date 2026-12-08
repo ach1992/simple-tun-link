@@ -81,7 +81,7 @@ func TestMenuProtectedHandoffSavedAcrossSessionAndShowOnlyWithFreshTTYConsent(t 
 	if strings.Contains(tty.all, secret) {
 		t.Fatal("secret printed by ordinary inventory")
 	}
-	tty.send("3")
+	tty.send("4")
 	tty.expect("Type SHOW to confirm")
 	if strings.Contains(tty.all, secret) {
 		t.Fatal("secret displayed before consent")
@@ -94,7 +94,7 @@ func TestMenuProtectedHandoffSavedAcrossSessionAndShowOnlyWithFreshTTYConsent(t 
 	tty.expect("Press Enter to continue... ")
 	tty.send("")
 	tty.expect("Choose an action: ")
-	tty.send("3")
+	tty.send("4")
 	tty.expect("Type SHOW to confirm")
 	tty.send("SHOW")
 	tty.expect("SENSITIVE Setup Link")
@@ -134,7 +134,7 @@ func TestMenuProtectedHandoffDeniesScriptedOrQueuedDisclosure(t *testing.T) {
 	tty.expect("Choose an action: ")
 	// One pasted two-line command BEFORE the preview must be discarded,
 	// even if the attacker guesses the correct SHOW confirmation.
-	if _, err := io.WriteString(tty.master, "3\nSHOW\n"); err != nil {
+	if _, err := io.WriteString(tty.master, "4\nSHOW\n"); err != nil {
 		t.Fatal(err)
 	}
 	tty.expect("Type SHOW to confirm")
@@ -163,7 +163,7 @@ func TestMenuProtectedHandoffDeleteOnlyReceiverFileWithFreshConfirmation(t *test
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("6")
+	tty.send("7")
 	tty.expect("Type DELETE to confirm")
 	tty.send("NO")
 	tty.expect("Cancelled. Nothing changed or disclosed.")
@@ -173,14 +173,14 @@ func TestMenuProtectedHandoffDeleteOnlyReceiverFileWithFreshConfirmation(t *test
 	tty.expect("Press Enter to continue... ")
 	tty.send("")
 	tty.expect("Choose an action: ")
-	tty.send("6")
+	tty.send("7")
 	tty.expect("Type DELETE to confirm")
 	tty.send("DELETE")
 	tty.expect("Protected Setup Link deleted; the tunnel and its local credentials were NOT changed.")
 	tty.expect("Press Enter to continue... ")
 	tty.send("")
 	tty.expect("Choose an action: ")
-	tty.send("3")
+	tty.send("4")
 	tty.expect("Type SHOW to confirm")
 	tty.send("SHOW")
 	tty.expect("Protected Setup Link could not be verified")
@@ -350,7 +350,7 @@ func TestMenuProtectedHandoffIPsecOriginalPSKRetainedBySavedIntent(t *testing.T)
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("3")
+	tty.send("4")
 	tty.expect("Type SHOW to confirm")
 	if strings.Contains(tty.all, encoded) {
 		t.Fatal("IPsec PSK offer disclosed without consent")
@@ -470,7 +470,7 @@ func TestMenuProtectedHandoffDeleteRequiresFreshRealTTY(t *testing.T) {
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	if _, err := io.WriteString(tty.master, "6\nDELETE\n"); err != nil {
+	if _, err := io.WriteString(tty.master, "7\nDELETE\n"); err != nil {
 		t.Fatal(err)
 	}
 	tty.expect("Type DELETE to confirm")
@@ -673,7 +673,7 @@ func TestMenuRemoveReportsCommittedRemovalDespitePrivateFileCleanupFailure(t *te
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("5")
+	tty.send("6")
 	tty.expect("To permanently REMOVE this tunnel")
 	tty.send("REMOVE")
 	tty.expect("Canonical Engine Remove committed")
@@ -727,7 +727,7 @@ func TestMenuRemoveAutoRetiresVerifiedProtectedHandoff(t *testing.T) {
 	tty.expect("Choose tunnel number: ")
 	tty.send("1")
 	tty.expect("Choose an action: ")
-	tty.send("5")
+	tty.send("6")
 	tty.expect("To permanently REMOVE this tunnel")
 	tty.send("REMOVE")
 	tty.expect("removed via canonical Engine")

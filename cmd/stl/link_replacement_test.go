@@ -160,7 +160,7 @@ func TestReplacementMenuStageCancelThroughPTY(t *testing.T) {
 	tty.expect("Choose")
 	tty.send(string(f.id))
 	tty.expect("Replace transport")
-	tty.send("14")
+	tty.send("13")
 	tty.expect("Choose [1]:")
 	tty.send("2")
 	tty.expect("Paste successor Setup Link:")
@@ -169,7 +169,7 @@ func TestReplacementMenuStageCancelThroughPTY(t *testing.T) {
 	tty.send("STAGE")
 	tty.expect("Successor staged. No tunnel cutover was performed.")
 	tty.expect("Choose an action:")
-	tty.send("5")
+	tty.send("3")
 	tty.expect("Type ROLLBACK to confirm")
 	tty.send("ROLLBACK")
 	tty.expect("Press Enter")
@@ -206,7 +206,7 @@ func TestReplacementMenuStaleCancelCannotRollbackTrial(t *testing.T) {
 	tty.send(string(f.id))
 	tty.expect("Cancel staged replacement")
 	tty.expect("Choose an action:")
-	tty.send("5")
+	tty.send("3")
 	tty.expect("Type ROLLBACK to confirm")
 	// A different canonical process completes cutover while the terminal
 	// still displays cancellation of a staged plan.
@@ -226,7 +226,7 @@ func TestReplacementMenuStaleCancelCannotRollbackTrial(t *testing.T) {
 	}
 	tty.send("")
 	tty.expect("Choose an action:")
-	tty.send("5")
+	tty.send("4")
 	tty.expect("Type ROLLBACK to confirm")
 	tty.send("ROLLBACK")
 	tty.expect("Press Enter")

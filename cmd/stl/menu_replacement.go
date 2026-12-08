@@ -14,6 +14,28 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
+func replacementProgressChoices(phase state.ReplacementPhase) numberedMenuChoices {
+	var choices numberedMenuChoices
+	switch phase {
+	case state.ReplacementStaged:
+		choices = append(choices, numberedMenuChoice{"peer-setup", "Share successor Setup Link", "Prepare the other server's replacement before cutover", "", ""})
+		choices = append(choices, numberedMenuChoice{"cutover", "Cut over this server", "May interrupt traffic; confirm", "CUTOVER", ""})
+		choices = append(choices, numberedMenuChoice{"rollback", "Cancel staged replacement", "Original tunnel remains unchanged", "ROLLBACK", ""})
+	case state.ReplacementTrial:
+		choices = append(choices, numberedMenuChoice{"verify", "Verify local successor", "Read-only ownership and local activation", "", ""})
+		choices = append(choices, numberedMenuChoice{"check", "Check successor connection", "Run existing connection diagnostics", "", ""})
+		choices = append(choices, numberedMenuChoice{"commit", "Commit replacement", "After both peers verify traffic; permanently retire original", "COMMIT", ""})
+		choices = append(choices, numberedMenuChoice{"rollback", "Roll back", "Restore original intent; coordinate other server", "ROLLBACK", ""})
+		choices = append(choices, numberedMenuChoice{"continue", "Continue / repair trial", "Reapply exact recorded successor", "CONTINUE", ""})
+	case state.ReplacementSwitching:
+		choices = append(choices, numberedMenuChoice{"continue", "Continue cutover", "Resume exact recorded transition", "CONTINUE", ""})
+		choices = append(choices, numberedMenuChoice{"rollback", "Roll back", "Preserve original material and verify successor vacancy", "ROLLBACK", ""})
+	case state.ReplacementCommitting, state.ReplacementRollingBack:
+		choices = append(choices, numberedMenuChoice{"continue", "Continue recorded decision", "Resume finalization or rollback", "CONTINUE", ""})
+	}
+	return choices
+}
+
 // A selected-Link workflow shares the CLI's typed action dispatcher. The menu
 // owns presentation and fresh human confirmation, not host effects or State.
 func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, options *runtimeOptions, selected domain.LinkID) int {
@@ -42,63 +64,21 @@ func menuReplacement(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 			projectReplacementCurrent(&status, s)
 			printReplacement(out, errOut, false, status)
 			menuSection(out, "Replacement actions")
-			switch op.Phase {
-			case state.ReplacementStaged:
-				menuOption(out, "1", "Share successor Setup Link", "Prepare the other server's replacement before cutover")
-				menuActionOption(out, "2", "Cut over this server", "May interrupt traffic; confirm", "CUTOVER")
-				menuActionOption(out, "5", "Cancel staged replacement", "Original tunnel remains unchanged", "ROLLBACK")
-			case state.ReplacementTrial:
-				menuOption(out, "3", "Verify local successor", "Read-only ownership and local activation")
-				menuOption(out, "6", "Check successor connection", "Run existing connection diagnostics")
-				menuActionOption(out, "4", "Commit replacement", "After both peers verify traffic; permanently retire original", "COMMIT")
-				menuActionOption(out, "5", "Roll back", "Restore original intent; coordinate other server", "ROLLBACK")
-				menuActionOption(out, "7", "Continue / repair trial", "Reapply exact recorded successor", "CONTINUE")
-			case state.ReplacementSwitching:
-				menuActionOption(out, "7", "Continue cutover", "Resume exact recorded transition", "CONTINUE")
-				menuActionOption(out, "5", "Roll back", "Preserve original material and verify successor vacancy", "ROLLBACK")
-			case state.ReplacementCommitting, state.ReplacementRollingBack:
-				menuActionOption(out, "7", "Continue recorded decision", "Resume finalization or rollback", "CONTINUE")
-			}
-			menuOption(out, "0", "Back", "Keep recorded progress")
+			choices := replacementProgressChoices(op.Phase)
+			choices.render(out, "Keep recorded progress")
 			answer, err := p.ask("Choose an action: ")
 			if err != nil || answer == "" || answer == "0" {
 				return 0
 			}
-			action, token := "", ""
-			switch answer {
-			case "1":
-				if op.Phase == state.ReplacementStaged {
-					action = "peer-setup"
-				}
-			case "2":
-				if op.Phase == state.ReplacementStaged {
-					action, token = "cutover", "CUTOVER"
-				}
-			case "3":
-				if op.Phase == state.ReplacementTrial {
-					action = "verify"
-				}
-			case "4":
-				if op.Phase == state.ReplacementTrial {
-					action, token = "commit", "COMMIT"
-				}
-			case "5":
-				if op.Phase == state.ReplacementStaged || op.Phase == state.ReplacementTrial || op.Phase == state.ReplacementSwitching {
-					action, token = "rollback", "ROLLBACK"
-				}
-			case "6":
-				if op.Phase == state.ReplacementTrial {
-					menuCheckOneConnection(op.Successor.ID, out, errOut, options)
-					menuAcknowledge(input, reader, out)
-					continue
-				}
-			case "7":
-				if op.Phase != state.ReplacementStaged {
-					action, token = "continue", "CONTINUE"
-				}
-			}
-			if action == "" {
+			choice, ok := choices.resolve(answer)
+			if !ok {
 				menuNotice(out, "WARNING", "Choose an action available in this phase.")
+				continue
+			}
+			action, token := choice.action, choice.confirmation
+			if action == "check" {
+				menuCheckOneConnection(op.Successor.ID, out, errOut, options)
+				menuAcknowledge(input, reader, out)
 				continue
 			}
 			if token != "" {
