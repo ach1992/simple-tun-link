@@ -15,8 +15,8 @@ Usage:
   install.sh install --auto-stable --bundle /path/to/verified-local-bundle [--prefix /usr/local]
   install.sh install|update --version vX.Y.Z [--backends native,wireguard,wss,quic,ipsec,masque,spoof,spoof-ingress]
   install.sh install|update --bundle /path/to/release-bundle [--prefix /usr/local] [--backends all]
-  install.sh requirements [--backends native,wireguard,wss,quic,ipsec,masque,spoof,spoof-ingress] [--os-release-file /path/to/read-only-fixture]
-  install.sh prepare --backends native|wireguard|wss|quic|ipsec|masque|spoof|spoof-ingress|all [--expected-missing '...'] [--expected-apt-plan '...' | --expected-apt-plan-sha256 SHA256]
+  install.sh requirements [--backends native,wireguard,wss,quic,ipsec,masque,spoof,spoof-ingress|receiver-inspection] [--os-release-file /path/to/read-only-fixture]
+  install.sh prepare --backends native|wireguard|wss|quic|ipsec|masque|spoof|spoof-ingress|all|receiver-inspection [--expected-missing '...'] [--expected-apt-plan '...' | --expected-apt-plan-sha256 SHA256]
   requirements/prepare also accept --kernel-modules SELECTED_CSV [--kernel-release INSTALLED_RELEASE]
   install.sh uninstall [--prefix /usr/local] [--retire-owned-restore]
 
@@ -672,6 +672,13 @@ select_packages() {
   [[ ${#requested[@]} -gt 0 ]] || usage
   for item in "${requested[@]}"; do
     case "$item" in
+      receiver-inspection)
+        # Only the prerequisite for the read-only receiver inventory.
+        # This is not a shipping backend or a full installation selection.
+        [[ ${#requested[@]} == 1 && ( $action == requirements || $action == prepare ) ]] || usage
+        [[ $action != prepare || ( $expected_missing_supplied == 1 &&
+          ( $expected_apt_plan_supplied == 1 || $expected_apt_plan_sha256_supplied == 1 ) ) ]] ||
+          fail 'receiver inspection preparation requires explicit exact-plan PREPARE consent' ;;
       native) [[ $want_native == 0 ]] || usage; want_native=1 ;;
       wireguard) [[ $want_wg == 0 ]] || usage; want_wg=1 ;;
       wss) [[ $want_wss == 0 ]] || usage; want_wss=1 ;;
@@ -694,8 +701,8 @@ select_packages() {
       *) usage ;;
     esac
   done
-  # MASQUE uses native Go TLS/H2 plus a systemd-managed TUN: iproute2 is
-  # its only installable OS package requirement. A running systemd host and
+  # MASQUE uses native Go TLS/H2 plus a systemd-managed TUN. iproute2 is
+  # its baseline OS package; selected modular TUN may need inspection tooling. A running systemd host and
   # /dev/net/tun are checked at runtime; replacing init is not an APT fix.
   # Other backends retain their existing native networking/module baseline.
   packages=(iproute2)
@@ -827,15 +834,41 @@ resolve_selected_kernel_target() {
 select_kernel_extra_package() {
   [[ $kernel_modules_supplied == 1 ]] || return 0
   resolve_selected_kernel_target
-  [[ $os_id == ubuntu && -n $kernel_target_root && $kernel_target =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || return 0
-  select_kernel_extra_package_for "$kernel_target" "/boot/config-$kernel_target" "$kernel_target_root" "$kernel_target_sys"
+  if [[ $os_id == ubuntu && -n $kernel_target_root && $kernel_target =~ ^[a-z0-9][a-z0-9.+-]*$ ]]; then
+    select_kernel_extra_package_for "$kernel_target" "/boot/config-$kernel_target" "$kernel_target_root" "$kernel_target_sys"
+  fi
+  select_tun_inspection_package_for "$kernel_target" "/boot/config-$kernel_target" "$kernel_target_root" "$kernel_target_sys"
+}
+
+# A modular TUN artifact needs actual modinfo evidence, unlike a positively
+# observed built-in or loaded TUN. Only plan kmod when absent modinfo is
+# preventing that observation, or a selected provider will supply the artifact.
+select_tun_inspection_package_for() {
+  [[ $selected_kernel_modules == tun ]] || return 0
+  local kernel=$1 config=$2 module_root=$3 sys_root=$4 status pkg
+  command -v modinfo >/dev/null && return 0
+  status=$(selected_kernel_module_status "$kernel" "$config" "$module_root" "$sys_root" tun)
+  if [[ $status != inspection_tool_missing ]]; then
+    [[ $status == missing_modular_artifact ]] || return 0
+    # Only a provider actually selected by the existing distro adapter
+    # makes absent-artifact verification preparable.
+    local provider_selected=0
+    for pkg in "${packages[@]}"; do
+      [[ $pkg != "linux-modules-extra-$kernel" ]] || provider_selected=1
+    done
+    [[ $provider_selected == 1 ]] || return 0
+  fi
+  for pkg in "${packages[@]}"; do
+    [[ $pkg != kmod ]] || return 0
+  done
+  packages+=(kmod)
 }
 
 # Positive artifact evidence is distinct from runtime readiness. Report
 # observations for the exact selected release; never use live sysfs for a
 # different installed kernel. Unknown is not unsupported.
 selected_kernel_module_status() {
-  local kernel=$1 config=$2 module_root=$3 sys_root=$4 module=$5 symbol filename resolved matches
+  local kernel=$1 config=$2 module_root=$3 sys_root=$4 module=$5 symbol filename resolved matches observed_name
   symbol=$(selected_module_config "$module") || { printf unknown; return; }
   if [[ -n $sys_root && -d $sys_root/$module ]]; then printf loaded; return; fi
   if [[ -r $config ]] && grep -Fxq "$symbol=y" "$config"; then printf builtin; return; fi
@@ -844,12 +877,25 @@ selected_kernel_module_status() {
     if [[ -n $module_root && $filename == /* ]] &&
        resolved=$(realpath -e -- "$filename") &&
        [[ $resolved == "$module_root/"* && -f $resolved && -r $resolved ]]; then
+      # For TUN, actually read the module's name metadata as well as its
+      # indexed filename. A corrupt/empty file must not pass artifact
+      # verification merely because the index points to it.
+      if [[ $module == tun ]] && { ! observed_name=$(modinfo -k "$kernel" -F name "$module" 2>/dev/null) || [[ $observed_name != tun ]]; }; then
+        printf artifact_unindexed; return
+      fi
       printf installed_artifact; return
     fi
   fi
   if [[ -n $module_root && -d $module_root && -r $module_root && -x $module_root ]]; then
     matches=$(find "$module_root" -type f \( -name "$module.ko" -o -name "$module.ko.*" -o -name "${module//_/-}.ko" -o -name "${module//_/-}.ko.*" \) -readable -print -quit 2>/dev/null) || matches=
-    if [[ -n $matches ]]; then printf artifact_unindexed; return; fi
+    if [[ -n $matches ]]; then
+      if command -v modinfo >/dev/null; then
+        printf artifact_unindexed
+      else
+        printf inspection_tool_missing
+      fi
+      return
+    fi
   fi
   if [[ -n $module_root ]] && ubuntu_kernel_extra_needed "$kernel" "$module" "$config" "$module_root" "$sys_root"; then
     printf missing_modular_artifact; return
@@ -883,15 +929,26 @@ verify_kernel_extra_modules_for() {
     symbol=$(selected_module_config "$module") || return 1
     grep -Fxq "$symbol=m" "$config" || continue
     [[ -n $sys_root && -d $sys_root/$module ]] && continue
-    if ! command -v modinfo >/dev/null; then
-      [[ $module == tun && $(selected_kernel_module_status "$kernel" "$config" "$module_root" "$sys_root" "$module") == artifact_unindexed ]] || return 1
+    if [[ $module == tun ]]; then
+      [[ $(selected_kernel_module_status "$kernel" "$config" "$module_root" "$sys_root" "$module") == installed_artifact ]] || return 1
       continue
     fi
+    command -v modinfo >/dev/null || return 1
     filename=$(modinfo -k "$kernel" -n "$module" 2>/dev/null) || return 1
     [[ $filename == /* ]] || return 1
     resolved=$(realpath -e -- "$filename") || return 1
     [[ $resolved == "$module_root/"* && -f $resolved && -r $resolved ]] || return 1
   done
+}
+
+# Use the same positive artifact states as the machine and guided callers.
+# A successful package command, or a readable .ko filename, is not proof.
+verify_selected_tun_artifact() {
+  [[ $selected_kernel_modules == tun ]] || return 0
+  case "$(selected_kernel_module_status "$kernel_target" "/boot/config-$kernel_target" "$kernel_target_root" "$kernel_target_sys" tun)" in
+    loaded|builtin|installed_artifact) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 verify_kernel_extra_modules() {
@@ -1740,6 +1797,8 @@ ensure_packages() {
     [[ $expected_apt_plan_sha256_supplied == 0 ||
        $expected_apt_plan_sha256 == e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ]] ||
       fail 'APT plan changed since confirmation; no APT attempted'
+    verify_selected_tun_artifact ||
+      fail 'selected TUN kernel artifact is not verified; inspect exact kernel config, modinfo and module inventory'
     printf '[OK] STL prerequisites already available for %s %s (%s); no APT changes.\n' "$os_id" "$os_version" "$backends" >&2
     return
   fi
@@ -1820,6 +1879,8 @@ ensure_packages() {
         fail "installed $kernel_target_scope-kernel module provider $pkg did not supply verified selected module artifacts; inspect kernel configuration, modinfo and package integrity"
     fi
   done
+  verify_selected_tun_artifact ||
+    fail 'selected TUN kernel artifact is not verified; inspect exact kernel config, modinfo and module inventory'
   if [[ $missing_ipsec == 1 ]]; then
     ipsec_normalize_new_vendor
   fi

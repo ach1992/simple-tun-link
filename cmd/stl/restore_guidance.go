@@ -30,6 +30,12 @@ func restoreFailureSummaries(operationErr error) []restoreFailureSummary {
 			id := domain.LinkID(typed.ObjectID)
 			if id.Validate() == nil && !seen[id] {
 				public := stlerr.WithGuidance(typed)
+				// The boot Restore path does not authorize APT or private
+				// service provisioning. Preserve specific diagnostic
+				// guidance and offer the explicit saved-Link workflow.
+				if typed.Code == stlerr.CodeUnsupported || typed.Code == stlerr.CodeInspect || typed.Code == stlerr.CodePlan {
+					public.NextStep += " If selected prerequisites are missing, use sudo stl menu -> My tunnels -> Repair for the saved Link and review PREPARE; retry Restore after verification. Restore does not install packages or provision services."
+				}
 				seen[id] = true
 				summaries = append(summaries, restoreFailureSummary{
 					LinkID: id, Backend: public.Backend, Reason: public.ReasonCode,

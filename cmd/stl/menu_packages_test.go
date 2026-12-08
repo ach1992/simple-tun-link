@@ -296,8 +296,9 @@ func TestSelectedPackagePreviewDigestContractAndMASQUEPreparation(t *testing.T) 
 	selected := tunnelOption{backend: domain.BackendMASQUE, mode: domain.EncapTLS}
 	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(selectedPlan)))
 	emptySHA := fmt.Sprintf("%x", sha256.Sum256(nil))
-	ready := "distribution=debian\nversion=13\nselected_backends=masque\npackages=iproute2\nmissing_packages=\napt_install=\napt_install_sha256=" + emptySHA + "\n"
-	missing := "distribution=debian\nversion=13\nselected_backends=masque\npackages=iproute2\nmissing_packages=iproute2\napt_install=" + selectedPlan + "\napt_install_sha256=" + sha + "\n"
+	kernelInventory := "kernel_release=" + runningKernelRelease() + "\nkernel_scope=running\nkernel_modules=tun:builtin\n"
+	ready := "distribution=debian\nversion=13\nselected_backends=masque\npackages=iproute2\nmissing_packages=\napt_install=\napt_install_sha256=" + emptySHA + "\n" + kernelInventory
+	missing := "distribution=debian\nversion=13\nselected_backends=masque\npackages=iproute2\nmissing_packages=iproute2\napt_install=" + selectedPlan + "\napt_install_sha256=" + sha + "\n" + kernelInventory
 	read := func(ctx context.Context, raw string) (selectedPackagePreview, error) {
 		return readSelectedPackagePreviewWithRunner(ctx, selected, func(_ context.Context, stdout, _ io.Writer, args ...string) error {
 			if !slices.Equal(args, []string{"requirements", "--backends", "masque", "--kernel-modules", "tun"}) {
@@ -372,7 +373,7 @@ func TestSelectedPackagePreviewDigestContractAndMASQUEPreparation(t *testing.T) 
 			canPrepare: func(io.Reader, io.Writer) bool { return true },
 			install: func(_ context.Context, _, _ io.Writer, args ...string) error {
 				installs++
-				if !slices.Equal(args, []string{"prepare", "--backends", "masque", "--kernel-modules", "tun",
+				if !slices.Equal(args, []string{"prepare", "--backends", "masque", "--kernel-modules", "tun", "--kernel-release", runningKernelRelease(),
 					"--expected-missing", "iproute2", "--expected-apt-plan", selectedPlan}) {
 					t.Fatalf("unexpected package PREPARE plan: %q", args)
 				}

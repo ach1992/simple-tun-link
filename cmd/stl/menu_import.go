@@ -342,7 +342,21 @@ func menuImport(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, op
 			// All Setup Link backends use the same read-only local receiver
 			// binding review before any Import approval. This is not proof of
 			// an authenticated intended recipient or a successful peer route.
-			if !reviewImportReceiver(out, createRunner(options), preview.LocalUnderlay) {
+			var prepareInspection func() bool
+			if menuCanUpdateNow(input, out) {
+				prepareInspection = func() bool {
+					// No backend preparation, credential staging or Import
+					// is authorized by a missing inspection executable.
+					inspection := tunnelOption{backend: receiverInspectionBackend}
+					return menuPrepareSelectedPackages(input, reader, out, errOut, inspection, options).canContinue
+				}
+			}
+			status, preparationFailed := reviewQuickImportReceiver(out, createRunner(options), preview, prepareInspection)
+			if preparationFailed {
+				menuAcknowledge(input, reader, out)
+				return 4
+			}
+			if status != importReceiverAssigned {
 				continue
 			}
 			// On the installed root terminal, use the same scoped PREPARE

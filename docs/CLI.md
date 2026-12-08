@@ -146,9 +146,14 @@ encapsulations/IPsec remain discoverable.
   confirmed `PREPARE` plan; actual Create/Import still needs a separate
   `YES`. The installed root-terminal Quick Link import reuses the same
   selected preparation after receiver validation, and repeats the redacted
-  Link review before YES. Active saved plain-tunnel Repair likewise reuses
-  PREPARE before its separate REPAIR confirmation; paused Links and MTU-only
-  edits do not trigger that preparation. A real existing official
+  Link review before YES. If the receiver inspection executable is positively
+  missing, only signed iproute2 preparation is offered first; fresh positive
+  receiver assignment is still required before any backend preparation or
+  Import. Active saved-Link Repair reuses selected PREPARE for every committed
+  mode (including the saved Spoof ingress choice) before its separate REPAIR
+  confirmation; paused Links and MTU-only edits do not trigger preparation.
+  Restore does not install packages or provision private services unattended;
+  resolve missing prerequisites through selected PREPARE/Repair and retry. A real existing official
   `strongswan.service` may be
   stopped/disabled only through the **separate** exact
   `STOP strongswan.service` prompt, warning about immediate VPN
@@ -2150,6 +2155,11 @@ on both commands. The response distinguishes `kernel_scope=installed` from
 boot order, loads that kernel's modules or reboots. Missing, unindexed and
 unknown artifacts are not proof of readiness. An installed kernel that is
 not currently running is not necessarily the kernel selected by the bootloader.
+
+For MASQUE and Spoof, a modular TUN that cannot be inspected because modinfo
+is missing may select kmod through the same signed package plan; built-in,
+loaded or already verified TUN does not require that extra package.
+An unindexed or damaged artifact is not equivalent to a missing inspector.
 
 For Spoof, `--manage-ingress` selects the optional firewall prerequisite;
 without it the unmanaged TUN path does not require that package.

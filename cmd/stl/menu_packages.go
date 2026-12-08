@@ -27,8 +27,13 @@ var canonicalInstaller []byte
 // The generated embedded shell is byte-identical to scripts/install.sh,
 // the ONE canonical APT/ownership/locking implementation. CI enforces cmp.
 // Neither a mutable GitHub tag nor caller-controlled PATH/source is executed.
+// Internal package-only scope, deliberately not a domain/provider mode.
+const receiverInspectionBackend domain.Backend = "receiver-inspection"
+
 func selectedPackageBackends(selected tunnelOption) string {
 	switch selected.backend {
+	case receiverInspectionBackend:
+		return "receiver-inspection"
 	case domain.BackendGRE, domain.BackendIPIP, domain.BackendL2TPv3:
 		return "native"
 	case domain.BackendWireGuard:
@@ -410,7 +415,7 @@ func readSelectedPackagePreviewForKernel(ctx context.Context, selected tunnelOpt
 				if expectedScope != "running" {
 					return selectedPackagePreview{}, invalidPackageInventory()
 				}
-			case "builtin", "installed_artifact", "artifact_unindexed", "missing_modular_artifact", "not_configured", "unknown":
+			case "builtin", "installed_artifact", "artifact_unindexed", "inspection_tool_missing", "missing_modular_artifact", "not_configured", "unknown":
 			default:
 				return selectedPackagePreview{}, invalidPackageInventory()
 			}
@@ -426,6 +431,10 @@ func readSelectedPackagePreviewForKernel(ctx context.Context, selected tunnelOpt
 				break
 			}
 		}
+	}
+	if selected.backend == receiverInspectionBackend && (plan.packages != "iproute2" ||
+		(plan.missing != "" && plan.missing != "iproute2")) {
+		return selectedPackagePreview{}, invalidPackageInventory()
 	}
 	for _, name := range strings.Fields(plan.packages) {
 		if !allowed[name] {
@@ -460,6 +469,36 @@ func readSelectedPackagePreviewForKernel(ctx context.Context, selected tunnelOpt
 		return selectedPackagePreview{}, invalidPackageInventory()
 	}
 	return plan, nil
+}
+
+func selectedArtifactStatus(modules []selectedModuleObservation) string {
+	if len(modules) == 0 {
+		return "unverified"
+	}
+	status := "verified"
+	for _, m := range modules {
+		switch m.Status {
+		case "loaded", "builtin", "installed_artifact":
+		case "missing_modular_artifact":
+			return "missing"
+		default:
+			status = "unverified"
+		}
+	}
+	return status
+}
+
+func selectedTUNArtifactUnverified(sel tunnelOption, plan selectedPackagePreview) bool {
+	return (sel.backend == domain.BackendMASQUE || sel.backend == domain.BackendSpoof) &&
+		selectedArtifactStatus(plan.modules) != "verified"
+}
+
+func menuTUNArtifactFailure(out io.Writer, plan selectedPackagePreview) {
+	menuNotice(out, "WARNING", "Selected TUN kernel artifact is not verified; package presence alone is not readiness.")
+	for _, m := range plan.modules {
+		menuField(out, "Kernel artifact", m.Module+": "+m.Status)
+	}
+	menuField(out, "NEXT ACTION", "Inspect the exact kernel config, modinfo and module inventory; obtain a fresh selected prerequisite preview.")
 }
 
 // A fresh, successful package PREPARE may also authorize qualified module
@@ -540,7 +579,7 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		// Both IPsec and MASQUE need positively verified prerequisites
 		// before guided Create/Import may reach Link or credential effects.
 		// Keep the existing advisory failure behavior for other backends.
-		return menuPackagePreparation{canContinue: selected.backend != domain.BackendIPsec && selected.backend != domain.BackendMASQUE}
+		return menuPackagePreparation{canContinue: selected.backend != domain.BackendIPsec && selected.backend != domain.BackendMASQUE && selected.backend != receiverInspectionBackend}
 	}
 
 	// Independent service admission is a live root ownership check, not a
@@ -561,6 +600,10 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		needsService = admitted != nil
 	}
 	if plan.missing == "" && !needsService {
+		if selectedTUNArtifactUnverified(selected, plan) {
+			menuTUNArtifactFailure(out, plan)
+			return menuPackagePreparation{}
+		}
 		return menuPackagePreparation{canContinue: true}
 	}
 	if !ops.canPrepare(input, out) {
@@ -573,13 +616,23 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		// Unlike some existing plain backends, MASQUE cannot safely create a
 		// helper without its one required package. Direct operators to the
 		// installed root menu rather than issuing a doomed private identity.
-		return menuPackagePreparation{canContinue: selected.backend != domain.BackendIPsec && selected.backend != domain.BackendMASQUE}
+		return menuPackagePreparation{canContinue: selected.backend != domain.BackendIPsec && selected.backend != domain.BackendMASQUE && selected.backend != receiverInspectionBackend}
 	}
 	menuScreen(out, "Selected tunnel / PREPARE")
-	menuField(out, "Type", fmt.Sprintf("%s / %s", selected.backend, selected.mode))
+	if selected.backend == receiverInspectionBackend {
+		menuField(out, "Type", "Receiver IPv4 inspection only")
+		menuProse(out, "This plan only restores the missing iproute2 inspection tool. Receiver assignment must be checked again before selected tunnel preparation or Import.")
+	} else {
+		menuField(out, "Type", fmt.Sprintf("%s / %s", selected.backend, selected.mode))
+	}
 	if plan.missing != "" {
 		menuField(out, "Missing packages", plan.missing)
 		menuField(out, "APT install plan", plan.aptInstall)
+		for _, m := range plan.modules {
+			if m.Module == "tun" {
+				menuField(out, "Kernel artifact", m.Module+": "+m.Status)
+			}
+		}
 		if selected.backend == domain.BackendGRE || selected.backend == domain.BackendIPIP || selected.backend == domain.BackendL2TPv3 {
 			menuField(out, "Possible modules", strings.Join(plainRequiredModules(selected), ", "))
 			menuProse(out, "This same PREPARE also authorizes loading ONLY the selected modules if a post-APT kernel check proves them missing and loadable. Modules may remain loaded until reboot; the other server is prepared separately.")
@@ -632,13 +685,18 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		afterCtx, afterDone := context.WithTimeout(context.Background(), 12*time.Second)
 		after, e := ops.preview(afterCtx, selected)
 		afterDone()
-		if e != nil || after.missing != "" {
+		if e != nil || after.missing != "" || after.kernelRelease != refreshed.kernelRelease ||
+			after.kernelScope != refreshed.kernelScope {
 			menuNotice(out, "FAILED", "Selected packages are not verified after APT; private service was not started.")
 			menuField(out, "NEXT ACTION", "Check dpkg --audit and apt-cache policy for selected packages, then recheck installed packages before retrying.")
 			if e != nil {
 				reason, _ := packageInventoryGuidance(e)
 				menuField(out, "Reason", reason)
 			}
+			return menuPackagePreparation{}
+		}
+		if selectedTUNArtifactUnverified(selected, after) {
+			menuTUNArtifactFailure(out, after)
 			return menuPackagePreparation{}
 		}
 	}

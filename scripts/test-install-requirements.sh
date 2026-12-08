@@ -20,6 +20,8 @@ for distro in 'ubuntu 20.04' 'ubuntu 22.04' 'ubuntu 22.10' 'ubuntu 24.04' 'ubunt
               'debian 10' 'debian 11' 'debian 12' 'debian 13' 'debian 14'; do
   read -r os version <<< "$distro"
   write_os "$os" "$version"
+  plan receiver-inspection
+  grep -qx "packages=iproute2" "$root/out" || fail "receiver inventory requested unrelated tools on $distro"
   plan masque
   grep -qx "packages=iproute2" "$root/out" || fail "wrong MASQUE-only package list on $distro"
   plan spoof
@@ -69,7 +71,7 @@ bad bash "$installer" requirements --os-release-file "$root/os-release"
 [[ ! -e $touch_marker ]] || fail 'OS release contents were executed as shell'
 write_os debian 13
 
-for backends in native, native,,wireguard wireguard,wireguard all,wireguard ipsec,ipsec wss,wss quic,quic quic, masque,masque masque, nativex; do
+for backends in receiver-inspection,native native,receiver-inspection receiver-inspection,receiver-inspection native, native,,wireguard wireguard,wireguard all,wireguard ipsec,ipsec wss,wss quic,quic quic, masque,masque masque, nativex; do
   bad bash "$installer" requirements --backends "$backends" --os-release-file "$root/os-release"
 done
 
@@ -108,6 +110,9 @@ fi
 bad bash "$installer" requirements --expected-missing iptables
 bad bash "$installer" requirements --backends native --kernel-modules wireguard --os-release-file "$root/os-release"
 bad bash "$installer" requirements --backends native --kernel-modules l2tp_eth,ip_gre --os-release-file "$root/os-release"
+bad bash "$installer" prepare --backends receiver-inspection
+bad bash "$installer" requirements --backends receiver-inspection --kernel-modules tun --os-release-file "$root/os-release"
+bad bash "$installer" install --backends receiver-inspection --bundle "$root/missing-bundle" --prefix "$root/prefix"
 bad bash "$installer" prepare --backends native --kernel-modules l2tp_ip,l2tp_eth
 bad bash "$installer" install --expected-missing iptables --bundle "$root/missing-bundle" --prefix "$root/prefix"
 
@@ -555,14 +560,16 @@ printf 'PREREQUISITE_WORKING_TOOL_REUSE_NO_VERSION_PIN_AND_IPSEC_BOUNDARY=PASS\n
 # repositories. The exact canonical Ensure function is exercised with APT
 # operations forbidden; a truly missing prerequisite must still fail closed.
 (
-  sed -n '/^ensure_packages() {/,/^}/p' "$installer" > "$root/ensure-reuse.sh"
+  for fn in ensure_packages verify_selected_tun_artifact; do
+    sed -n "/^$fn() {/,/^}/p" "$installer"
+  done > "$root/ensure-reuse.sh"
   [[ $(grep -c '^ensure_packages() {' "$root/ensure-reuse.sh") == 1 ]] ||
     fail 'cannot extract canonical selected-package installer gate'
   # shellcheck source=/dev/null
   source "$root/ensure-reuse.sh"
   packages=(iproute2 iptables kmod)
   action=install backends=native os_id=debian os_version=13 want_ipsec=0
-  kernel_modules_supplied=0
+  kernel_modules_supplied=0 selected_kernel_modules=
   select_kernel_extra_package() { [[ $kernel_modules_supplied == 0 ]] || fail "unexpected kernel selection"; }
   expected_missing_supplied=0 expected_apt_plan_supplied=0 expected_apt_plan_sha256_supplied=0
   prerequisite_satisfied() { return 0; }
@@ -598,7 +605,7 @@ printf 'ALREADY_USABLE_TOOLS_SKIP_MISSING_APT_AND_REPOSITORY_GATES=PASS\n'
 # Exercise the exact production module/package selection with an isolated
 # fake kernel inventory and deterministic resolver. Never call host APT.
 (
-  for fn in selected_module_config ubuntu_kernel_extra_needed select_kernel_extra_package_for verify_kernel_extra_modules_for selected_kernel_module_status; do
+  for fn in selected_module_config ubuntu_kernel_extra_needed select_kernel_extra_package_for select_tun_inspection_package_for verify_kernel_extra_modules_for selected_kernel_module_status; do
     sed -n "/^$fn() {/,/^}/p" "$installer"
   done > "$root/kernel-extra-functions.sh"
   source "$root/kernel-extra-functions.sh"
@@ -720,5 +727,87 @@ printf 'ALREADY_USABLE_TOOLS_SKIP_MISSING_APT_AND_REPOSITORY_GATES=PASS\n'
   printf 'SELECTED_INSTALLED_KERNEL_ARTIFACT_SCOPE=PASS\n'
 )
 printf 'SELECTED_RUNNING_KERNEL_PACKAGE_DISCOVERY_AND_EXACT_APT_PLAN=PASS\n'
+# Selected TUN observation must work on either kernel scope without
+# adding kmod to healthy built-in/loaded TUN or accepting bare filenames.
+(
+  source "$root/kernel-extra-functions.sh"
+  selected_kernel_modules=tun
+  kernel=6.8.0-155-generic
+  next=6.8.0-151-generic
+  inspector=0 metadata=0
+  command() {
+    if [[ ${1:-} == -v && ${2:-} == modinfo ]]; then [[ $inspector == 1 ]]; return; fi
+    builtin command "$@"
+  }
+  package_installed() { return 1; }
+  modinfo() {
+    [[ $inspector == 1 && $1 == -k && $2 == "$target" ]] || return 1
+    case "$3" in
+      -n) [[ $4 == tun && -f $tree/kernel/tun.ko.zst ]] || return 1
+          printf '%s\n' "$tree/kernel/tun.ko.zst" ;;
+      -F) [[ $4 == name && $5 == tun && $metadata == 1 ]] || return 1
+          printf 'tun\n' ;;
+      *) fail 'unexpected modinfo invocation' ;;
+    esac
+  }
+  for target in "$kernel" "$next"; do
+    tree="$root/tun/modules/$target"
+    config="$root/tun/config-$target"
+    sys="$root/tun/sys"
+    mkdir -p "$tree/kernel" "$sys"
+    if [[ $target == "$next" ]]; then sys=; fi
+    printf 'CONFIG_TUN=y\n' > "$config"
+    inspector=0 metadata=0
+    packages=(iproute2)
+    select_kernel_extra_package_for "$target" "$config" "$tree" "$sys"
+    select_tun_inspection_package_for "$target" "$config" "$tree" "$sys"
+    [[ ${packages[*]} == iproute2 &&
+       $(selected_kernel_module_status "$target" "$config" "$tree" "$sys" tun) == builtin ]] ||
+      fail 'built-in TUN gained unnecessary tooling'
+    printf 'CONFIG_TUN=m\n' > "$config"
+    if [[ -n $sys ]]; then
+      mkdir "$sys/tun"
+      select_tun_inspection_package_for "$target" "$config" "$tree" "$sys"
+      [[ ${packages[*]} == iproute2 ]] || fail 'loaded TUN gained unnecessary tooling'
+      rmdir "$sys/tun"
+    fi
+    touch "$tree/kernel/tun.ko.zst"
+    select_kernel_extra_package_for "$target" "$config" "$tree" "$sys"
+    select_tun_inspection_package_for "$target" "$config" "$tree" "$sys"
+    [[ ${packages[*]} == "iproute2 kmod" &&
+       $(selected_kernel_module_status "$target" "$config" "$tree" "$sys" tun) == inspection_tool_missing ]] ||
+      fail 'modular TUN with missing inspector did not plan kmod exactly'
+    if verify_kernel_extra_modules_for "$target" "$config" "$tree" "$sys"; then
+      fail 'unindexed TUN filename accepted without inspector'
+    fi
+    inspector=1
+    [[ $(selected_kernel_module_status "$target" "$config" "$tree" "$sys" tun) == artifact_unindexed ]] ||
+      fail 'damaged TUN metadata treated as a verified artifact'
+    if verify_kernel_extra_modules_for "$target" "$config" "$tree" "$sys"; then
+      fail 'corrupt TUN accepted after kmod installation'
+    fi
+    metadata=1
+    verify_kernel_extra_modules_for "$target" "$config" "$tree" "$sys" ||
+      fail 'valid TUN metadata not accepted'
+    packages=(iproute2)
+    select_kernel_extra_package_for "$target" "$config" "$tree" "$sys"
+    select_tun_inspection_package_for "$target" "$config" "$tree" "$sys"
+    [[ ${packages[*]} == iproute2 ]] || fail 'already verified TUN triggered a repeat install'
+    inspector=0 metadata=0
+    rm "$tree/kernel/tun.ko.zst"
+    packages=(iproute2)
+    select_kernel_extra_package_for "$target" "$config" "$tree" "$sys"
+    select_tun_inspection_package_for "$target" "$config" "$tree" "$sys"
+    [[ ${packages[*]} == "iproute2 linux-modules-extra-$target kmod" &&
+       $(selected_kernel_module_status "$target" "$config" "$tree" "$sys" tun) == missing_modular_artifact ]] ||
+      fail 'missing provider did not include selected TUN inspection dependency'
+    touch "$tree/kernel/tun.ko.zst"
+    inspector=1 metadata=1
+    verify_kernel_extra_modules_for "$target" "$config" "$tree" "$sys" ||
+      fail 'provider and inspector install did not verify exact TUN'
+  done
+)
+printf 'SELECTED_TUN_MODULAR_INSPECTION_AND_VERIFICATION=PASS\n'
+
 
 printf 'Installer requirements checks PASS (capability-based Debian/Ubuntu, signed GPGV status, package plans, unsafe inputs).\n'

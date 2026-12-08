@@ -13,6 +13,15 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 )
 
+// Derive the exact selected scope from committed intent, not capability hints
+// or a new operator selection. Managed Spoof ingress is endpoint-local.
+func savedRepairPrerequisiteSelection(record state.LinkRecord, editMTU bool) (tunnelOption, bool) {
+	l := record.Desired
+	picked := tunnelOption{backend: l.Backend, mode: l.Encapsulation,
+		managedIngress: l.Backend == domain.BackendSpoof && l.Spoof.ManageIngress}
+	return picked, !editMTU && !record.Paused && validPrerequisiteSelection(picked)
+}
+
 // Only a real interactive confirmation may mutate a selected saved Link.
 // Automation has the equivalent explicit, versioned machine CLI.
 func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Writer,
@@ -24,12 +33,10 @@ func menuSavedLifecycle(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 		fmt.Fprintln(errOut, "Repair and Edit require an interactive terminal; use stl link repair or stl link set-mtu with --confirm for automation. No changes made.")
 		return 2
 	}
-	// A repair of an active committed plain tunnel can need the same
-	// module/package preparation as Create, e.g. after a kernel update.
-	// Keep paused Links, MTU-only edits, and unsupported preparations on
-	// their existing Engine path; do not provision unrelated services.
-	picked := tunnelOption{backend: selected.Backend, mode: selected.Encapsulation}
-	if !editMTU && !record.Paused && len(plainRequiredModules(picked)) != 0 && menuCanUpdateNow(input, out) {
+	// Every active committed mode can need selected package preparation.
+	// Explicit plain-module loads remain independently scoped by the
+	// shared preparer. Paused Links and MTU-only edits do not prepare.
+	if picked, eligible := savedRepairPrerequisiteSelection(record, editMTU); eligible && menuCanUpdateNow(input, out) {
 		if ready, _ := menuPrepareSelectedTunnel(input, reader, out, errOut, options, picked, menuCapabilitySnapshot(options)); !ready {
 			return 4
 		}

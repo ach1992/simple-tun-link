@@ -62,20 +62,7 @@ func makePrerequisitePlan(sel tunnelOption, inventory selectedPackagePreview, re
 	if p.Modules == nil {
 		p.Modules = []selectedModuleObservation{}
 	}
-	if len(p.Modules) == 0 {
-		p.ArtifactStatus = "unverified"
-	}
-	for _, m := range p.Modules {
-		switch m.Status {
-		case "loaded", "builtin", "installed_artifact":
-		case "missing_modular_artifact":
-			p.ArtifactStatus = "missing"
-		default:
-			if p.ArtifactStatus != "missing" {
-				p.ArtifactStatus = "unverified"
-			}
-		}
-	}
+	p.ArtifactStatus = selectedArtifactStatus(p.Modules)
 	if p.KernelScope != "running" {
 		p.RuntimeStatus = "not_checked_non_running"
 		p.NextStep = "Artifact preparation does not load modules, change boot order or reboot. Check runtime readiness when this kernel actually runs."
