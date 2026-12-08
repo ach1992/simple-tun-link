@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -324,6 +325,47 @@ func canonicalSpoofPublicKey(value string) bool {
 	return false
 }
 
+// SpoofReceiveBind is the actual local receiver, not its advertised NAT endpoint.
+func (l Link) SpoofReceiveBind() netip.AddrPort {
+	ip, port := l.Spoof.BindIPv4, l.Spoof.BindPort
+	if !ip.IsValid() {
+		ip = l.Underlay.Local
+	}
+	if port == 0 {
+		port = l.Spoof.ListenPort
+	}
+	return netip.AddrPortFrom(ip, port)
+}
+
+// SpoofReceiveBindings includes the primary and all committed local receivers.
+func (l Link) SpoofReceiveBindings() ([]netip.AddrPort, error) {
+	primary := l.SpoofReceiveBind()
+	alts, err := ParseSpoofAlternates(l.Spoof.BindAlternates, primary)
+	if err != nil {
+		return nil, err
+	}
+	return append([]netip.AddrPort{primary}, alts...), nil
+}
+
+// LocalUnderlayAddresses returns only addresses consumed locally by this backend.
+// An advertised Spoof address is not itself a local receiver requirement.
+func (l Link) LocalUnderlayAddresses() ([]netip.Addr, error) {
+	if l.Backend != BackendSpoof {
+		return []netip.Addr{l.Underlay.Local}, nil
+	}
+	endpoints, err := l.SpoofReceiveBindings()
+	if err != nil {
+		return nil, err
+	}
+	var addrs []netip.Addr
+	for _, ep := range endpoints {
+		if !slices.Contains(addrs, ep.Addr()) {
+			addrs = append(addrs, ep.Addr())
+		}
+	}
+	return addrs, nil
+}
+
 // ParseSpoofAlternates validates a comparable, canonical endpoint list. It
 // is deliberately scoped to operator-declared IPv4 destinations; it never
 // enumerates addresses, expands CIDRs, or infers a route from forged sources.
@@ -426,19 +468,12 @@ func (l Link) ValidateSpoofTopology() error {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), "spoof",
 			"Spoof requires real receive ports and an absolute local source file path")
 	}
-	bind := s.BindIPv4
-	if !bind.IsValid() {
-		bind = l.Underlay.Local
-	}
+	bind := l.SpoofReceiveBind().Addr()
 	if !bind.Is4() || bind.IsUnspecified() || bind.IsMulticast() {
 		return stlerr.New(stlerr.CodeInvalid, "validate_link", string(l.ID), "spoof",
 			"Spoof local receive bind must be a usable locally assigned IPv4")
 	}
-	port := s.BindPort
-	if port == 0 {
-		port = s.ListenPort
-	}
-	if _, err := ParseSpoofAlternates(s.BindAlternates, netip.AddrPortFrom(bind, port)); err != nil {
+	if _, err := l.SpoofReceiveBindings(); err != nil {
 		return err
 	}
 	if s.ManageIngress && s.IngressInterface == "" {

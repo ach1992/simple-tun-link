@@ -49,13 +49,16 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	var rpReconcileErr error
 	if e.spoofRPFilter != nil {
 		rpReconcileErr = e.spoofRPFilter.Reconcile(ctx, e.store)
+		if rpReconcileErr != nil && !scopedPreliminaryRestoreFailure(rpReconcileErr) {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "spoof", "shared host policy recovery integrity unverified; no further restore attempted", rpReconcileErr)
+		}
 	}
 	snapshot, err := e.store.Load(ctx)
 	if err != nil {
 		return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot load persisted Links", err)
 	}
 	if e.spoofRPFilter == nil && (len(snapshot.SpoofRPFilterClaims) != 0 || len(snapshot.SpoofRPFilterSettings) != 0) {
-		rpReconcileErr = errors.New("confirmed Spoof rp_filter journal present but host policy manager unavailable")
+		rpReconcileErr = stlerr.New(stlerr.CodeUnsupported, "restore", "", "spoof", "confirmed Spoof rp_filter journal present but host policy manager unavailable")
 	}
 	// Recover exact extinct host effects before enumerating committed Links.
 	// Keep failures per Link and never block independent backends.
@@ -67,8 +70,7 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 		}
 	}
 	for _, failure := range localRecoveryFailures {
-		var shared *sharedRestoreFailure
-		if stlerr.CodeOf(failure) == stlerr.CodeState || errors.As(failure, &shared) {
+		if sharedRestoreError(failure) {
 			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify shared state or locks during local recovery", failure)
 		}
 	}
@@ -81,6 +83,11 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	// that exact original retirement. Do this before considering the host's
 	// last restore-unit owner; a crash during Remove cannot strand secrets.
 	spoofRetireFailures := e.restorePendingSpoofRetirements(ctx, snapshot, perLink)
+	for _, failure := range spoofRetireFailures {
+		if !scopedPreliminaryRestoreFailure(failure) {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "spoof", "shared retirement recovery integrity unverified; no further restore attempted", errors.Join(spoofRetireFailures...))
+		}
+	}
 	if len(snapshot.SpoofRemovalReceipts) != 0 {
 		snapshot, err = e.store.Load(ctx)
 		if err != nil {
@@ -150,14 +157,14 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			}
 		}
 		releaseErr := release()
+		if releaseErr != nil {
+			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot release restore persistence lock", errors.Join(reconcileErr, releaseErr))
+		}
 		if reconcileErr != nil {
 			if typed, ok := reconcileErr.(*stlerr.Error); ok {
 				return nil, typed
 			}
 			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot reconcile restore persistence", reconcileErr)
-		}
-		if releaseErr != nil {
-			return nil, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot release restore persistence lock", releaseErr)
 		}
 		snapshot = fresh
 	}
@@ -171,9 +178,9 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 		}
 	}
 	if rpReconcileErr != nil {
-		perLinkFailures = append(perLinkFailures, stlerr.Wrap(stlerr.CodeState, "restore", "", "spoof", "operator-confirmed rp_filter settings could not be reconciled; unrelated Links will still be attempted", rpReconcileErr))
+		perLinkFailures = append(perLinkFailures, stlerr.Wrap(stlerr.CodeOf(rpReconcileErr), "restore", "", "spoof", "operator-confirmed rp_filter settings could not be reconciled; unrelated Links will still be attempted", rpReconcileErr))
 	}
-	// Wait for confirmed absent local addresses concurrently, but keep all
+	// Wait for confirmed missing local addresses/required routes concurrently, but keep all
 	// effectful Engine calls serial. Ready independent siblings never wait
 	// behind an absent endpoint. Waiting and retry share the original Link
 	// operation deadline and do not hold Link or resource locks.
@@ -181,15 +188,15 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 		record  state.LinkRecord
 		ctx     context.Context
 		cancel  context.CancelFunc
-		missing netip.Addr
+		target  restoreReadinessTarget
 		failure error
 	}
-	type addressReady struct {
+	type networkReady struct {
 		id  domain.LinkID
 		err error
 	}
 	pending := make(map[domain.LinkID]delayedRestore)
-	ready := make(chan addressReady, len(snapshot.Links))
+	ready := make(chan networkReady, len(snapshot.Links))
 	var waiters sync.WaitGroup
 	defer func() {
 		for _, wait := range pending {
@@ -206,7 +213,7 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 		}
 		return errors.Join(failures...)
 	}
-	attempt := func(record state.LinkRecord, linkCtx context.Context, cancel context.CancelFunc, observed netip.Addr) error {
+	attempt := func(record state.LinkRecord, linkCtx context.Context, cancel context.CancelFunc, observed restoreReadinessTarget) error {
 		result, present, err := e.restorePersisted(linkCtx, record.Desired.ID)
 		if err == nil {
 			cancel()
@@ -224,31 +231,30 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			cancel()
 			return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore halted after a shared or unrecoverable failure", errors.Join(pendingFailures(), failure))
 		}
-		missing, retry := missingRestoreAddress(failure)
-		if errors.Is(failure, hostaddress.ErrAmbiguous) {
+		target, wait := e.restoreReadinessWait(failure)
+		if errors.Is(failure, hostaddress.ErrAmbiguous) || target.address.IsValid() {
 			failure = restoreAddressFailure(record.Desired, failure)
 		}
-		if retry {
-			// A second absence of the same address after the readiness
-			// observer found it is inconsistent/raced admission, not
-			// another reason to replay blindly. Distinct local bind
-			// addresses may independently become ready (e.g. Spoof).
-			failure = restoreAddressFailure(record.Desired, failure)
-			if missing != observed && e.restoreAddressWait != nil && linkCtx.Err() == nil {
-				fresh, loadErr := e.store.Load(linkCtx)
-				if loadErr != nil {
-					cancel()
-					return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify State before waiting for local address", errors.Join(pendingFailures(), failure, loadErr))
-				}
-				if current, found := fresh.Find(record.Desired.ID); found && !current.Paused &&
-					current.WSSSupersededBy == "" && !restoreRecoveryPending(fresh, record.Desired.ID) &&
-					!unavailableRestoreProducer(fresh, record.Desired.ID, missing) {
-					pending[record.Desired.ID] = delayedRestore{record, linkCtx, cancel, missing, failure}
+		if wait != nil && target != observed && linkCtx.Err() == nil {
+			fresh, loadErr := e.store.Load(linkCtx)
+			if loadErr != nil {
+				cancel()
+				return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify State before waiting for local network", errors.Join(pendingFailures(), failure, loadErr))
+			}
+			if current, found := fresh.Find(record.Desired.ID); found && current.Desired == record.Desired && !current.Paused &&
+				current.WSSSupersededBy == "" && !restoreRecoveryPending(fresh, record.Desired.ID) &&
+				!unavailableRestoreProducer(fresh, record.Desired.ID, target.localAddress()) {
+				addresses, _ := current.Desired.LocalUnderlayAddresses()
+				// WSS managed MTU uses the verified loopback route; other
+				// required routes use the original committed underlay.
+				if slices.Contains(addresses, target.localAddress()) ||
+					(target.route.Source.IsLoopback() && current.Desired.Backend == domain.BackendWireGuardWSS) {
+					pending[record.Desired.ID] = delayedRestore{record, linkCtx, cancel, target, failure}
 					waiters.Add(1)
-					go func(id domain.LinkID, c context.Context, addr netip.Addr) {
+					go func(id domain.LinkID, c context.Context, observe func(context.Context) error) {
 						defer waiters.Done()
-						ready <- addressReady{id, e.restoreAddressWait(c, addr)}
-					}(record.Desired.ID, linkCtx, missing)
+						ready <- networkReady{id, observe(c)}
+					}(record.Desired.ID, linkCtx, wait)
 					return nil
 				}
 			}
@@ -276,7 +282,7 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(err, pendingFailures()))
 		}
 		linkCtx, cancel := restoreStepContext(ctx, perLink)
-		if err := attempt(record, linkCtx, cancel, netip.Addr{}); err != nil {
+		if err := attempt(record, linkCtx, cancel, restoreReadinessTarget{}); err != nil {
 			return results, err
 		}
 	}
@@ -289,10 +295,10 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			delete(pending, event.id)
 			if event.err != nil || wait.ctx.Err() != nil {
 				wait.cancel()
-				perLinkFailures = append(perLinkFailures, wait.failure)
+				perLinkFailures = append(perLinkFailures, errors.Join(wait.failure, event.err, wait.ctx.Err()))
 				continue
 			}
-			if err := attempt(wait.record, wait.ctx, wait.cancel, wait.missing); err != nil {
+			if err := attempt(wait.record, wait.ctx, wait.cancel, wait.target); err != nil {
 				return results, err
 			}
 		}
@@ -309,6 +315,41 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			fmt.Sprintf("%d independent Link(s) could not be restored", len(perLinkFailures)), errors.Join(perLinkFailures...))
 	}
 	return results, nil
+}
+
+type restoreReadinessTarget struct {
+	address netip.Addr
+	route   hostaddress.MissingSourceRoute
+}
+
+func (t restoreReadinessTarget) localAddress() netip.Addr {
+	if t.address.IsValid() {
+		return t.address
+	}
+	return t.route.Source
+}
+
+// Both readiness types share the same per-Link deadline and event scheduler.
+// Only the native owning pre-effect check can authorize a deferred retry.
+func (e *Engine) restoreReadinessWait(err error) (restoreReadinessTarget, func(context.Context) error) {
+	if address, ok := missingRestoreAddress(err); ok {
+		target := restoreReadinessTarget{address: address}
+		if e.restoreAddressWait == nil {
+			return target, nil
+		}
+		return target, func(c context.Context) error { return e.restoreAddressWait(c, address) }
+	}
+	ev := stlerr.EvidenceOf(err)
+	var route *hostaddress.MissingSourceRoute
+	if ev != nil && ev.Stage == "validate" && ev.HostMutation == "not_attempted" && ev.DesiredState == "no_commit_attempted" &&
+		errors.As(err, &route) && route.Source.IsValid() && route.Peer.IsValid() {
+		target := restoreReadinessTarget{route: *route}
+		if e.restoreRouteWait == nil {
+			return target, nil
+		}
+		return target, func(c context.Context) error { return e.restoreRouteWait(c, *route) }
+	}
+	return restoreReadinessTarget{}, nil
 }
 
 // missingRestoreAddress deliberately excludes errors after any attempted
@@ -392,13 +433,15 @@ func restoreDependencyOrder(saved []state.LinkRecord) []state.LinkRecord {
 	degrees := make([]int, len(saved))
 	children := make([][]int, len(saved))
 	for i, record := range saved {
-		key := record.Desired.Underlay.Local.String()
-		for _, producer := range parents[key] {
-			if producer == i || saved[producer].Paused || saved[producer].WSSSupersededBy != "" {
-				continue
+		addresses, _ := record.Desired.LocalUnderlayAddresses() // Invalid saved intent is rejected by locked admission.
+		for _, address := range addresses {
+			for _, producer := range parents[address.String()] {
+				if producer == i || saved[producer].Paused || saved[producer].WSSSupersededBy != "" {
+					continue
+				}
+				degrees[i]++
+				children[producer] = append(children[producer], i)
 			}
-			degrees[i]++
-			children[producer] = append(children[producer], i)
 		}
 	}
 	ordered := make([]state.LinkRecord, 0, len(saved))
@@ -449,7 +492,8 @@ func KnownLocalDependents(snapshot state.Snapshot, id domain.LinkID) []domain.Li
 			if seen[child.ID] || rec.WSSSupersededBy != "" {
 				continue
 			}
-			if parent.Addresses.Local.IsValid() && child.Underlay.Local == parent.Addresses.Local.Addr() {
+			addresses, _ := child.LocalUnderlayAddresses()
+			if parent.Addresses.Local.IsValid() && slices.Contains(addresses, parent.Addresses.Local.Addr()) {
 				seen[child.ID] = true
 				out = append(out, child.ID)
 				queue = append(queue, child)
@@ -555,9 +599,13 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (result
 	// The source address of this Link is itself owned by an unresolved
 	// local producer. A partially present interface/address is not proof
 	// that the producer is usable. Other Links keep ordinary admission.
+	addresses, err := record.Desired.LocalUnderlayAddresses()
+	if err != nil {
+		return Result{}, true, contextualize(err, stlerr.CodeInvalid, "restore", record.Desired, "invalid committed local endpoints")
+	}
 	for _, parent := range fresh.Links {
 		if parent.Desired.ID != id && parent.WSSSupersededBy == "" &&
-			parent.Desired.Addresses.Local.Addr() == record.Desired.Underlay.Local &&
+			slices.Contains(addresses, parent.Desired.Addresses.Local.Addr()) &&
 			restoreRecoveryPending(fresh, parent.Desired.ID) {
 			blocked := stlerr.New(stlerr.CodeConflict, "restore", string(id), string(record.Desired.Backend),
 				"committed underlay source belongs to an unresolved Link operation")
@@ -565,6 +613,25 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (result
 			blocked.NextStep = "Reconcile the original underlay-producing Link " + string(parent.Desired.ID) + " before restoring this dependent Link."
 			return Result{}, true, stlerr.WithEvidence(blocked, stlerr.OperationEvidence{
 				Stage: "preflight", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
+		}
+	}
+	if record.Desired.Backend != domain.BackendMASQUE && record.Desired.Backend != domain.BackendSpoof {
+		if manager, ok := e.mtuManager.(interface {
+			ValidateRestoreReadiness(context.Context, domain.Link) error
+		}); ok && (record.Desired.MTU.Mode == domain.MTUAuto || record.Desired.MTU.Mode == domain.MTUManual) {
+			if readyErr := manager.ValidateRestoreReadiness(ctx, record.Desired); readyErr != nil {
+				// Same existing MTU policy, evaluated before Link dispatch.
+				// Unavailable local route is not a shared-state failure.
+				info := stlerr.Public(readyErr)
+				detail := info.Detail
+				if info.Code == stlerr.CodeInternal || detail == "" {
+					detail = "committed managed MTU readiness could not be verified"
+				}
+				failure := stlerr.Wrap(stlerr.CodeValidate, "restore", string(id), string(record.Desired.Backend), detail, readyErr)
+				failure.ReasonCode, failure.NextStep = info.ReasonCode, info.NextStep
+				return Result{}, true, stlerr.WithEvidence(failure, stlerr.OperationEvidence{
+					Stage: "validate", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"})
+			}
 		}
 	}
 	if e.restoreModules != nil {
@@ -727,8 +794,60 @@ func (e *Engine) settleReservedRestoreFailure(ctx context.Context, prior state.L
 func sharedRestoreError(err error) bool {
 	var shared *sharedRestoreFailure
 	var publication *state.PublicationError
-	if errors.As(err, &shared) || errors.As(err, &publication) || stlerr.CodeOf(err) == stlerr.CodeState {
+	if errors.As(err, &shared) || errors.As(err, &publication) {
 		return true
+	}
+	// Inspect every joined cause: a scoped rejection must never hide a
+	// separate shared State failure behind errors.As's first match.
+	return containsStateFailure(err)
+}
+
+func containsStateFailure(err error) bool {
+	if typed, ok := err.(*stlerr.Error); ok && typed.Code == stlerr.CodeState {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if containsStateFailure(cause) {
+				return true
+			}
+		}
+		return false
+	}
+	if err != nil {
+		return containsStateFailure(errors.Unwrap(err))
+	}
+	return false
+}
+
+// Preliminary operations must positively distinguish scoped policy or
+// retirement rejection from unknown shared integrity. A later Load is
+// not confirmation of the preceding writer or lock's durability.
+func scopedPreliminaryRestoreFailure(err error) bool {
+	if sharedRestoreError(err) {
+		return false
+	}
+	return positivelyScopedPreliminaryCause(err)
+}
+
+func positivelyScopedPreliminaryCause(err error) bool {
+	if typed, ok := err.(*stlerr.Error); ok {
+		return typed.Code == stlerr.CodeConflict || typed.Code == stlerr.CodeUnsupported
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !positivelyScopedPreliminaryCause(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	if err != nil {
+		return positivelyScopedPreliminaryCause(errors.Unwrap(err))
 	}
 	return false
 }

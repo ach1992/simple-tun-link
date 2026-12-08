@@ -16,6 +16,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/linktuning"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -64,6 +65,7 @@ type Engine struct {
 	restoreExecutable             string
 	restoreModules                func(context.Context, domain.Link) error
 	restoreAddressWait            func(context.Context, netip.Addr) error
+	restoreRouteWait              func(context.Context, hostaddress.MissingSourceRoute) error
 	// Trusted current kernel lifetime source. Tests in package app can
 	// inject deterministic boot transitions; production has no override.
 	kernelBootID    func() (string, error)
@@ -149,6 +151,12 @@ func (e *Engine) SetRestoreModuleBootstrap(fn func(context.Context, domain.Link)
 // eligible. The normal Engine admission is repeated after readiness.
 func (e *Engine) SetRestoreAddressWait(fn func(context.Context, netip.Addr) error) {
 	e.restoreAddressWait = fn
+}
+
+// SetRestoreRouteWait wires passive observation of a positively missing
+// source-policy route that the selected backend actually needs for Restore.
+func (e *Engine) SetRestoreRouteWait(fn func(context.Context, hostaddress.MissingSourceRoute) error) {
+	e.restoreRouteWait = fn
 }
 
 // SetIPsecRetirementStore installs the local, protected credential backend for
@@ -1285,8 +1293,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 		original, err := e.wssRetirement.CaptureIdentity(ctx, link)
 		if err != nil {
-			return Result{}, stlerr.Wrap(stlerr.CodeState, "wss_identity", string(link.ID), "wireguard-wss",
-				"cannot verify original WSS credential contents", err)
+			return Result{}, contextualize(err, stlerr.CodeState, "wss_identity", link,
+				"cannot verify original WSS credential contents")
 		}
 		if original != prior.WSSFiles {
 			return Result{}, stlerr.New(stlerr.CodeConflict, "wss_identity", string(link.ID), "wireguard-wss",

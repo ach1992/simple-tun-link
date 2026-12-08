@@ -410,15 +410,22 @@ deadline. `STL_RESTORE_LINK_TIMEOUT=0` disables that outer per-operation
 budget. Shared maintenance acquisition and empty-state cleanup use the
 same configured budget; shared host-policy reconciliation remains
 cancelable. Restore uses the committed local endpoint (or the actual
-Spoof receiver bind) rather than selecting a new address after network
+Spoof primary and alternate receiver binds) rather than selecting a new address after network
 changes. A positively confirmed missing local address before effects
 can wait for assignment events within the existing Link deadline while
-ready independent Links proceed. A positive observation only permits
+ready independent Links proceed. Where the saved MTU policy requires a
+source-bound route, confirmed local route unavailability can also wait for
+route, rule or address changes within that same deadline. Other Links
+are not required to have a usable peer route merely to restore locally. A positive observation only permits
 fresh ordinary admission; ambiguity, contradictory observations and
 unresolved operations are not blindly retried. No peer probe is required
 to establish local assignment. Restore does not alter the host's
 addresses or routes to make a saved endpoint available.
 
+A positively identified pre-effect Link-local credential rejection does
+not block independent recovery. Missing or changed shared protected roots,
+uncertain State publication and shared lock failures retain the batch-stop
+boundary, including during preliminary host-policy and retirement recovery.
 A failed Link with a verified durable, complete reservation can be
 reported and quarantined while independent Links continue. A conflicting
 claim or unresolved local underlay producer blocks its dependent, not

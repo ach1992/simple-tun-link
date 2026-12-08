@@ -180,7 +180,7 @@ func (p *GenerationPin) Verify(ctx context.Context) error {
 		return fmt.Errorf("QUIC generation canonical private parent unavailable")
 	}
 	defer unix.Close(creds)
-	if !sameGenerationDirectoryFD(p.creds, creds) {
+	if !credentials.SameDirectory(p.creds, creds) {
 		return fmt.Errorf("QUIC generation canonical private parent changed")
 	}
 	parent, err := credentials.OpenOwnedPrivateDir(creds, "quic", false)
@@ -188,7 +188,7 @@ func (p *GenerationPin) Verify(ctx context.Context) error {
 		return fmt.Errorf("QUIC generation canonical QUIC parent unavailable")
 	}
 	defer unix.Close(parent)
-	if !sameGenerationDirectoryFD(p.parent, parent) {
+	if !credentials.SameDirectory(p.parent, parent) {
 		return fmt.Errorf("QUIC generation canonical QUIC parent changed")
 	}
 	if err := generationDirectoryPinned(parent, p.dir, string(p.plan.LinkID), p.original); err != nil {

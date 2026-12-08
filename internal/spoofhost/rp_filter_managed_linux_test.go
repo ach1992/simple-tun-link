@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -370,5 +372,68 @@ func TestManagedRPFilterGlobalTwoMixedOwnersReleaseOrders(t *testing.T) {
 		if s := lab.snap(); len(s.SpoofRPFilterClaims) != 0 || len(s.SpoofRPFilterSettings) != 0 {
 			t.Fatal("mixed owners left orphan journal")
 		}
+	}
+}
+
+type visibleUnconfirmedPolicyStore struct {
+	state.Store
+	calls  int
+	failAt int
+}
+
+func (s *visibleUnconfirmedPolicyStore) Update(ctx context.Context, change func(*state.Snapshot) error) error {
+	s.calls++
+	err := s.Store.Update(ctx, change)
+	if err == nil && s.calls == s.failAt {
+		return &state.PublicationError{Cause: errors.New("fixture post-publication durability failure")}
+	}
+	return err
+}
+
+func TestRPFilterReconcileClassifiesActualStateWriterAndScopedMismatch(t *testing.T) {
+	for _, mode := range []string{"foreign_mismatch", "initial_writer", "final_writer"} {
+		t.Run(mode, func(t *testing.T) {
+			lab := newRPFilterLab(t, 1, 1, 1)
+			ctx := context.Background()
+			if err := lab.store.Update(ctx, func(s *state.Snapshot) error {
+				s.SpoofRPFilterClaims = []state.SpoofRPFilterClaim{{LinkID: lab.linkA.ID, Interface: "in0", Mode: "off"}}
+				s.SpoofRPFilterSettings = []state.SpoofRPFilterSetting{{Interface: "all", Original: 1, Previous: 1, Desired: 0}, {Interface: "in0", Original: 1, Previous: 1, Desired: 0}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s := &visibleUnconfirmedPolicyStore{Store: lab.store}
+			switch mode {
+			case "foreign_mismatch":
+				lab.set("in0", 2)
+			case "initial_writer":
+				s.failAt = 1
+			case "final_writer":
+				s.failAt = 2
+			}
+			err := lab.manager.Reconcile(ctx, s)
+			want := stlerr.CodeState
+			if mode == "foreign_mismatch" {
+				want = stlerr.CodeConflict
+			}
+			if stlerr.CodeOf(err) != want {
+				t.Fatalf("incorrect classification: %v", err)
+			}
+			if mode == "initial_writer" {
+				lab.expect("all", 1)
+				lab.expect("in0", 1)
+			}
+			if mode == "foreign_mismatch" {
+				lab.expect("all", 1)
+				lab.expect("in0", 2)
+			}
+			if mode == "final_writer" {
+				lab.expect("all", 0)
+				lab.expect("in0", 0)
+			}
+			if _, err := s.Load(ctx); err != nil {
+				t.Fatal("test needs readable State despite failed durability", err)
+			}
+		})
 	}
 }

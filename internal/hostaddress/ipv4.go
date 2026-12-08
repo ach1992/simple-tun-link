@@ -131,6 +131,14 @@ func (e *MissingAddress) Error() string {
 }
 func (e *MissingAddress) Unwrap() error { return ErrNotAssigned }
 
+// MissingSourceRoute is a positive local kernel route-lookup failure for
+// the exact selected source and destination. It says nothing about the peer.
+type MissingSourceRoute struct{ Source, Peer netip.Addr }
+
+func (*MissingSourceRoute) Error() string {
+	return "required local source-policy route is not currently available"
+}
+
 func Unique(endpoints []Endpoint, local netip.Addr, device string) (Endpoint, error) {
 	if !ValidIPv4(local) {
 		return Endpoint{}, fmt.Errorf("select a usable IPv4 address actually assigned on this host")

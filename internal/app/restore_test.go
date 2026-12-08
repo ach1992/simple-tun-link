@@ -403,3 +403,32 @@ func TestRestoreIndependentBudgetStillStopsSharedOrUncertainFailure(t *testing.T
 		})
 	}
 }
+
+func TestRestoreSpoofDependenciesFollowActualBindsNotAdvertisedNAT(t *testing.T) {
+	primary := linkFor(t, "primary", "10.80.191.0/31", "10.80.191.1/31")
+	alternate := linkFor(t, "alternate", "10.80.192.0/31", "10.80.192.1/31")
+	advertised := linkFor(t, "unrelated", "10.80.193.0/31", "10.80.193.1/31")
+	child := provisioningSpoofLink(t, "child", "10.80.194.1/32", "10.80.194.2/32")
+	child.Underlay.Local = advertised.Addresses.Local.Addr()
+	child.Spoof.BindIPv4 = primary.Addresses.Local.Addr()
+	child.Spoof.BindAlternates = netip.AddrPortFrom(alternate.Addresses.Local.Addr(), 48003).String()
+	if err := child.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s := state.Snapshot{Links: []state.LinkRecord{{Desired: child}, {Desired: primary}, {Desired: alternate}, {Desired: advertised}}}
+	order := restoreDependencyOrder(s.Links)
+	want := []domain.LinkID{primary.ID, alternate.ID, child.ID, advertised.ID}
+	for i, r := range order {
+		if r.Desired.ID != want[i] {
+			t.Fatalf("incorrect dependency order: %+v", order)
+		}
+	}
+	for _, parent := range []domain.Link{primary, alternate} {
+		if got := KnownLocalDependents(s, parent.ID); !reflect.DeepEqual(got, []domain.LinkID{child.ID}) {
+			t.Fatalf("real receiver dependency lost: %v", got)
+		}
+	}
+	if got := KnownLocalDependents(s, advertised.ID); len(got) != 0 {
+		t.Fatalf("advertised NAT coincidence became false dependency: %v", got)
+	}
+}

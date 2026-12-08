@@ -140,3 +140,118 @@ func TestRestoreDoesNotWaitAfterEffect(t *testing.T) {
 		}
 	}
 }
+
+// Uses the actual owning MTU preflight interface. The backend cannot
+// dispatch while the required local network observation remains unavailable.
+type restoreRouteManager struct {
+	selected domain.LinkID
+	phase    atomic.Int32
+}
+
+func (m *restoreRouteManager) Apply(context.Context, backend.Request, bool, []domain.ResourceClaim, int) (backend.Rollback, bool, error) {
+	return nil, false, nil
+}
+func (m *restoreRouteManager) ValidateRestoreReadiness(_ context.Context, link domain.Link) error {
+	if link.ID != m.selected {
+		return nil
+	}
+	switch m.phase.Load() {
+	case 0:
+		return &hostaddress.MissingAddress{Address: link.Underlay.Local}
+	case 1:
+		return &hostaddress.MissingSourceRoute{Source: link.Underlay.Local, Peer: link.Underlay.Peer}
+	case 2:
+		return nil
+	default:
+		return errors.New("invalid route observation")
+	}
+}
+
+func TestRestoreDeferredRouteReadinessKeepsReadySiblingIndependent(t *testing.T) {
+	for _, mode := range []string{"route_only", "address_then_route", "permanently_missing", "unclassified", "contradictory_wakeup"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			b := &readinessBackend{fakeBackend: newFakeBackend(), siblingApplied: make(chan struct{})}
+			store := state.NewFileStore(t.TempDir())
+			first, second := seedRestoreBudgetPair(t, store)
+			first.MTU = domain.MTUPolicy{Mode: domain.MTUAuto}
+			if err := store.Update(ctx, func(s *state.Snapshot) error { s.Upsert(state.LinkRecord{Desired: first}); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			b.sibling = second.ID
+			reg, err := backend.NewRegistry(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := New(reg, store, state.NewLockManager(store.RootDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := &restoreRouteManager{selected: first.ID}
+			manager.phase.Store(1)
+			if mode == "address_then_route" {
+				manager.phase.Store(0)
+			}
+			if mode == "unclassified" {
+				manager.phase.Store(3)
+			}
+			e.SetMTUManager(manager)
+			var addresses, routes atomic.Int32
+			e.SetRestoreAddressWait(func(c context.Context, address netip.Addr) error {
+				addresses.Add(1)
+				if address != first.Underlay.Local {
+					return errors.New("wrong local address")
+				}
+				select {
+				case <-b.siblingApplied:
+					manager.phase.Store(1)
+					return nil
+				case <-c.Done():
+					return c.Err()
+				}
+			})
+			e.SetRestoreRouteWait(func(c context.Context, route hostaddress.MissingSourceRoute) error {
+				routes.Add(1)
+				if route.Source != first.Underlay.Local || route.Peer != first.Underlay.Peer {
+					return errors.New("wrong exact route")
+				}
+				select {
+				case <-b.siblingApplied:
+				case <-c.Done():
+					return c.Err()
+				}
+				if mode == "permanently_missing" {
+					return context.DeadlineExceeded
+				}
+				if mode != "contradictory_wakeup" {
+					manager.phase.Store(2)
+				}
+				return nil
+			})
+			results, err := e.RestoreAllWithLinkTimeout(ctx, 2*time.Second)
+			success := mode == "route_only" || mode == "address_then_route"
+			if success {
+				if err != nil || len(results) != 2 || results[0].LinkID != second.ID || results[1].LinkID != first.ID || b.applyCount != 2 {
+					t.Fatalf("route recovery failed: %+v err=%v apply=%d", results, err, b.applyCount)
+				}
+			} else if err == nil || len(results) != 1 || results[0].LinkID != second.ID || b.applyCount != 1 {
+				t.Fatalf("unready selected Link affected sibling or dispatched: %+v err=%v apply=%d", results, err, b.applyCount)
+			}
+			wantAddress, wantRoute := int32(0), int32(1)
+			if mode == "address_then_route" {
+				wantAddress = 1
+			}
+			if mode == "unclassified" {
+				wantRoute = 0
+			}
+			if addresses.Load() != wantAddress || routes.Load() != wantRoute {
+				t.Fatalf("unexpected wait counts: %d %d", addresses.Load(), routes.Load())
+			}
+			got, found := mustState(t, store).Find(first.ID)
+			if !found || got.Desired != first {
+				t.Fatal("committed intent changed")
+			}
+		})
+	}
+}

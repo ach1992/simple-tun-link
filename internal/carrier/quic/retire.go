@@ -258,7 +258,7 @@ func verifyRetirementParents(root string, creds, parent, dir int, id domain.Link
 		return err
 	}
 	defer unix.Close(fresh)
-	if !sameGenerationDirectoryFD(creds, fresh) {
+	if !credentials.SameDirectory(creds, fresh) {
 		return fmt.Errorf("QUIC retirement canonical credential parent changed")
 	}
 	q, err := credentials.OpenOwnedPrivateDir(fresh, "quic", false)
@@ -266,7 +266,7 @@ func verifyRetirementParents(root string, creds, parent, dir int, id domain.Link
 		return err
 	}
 	defer unix.Close(q)
-	if !sameGenerationDirectoryFD(parent, q) {
+	if !credentials.SameDirectory(parent, q) {
 		return fmt.Errorf("QUIC retirement canonical QUIC parent changed")
 	}
 	return generationDirectoryPinned(q, dir, string(id), original)

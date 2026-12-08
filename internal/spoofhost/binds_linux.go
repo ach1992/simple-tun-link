@@ -11,33 +11,10 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/hostaddress"
 )
 
-// receiveBindEndpoint is LOCAL only; it is never used in pairing, Noise
-// transcript, Source discovery or advertised peer destinations.
-func receiveBindEndpoint(link domain.Link) netip.AddrPort {
-	ip := link.Spoof.BindIPv4
-	if !ip.IsValid() {
-		ip = link.Underlay.Local
-	}
-	port := link.Spoof.BindPort
-	if port == 0 {
-		port = link.Spoof.ListenPort
-	}
-	return netip.AddrPortFrom(ip, port)
-}
-
-func receiveBindEndpoints(link domain.Link) ([]netip.AddrPort, error) {
-	primary := receiveBindEndpoint(link)
-	alts, err := domain.ParseSpoofAlternates(link.Spoof.BindAlternates, primary)
-	if err != nil {
-		return nil, err
-	}
-	return append([]netip.AddrPort{primary}, alts...), nil
-}
-
 // A NAT address advertised in a Setup Code need not be assigned locally.
 // Its actual post-DNAT *bind* must, however, belong to the local host.
 func validateReceiveBindings(link domain.Link) error {
-	endpoints, err := receiveBindEndpoints(link)
+	endpoints, err := link.SpoofReceiveBindings()
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package wss
 
 import (
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,5 +164,50 @@ func TestWSSRetirementBindsExactOriginalFilesAndPartialDeletion(t *testing.T) {
 	}
 	if absent, err := TLSAbsent(root, link); err != nil || !absent {
 		t.Fatalf("TLS still present: %v", err)
+	}
+}
+
+func TestWSSOriginalIdentityDistinguishesSelectedAndSharedAbsence(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := wssTestLink()
+	link.Backend = domain.BackendWireGuardWSS
+	link.WSS = domain.WSSOptions{Role: "listen", TCPPort: 59443, TLSServerName: "198.51.100.21"}
+	listen, dial, err := GeneratePair(link.ID, "198.51.100.21")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listen.Clear()
+	defer dial.Clear()
+	if err := Stage(root, link, listen); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(root, "credentials", "wss")
+	private := filepath.Join(parent, string(link.ID))
+	if err := WritePrivateNoReplace(filepath.Join(private, "restrictions.yaml"), []byte("original-policy\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(private, "authorization-token"), filepath.Join(private, "retained-original")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); stlerr.CodeOf(err) != stlerr.CodeConflict {
+		t.Fatalf("selected file absence not scoped: %v", err)
+	}
+	if err := os.Rename(private, private+"-retained"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); stlerr.CodeOf(err) != stlerr.CodeConflict {
+		t.Fatalf("selected directory absence not scoped: %v", err)
+	}
+	if err := os.Rename(parent, parent+"-retained"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CaptureFileIdentity(root, link); err == nil || stlerr.CodeOf(err) == stlerr.CodeConflict {
+		t.Fatalf("shared parent failure wrongly scoped: %v", err)
 	}
 }

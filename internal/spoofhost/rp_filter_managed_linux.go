@@ -17,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // ManagedRPFilter changes host sysctls only after an explicit Link-scoped
@@ -125,10 +126,7 @@ func (m ManagedRPFilter) incoming(link domain.Link, override string) (string, er
 		}
 		return iface, nil
 	}
-	addr := link.Spoof.BindIPv4
-	if !addr.IsValid() {
-		addr = link.Underlay.Local
-	}
+	addr := link.SpoofReceiveBind().Addr()
 	if !addr.Is4() {
 		return "", errors.New("no local bind IPv4; specify --interface")
 	}
@@ -397,21 +395,25 @@ func (m ManagedRPFilter) Release(ctx context.Context, store state.Store, id doma
 	return m.reconcileLocked(ctx, store)
 }
 
-func (m ManagedRPFilter) Reconcile(ctx context.Context, store state.Store) error {
+func (m ManagedRPFilter) Reconcile(ctx context.Context, store state.Store) (resultErr error) {
 	// Never create State or a lock directory merely by restoring an empty
 	// installation; neither status nor boot restore grants new host policy.
 	initial, err := store.Load(ctx)
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "spoof_rp_filter_reconcile", "", "spoof", "cannot load shared host policy State", err)
 	}
 	if len(initial.SpoofRPFilterClaims) == 0 && len(initial.SpoofRPFilterSettings) == 0 {
 		return nil
 	}
 	release, err := m.lock(ctx)
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "spoof_rp_filter_reconcile", "", "spoof", "cannot acquire shared host policy lock", err)
 	}
-	defer release()
+	defer func() {
+		if err := release(); err != nil {
+			resultErr = stlerr.Wrap(stlerr.CodeState, "spoof_rp_filter_reconcile", "", "spoof", "cannot release shared host policy lock", errors.Join(resultErr, err))
+		}
+	}()
 	// A committed, removed Link needs no further relaxed host filtering even
 	// if the process crashed before its original post-Remove cleanup.
 	err = store.Update(ctx, func(s *state.Snapshot) error {
@@ -435,7 +437,7 @@ func (m ManagedRPFilter) Reconcile(ctx context.Context, store state.Store) error
 		return nil
 	})
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "spoof_rp_filter_reconcile", "", "spoof", "cannot durably reconcile shared host policy owners", err)
 	}
 	return m.reconcileLocked(ctx, store)
 }
@@ -471,7 +473,7 @@ func orderRPFilterWrites(settings []state.SpoofRPFilterSetting) []state.SpoofRPF
 func (m ManagedRPFilter) reconcileLocked(ctx context.Context, store state.Store) error {
 	snapshot, err := store.Load(ctx)
 	if err != nil {
-		return err
+		return stlerr.Wrap(stlerr.CodeState, "spoof_rp_filter_reconcile", "", "spoof", "cannot load shared host policy State", err)
 	}
 	if len(snapshot.SpoofRPFilterSettings) == 0 {
 		return nil
@@ -484,7 +486,10 @@ func (m ManagedRPFilter) reconcileLocked(ctx context.Context, store state.Store)
 			return err
 		}
 		if current != setting.Original && current != setting.Previous && current != setting.Desired {
-			return fmt.Errorf("%s rp_filter diverged outside STL (actual=%d; recorded original=%d previous=%d desired=%d); no automatic overwrite", setting.Interface, current, setting.Original, setting.Previous, setting.Desired)
+			// Positive mismatch before any policy write: the durable journal
+			// remains intact, so independent Links need not be held.
+			return stlerr.New(stlerr.CodeConflict, "spoof_rp_filter_reconcile", "", "spoof",
+				fmt.Sprintf("%s rp_filter diverged outside STL (actual=%d; recorded original=%d previous=%d desired=%d); no automatic overwrite", setting.Interface, current, setting.Original, setting.Previous, setting.Desired))
 		}
 	}
 	for _, setting := range orderRPFilterWrites(snapshot.SpoofRPFilterSettings) {
@@ -500,7 +505,7 @@ func (m ManagedRPFilter) reconcileLocked(ctx context.Context, store state.Store)
 	}
 	// Once each new target has been read back, discard settled last-owner
 	// baselines and narrow permitted future reconciliations to current value.
-	return store.Update(ctx, func(s *state.Snapshot) error {
+	err = store.Update(ctx, func(s *state.Snapshot) error {
 		used := map[string]bool{}
 		for _, c := range s.SpoofRPFilterClaims {
 			used[c.Interface] = true
@@ -523,6 +528,10 @@ func (m ManagedRPFilter) reconcileLocked(ctx context.Context, store state.Store)
 		s.SpoofRPFilterSettings = kept
 		return nil
 	})
+	if err != nil {
+		return stlerr.Wrap(stlerr.CodeState, "spoof_rp_filter_reconcile", "", "spoof", "shared host policy publication or readback unverified", err)
+	}
+	return nil
 }
 
 var _ app.SpoofRPFilterManager = ManagedRPFilter{}

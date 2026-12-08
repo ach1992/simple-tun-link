@@ -2,6 +2,9 @@ package quic
 
 import (
 	"context"
+	"errors"
+	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"os"
 	"path/filepath"
 	"testing"
@@ -204,6 +207,45 @@ func TestQUICJournalInspectionPreservesValidDialListenAndStageRetry(t *testing.T
 			}
 			// Stage retry is already covered with its original inode witnesses
 			// in generation_receipt_test.go and generation_interleaving_test.go.
+		})
+	}
+}
+
+func TestQUICOriginalGenerationDistinguishesSelectedAndSharedFailure(t *testing.T) {
+	for _, mode := range []string{"missing_file", "different_bytes", "missing_leaf", "shared_parent", "shared_executable"} {
+		t.Run(mode, func(t *testing.T) {
+			root, plan, port, expected, nonce, dir := stageInspectionFixture(t, Dial)
+			verify := fixtureHysteriaAdmission
+			switch mode {
+			case "missing_file":
+				if err := os.Rename(filepath.Join(dir, "helper.json"), filepath.Join(dir, "helper.retained")); err != nil {
+					t.Fatal(err)
+				}
+			case "different_bytes":
+				if err := os.WriteFile(filepath.Join(dir, "helper.json"), []byte("different fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing_leaf":
+				if err := os.Rename(dir, dir+"-retained"); err != nil {
+					t.Fatal(err)
+				}
+			case "shared_parent":
+				parent := filepath.Dir(dir)
+				if err := os.Rename(parent, parent+"-retained"); err != nil {
+					t.Fatal(err)
+				}
+			case "shared_executable":
+				// Existing verified material; failure in the installed
+				// helper executable affects shared runtime admission.
+				verify = func(path string) (pinnedexec.Identity, error) {
+					return pinnedexec.Identity{}, errors.New("shared executable unavailable")
+				}
+			}
+			_, err := inspectJournalGeneration(root, plan, port, fixtureHysteriaPath, nonce, expected, verify, nil)
+			scoped := mode != "shared_parent" && mode != "shared_executable"
+			if err == nil || (stlerr.CodeOf(err) == stlerr.CodeConflict) != scoped {
+				t.Fatalf("wrong classification: %v", err)
+			}
 		})
 	}
 }

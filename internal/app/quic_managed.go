@@ -144,8 +144,14 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 				inspect = quic.InspectJournalGeneration
 			}
 			actual, err := inspect(root, p, req.Link.WireGuard.ListenPort, quic.DefaultExecutable, g.MaterialNonce, expected)
-			if err != nil || actual != expected {
-				return nil, state.QUICCrashOperation{}, fmt.Errorf("committed QUIC protected generation differs")
+			if err != nil {
+				return nil, state.QUICCrashOperation{}, err
+			}
+			if actual.Executable != expected.Executable {
+				return nil, state.QUICCrashOperation{}, fmt.Errorf("committed QUIC shared executable differs")
+			}
+			if actual != expected {
+				return nil, state.QUICCrashOperation{}, stlerr.New(stlerr.CodeConflict, "quic_identity", string(req.Link.ID), "wireguard-quic", "committed QUIC protected generation differs")
 			}
 		}
 	}

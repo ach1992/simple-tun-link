@@ -656,19 +656,20 @@ func (e *Engine) restoreLocalHostOperations(ctx context.Context, s state.Snapsho
 			if loadErr == nil {
 				_, err = e.reconcileLocalHostLocked(c, fresh, id)
 			} else {
-				err = loadErr
+				err = &sharedRestoreFailure{cause: loadErr}
 			}
 			unlockErr := release()
 			if unlockErr != nil {
 				err = &sharedRestoreFailure{cause: errors.Join(err, unlockErr)}
 			}
+		} else {
+			err = &sharedRestoreFailure{cause: err}
 		}
 		cancel()
 		if err != nil {
 			failure := contextualize(err, stlerr.CodeState, "local_reconcile", op.Intent, "cannot reconcile original host transaction")
 			failures = append(failures, failure)
-			var shared *sharedRestoreFailure
-			if stlerr.CodeOf(failure) == stlerr.CodeState || errors.As(failure, &shared) {
+			if sharedRestoreError(failure) {
 				break
 			}
 		}

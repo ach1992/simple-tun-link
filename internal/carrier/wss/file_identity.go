@@ -9,6 +9,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/credentials"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,9 +29,9 @@ func CaptureFileIdentity(root string, link domain.Link) (state.WSSFileIdentity, 
 		return state.WSSFileIdentity{}, err
 	}
 	defer unix.Close(wssFD)
-	linkFD, err := openOwnedPrivateDir(wssFD, string(link.ID))
+	linkFD, err := credentials.OpenOwnedPrivateDir(wssFD, string(link.ID), false)
 	if err != nil {
-		return state.WSSFileIdentity{}, err
+		return state.WSSFileIdentity{}, wssSelectedMaterialError(root, rootFD, wssFD, link, err)
 	}
 	defer unix.Close(linkFD)
 	names, err := WSSRoleFiles(link)
@@ -42,9 +43,9 @@ func CaptureFileIdentity(root string, link domain.Link) (state.WSSFileIdentity, 
 		if name == "" {
 			continue
 		}
-		raw, err := readPrivateFile(linkFD, name)
+		raw, err := credentials.ReadPrivateFile(linkFD, name)
 		if err != nil {
-			return state.WSSFileIdentity{}, fmt.Errorf("missing original WSS credential fingerprint: %w", err)
+			return state.WSSFileIdentity{}, wssSelectedMaterialError(root, rootFD, wssFD, link, err)
 		}
 		value := sha256.Sum256(raw)
 		clear(raw)
@@ -59,6 +60,22 @@ func CaptureFileIdentity(root string, link domain.Link) (state.WSSFileIdentity, 
 	}
 	return result, nil
 }
+
+// Called only below a successfully opened shared WSS parent. Unknown I/O
+// failures remain unclassified; only proven selected-entry mismatch is local.
+func wssSelectedMaterialError(root string, rootFD, parentFD int, link domain.Link, err error) error {
+	if errors.Is(err, credentials.ErrEntryConflict) {
+		parent, sharedErr := credentials.ReopenSharedParent(root, "wss", rootFD, parentFD)
+		if sharedErr != nil {
+			return stlerr.Wrap(stlerr.CodeState, "wss_identity", string(link.ID), "wireguard-wss", "shared WSS credential parent unverified", errors.Join(err, sharedErr))
+		}
+		unix.Close(parent)
+		return stlerr.Wrap(stlerr.CodeConflict, "wss_identity", string(link.ID), "wireguard-wss",
+			"selected original WSS credential is missing or differs; preserve the committed identity and material", err)
+	}
+	return fmt.Errorf("cannot inspect original WSS credential fingerprint: %w", err)
+}
+
 func WSSRoleFiles(link domain.Link) ([5]string, error) {
 	switch link.WSS.Role {
 	case "listen":

@@ -99,6 +99,10 @@ func mtuIdentity(link domain.Link) (string, int, error) {
 }
 
 func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead int) (int, error) {
+	return m.desiredWithReadiness(ctx, link, overhead, false)
+}
+
+func (m HostMTUManager) desiredWithReadiness(ctx context.Context, link domain.Link, overhead int, readiness bool) (int, error) {
 	if overhead <= 0 && link.Backend != domain.BackendWireGuardQUIC && link.Backend != domain.BackendWireGuardWSS {
 		return 0, fmt.Errorf("MTU backend overhead unavailable")
 	}
@@ -111,7 +115,12 @@ func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead 
 	// The kernel default source may be another valid address on the same
 	// NIC, or may use a different policy-routing table. Derive the ceiling
 	// from the actual committed source, not that default suggestion.
-	route, err := (linux.RouteResolver{Runner: m.Runner}).ResolveFrom(ctx, peer, source)
+	resolver := linux.RouteResolver{Runner: m.Runner}
+	resolve := resolver.ResolveFrom
+	if readiness {
+		resolve = resolver.ResolveFromForReadiness
+	}
+	route, err := resolve(ctx, peer, source)
 	if err != nil || route.Source != source {
 		// Keep the kernel/tool error internal. A source-policy failure is
 		// not evidence of peer failure, and does not authorize route changes.
@@ -278,6 +287,16 @@ func (m HostMTUManager) verifyMASQUE(ctx context.Context, req backend.Request, o
 // ValidateDesired checks the existing local ceiling calculation before any
 // replacement cuts traffic. It is not remote PMTU measurement.
 func (m HostMTUManager) ValidateDesired(ctx context.Context, link domain.Link) error {
+	return m.validateDesired(ctx, link, false)
+}
+
+// ValidateRestoreReadiness checks the same required local MTU path before
+// a committed restore publishes a host-effect journal. It never probes a peer.
+func (m HostMTUManager) ValidateRestoreReadiness(ctx context.Context, link domain.Link) error {
+	return m.validateDesired(ctx, link, true)
+}
+
+func (m HostMTUManager) validateDesired(ctx context.Context, link domain.Link, readiness bool) error {
 	if link.MTU.Mode != domain.MTUAuto && link.MTU.Mode != domain.MTUManual {
 		return nil
 	}
@@ -288,7 +307,7 @@ func (m HostMTUManager) ValidateDesired(ctx context.Context, link domain.Link) e
 	if err != nil {
 		return err
 	}
-	_, err = m.desired(ctx, link, overhead)
+	_, err = m.desiredWithReadiness(ctx, link, overhead, readiness)
 	return err
 }
 

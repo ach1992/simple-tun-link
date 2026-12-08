@@ -639,6 +639,7 @@ func buildRuntimeEngine(options runtimeOptions) (*app.Engine, error) {
 		restorer := linux.CommittedTunnelModuleRestorer{Runner: linux.ExecRunner{}}
 		engine.SetRestoreModuleBootstrap(restorer.Prepare)
 		engine.SetRestoreAddressWait(linux.WaitForAssignedAddress)
+		engine.SetRestoreRouteWait(linux.WaitForSourceRoute)
 	}
 	if options.stateRoot == state.DefaultRoot {
 		// All default-root production mutations acquire a shared lock before
