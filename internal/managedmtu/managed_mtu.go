@@ -17,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // HostMTUManager uses the same inspected, ifindex-pinned ownership boundary as
@@ -112,7 +113,13 @@ func (m HostMTUManager) desired(ctx context.Context, link domain.Link, overhead 
 	// from the actual committed source, not that default suggestion.
 	route, err := (linux.RouteResolver{Runner: m.Runner}).ResolveFrom(ctx, peer, source)
 	if err != nil || route.Source != source {
-		return 0, fmt.Errorf("MTU underlay route/source is unverified")
+		// Keep the kernel/tool error internal. A source-policy failure is
+		// not evidence of peer failure, and does not authorize route changes.
+		failure := stlerr.Wrap(stlerr.CodeApply, "managed_mtu", string(link.ID), string(link.Backend),
+			"MTU underlay route/source is unverified", err)
+		failure.ReasonCode = "managed_mtu_source_route_unverified"
+		failure.NextStep = "Verify ip -json route get <peer> from <local> using the committed underlay endpoints (127.0.0.1 for WSS loopback) and inspect the selected device MTU. Correct host route/source configuration if needed, then retry; STL does not change it."
+		return 0, stlerr.WithInitiatingFailure(failure, "mtu_source_route", failure.ReasonCode)
 	}
 	dev, err := m.inspect(ctx, route.Device)
 	if err != nil {

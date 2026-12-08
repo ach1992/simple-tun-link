@@ -1831,8 +1831,8 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if errors.Is(mtuErr, backend.ErrIndeterminateHostEffect) {
 				undo = nil
 			}
-			return stlerr.Wrap(stlerr.CodeApply, "managed_mtu", string(link.ID), string(link.Backend),
-				"managed MTU could not be safely applied and verified", mtuErr)
+			return contextualize(mtuErr, stlerr.CodeApply, "managed_mtu", link,
+				"managed MTU could not be safely applied and verified")
 		}
 		return nil
 	}

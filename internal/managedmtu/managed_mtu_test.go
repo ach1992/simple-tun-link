@@ -17,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 type managedRunner struct {
@@ -24,6 +25,7 @@ type managedRunner struct {
 	routeMTU    int
 	boundDevice string
 	boundSource string
+	routeErr    error
 	calls       int
 }
 
@@ -38,6 +40,9 @@ func (r *managedRunner) Run(_ context.Context, binary string, args ...string) (l
 	}
 	if len(args) == 7 && args[5] == "from" && args[0] == "-4" && args[1] == "-json" &&
 		args[2] == "route" && args[3] == "get" && args[4] == "198.51.100.20" {
+		if r.routeErr != nil {
+			return linux.CommandResult{}, r.routeErr
+		}
 		dev, src := r.boundDevice, r.boundSource
 		if dev == "" {
 			dev = "eth0"
@@ -588,5 +593,24 @@ func TestManagedMTUUsesCommittedSecondarySourceAndPolicyRoute(t *testing.T) {
 	r.boundSource = "192.0.2.10"
 	if _, changed, err := m.Apply(context.Background(), req, false, claims, 0); err == nil || changed {
 		t.Fatalf("contradictory source accepted: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestManagedMTUSourceRouteFailureIsActionableAndSecretFree(t *testing.T) {
+	m, r, l, claims := managerFixture(t)
+	const secret = "PRIVATE_COMMAND_OUTPUT"
+	r.routeErr = errors.New(secret)
+	undo, changed, err := m.Apply(context.Background(), backend.Request{Operation: backend.OperationEnsure, Link: l}, false, claims, 0)
+	if err == nil || changed || undo != nil || !errors.Is(err, r.routeErr) {
+		t.Fatalf("unexpected outcome: changed=%v error=%v", changed, err)
+	}
+	public := stlerr.Public(stlerr.WithEvidence(err, stlerr.OperationEvidence{Stage: "mtu_apply", HostMutation: "not_attempted"}))
+	raw, marshalErr := json.Marshal(public)
+	if marshalErr != nil || public.ReasonCode != "managed_mtu_source_route_unverified" ||
+		!strings.Contains(public.NextStep, "route get <peer> from <local>") ||
+		public.Evidence.InitiatingStage != "mtu_source_route" ||
+		public.Evidence.InitiatingReason != public.ReasonCode ||
+		strings.Contains(string(raw), secret) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("incorrect public diagnostic: %s, %v", raw, marshalErr)
 	}
 }
