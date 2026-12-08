@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -246,6 +247,23 @@ func (a *Agent) publishStatus() {
 	if !a.lastAuth.IsZero() {
 		a.status.LastAuthenticatedAt = a.lastAuth.UTC()
 	}
+	a.writeStatus()
+}
+
+// A terminal report must not be recomputed from the previous session or
+// selected route. Retain only historical counters and diagnostic context.
+func (a *Agent) publishStoppedStatus() {
+	a.connected = false
+	prior := a.status
+	a.status = RuntimeStatus{SchemaVersion: prior.SchemaVersion, LinkID: prior.LinkID, PID: prior.PID,
+		State: "STOPPED", PrivateL3Status: "UNVERIFIED", RecentWorkingPaths: len(a.historicalPaths),
+		ScannedProbes: prior.ScannedProbes, SentPrivatePackets: prior.SentPrivatePackets,
+		ReceivedPrivatePackets: prior.ReceivedPrivatePackets, LastError: prior.LastError,
+		LastAuthenticatedAt: prior.LastAuthenticatedAt}
+	a.writeStatus()
+}
+
+func (a *Agent) writeStatus() {
 	a.status.UpdatedAt = time.Now().UTC()
 	raw, err := json.Marshal(a.status)
 	if err != nil {
@@ -604,9 +622,9 @@ func (a *Agent) forgetHandshake() {
 	a.chosenDestination = netip.AddrPort{}
 }
 func (a *Agent) received(frame carrier.Frame, outer netip.AddrPort, outerProfile string) error {
-	return a.receivedTo(frame, outer, a.localEndpoint(), outerProfile)
+	return a.receivedTo(context.Background(), frame, outer, a.localEndpoint(), outerProfile)
 }
-func (a *Agent) receivedTo(frame carrier.Frame, outer, realDestination netip.AddrPort, outerProfile string) error {
+func (a *Agent) receivedTo(ctx context.Context, frame carrier.Frame, outer, realDestination netip.AddrPort, outerProfile string) error {
 	if frame.LinkID != a.link.ID {
 		return nil
 	}
@@ -739,7 +757,7 @@ func (a *Agent) receivedTo(frame carrier.Frame, outer, realDestination netip.Add
 			}
 		}
 	case carrier.KindData:
-		if err = a.tun.WritePacket(context.Background(), plain); err != nil {
+		if err = a.tun.WritePacket(ctx, plain); err != nil {
 			return err
 		}
 		a.status.ReceivedPrivatePackets++
@@ -907,7 +925,14 @@ func (a *Agent) run(ctx context.Context, releaseStartup func() error) error {
 		}
 	}()
 	ctx, stop := context.WithCancel(ctx)
-	defer stop()
+	var workers sync.WaitGroup
+	defer func() {
+		// Cancel the per-invocation readers/probe before closing their TUN
+		// and receiver. No worker can publish into a later runtime.
+		stop()
+		workers.Wait()
+		a.publishStoppedStatus()
+	}()
 	history, historyErr := readHistory(a.root, a.link.ID)
 	if historyErr != nil {
 		a.record(fmt.Errorf("load prior confirmed Spoof paths: %w", historyErr))
@@ -934,14 +959,15 @@ func (a *Agent) run(ctx context.Context, releaseStartup func() error) error {
 	}
 	a.refreshSources()
 	a.publishStatus()
-	defer func() { a.connected = false; a.status.State = "STOPPED"; a.publishStatus() }()
 	packets := make(chan []byte, 128)
 	frames := make(chan receivedFrame, 128)
 	readErrors := make(chan error, 2)
 	privateProbeResults := make(chan privateProbeResult, 1)
 	var lastPrivateProbe time.Time
 	var privateProbePending bool
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		for ctx.Err() == nil {
 			packet, err := tun.ReadPacket(ctx)
 			if err != nil {
@@ -960,10 +986,18 @@ func (a *Agent) run(ctx context.Context, releaseStartup func() error) error {
 			}
 		}
 	}()
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		buffer := make([]byte, 65535)
 		for ctx.Err() == nil {
-			_ = receiver.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+			if err := receiver.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
+				select {
+				case readErrors <- fmt.Errorf("Spoof receiver deadline: %w", err):
+				case <-ctx.Done():
+				}
+				return
+			}
 			var n int
 			var outer netip.AddrPort
 			var outerProfile string
@@ -1032,7 +1066,7 @@ func (a *Agent) run(ctx context.Context, releaseStartup func() error) error {
 			}
 			a.status.SentPrivatePackets++
 		case incoming := <-frames:
-			if err = a.receivedTo(incoming.frame, incoming.outer, incoming.realDestination, incoming.profile); err != nil {
+			if err = a.receivedTo(ctx, incoming.frame, incoming.outer, incoming.realDestination, incoming.profile); err != nil {
 				a.record(err)
 			}
 		case <-tick.C:
@@ -1043,7 +1077,9 @@ func (a *Agent) run(ctx context.Context, releaseStartup func() error) error {
 				privateProbePending = true
 				session, route, generation := a.session, a.selectedPath(), a.selectedPathGeneration
 				local, peer := a.link.Addresses.Local.Addr(), a.link.Addresses.Peer.Addr()
+				workers.Add(1)
 				go func() {
+					defer workers.Done()
 					err := privateICMPProbe(ctx, local, peer)
 					select {
 					case privateProbeResults <- privateProbeResult{session: session, path: route, generation: generation, err: err}:

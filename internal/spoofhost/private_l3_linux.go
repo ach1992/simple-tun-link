@@ -21,6 +21,9 @@ import (
 // Failure proves only that this ICMP probe did not succeed, not that TCP/UDP
 // are also blocked (ICMP might be explicitly filtered).
 func privateICMPProbe(ctx context.Context, local, peer netip.Addr) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !local.Is4() || !peer.Is4() || local == peer {
 		return errors.New("private ICMP probe requires distinct IPv4 Link addresses")
 	}
@@ -42,6 +45,11 @@ func privateICMPProbe(ctx context.Context, local, peer netip.Addr) error {
 		return fmt.Errorf("open private ICMP test socket: %w", err)
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	deadline := time.Now().Add(2500 * time.Millisecond)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d

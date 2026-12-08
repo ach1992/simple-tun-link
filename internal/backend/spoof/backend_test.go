@@ -3,8 +3,10 @@ package spoof
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,15 +29,21 @@ func (h *fixtureHost) VerifyLocalAttachment(_ context.Context, link domain.Link,
 	return (observation{link: link, host: h.current}).LocalActivation(), nil
 }
 func (h *fixtureHost) Preflight(context.Context, domain.Link, bool) error { h.preflights++; return nil }
-func (h *fixtureHost) Start(context.Context, domain.Link) (core.Rollback, error) {
+func (h *fixtureHost) StartObserved(_ context.Context, _ domain.Link, before HostObservation) (HostObservation, core.Rollback, error) {
+	if h.current != before {
+		return h.current, nil, errors.New("changed host")
+	}
 	h.starts++
-	h.current = HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true, InterfaceExists: true, InterfaceOwned: true, AddressReady: true, PeerRoute: true, RuntimeReady: true}
-	return nil, nil
+	h.current = HostObservation{UnitExists: true, UnitOwned: true, UnitActive: true, InterfaceExists: true, InterfaceOwned: true, AddressReady: true, PeerRoute: true, RuntimeReady: true, InterfaceIndex: 20 + h.starts, HelperPID: 100 + h.starts, HelperInvocationID: strconv.Itoa(h.starts)}
+	return h.current, func(context.Context) error { h.current = before; return nil }, nil
 }
-func (h *fixtureHost) Stop(context.Context, domain.Link) (core.Rollback, error) {
+func (h *fixtureHost) StopObserved(_ context.Context, _ domain.Link, before HostObservation) (core.Rollback, error) {
+	if h.current != before {
+		return nil, errors.New("changed host")
+	}
 	h.stops++
 	h.current = HostObservation{}
-	return nil, nil
+	return func(context.Context) error { h.current = before; return nil }, nil
 }
 func spoofFixture(t *testing.T, outer string) domain.Link {
 	t.Helper()
@@ -259,5 +267,92 @@ func TestSpoofObserveLocalActivationReadOnly(t *testing.T) {
 	}
 	if host.starts != 0 || host.stops != 0 || host.preflights != 0 {
 		t.Fatal("observer performed effects")
+	}
+}
+
+// Exercise the real adapter plans, generation-bound callbacks and verification.
+// No peer, packet discovery or actual host effects are needed for this test.
+func TestSpoofLocalLifecyclePlansAndRollback(t *testing.T) {
+	ctx := t.Context()
+	l := spoofFixture(t, "")
+	h := &fixtureHost{}
+	b, err := New(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := expectedClaims(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := core.Request{Operation: core.OperationEnsure, Link: l}
+	run := func(r core.Request, changed bool) (core.Rollback, core.LocalActivation) {
+		t.Helper()
+		o, err := b.Inspect(ctx, l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := b.Plan(ctx, r, o)
+		if err != nil || p.Empty() == changed {
+			t.Fatalf("plan %v, %v", p, err)
+		}
+		if err := b.Validate(ctx, r, o, p); err != nil {
+			t.Fatal(err)
+		}
+		var undo core.Rollback
+		if changed {
+			undo, err = b.Apply(ctx, r, o, p)
+			if err != nil || undo == nil {
+				t.Fatalf("apply %v", err)
+			}
+		}
+		v, err := b.Verify(ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.(*plan).VerifyAppliedObservation(v); err != nil {
+			t.Fatal(err)
+		}
+		return undo, v.(observation).LocalActivation()
+	}
+	_, first := run(req, true)
+	req.Prior, req.OwnedResources = &l, claims
+	req.Operation = core.OperationPause
+	undo, a := run(req, true)
+	if a.State != "absent" || h.stops != 1 {
+		t.Fatal("pause did not collect runtime")
+	}
+	if err := undo(ctx); err != nil || h.current.InterfaceIndex != first.IfIndex {
+		t.Fatal("pause compensation lost original")
+	}
+	_, _ = run(req, true)
+	_, _ = run(req, false)
+	req.Operation, req.ResumePaused = core.OperationEnsure, true
+	_, resumed := run(req, true)
+	if resumed.IfIndex == first.IfIndex {
+		t.Fatal("resume did not establish new runtime")
+	}
+	_, _ = run(req, false)
+	req.ResumePaused, req.RestartLocal = false, true
+	previous := h.current
+	undo, restarted := run(req, true)
+	if restarted.IfIndex == resumed.IfIndex {
+		t.Fatal("explicit restart did not recreate runtime")
+	}
+	if err := undo(ctx); err != nil || h.current != previous {
+		t.Fatal("restart compensation lost prior runtime")
+	}
+	// A stale plan must not stop a replacement, even with matching name/claims.
+	o, _ := b.Inspect(ctx, l)
+	p, _ := b.Plan(ctx, req, o)
+	h.current.HelperInvocationID = "replacement"
+	newObs, _ := b.Inspect(ctx, l)
+	before := h.stops
+	if b.Validate(ctx, req, newObs, p) == nil || h.stops != before {
+		t.Fatal("stale restart generation accepted")
+	}
+	req.OwnedResources = nil
+	p, _ = b.Plan(ctx, req, newObs)
+	if b.Validate(ctx, req, newObs, p) == nil {
+		t.Fatal("restart accepted missing claims")
 	}
 }

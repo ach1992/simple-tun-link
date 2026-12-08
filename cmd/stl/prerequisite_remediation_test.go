@@ -332,10 +332,10 @@ func (h *runningTUNSpoofHostFixture) Inspect(context.Context, domain.Link) (spoo
 func (*runningTUNSpoofHostFixture) Preflight(context.Context, domain.Link, bool) error {
 	return errors.New("unexpected mutation preflight")
 }
-func (*runningTUNSpoofHostFixture) Start(context.Context, domain.Link) (backend.Rollback, error) {
-	return nil, errors.New("unexpected start")
+func (*runningTUNSpoofHostFixture) StartObserved(context.Context, domain.Link, spoofbackend.HostObservation) (spoofbackend.HostObservation, backend.Rollback, error) {
+	return spoofbackend.HostObservation{}, nil, errors.New("unexpected start")
 }
-func (*runningTUNSpoofHostFixture) Stop(context.Context, domain.Link) (backend.Rollback, error) {
+func (*runningTUNSpoofHostFixture) StopObserved(context.Context, domain.Link, spoofbackend.HostObservation) (backend.Rollback, error) {
 	return nil, errors.New("unexpected stop")
 }
 func (h *runningTUNSpoofHostFixture) ObserveQueueTarget(context.Context, domain.Link) (backend.LocalActivation, error) {
@@ -389,7 +389,7 @@ func TestSpoofStatusPublishesVerifiedAttachment(t *testing.T) {
 			got.SavedObservationConsistency != "canonical_link_lease" ||
 			got.LocalActivation == nil || got.LocalActivation.State != want || got.LocalActivation.IfIndex != index ||
 			got.InterfaceVerified != (want == "up") || got.Connectivity == "authenticated_bilateral" ||
-			got.Link.LocalActivationSupported {
+			!got.Link.LocalActivationSupported {
 			t.Fatalf("wrong attachment projection: %d %s %s", code, raw, stderr)
 		}
 		if want == "up" && got.Link.ThroughputInterface == "" {

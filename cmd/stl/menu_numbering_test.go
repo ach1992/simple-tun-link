@@ -70,10 +70,6 @@ func TestSelectedTunnelVisibleNumbering(t *testing.T) {
 	rpFilter := expectedMenuRow{"fix-rp-filter", "Fix rp_filter", "NETWORK"}
 	for _, b := range []domain.Backend{domain.BackendGRE, domain.BackendIPIP, domain.BackendL2TPv3, domain.BackendWireGuard, domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC, domain.BackendMASQUE, domain.BackendIPsec, domain.BackendSpoof} {
 		for _, paused := range []bool{false, true} {
-			// Spoof has no supported paused lifecycle.
-			if paused && b == domain.BackendSpoof {
-				continue
-			}
 			for _, tty := range []bool{false, true} {
 				for _, replacement := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/paused=%t/tty=%t/replacement=%t", b, paused, tty, replacement), func(t *testing.T) {
@@ -84,7 +80,11 @@ func TestSelectedTunnelVisibleNumbering(t *testing.T) {
 						want = append(want, common...)
 						switch {
 						case b == domain.BackendSpoof:
-							want = append(want, rpFilter, repair, queue)
+							if paused {
+								want = append(want, rpFilter, resume, reapply, queue)
+							} else {
+								want = append(want, rpFilter, repair, pause, restart, queue)
+							}
 						case paused:
 							want = append(want, mtu, resume, reapply, queue)
 						default:

@@ -43,6 +43,9 @@ func (e *Engine) applyKernelQueue(ctx context.Context, req backend.Request, poli
 			}
 			return current.LocalActivation(), nil
 		}
+		if req.Operation == backend.OperationPause && expected.State == "absent" {
+			return observer.ObserveLocalActivation(c, req.Link, claims)
+		}
 		if queueObserver, ok := impl.(backend.LocalQueueObserver); ok {
 			return queueObserver.ObserveLocalQueue(c, req.Link, claims)
 		}
