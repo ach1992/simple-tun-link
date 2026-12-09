@@ -14,8 +14,10 @@ prefix=/run/systemd/system/charon-.service.d
 alias=/run/systemd/system/stl-disposable-charon-alias.service
 legacy=/etc/init.d/charon-systemd
 upholds=/run/systemd/system/stl-disposable.target.upholds
+probe=/run/systemd/system/stl-disposable-vendor-reload-probe.service
 [[ ! -e $prefix && ! -L $prefix && ! -e $alias && ! -L $alias &&
-   ! -e $legacy && ! -L $legacy && ! -e $upholds && ! -L $upholds ]] || {
+   ! -e $legacy && ! -L $legacy && ! -e $upholds && ! -L $upholds &&
+   ! -e $probe && ! -L $probe ]] || {
   echo 'REFUSED_EXISTING_FIXTURE_IDENTITY' >&2
   exit 2
 }
@@ -28,6 +30,10 @@ verify() {
 }
 cleanup() {
   # Only these exact task-created fixtures, inside an ephemeral guest.
+  if [[ -f $probe && ! -L $probe ]]; then
+    /usr/bin/systemctl disable --runtime --no-reload stl-disposable-vendor-reload-probe.service || :
+    /usr/bin/rm -f -- "$probe"
+  fi
   /usr/bin/rm -f -- "$prefix/foreign.conf" "$alias" "$legacy" "$upholds/charon-systemd.service"
   /usr/bin/rmdir -- "$prefix" "$upholds" 2>/dev/null || :
   reload || :
@@ -35,6 +41,15 @@ cleanup() {
 trap cleanup EXIT
 
 verify clean
+# The manager-wide reload flag must not misclassify an absent vendor.
+# The harmless unrelated service is never started.
+( set -o noclobber; /usr/bin/printf '[Unit]\nDescription=Disposable vendor vacancy probe\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n[Install]\nWantedBy=multi-user.target\n' >"$probe" )
+/usr/bin/systemctl enable --runtime --no-reload stl-disposable-vendor-reload-probe.service
+/usr/bin/systemctl show charon-systemd.service -p NeedDaemonReload
+verify clean
+/usr/bin/systemctl disable --runtime --no-reload stl-disposable-vendor-reload-probe.service
+/usr/bin/rm -f -- "$probe"
+reload
 /usr/bin/mkdir -m 0755 "$prefix"
 /usr/bin/printf '[Service]\nEnvironment=STL_DISPOSABLE_VENDOR_PREFIX=1\n' >"$prefix/foreign.conf"
 reload

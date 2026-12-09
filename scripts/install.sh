@@ -1052,36 +1052,83 @@ apt_archive_signature_status_valid() {
   ' "$status_file"
 }
 
-# Verify the source of each SELECTED candidate, not merely its APT-trusted
-# Release Origin/Label. A third-party source may sign its own Release metadata
-# with a trusted key and claim "Ubuntu" or "Debian". The signed InRelease that
-# backs the precise candidate Packages index must instead verify against the
-# distribution's installed archive-keyring trust anchor. This does not edit
-# source lists, add keys or relax APT's own signature/hash verification.
-apt_verify_distro_candidates() {
-  local anchor keyring_package index_targets row description filename component architecture
-  local target identifier release suffix index_file pkg_version pkg version policy_line selected=0
-  local source candidate=0 matches policy status_file gpgv_rc
-  local -A indices=() release_verified=()
-  if [[ $os_id == ubuntu ]]; then
-    anchor=/usr/share/keyrings/ubuntu-archive-keyring.gpg
-    keyring_package=ubuntu-keyring
+# Select a native verifier before checking any archive; absence of one
+# implementation is not an unsupported distribution. Keep the existing gpgv
+# status contract when it is available. Debian 13's APT uses sqv, whose
+# documented success status establishes a valid signature from the supplied
+# keyring. Never try a different verifier after a signature failure.
+apt_archive_verifier() {
+  local help
+  if command -v gpgv >/dev/null && gpgv --version >/dev/null 2>&1; then
+    printf '%s\n' gpgv
+  elif command -v sqv >/dev/null && help=$(LC_ALL=C sqv --help 2>/dev/null) &&
+       [[ $help == *--cleartext* && $help == *--output* && $help == *--keyring* ]]; then
+    printf '%s\n' sqv
   else
-    anchor=/usr/share/keyrings/debian-archive-keyring.gpg
-    keyring_package=debian-archive-keyring
+    return 1
   fi
-  [[ -r $anchor && -f $anchor && $(stat -Lc %u "$anchor") == 0 ]] ||
-    fail 'official distribution archive signing keyring unavailable'
-  [[ $(dpkg-query -S "$anchor" 2>/dev/null) == "$keyring_package: "* ]] ||
-    fail 'official archive keyring package ownership unverified'
-  package_installed "$keyring_package" || fail 'distribution archive keyring package not fully installed'
-  command -v gpgv >/dev/null || fail 'cannot verify distribution archive signatures; official distro gpgv is missing. Install gpgv from authenticated distribution APT or separately verified offline media, then retry; STL will not bypass signature checks.'
+}
+
+apt_sqv_archive_diagnostics_valid() {
+  # sqv reports its positive signer threshold through the exit status, but
+  # its diagnostics also distinguish known-invalid co-signatures. Treat
+  # concrete negative evidence as failure; informational messages are not
+  # an additional authorization criterion.
+  LC_ALL=C awk '
+    /^(Malformed signature:|Signature is malformed:|Verifying signature:)/ { invalid = 1 }
+    /^Signing key on .* is (not bound|bad):/ { invalid = 1 }
+    /^Signature by .* was created (before|after) the --not-(before|after) date[.]$/ { invalid = 1 }
+    END { exit invalid }
+  ' "$1"
+}
+
+apt_verify_archive_signature() {
+  local verifier=$1 anchor=$2 release=$3 origin=$4
+  local status_file gpgv_rc=0 output_dir rc=0
+  case "$verifier" in
+    gpgv)
+      status_file=$(mktemp /tmp/stl-archive-gpgv.XXXXXXXX) || return 1
+      gpgv --quiet --status-fd 3 --keyring "$anchor" "$release" 3> "$status_file" ||
+        gpgv_rc=$?
+      apt_archive_signature_status_valid "$gpgv_rc" "$status_file" || rc=1
+      rm -f -- "$status_file"
+      (( rc == 0 )) && grep -qx "Origin: $origin" "$release"
+      ;;
+    sqv)
+      # sqv writes authenticated cleartext to a new file, and returns success
+      # only when its native cryptographic policy accepts the required signer.
+      # Use a private, operation-local directory, not an existing output file.
+      output_dir=$(mktemp -d /tmp/stl-archive-sqv.XXXXXXXX) || return 1
+      # The native verifier can accept a valid co-signer alongside an
+      # invalid one. Preserve the existing archive-signature contract:
+      # reject known-invalid co-signers, not unrelated advisory output.
+      # Forward all diagnostics.
+      LC_ALL=C sqv --keyring "$anchor" --cleartext --output "$output_dir/release" "$release" \
+        > /dev/null 2> "$output_dir/diagnostics" || rc=1
+      cat -- "$output_dir/diagnostics" >&2 || rc=1
+      if (( rc == 0 )); then
+        apt_sqv_archive_diagnostics_valid "$output_dir/diagnostics" &&
+          grep -qx "Origin: $origin" "$output_dir/release" || rc=1
+      fi
+      rm -f -- "$output_dir/release" "$output_dir/diagnostics"
+      rmdir -- "$output_dir" || return 1
+      (( rc == 0 ))
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Native APT source/index inventory; Sourcesentry is optional metadata
+# for the selected-source refresh optimization, not a trust prerequisite.
+apt_collect_index_targets() {
+  # The caller supplies operation-local associative maps using Bash's
+  # dynamic function scope (as with the existing selected plan).
+  local index_targets row description filename component architecture target identifier release suffix index_file source_entry
   # indextargets reports the exact local Packages indices APT associates
   # with the configured sources. Match its Description to apt-cache policy's
   # per-version source line; never accept a matching label alone.
-  index_targets=$(LC_ALL=C apt-get indextargets) ||
-    fail 'APT index-to-release inventory could not be inspected'
-  description= filename= component= architecture= target= identifier=
+  index_targets=$(LC_ALL=C apt-get "$@" indextargets) || return 1
+  description= filename= component= architecture= target= identifier= source_entry=
   while IFS= read -r row || [[ -n $row ]]; do
     if [[ -n $row ]]; then
       case "$row" in
@@ -1091,6 +1138,7 @@ apt_verify_distro_candidates() {
         'Architecture: '*) architecture=${row#Architecture: } ;;
         'Target-Of: '*) target=${row#Target-Of: } ;;
         'Identifier: '*) identifier=${row#Identifier: } ;;
+        'Sourcesentry: '*) source_entry=${row#Sourcesentry: } ;;
       esac
       continue
     fi
@@ -1106,22 +1154,57 @@ apt_verify_distro_candidates() {
       # Skip NONSELECTED index targets that have no signed release mapping.
       # The selected candidate below always fails if its mapping is absent.
       if [[ $index_file != /var/lib/apt/lists/* || $index_file != *"$suffix" ]]; then
-        description= filename= component= architecture= target= identifier=
+        description= filename= component= architecture= target= identifier= source_entry=
         continue
       fi
       release="${index_file%"$suffix"}_InRelease"
       # The mapped InRelease must be local and immutable by non-root users;
       # its actual cryptographic signer is checked only if selected by APT.
-      if [[ -n ${indices[$description]+present} ]]; then
-        [[ ${indices[$description]} == "$release" ]] ||
-          fail 'APT candidate source maps to ambiguous release identities'
+      if [[ -n ${index_map[$description]+present} ]]; then
+        # Preserve conflicts but reject them only for selected candidates.
+        [[ ${index_map[$description]} == "$release" ]] || ambiguous_map["$description"]=1
+        [[ ${entry_map[$description]} == "$source_entry" ]] || entry_map["$description"]=
       else
-        indices["$description"]=$release
+        index_map["$description"]=$release
+        entry_map["$description"]=$source_entry
       fi
     fi
-    description= filename= component= architecture= target= identifier=
+    description= filename= component= architecture= target= identifier= source_entry=
   done <<< "$index_targets"$'\n'
-  [[ ${#indices[@]} -gt 0 ]] || fail 'no APT package index mapping available'
+}
+
+# Verify the source of each SELECTED candidate, not merely its APT-trusted
+# Release Origin/Label. A third-party source may sign its own Release metadata
+# with a trusted key and claim "Ubuntu" or "Debian". The signed InRelease that
+# backs the precise candidate Packages index must instead verify against the
+# distribution's installed archive-keyring trust anchor. This does not edit
+# source lists, add keys or relax APT's own signature/hash verification.
+apt_verify_distro_candidates() {
+  local anchor keyring_package release pkg_version pkg version policy_line selected=0
+  local source candidate=0 matches policy verifier origin source_entry source_file
+  local -A index_map=() release_verified=() entry_map=() ambiguous_map=() selected_files=()
+  apt_selected_source_files=()
+  apt_selected_index_rows=()
+  apt_source_scope_available=1
+  apt_candidate_index_digest=
+  if [[ $os_id == ubuntu ]]; then
+    anchor=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+    keyring_package=ubuntu-keyring
+    origin=Ubuntu
+  else
+    anchor=/usr/share/keyrings/debian-archive-keyring.gpg
+    keyring_package=debian-archive-keyring
+    origin=Debian
+  fi
+  [[ -r $anchor && -f $anchor && $(stat -Lc %u "$anchor") == 0 ]] ||
+    fail 'official distribution archive signing keyring unavailable'
+  [[ $(dpkg-query -S "$anchor" 2>/dev/null) == "$keyring_package: "* ]] ||
+    fail 'official archive keyring package ownership unverified'
+  package_installed "$keyring_package" || fail 'distribution archive keyring package not fully installed'
+  verifier=$(apt_archive_verifier) || fail 'cannot verify distribution archive signatures; no usable distro archive verifier (gpgv or sqv) is available. Restore the distribution-supported verifier using authenticated APT or verified offline media, then retry.'
+  apt_collect_index_targets ||
+    fail 'APT index-to-release inventory could not be inspected'
+  [[ ${#index_map[@]} -gt 0 ]] || fail 'no APT package index mapping available'
   for pkg_version in "${planned[@]}"; do
     pkg=${pkg_version%%=*}
     version=${pkg_version#*=}
@@ -1142,37 +1225,32 @@ apt_verify_distro_candidates() {
         [[ ${BASH_REMATCH[2]} == "$version" ]] && selected=1 || selected=0
       elif [[ $selected == 1 && $policy_line =~ ^[[:space:]]+[0-9]+[[:space:]]+(.+[[:space:]]Packages)$ ]]; then
         source=${BASH_REMATCH[1]}
-        [[ -n ${indices[$source]+present} ]] ||
+        [[ -n ${index_map[$source]+present} ]] ||
           fail 'APT candidate includes a non-distribution package source'
-        release=${indices[$source]}
+        [[ -z ${ambiguous_map[$source]+present} ]] ||
+          fail 'APT candidate source maps to ambiguous release identities'
+        release=${index_map[$source]}
+        apt_selected_index_rows+=("$source"$'\t'"$release")
+        source_entry=${entry_map[$source]}
+        source_file=${source_entry%:*}
+        # Optional scope discovery. Unsupported metadata or layout leaves
+        # the existing authenticated complete-refresh path available.
+        if [[ $source_entry =~ ^/etc/apt/(sources[.]list|sources[.]list[.]d/[A-Za-z0-9_.-]+[.](list|sources)):[1-9][0-9]*$ ]]; then
+          if [[ -z ${selected_files[$source_file]+present} ]]; then
+            selected_files["$source_file"]=1
+            apt_selected_source_files+=("$source_file")
+          fi
+        else
+          apt_source_scope_available=0
+        fi
         if [[ -z ${release_verified[$release]+present} ]]; then
           [[ -f $release && ! -L $release && $(stat -c %u "$release") == 0 ]] ||
             fail 'APT candidate InRelease is missing or untrusted'
-          # An InRelease may have several co-signatures. gpgv exits 2 when
-          # *one* signer is not in this installed archive keyring even if
-          # another official signer VALIDLY authenticated the same bytes.
-          # Trust ONLY actual VALIDSIG records emitted by this verifier with
-          # the package-owned distribution keyring; never trust a claimed
-          # Origin/Label or a signature from a foreign APT keyring.
-          status_file=$(mktemp /tmp/stl-archive-gpgv.XXXXXXXX) ||
-            fail 'cannot capture official archive signature status'
-          gpgv_rc=0
-          gpgv --quiet --status-fd 3 --keyring "$anchor" "$release" 3> "$status_file" ||
-            gpgv_rc=$?
-          if ! apt_archive_signature_status_valid "$gpgv_rc" "$status_file"; then
-            rm -f -- "$status_file"
-            fail 'APT candidate InRelease has no valid distribution archive signature or contains an invalid signature'
-          fi
-          rm -f -- "$status_file"
-          # A verified signer is decisive. These metadata fields are just an
-          # additional consistency check, never an alternative to the key.
-          if [[ $os_id == ubuntu ]]; then
-            grep -qx 'Origin: Ubuntu' "$release" ||
-              fail 'official Ubuntu archive metadata does not match the host'
-          else
-            grep -qx 'Origin: Debian' "$release" ||
-              fail 'official Debian archive metadata does not match the host'
-          fi
+          # Trust only the native verifier's result against the explicit
+          # distribution keyring, not a claimed Origin/Label. The authenticated
+          # Release must also identify this distribution.
+          apt_verify_archive_signature "$verifier" "$anchor" "$release" "$origin" ||
+            fail 'APT candidate InRelease has no valid distribution archive signature or contains an invalid signature or mismatched distribution metadata'
           release_verified["$release"]=1
         fi
         ((matches+=1))
@@ -1181,6 +1259,12 @@ apt_verify_distro_candidates() {
     [[ $candidate == 1 && $matches -gt 0 ]] ||
       fail 'APT candidate package version has no verified distribution index'
   done
+  # Bind the optimization to exact selected indexes, not just versions.
+  if apt_candidate_index_digest=$(printf '%s\0' "${apt_selected_index_rows[@]}" | LC_ALL=C sort -zu | sha256sum); then
+    apt_candidate_index_digest=${apt_candidate_index_digest%% *}
+  else
+    apt_source_scope_available=0
+  fi
 }
 
 # Read-only APT resolver: give the operator the complete install/dependency
@@ -1193,14 +1277,17 @@ apt_safety=(-o APT::Get::AllowUnauthenticated=false
             -o APT::Get::AllowRemoveEssential=false
             -o APT::Get::AllowChangeHeldPackages=false)
 # APT's DPkg::Lock::Timeout does not cover the package-index lists lock on
-# supported Debian/Ubuntu releases. Retry ONLY a positively classified lists
-# lock failure before the package transaction, never repository trust errors.
+# supported Debian/Ubuntu releases. Retry a positively classified lists
+# lock failure or a proven transient mirror synchronization mismatch before
+# any package transaction. Every retry is a fresh strict authenticated
+# refresh; never accept a failed index, ignore a trust error or use stale
+# metadata as a substitute for successful refresh.
 # Forward every APT refresh byte live through tee; inspect only small,
-# fixed-size lines for the specific APT lists lock retry exception. A lengthy
+# fixed-size lines for the specific retryable refresh conditions. A lengthy
 # or unfamiliar line can NEVER authorize another attempt.
-apt_update_only_lists_lock_stream() {
+apt_update_retryable_stream() {
   local LC_ALL=C
-  local chunk lock_seen=0 unrelated=0
+  local chunk lock_seen=0 unrelated=0 mirror_seen=0 mirror_error=0
   # APT output is a stream, not a command-substitution buffer. Read at
   # most 2048 characters at a time and write each fragment immediately,
   # preserving even long/unknown lines while never retrying on them.
@@ -1210,6 +1297,7 @@ apt_update_only_lists_lock_stream() {
       if (( ${#chunk} >= 2048 )); then
         printf '%s' "$chunk" >&2 || return 2
         unrelated=1
+        mirror_error=1
         continue
       fi
       printf '%s\n' "$chunk" >&2 || return 2
@@ -1220,40 +1308,58 @@ apt_update_only_lists_lock_stream() {
         'Reading package lists...' | 'Reading package lists... Done' | '') ;;
         *) unrelated=1 ;;
       esac
+      # This diagnosis only authorizes another strict update, never use of
+      # the failed index. Recognize the native final APT error rather than
+      # treating every download failure or hash mismatch as transient.
+      case "$chunk" in
+        'E: Failed to fetch '*"File has unexpected size "*'Mirror sync in progress?'*)
+          mirror_seen=1 ;;
+        'E: Some index files failed to download. They have been ignored, or old ones used instead.') ;;
+        E:*|W:*) mirror_error=1 ;;
+      esac
     else
       [[ -z $chunk ]] && break
       # EOF without a newline: preserve bytes, but never classify as a
       # safe lists-lock-only failure because the diagnostic is incomplete.
       printf '%s' "$chunk" >&2 || return 2
       unrelated=1
+      mirror_error=1
       break
     fi
   done
-  (( lock_seen == 1 && unrelated == 0 ))
+  if (( lock_seen == 1 && unrelated == 0 )); then return 0; fi
+  if (( mirror_seen == 1 && mirror_error == 0 && lock_seen == 0 )); then return 3; fi
+  return 1
 }
 
 apt_update_indexes() {
-  local attempt
+  local attempt mirror_retried=0
   local -a outcomes=()
   # No command substitution: APT progress and failure evidence must not
   # accumulate in unbounded shell memory or wait for the process to finish.
   # A single bounded-line consumer forwards every fragment directly to
-  # the operator and classifies only a proven lists-lock-only failure.
+  # the operator and classifies only a proven retryable failure.
   # No async tee subprocess or unbounded replay buffer is involved.
   for ((attempt=1; attempt<=12; attempt++)); do
     if LC_ALL=C DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
-       apt-get "${apt_safety[@]}" -o Acquire::Retries=2 \
+       apt-get "${apt_safety[@]}" "$@" -o Acquire::Retries=2 \
          -o APT::Update::Error-Mode=any update 2>&1 |
-       apt_update_only_lists_lock_stream; then
+       apt_update_retryable_stream; then
       outcomes=("${PIPESTATUS[@]}")
     else
       outcomes=("${PIPESTATUS[@]}")
     fi
-    if (( ${#outcomes[@]} != 2 || outcomes[1] > 1 )); then
+    if (( ${#outcomes[@]} != 2 || outcomes[1] == 2 || outcomes[1] > 3 )); then
       fail 'APT_INDEX_REFRESH diagnostics could not be streamed completely; no retry or package install attempted.'
     fi
     if (( outcomes[0] == 0 )); then
       return 0
+    fi
+    if (( outcomes[0] == 100 && outcomes[1] == 3 && mirror_retried == 0 && attempt < 12 )); then
+      mirror_retried=1
+      printf 'stl installer [INFO]: APT reported a mirror index synchronization mismatch; retrying the complete authenticated index refresh once.\n' >&2
+      sleep 5
+      continue
     fi
     if (( outcomes[0] != 100 || outcomes[1] != 0 )); then
       fail "APT_INDEX_REFRESH failed; missing selected packages: ${missing[*]}; apt_get_exit=${outcomes[0]}. No package install attempted. Inspect the APT output and signature trust. If current repositories are unreachable, manually select an accessible official signed Debian/Ubuntu mirror (including a suitable Iranian/regional mirror), update your APT configuration yourself, then rerun. STL will not edit repositories or disable signatures."
@@ -1373,6 +1479,110 @@ apt_resolve_plan() {
   apt_verify_distro_candidates
 }
 
+# Source-file metadata is optional. When it cannot be established, retain
+# the original authenticated complete-refresh workflow.
+apt_selected_sources_digest() {
+  local snapshot=${1:-} file actual mode hash
+  local -a hashes=()
+  [[ ${apt_source_scope_available:-0} == 1 && ${#apt_selected_source_files[@]} -gt 0 ]] || return 1
+  for file in "${apt_selected_source_files[@]}"; do
+    actual=$file
+    if [[ -n $snapshot ]]; then
+      if [[ $file == /etc/apt/sources.list ]]; then
+        actual=$snapshot/sources.list
+      else
+        actual=$snapshot/parts/${file##*/}
+      fi
+    fi
+    [[ -f $actual && ! -L $actual && -r $actual && $(stat -c %u -- "$actual") == 0 ]] || return 1
+    mode=$(stat -c %a -- "$actual") || return 1
+    [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || return 1
+    hash=$(sha256sum -- "$actual") || return 1
+    hash=${hash%% *}
+    [[ $hash =~ ^[0-9a-f]{64}$ ]] || return 1
+    hashes+=("$file"$'\t'"$hash")
+  done
+  printf '%s\0' "${hashes[@]}" | LC_ALL=C sort -z | sha256sum | cut -d' ' -f1
+}
+
+# Refresh the configured files backing a verified plan, using APT itself
+# to prove that all selected indexes are represented in the scope. Keep
+# native list locks and disable cleanup of unrelated cached indexes.
+# Return 42 only when scope discovery is unavailable BEFORE refresh.
+# An actual selected-source refresh failure retains the normal error.
+apt_refresh_selected_source_files() {
+  (
+    local expected_sources=$1 config file other=0 dir dest row description release
+    local -a options=()
+    local -A chosen=() index_map=() entry_map=() ambiguous_map=()
+    config=$(LC_ALL=C apt-config shell STL_LIST Dir::Etc::sourcelist/f STL_PARTS Dir::Etc::sourceparts/d STL_LISTS Dir::State::lists/d) || exit 42
+    # Compare native configuration as data, never execute it.
+    [[ $config == $'STL_LIST=\x27/etc/apt/sources.list\x27\nSTL_PARTS=\x27/etc/apt/sources.list.d/\x27\nSTL_LISTS=\x27/var/lib/apt/lists/\x27' ]] || exit 42
+    for file in "${apt_selected_source_files[@]}"; do chosen["$file"]=1; done
+    for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+      [[ -f $file ]] || continue
+      [[ -n ${chosen[$file]+present} ]] || other=1
+    done
+    (( other == 1 )) || exit 42
+    dir=$(/usr/bin/mktemp -d /tmp/stl-apt-sources.XXXXXXXX) || exit 42
+    trap 'rm -rf -- "$dir"' EXIT
+    mkdir -m 0700 -- "$dir/parts" || exit 42
+    : > "$dir/sources.list" || exit 42
+    for file in "${apt_selected_source_files[@]}"; do
+      if [[ $file == /etc/apt/sources.list ]]; then
+        dest=$dir/sources.list
+      else
+        dest=$dir/parts/${file##*/}
+      fi
+      cp -- "$file" "$dest" && cmp -s -- "$file" "$dest" || exit 42
+    done
+    [[ $(apt_selected_sources_digest "$dir") == "$expected_sources" ]] || exit 42
+    # Check the exact copied source bytes, not just a prior live inventory.
+    apt_sources_must_be_authenticated "$dir/sources.list" "$dir/parts/"*.list "$dir/parts/"*.sources
+    [[ $(apt_selected_sources_digest) == "$expected_sources" ]] || exit 42
+    options=(-o "Dir::Etc::sourcelist=$dir/sources.list"
+             -o "Dir::Etc::sourceparts=$dir/parts"
+             -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+             -o APT::Get::List-Cleanup=false)
+    apt_collect_index_targets "${options[@]}" || exit 42
+    for row in "${apt_selected_index_rows[@]}"; do
+      description=${row%$'\t'*}
+      release=${row##*$'\t'}
+      [[ -n ${index_map[$description]+present} &&
+         -z ${ambiguous_map[$description]+present} &&
+         ${index_map[$description]} == "$release" ]] || exit 42
+    done
+    [[ $(apt_selected_sources_digest) == "$expected_sources" ]] || exit 42
+    printf '[INFO] Refreshing verified selected APT source files without rewriting sources or requesting cleanup of unrelated cached indexes.\n' >&2
+    apt_update_indexes "${options[@]}"
+  )
+}
+
+apt_refresh_prepared_plan() {
+  local before_plan=$1 before_indices=$apt_candidate_index_digest source_digest rc
+  if source_digest=$(apt_selected_sources_digest); then
+    if apt_refresh_selected_source_files "$source_digest"; then
+      # Re-resolve against the complete original configuration. Do not
+      # consume an unrefreshed candidate or silently change the plan.
+      apt_resolve_plan
+      [[ $apt_plan == "$before_plan" ]] ||
+        fail 'APT dependency plan changed after index refresh; package install cancelled'
+      if [[ $apt_candidate_index_digest == "$before_indices" ]] &&
+         [[ $(apt_selected_sources_digest) == "$source_digest" ]]; then
+        return 0
+      fi
+      printf '[INFO] APT selected source inventory changed; performing the complete authenticated refresh.\n' >&2
+    else
+      rc=$?
+      (( rc == 42 )) || exit "$rc"
+    fi
+  fi
+  apt_update_indexes
+  apt_resolve_plan
+  [[ $apt_plan == "$before_plan" ]] ||
+    fail 'APT dependency plan changed after index refresh; package install cancelled'
+}
+
 # Every selected candidate must originate from signed official Debian/Ubuntu
 # archives. Reject *active* sources with explicit trust bypass, not old
 # commented .list entries or disabled Deb822 stanzas. APT remains responsible
@@ -1380,8 +1590,12 @@ apt_resolve_plan() {
 # independently enforced later for the complete dependency plan.
 apt_sources_must_be_authenticated() {
   local file format status
-  for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list \
-              /etc/apt/sources.list.d/*.sources; do
+  local -a source_files=("$@")
+  if (( $# == 0 )); then
+    source_files=(/etc/apt/sources.list /etc/apt/sources.list.d/*.list
+                  /etc/apt/sources.list.d/*.sources)
+  fi
+  for file in "${source_files[@]}"; do
     [[ -f $file ]] || continue
     [[ -r $file ]] || fail 'APT source inventory could not be read'
     case "$file" in *.sources) format=deb822 ;; *) format=list ;; esac
@@ -1846,10 +2060,7 @@ ensure_packages() {
   fi
   printf '[INFO] Installing verified missing packages on %s %s: %s\n' "$os_id" "$os_version" "$before_plan" >&2
   if [[ $action == prepare ]]; then
-    apt_update_indexes
-    apt_resolve_plan
-    [[ $apt_plan == "$before_plan" ]] ||
-      fail 'APT dependency plan changed after index refresh; package install cancelled'
+    apt_refresh_prepared_plan "$before_plan"
   fi
   if [[ $missing_ipsec == 1 ]]; then
     ipsec_clean_host_before_apt
@@ -2320,6 +2531,13 @@ if [[ -n $bundle ]]; then
   [[ $version =~ ^(v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?|dev-[0-9a-f]{12})$ ]] || fail 'invalid bundle version'
 fi
 asset="stl_${version}_linux_${arch}"
+if [[ -z $bundle ]]; then
+  download_timeout=${STL_DOWNLOAD_TIMEOUT_SECONDS:-120}
+  # Match the Go duration range and decimal syntax. No arbitrary lower
+  # operational limit; zero disables only curl's total transfer deadline.
+  [[ $download_timeout =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( download_timeout <= 9223372036 )) ||
+    fail 'STL_DOWNLOAD_TIMEOUT_SECONDS must be nonnegative integer seconds (for example 900 or 0)'
+fi
 for file in SHA256SUMS BUILD-MANIFEST.txt LICENSE THIRD-PARTY-NOTICES.txt "$asset"; do
   if [[ -n $bundle ]]; then
     is_regular "$bundle/$file" || fail "bundle file missing or unsafe: $file"
@@ -2337,11 +2555,11 @@ for file in SHA256SUMS BUILD-MANIFEST.txt LICENSE THIRD-PARTY-NOTICES.txt "$asse
     transfer_rc=0
     if [[ -n $release_base ]]; then
       url="$release_base/$file"
-      curl -fsSs --proto '=https' --proto-redir '=https' --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 2 --max-filesize "$transfer_limit" "$url" |
+      curl -fsSs --proto '=https' --proto-redir '=https' --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time "$download_timeout" --retry 2 --max-filesize "$transfer_limit" "$url" |
         head -c "$((transfer_limit + 1))" > "$stage/$file" || transfer_rc=$?
     else
       url="https://github.com/ach1992/simple-tun-link/releases/download/${version}/${file}"
-      curl -fLSs --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 2 --max-filesize "$transfer_limit" "$url" |
+      curl -fLSs --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time "$download_timeout" --retry 2 --max-filesize "$transfer_limit" "$url" |
         head -c "$((transfer_limit + 1))" > "$stage/$file" || transfer_rc=$?
     fi
     transfer_bytes=$(wc -c < "$stage/$file") || fail "cannot inspect downloaded size for $file"

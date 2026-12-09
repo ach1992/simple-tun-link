@@ -70,6 +70,13 @@ quick_install_main() {
     [[ $action == install && $2 == update ]] || usage
     action=update
   fi
+  local download_timeout=${STL_DOWNLOAD_TIMEOUT_SECONDS:-120}
+  local release_timeout=${STL_DOWNLOAD_TIMEOUT_SECONDS:-25}
+  local retry_window=${STL_DOWNLOAD_TIMEOUT_SECONDS:-150}
+  [[ $download_timeout =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( download_timeout <= 9223372036 )) || {
+    echo '[FAILED] STL_DOWNLOAD_TIMEOUT_SECONDS must be nonnegative integer seconds (for example 900 or 0); no installer started.' >&2
+    return 2
+  }
   workdir=$(mktemp -d)
   trap 'rm -rf -- "$workdir"' EXIT
   # A self-hosted mirror is pinned to one Stable version. Historical release
@@ -91,7 +98,7 @@ quick_install_main() {
     release_json="$workdir/release.json"
     release_status=
     release_url="https://api.github.com/repos/ach1992/simple-tun-link/releases/tags/$version"
-    if ! release_status=$(curl -fsSs --proto "=https" --proto-redir "=https" --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time 25 -H 'Accept: application/vnd.github+json' -H 'User-Agent: simple-tun-link-operator' -w '%{http_code}' -o "$release_json" "$release_url") ||
+    if ! release_status=$(curl -fsSs --proto "=https" --proto-redir "=https" --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time "$release_timeout" -H 'Accept: application/vnd.github+json' -H 'User-Agent: simple-tun-link-operator' -w '%{http_code}' -o "$release_json" "$release_url") ||
        [[ $release_status != 200 ]] ||
        ! python3 -I - "$release_json" "$version" <<'STL_RELEASE_JSON'
 import datetime
@@ -162,11 +169,11 @@ STL_RELEASE_JSON
   local canonical_limit=1048576 canonical_rc=0 canonical_bytes
   if [[ -n $mirror_url ]]; then
     source_url="$mirror_url/install.sh"
-    curl -fsSs --proto "=https" --proto-redir "=https" --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 2 --retry-max-time 150 --max-filesize "$canonical_limit" "$source_url" |
+    curl -fsSs --proto "=https" --proto-redir "=https" --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time "$download_timeout" --retry 2 --retry-max-time "$retry_window" --max-filesize "$canonical_limit" "$source_url" |
       head -c "$((canonical_limit + 1))" > "$tmp" || canonical_rc=$?
   else
     source_url="https://raw.githubusercontent.com/ach1992/simple-tun-link/$bootstrap_version/scripts/install.sh"
-    curl -fLSs --proto "=https" --proto-redir "=https" --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 2 --retry-max-time 150 --max-filesize "$canonical_limit" "$source_url" |
+    curl -fLSs --proto "=https" --proto-redir "=https" --tlsv1.2 --connect-timeout 10 --max-time "$download_timeout" --retry 2 --retry-max-time "$retry_window" --max-filesize "$canonical_limit" "$source_url" |
       head -c "$((canonical_limit + 1))" > "$tmp" || canonical_rc=$?
   fi
   canonical_bytes=$(wc -c < "$tmp")
@@ -258,6 +265,7 @@ STL_ROOT_SNAPSHOT
     /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin
     HTTPS_PROXY="${HTTPS_PROXY-}" NO_PROXY="${NO_PROXY-}"
     CURL_CA_BUNDLE="${CURL_CA_BUNDLE-}"
+    STL_DOWNLOAD_TIMEOUT_SECONDS="${STL_DOWNLOAD_TIMEOUT_SECONDS-}"
     /bin/bash -c "$privileged_stage" stl "$tmp" "$privileged_digest"
   )
   # The local operator needs the exact authenticated installer and APT

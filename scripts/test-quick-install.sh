@@ -78,13 +78,23 @@ cat > "$scratch/bin/curl" <<'CURL'
 set -euo pipefail
 destination=
 url=
+observed_timeout=
+observed_retry_window=
 while (($#)); do
   case "$1" in
+    --max-time) observed_timeout=$2; shift 2 ;;
+    --retry-max-time) observed_retry_window=$2; shift 2 ;;
     -o|-fsSLo) destination=$2; shift 2 ;;
     https://*) url=$1; shift ;;
     *) shift ;;
   esac
 done
+if [[ -n ${STL_TEST_EXPECT_DOWNLOAD_TIMEOUT:-} ]]; then
+  [[ $observed_timeout == "$STL_TEST_EXPECT_DOWNLOAD_TIMEOUT" ]] || exit 81
+  if [[ $url == https://raw.githubusercontent.com/* ]]; then
+    [[ $observed_retry_window == "$STL_TEST_EXPECT_DOWNLOAD_TIMEOUT" ]] || exit 82
+  fi
+fi
 # Simulate stdout-to-memory first-hop curl. No network/privilege.
 if [[ "$url" == "https://github.com/ach1992/simple-tun-link/releases/latest/download/stl-bootstrap.sh" ]]; then
   [[ -z "$destination" ]] || exit 44
@@ -207,6 +217,16 @@ for arg in "$@"; do
   [[ $arg == /bin/bash ]] && break
   [[ $arg != STL_NO_CLEAR=* ]] || exit 89
 done
+if [[ -n ${STL_TEST_EXPECT_DOWNLOAD_TIMEOUT:-} ]]; then
+  received_timeout=0
+  for arg in "$@"; do
+    [[ $arg == /bin/bash ]] && break
+    if [[ $arg == "STL_DOWNLOAD_TIMEOUT_SECONDS=$STL_TEST_EXPECT_DOWNLOAD_TIMEOUT" ]]; then
+      received_timeout=1
+    fi
+  done
+  [[ $received_timeout == 1 ]] || exit 83
+fi
 # The private test-only shim records the intended canonical transaction.
 # Real sudo/root snapshot execution is covered by an isolated root guest.
 args=("$@")
@@ -276,6 +296,24 @@ for official_source in "$STL_TEST_QUICK_INSTALL_FILE" "$STL_TEST_STABLE_BOOTSTRA
     echo 'Official installer was redirected by ambient mirror configuration.' >&2; exit 1
   fi
 done
+# The configured transfer budget reaches both download and clean root
+# execution. Explicit zero removes only the per-transfer deadline.
+for budget in 900 0; do
+  : > "$STL_TEST_EXECUTIONS"
+  STL_DOWNLOAD_TIMEOUT_SECONDS="$budget" STL_TEST_EXPECT_DOWNLOAD_TIMEOUT="$budget" \
+    bash "$STL_TEST_STABLE_BOOTSTRAP" > "$scratch/out" 2> "$scratch/err"
+  grep -q '^sudo root-snapshot test fake installer install --version ' "$STL_TEST_EXECUTIONS"
+done
+for budget in -1 01 1m 9223372037 '1;echo'; do
+  : > "$STL_TEST_EXECUTIONS"
+  if STL_DOWNLOAD_TIMEOUT_SECONDS="$budget" bash "$STL_TEST_STABLE_BOOTSTRAP" > "$scratch/out" 2> "$scratch/err"; then
+    echo 'Invalid download budget was accepted' >&2
+    exit 1
+  fi
+  grep -Fq 'STL_DOWNLOAD_TIMEOUT_SECONDS must be nonnegative integer seconds' "$scratch/err"
+  [[ ! -s "$STL_TEST_EXECUTIONS" ]]
+done
+printf 'STL_BOOTSTRAP_CONFIGURABLE_DOWNLOAD_TIMEOUT=PASS\n'
 # Operator upgrades must use the canonical update transaction rather than
 # quietly running install over an existing version (which correctly refuses).
 : > "$STL_TEST_EXECUTIONS"

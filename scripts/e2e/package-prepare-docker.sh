@@ -15,7 +15,7 @@ case $(uname -m) in
 esac
 image=${STL_E2E_BASE_IMAGE:-ubuntu:24.04}
 case $image in
-  ubuntu:24.04|debian:bookworm) ;;
+  ubuntu:24.04|debian:bookworm|debian:trixie) ;;
   *) fail unsupported_disposable_guest_image ;;
 esac
 for tool in docker git sha256sum go; do command -v "$tool" >/dev/null || fail missing_host_tool; done
@@ -39,8 +39,11 @@ archive="$root/bundle/stl_dev-${short_sha}_linux_${arch}_local-install.tar.gz"
 [[ -f $archive ]] || fail missing_local_install_archive
 # Execute the INSTALL.md single-file command from transferred bytes in native
 # disposable guests, including signed APT positive/negative behavior.
-STL_E2E_DISPOSABLE_HOST=approved bash scripts/e2e/local-one-command-docker.sh \
-  "$root/bundle" "$image" "$arch" "dev-${short_sha}"
+# Trixie exercises only the distinct native signed-package path below.
+if [[ $image != debian:trixie ]]; then
+  STL_E2E_DISPOSABLE_HOST=approved bash scripts/e2e/local-one-command-docker.sh \
+    "$root/bundle" "$image" "$arch" "dev-${short_sha}"
+fi
 archive_name=$(basename -- "$archive")
 archive_digest=$(awk -v name="$archive_name" '$2 == name {print $1}' "$root/bundle/SHA256SUMS")
 [[ $archive_digest =~ ^[0-9a-f]{64}$ ]] || fail missing_outer_archive_checksum
@@ -65,6 +68,15 @@ set -Eeuo pipefail
 fail() { echo "REAL_PACKAGE_PREPARE_GUEST_FAILED=$1" >&2; exit 1; }
 [[ $EUID == 0 && -f /.dockerenv && ${STL_E2E_DISPOSABLE_GUEST:-} == approved ]] || fail not_disposable_guest
 test ! -e /usr/local/bin/stl || fail untrusted_existing_stl
+# Test the native Debian 13 APT/sqv path without optional gpgv.
+if grep -qx "VERSION_CODENAME=trixie" /etc/os-release; then
+  command -v sqv >/dev/null || fail trixie_native_sqv_missing
+  if command -v gpgv >/dev/null; then
+    mv -- "$(command -v gpgv)" /tmp/stl-e2e-unused-gpgv
+  fi
+  ! command -v gpgv >/dev/null || fail trixie_gpgv_still_available
+  echo "TRIXIE_NATIVE_SQV_WITHOUT_GPGV=PASS"
+fi
 # Copy an externally checksummed read-only fixture into a fresh private
 # root-owned transfer folder; execute the same canonical streamed unpack
 # action documented for operators, before any installation or APT action.
@@ -107,6 +119,25 @@ bash "$bootstrap" unpack --archive "$verified_archive" \
 cmp -s /mnt/stl-install.sh /root/stl-e2e-bundle/install.sh || fail noncanonical_archived_installer
 bash /root/stl-e2e-bundle/install.sh install --bundle /root/stl-e2e-bundle --backends native
 test -x /usr/local/bin/stl && test -L /usr/local/bin/stlink || fail canonical_install_failed
+if grep -qx "VERSION_CODENAME=trixie" /etc/os-release; then
+  # The installed candidate has already exercised real signed APT. Also
+  # verify genuine signed metadata and refuse a harmless changed copy
+  # without touching the actual system index.
+  source <(sed -n "/^apt_sqv_archive_diagnostics_valid() {/,/^}/p; /^apt_verify_archive_signature() {/,/^}/p" /mnt/stl-install.sh)
+  release=""
+  for f in /var/lib/apt/lists/*_InRelease; do
+    if grep -qx "Origin: Debian" "$f"; then release=$f; break; fi
+  done
+  [[ -n $release ]] || fail trixie_signed_release_missing
+  anchor=/usr/share/keyrings/debian-archive-keyring.gpg
+  apt_verify_archive_signature sqv "$anchor" "$release" Debian ||
+    fail trixie_native_signature_rejected
+  sed "s/^Label: /Label: altered-test-/" "$release" > /tmp/stl-e2e-changed-release
+  if apt_verify_archive_signature sqv "$anchor" /tmp/stl-e2e-changed-release Debian; then
+    fail changed_release_accepted
+  fi
+  echo "TRIXIE_NATIVE_SIGNED_AND_CHANGED_RELEASE=PASS"
+fi
 before_bin=$(sha256sum /usr/local/bin/stl | awk "{print \$1}")
 before_record=$(sha256sum /usr/local/lib/simple-tun-link/install-record | awk "{print \$1}")
 snapshot=$(bash /mnt/stl-install.sh requirements --backends native,wireguard)
@@ -200,28 +231,40 @@ echo "APT_NATIVE_WG_FOREIGN_CANDIDATE_SOURCE_REFUSED=PASS"
 # simulation. Substitute only the cryptographic signer result in this
 # disposable guest to prove STL refuses a candidate whose InRelease cannot
 # verify against the installed official archive keyring.
-signer_bin=$(command -v gpgv)
-[[ $signer_bin == /usr/bin/gpgv ]] || fail unexpected_guest_gpgv_path
-mv -- "$signer_bin" /tmp/stl-e2e-gpgv-original
-cat > "$signer_bin" <<MOCK
+if command -v gpgv >/dev/null; then
+  signer_bin=$(command -v gpgv)
+  [[ $signer_bin == /usr/bin/gpgv ]] || fail unexpected_guest_gpgv_path
+  mv -- "$signer_bin" /tmp/stl-e2e-verifier-original
+  cat > "$signer_bin" <<MOCK
 #!/bin/bash
-# Only the STL direct official-release verification call is denied; preserve
-# unrelated APT verifier behavior in the disposable package-plan fixture.
 if [[ \$1 == --quiet && \$2 == --status-fd && \$3 == 3 && \$4 == --keyring ]]; then
-  touch /tmp/stl-e2e-gpgv-denied
+  touch /tmp/stl-e2e-verifier-denied
   exit 92
 fi
-exec /tmp/stl-e2e-gpgv-original "\$@"
+exec /tmp/stl-e2e-verifier-original "\$@"
 MOCK
+else
+  signer_bin=$(command -v sqv)
+  [[ $signer_bin == /usr/bin/sqv ]] || fail unexpected_guest_sqv_path
+  mv -- "$signer_bin" /tmp/stl-e2e-verifier-original
+  cat > "$signer_bin" <<MOCK
+#!/bin/bash
+if [[ \$1 == --keyring && \$3 == --cleartext && \$4 == --output ]]; then
+  touch /tmp/stl-e2e-verifier-denied
+  exit 92
+fi
+exec /tmp/stl-e2e-verifier-original "\$@"
+MOCK
+fi
 chmod 0755 "$signer_bin"
 if bash /mnt/stl-install.sh prepare --backends native,wireguard \
     --expected-missing wireguard-tools > /tmp/stl-e2e-source-error 2>&1; then
   fail unsigned_candidate_index_was_accepted
 fi
-[[ -e /tmp/stl-e2e-gpgv-denied ]] || fail candidate_signer_was_not_invoked
+[[ -e /tmp/stl-e2e-verifier-denied ]] || fail candidate_signer_was_not_invoked
 grep -q "APT candidate InRelease has no valid distribution archive signature or contains an invalid signature" /tmp/stl-e2e-source-error ||
   { sed -n "1,30p" /tmp/stl-e2e-source-error >&2; fail unsigned_candidate_wrong_refusal; }
-mv -- /tmp/stl-e2e-gpgv-original "$signer_bin"
+mv -- /tmp/stl-e2e-verifier-original "$signer_bin"
 echo "APT_NATIVE_WG_UNSIGNED_CANDIDATE_REFUSED=PASS"
 
 # A controlled mirror-outage fixture proves the real installer reports the
@@ -259,7 +302,34 @@ if ! grep -q "manually select an accessible official signed Debian/Ubuntu mirror
 fi
 mv -- /tmp/stl-package-guest-apt-mirror-original "$mirror_apt"
 echo "APT_MIRROR_OUTAGE_GUIDED_RECOVERY_FIXTURE=PASS"
-bash /mnt/stl-install.sh prepare --backends native,wireguard --expected-missing wireguard-tools
+# A genuinely unavailable, separately configured repository must not
+# prevent preparation of a fully verified selected package plan. Use a
+# loopback port with no listener and an official keyring; no trust bypass.
+scope_key=/usr/share/keyrings/debian-archive-keyring.gpg
+if grep -qx "ID=ubuntu" /etc/os-release; then
+  scope_key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+fi
+broken=/etc/apt/sources.list.d/stl-e2e-unrelated-offline.list
+test ! -e "$broken" || fail existing_unrelated_fixture
+printf "deb [signed-by=%s] http://127.0.0.1:9/stl-e2e-unrelated stable main\n" "$scope_key" > "$broken"
+broken_digest=$(sha256sum -- "$broken")
+if LC_ALL=C apt-get -o Acquire::Retries=0 -o APT::Update::Error-Mode=any update > /tmp/stl-full-refresh.log 2>&1; then
+  fail full_apt_refresh_accepted_unreachable_source
+fi
+grep -Fq "127.0.0.1:9/stl-e2e-unrelated" /tmp/stl-full-refresh.log || fail full_refresh_missing_unrelated_diagnostic
+selected_plan=$(bash /mnt/stl-install.sh requirements --backends native,wireguard) || fail unrelated_source_prevented_signed_preview
+selected_digest=$(sed -n "s/^apt_install_sha256=//p" <<< "$selected_plan")
+[[ $selected_digest =~ ^[0-9a-f]{64}$ ]] || fail missing_scoped_plan_digest
+if ! bash /mnt/stl-install.sh prepare --backends native,wireguard \
+    --expected-missing wireguard-tools --expected-apt-plan-sha256 "$selected_digest" > /tmp/stl-selected-refresh.log 2>&1; then
+  cat /tmp/stl-selected-refresh.log >&2
+  fail unrelated_source_prevented_selected_refresh
+fi
+grep -Fq "Refreshing verified selected APT source files" /tmp/stl-selected-refresh.log ||
+  { cat /tmp/stl-selected-refresh.log >&2; fail native_source_scope_not_used; }
+[[ $(sha256sum -- "$broken") == "$broken_digest" ]] || fail unrelated_source_modified
+rm -- "$broken"
+echo "APT_UNRELATED_OFFLINE_REPOSITORY_SELECTED_REFRESH=PASS"
 dpkg-query -W -f="\${Status}" wireguard-tools | grep -qx "install ok installed" || fail wireguard_tools_not_installed
 after_bin=$(sha256sum /usr/local/bin/stl | awk "{print \$1}")
 after_record=$(sha256sum /usr/local/lib/simple-tun-link/install-record | awk "{print \$1}")

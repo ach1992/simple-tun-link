@@ -379,14 +379,24 @@ func verifiedUpdateCommandExpected(args []string, out, errOut io.Writer,
 	switch req.kind {
 	case "local":
 		dir, path, err = verifiedUpdateSnapshot(req.source, "/root", "/root/stl", 0, req.digest)
-	case "mirror":
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		dir, path, err = verifiedMirrorSnapshot(ctx, req.source, req.digest, "/root", 0, verifiedUpdateHTTPClient())
-	case "asset":
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-		defer cancel()
-		dir, path, downloadedDigest, err = mirrorReleaseAssetSnapshot(ctx, req.source, "/root", 0, mirrorReleaseAssetHTTPClient())
+	case "mirror", "asset":
+		client := verifiedUpdateHTTPClient()
+		if req.kind == "asset" {
+			client = mirrorReleaseAssetHTTPClient()
+		}
+		d, configErr := configuredDownloadTimeout(client.Timeout)
+		if configErr != nil {
+			fmt.Fprintln(errOut, configErr)
+			return 2
+		}
+		client.Timeout = d
+		ctx, cancel := signalOperationContext(d)
+		if req.kind == "mirror" {
+			dir, path, err = verifiedMirrorSnapshot(ctx, req.source, req.digest, "/root", 0, client)
+		} else {
+			dir, path, downloadedDigest, err = mirrorReleaseAssetSnapshot(ctx, req.source, "/root", 0, client)
+		}
+		cancel()
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, "stl update: "+err.Error())
@@ -408,6 +418,13 @@ func verifiedUpdateCommandExpected(args []string, out, errOut io.Writer,
 		}
 	}
 	cli.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LANG=C", "LC_ALL=C"}
+	if req.kind == "mirror" {
+		cli.Env, err = withDownloadTimeoutEnvironment(cli.Env)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 2
+		}
+	}
 	// Preserve only explicit HTTPS transport settings needed by the
 	// canonical Mirror downloader. Never inherit Bash startup hooks,
 	// arbitrary environment variables or exported shell functions.

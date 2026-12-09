@@ -164,6 +164,35 @@ printf '[GNUPG:] VALIDSIG 4CB50190207B4758A3F73A796ED0E7B82643E131\n[GNUPG:] ERR
 if apt_archive_signature_status_valid 2 "$bad_status"; then fail 'unpaired NO_PUBKEY accepted'; fi
 echo 'APT_OFFICIAL_COSIGNATURE_MISSING_KEY_AND_INVALID_SIGNER_GATES=PASS'
 
+sed -n '/^apt_archive_verifier() {/,/^}/p; /^apt_sqv_archive_diagnostics_valid() {/,/^}/p; /^apt_verify_archive_signature() {/,/^}/p' "$installer" > "$root/stl-native-verifier.sh"
+source "$root/stl-native-verifier.sh"
+(
+  mkdir -p "$root/verifier-bin"
+  export PATH="$root/verifier-bin"
+  if apt_archive_verifier; then fail 'absent verifier accepted'; fi
+  printf '#!/bin/sh\nprintf "%%s\\n" "--cleartext --output --keyring"\n' > "$root/verifier-bin/sqv"
+  /bin/chmod +x "$root/verifier-bin/sqv"
+  [[ $(apt_archive_verifier) == sqv ]] || fail 'available sqv rejected without gpgv'
+  printf '#!/bin/sh\nexit 1\n' > "$root/verifier-bin/gpgv"
+  /bin/chmod +x "$root/verifier-bin/gpgv"
+  [[ $(apt_archive_verifier) == sqv ]] || fail 'broken gpgv blocked available sqv'
+  printf '#!/bin/sh\nexit 0\n' > "$root/verifier-bin/gpgv"
+  [[ $(apt_archive_verifier) == gpgv ]] || fail 'existing gpgv path changed'
+)
+echo 'APT_NATIVE_VERIFIER_SELECTION=PASS'
+# The native threshold alone is not equivalent to the established
+# known-invalid co-signature rejection. Preserve explicit cryptographic
+# errors without rejecting harmless missing-key or informational diagnostics.
+: > "$root/sqv-diagnostics"
+apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics" || fail 'quiet native verifier rejected'
+printf 'Missing key 1234567890ABCDEF, which is needed to verify signature.\n' > "$root/sqv-diagnostics"
+apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics" || fail 'missing native co-signer rejected'
+printf 'Warning: advisory diagnostic\n' >> "$root/sqv-diagnostics"
+apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics" || fail 'advisory native diagnostic rejected'
+printf 'Verifying signature:\n           Message has been manipulated\n' >> "$root/sqv-diagnostics"
+if apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics"; then fail 'invalid native co-signer accepted'; fi
+echo 'APT_NATIVE_SQV_COSIGNER_DIAGNOSTICS=PASS'
+
 # Exercise the ACTUAL canonical function, extracted verbatim without running
 # the installer or mutating the host. A Go doctor query can leave a harmless
 # private-unit LOAD=not-found placeholder that is not a foreign service.
@@ -253,7 +282,7 @@ echo 'IPSEC_SYSTEMCTL_INDEPENDENT_STDOUT_STDERR_AND_EXIT_BOUNDARY=PASS'
 
 # Exercise the canonical index-refresh helpers against a fake APT process and
 # fake clock. Never run the host's apt-get, sleep, dpkg or package hooks.
-sed -n '/^apt_update_only_lists_lock_stream() {/,/^}/p' "$installer" > "$root/apt-update-functions.sh"
+sed -n '/^apt_update_retryable_stream() {/,/^}/p' "$installer" > "$root/apt-update-functions.sh"
 sed -n '/^apt_update_indexes() {/,/^}/p' "$installer" >> "$root/apt-update-functions.sh"
 [[ $(grep -c '^apt_update_indexes() {' "$root/apt-update-functions.sh") == 1 ]] || fail 'canonical APT refresh function unavailable'
 # shellcheck source=/dev/null
@@ -270,6 +299,11 @@ apt-get() {
   case "$fake_apt_mode" in
     transient) if (( calls == 0 )); then fake_apt_lock; return 100; fi ;;
     permanent) fake_apt_lock; return 100 ;;
+    mirror_sync) if (( calls == 0 )); then fake_mirror_sync; return 100; fi ;;
+    mirror_sync_permanent) fake_mirror_sync; return 100 ;;
+    mirror_sync_with_signature) fake_mirror_sync; printf 'W: GPG error: invalid signature.\nE: The repository is not signed.\n' >&2; return 100 ;;
+    mirror_sync_with_other_error) fake_mirror_sync; printf 'E: Failed to fetch another repository index.\n' >&2; return 100 ;;
+    mirror_sync_wrong_exit) fake_mirror_sync; return 17 ;;
     untrusted) printf 'E: The repository is not signed.\n' >&2; return 100 ;;
     mixed) fake_apt_lock; printf 'E: The repository is not signed.\n' >&2; return 100 ;;
     mixed_warning) fake_apt_lock; printf 'W: GPG error: the repository signature is invalid.\n' >&2; return 100 ;;
@@ -295,6 +329,13 @@ apt-get() {
   esac
   printf 'Reading package lists... Done\n'
 }
+fake_mirror_sync() {
+  printf '%s\n' 'Get:1 signed distribution InRelease [120 kB]' \
+    'E: Failed to fetch https://mirror.example.invalid/dists/stable/main/binary-amd64/Packages.gz  File has unexpected size (4656002 != 4656009). Mirror sync in progress? [IP: 192.0.2.1 443]' \
+    '   Hashes of expected file:' '    - Filesize:4656009 [weak]' \
+    '   Release file created at: Wed, 09 Dec 2026 14:15:01 +0000' \
+    'E: Some index files failed to download. They have been ignored, or old ones used instead.' >&2
+}
 fake_apt_lock() {
   printf 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 840337 (apt-get)\nN: Be aware that removing the lock file is not a solution and may break your system.\nE: Unable to lock directory /var/lib/apt/lists/\n' >&2
 }
@@ -314,7 +355,18 @@ for fake_apt_mode in transient_progress transient_old_lock; do
   [[ $(cat "$root/apt-calls") == 2 && $(wc -l < "$root/apt-waits") == 1 ]] ||
     fail "legitimate APT lock variant was not retried once: $fake_apt_mode"
 done
-for fake_apt_mode in untrusted mixed mixed_warning mixed_err mixed_unrelated mixed_progress missing_primary wrong_exit partial_index; do
+reset_fake_apt
+fake_apt_mode=mirror_sync
+apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" || fail 'transient mirror synchronization failure was not recovered'
+[[ $(cat "$root/apt-calls") == 2 && $(wc -l < "$root/apt-waits") == 1 ]] || fail 'mirror retry was not exactly one complete refresh'
+grep -Fq 'Mirror sync in progress?' "$root/apt.err" || fail 'original mirror failure diagnostics were lost'
+reset_fake_apt
+fake_apt_mode=mirror_sync_permanent
+if ( apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" ); then
+  fail 'failed mirror retry was accepted'
+fi
+[[ $(cat "$root/apt-calls") == 2 && $(wc -l < "$root/apt-waits") == 1 ]] || fail 'persistent mirror failure retried more than once'
+for fake_apt_mode in untrusted mixed mixed_warning mixed_err mixed_unrelated mixed_progress missing_primary wrong_exit partial_index mirror_sync_with_signature mirror_sync_with_other_error mirror_sync_wrong_exit; do
   reset_fake_apt
   if ( apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" ); then
     fail "APT refresh accepted non-lock error: $fake_apt_mode"
@@ -356,19 +408,20 @@ grep -Fq 'Reading package lists... Done' "$root/apt-progress.err" ||
 # non-retryable line is longer than its bounded read chunk or lacks newline.
 printf 'E: Could not get lock /var/lib/apt/lists/lock - open (11: Resource temporarily unavailable)\n' > "$root/apt-raw.txt"
 printf '%02100d\n' 0 >> "$root/apt-raw.txt"
-if apt_update_only_lists_lock_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
+if apt_update_retryable_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
   fail 'long APT diagnostic was mistakenly classified as lists-lock-only'
 fi
 cmp -s "$root/apt-raw.txt" "$root/apt-raw.err" ||
   fail 'long APT diagnostic was truncated or modified'
 printf 'E: Could not get lock /var/lib/apt/lists/lock - truncated' > "$root/apt-raw.txt"
-if apt_update_only_lists_lock_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
+if apt_update_retryable_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
   fail 'non-newline-terminated lock diagnostic was retried'
 fi
 cmp -s "$root/apt-raw.txt" "$root/apt-raw.err" ||
   fail 'non-newline-terminated APT diagnostic was lost or modified'
-unset -f apt-get sleep fake_apt_lock reset_fake_apt
-printf 'APT_CANONICAL_LOCK_RETRY_AND_NONLOCK_FAIL_CLOSED=PASS\n'
+unset -f apt-get sleep fake_apt_lock fake_mirror_sync reset_fake_apt
+printf 'APT_CANONICAL_LOCK_RETRY_AND_NONRETRYABLE_FAILURE=PASS\n'
+printf 'APT_AUTHENTICATED_MIRROR_SYNC_RETRY=PASS\n'
 printf 'APT_PARTIAL_INDEX_ERROR_MODE_ANY=PASS\n'
 
 
@@ -486,6 +539,77 @@ for fake_plan_mode in fail_stdout fail_stderr removal_after_verbose empty_plan; 
 done
 unset -f apt-get apt_sources_must_be_authenticated apt_verify_distro_candidates package_installed
 printf 'APT_SIMULATION_SELECTIVE_CAPTURE_AND_FULL_DIAGNOSTICS=PASS\n'
+
+# Exercise the production native inventory collector without network/dpkg.
+# Distinct ambiguous unselected rows must not erase a valid selected mapping.
+source <(sed -n '/^apt_collect_index_targets() {/,/^}/p' "$installer")
+(
+  local_test_inventory() {
+    local -A index_map=() entry_map=() ambiguous_map=()
+    apt-get() {
+      [[ "${*: -1}" == indextargets ]] || return 91
+      printf '%s\n' \
+        'Description: https://official.invalid stable/main amd64 Packages' \
+        'Filename: /var/lib/apt/lists/official_dists_stable_main_binary-amd64_Packages.lz4' \
+        'Component: main' 'Architecture: amd64' 'Identifier: Packages' 'Target-Of: deb' \
+        'Sourcesentry: /etc/apt/sources.list.d/official.sources:1' '' \
+        'Description: https://unrelated.invalid stable/main amd64 Packages' \
+        'Filename: /var/lib/apt/lists/unrelated_a_main_binary-amd64_Packages' \
+        'Component: main' 'Architecture: amd64' 'Identifier: Packages' 'Target-Of: deb' '' \
+        'Description: https://unrelated.invalid stable/main amd64 Packages' \
+        'Filename: /var/lib/apt/lists/unrelated_b_main_binary-amd64_Packages' \
+        'Component: main' 'Architecture: amd64' 'Identifier: Packages' 'Target-Of: deb'
+    }
+    apt_collect_index_targets || fail 'native index inventory failed'
+    local selected='https://official.invalid stable/main amd64 Packages'
+    local unrelated='https://unrelated.invalid stable/main amd64 Packages'
+    [[ ${index_map[$selected]} == /var/lib/apt/lists/official_dists_stable_InRelease &&
+       ${entry_map[$selected]} == /etc/apt/sources.list.d/official.sources:1 &&
+       -z ${ambiguous_map[$selected]+present} &&
+       -n ${ambiguous_map[$unrelated]+present} ]] ||
+      fail 'selected and unrelated index identities were confused'
+  }
+  local_test_inventory
+)
+echo 'APT_SELECTED_INDEX_MAPPING_AND_UNRELATED_AMBIGUITY=PASS'
+
+# Test the scoped refresh coordinator independently of root filesystem and
+# package effects; the real signed APT guests exercise actual file selection.
+source <(sed -n '/^apt_refresh_prepared_plan() {/,/^}/p' "$installer")
+for mode in scoped_success unavailable selected_failure changed_plan changed_index changed_source; do
+  : > "$root/apt-scope-calls"
+  rc=0
+  (
+    apt_plan=wireguard-tools=1.2.3
+    apt_candidate_index_digest=before
+    scope_resolved=0
+    apt_selected_sources_digest() {
+      if [[ $mode == changed_source && $scope_resolved == 1 ]]; then printf 'changed\n'; else printf 'source\n'; fi
+    }
+    apt_refresh_selected_source_files() {
+      printf 'scoped\n' >> "$root/apt-scope-calls"
+      case $mode in unavailable) return 42 ;; selected_failure) return 1 ;; esac
+    }
+    apt_update_indexes() { printf 'full\n' >> "$root/apt-scope-calls"; }
+    apt_resolve_plan() {
+      scope_resolved=1
+      printf 'resolve\n' >> "$root/apt-scope-calls"
+      if [[ $mode == changed_plan ]]; then apt_plan=wireguard-tools=2.0; fi
+      if [[ $mode == changed_index ]]; then apt_candidate_index_digest=changed; fi
+      return 0
+    }
+    apt_refresh_prepared_plan "$apt_plan"
+  ) > "$root/apt-scope.out" 2> "$root/apt-scope.err" || rc=$?
+  calls=$(< "$root/apt-scope-calls")
+  case $mode in
+    scoped_success) [[ $rc == 0 && $calls == $'scoped\nresolve' ]] ;;
+    unavailable) [[ $rc == 0 && $calls == $'scoped\nfull\nresolve' ]] ;;
+    selected_failure) [[ $rc != 0 && $calls == scoped ]] ;;
+    changed_plan) [[ $rc != 0 && $calls == $'scoped\nresolve' ]] ;;
+    changed_index|changed_source) [[ $rc == 0 && $calls == $'scoped\nresolve\nfull\nresolve' ]] ;;
+  esac || fail "incorrect scoped-refresh recovery for $mode: status=$rc calls=$calls"
+done
+echo 'APT_SCOPED_REFRESH_PLAN_SOURCE_DRIFT_AND_FAILURE=PASS'
 
 # Package names are not the admission contract when an existing tool is
 # usable. Exercise the exact production helper, not a duplicate test policy;

@@ -3,6 +3,7 @@ package linux
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +22,11 @@ var absentSystemdShowArgs = []string{
 	"-p", "NeedDaemonReload",
 }
 
+var staleAbsentSystemdShowArgs = append(append([]string(nil), absentSystemdShowArgs...),
+	"-p", "ActiveState", "-p", "SourcePath", "-p", "UnitFileState")
+var restoreUnitPathsArgs = []string{"show", "--no-pager", "--value", "-p", "UnitPath"}
+var restoreUnitFilesArgs = []string{"list-unit-files", "--no-pager", "--no-legend", "--plain", restoreSystemdUnitName}
+
 // A fully isolated, read-only systemctl show witness, with the same Runner
 // boundary used by production. No real systemd unit, root filesystem or
 // network resource is modified. The root-owned unit path is simulated by the
@@ -31,6 +37,10 @@ type effectiveLoadedUnitRunner struct {
 	showErr                                             error
 	showStdout, showStderr                              []byte
 	showCount                                           int
+	staleExtraProperties                                string
+	unitPaths                                           []string
+	unitPathsErr, unitFilesErr                          error
+	unitFilesStdout, unitFilesStderr                    []byte
 	addDropInAfterIsEnabled                             bool
 	addDropInAfterDisable                               bool
 	addDropInAfterDaemonReload                          bool
@@ -58,10 +68,23 @@ func (r *effectiveLoadedUnitRunner) showText() string {
 }
 
 func (r *effectiveLoadedUnitRunner) Run(ctx context.Context, name string, args ...string) (CommandResult, error) {
+	if reflect.DeepEqual(args, restoreUnitPathsArgs) {
+		r.commands = append(r.commands, name+" "+strings.Join(args, " "))
+		paths := r.unitPaths
+		if paths == nil {
+			paths = []string{filepath.Dir(r.fragment)}
+		}
+		return CommandResult{Stdout: []byte(strings.Join(paths, " ") + "\n")}, r.unitPathsErr
+	}
+	if reflect.DeepEqual(args, restoreUnitFilesArgs) {
+		r.commands = append(r.commands, name+" "+strings.Join(args, " "))
+		return CommandResult{Stdout: r.unitFilesStdout, Stderr: r.unitFilesStderr}, r.unitFilesErr
+	}
 	if len(args) > 0 && args[0] == "show" {
 		r.commands = append(r.commands, name+" "+strings.Join(args, " "))
 		r.showCount++
-		absentQuery := reflect.DeepEqual(args, absentSystemdShowArgs)
+		staleQuery := reflect.DeepEqual(args, staleAbsentSystemdShowArgs)
+		absentQuery := reflect.DeepEqual(args, absentSystemdShowArgs) || staleQuery
 		if name != "systemctl" || (!reflect.DeepEqual(args, effectiveSystemdShowArgs) && !absentQuery) {
 			return CommandResult{}, errors.New("unexpected effective systemd show query")
 		}
@@ -82,6 +105,13 @@ func (r *effectiveLoadedUnitRunner) Run(ctx context.Context, name string, args .
 					text = strings.Join(strings.Split(text, "\n")[1:], "\n")
 				}
 			}
+		}
+		if staleQuery {
+			extra := r.staleExtraProperties
+			if extra == "" {
+				extra = "ActiveState=inactive\nSourcePath=\nUnitFileState=\n"
+			}
+			text += extra
 		}
 		result := CommandResult{Stdout: []byte(text), Stderr: r.showStderr}
 		if r.showStdout != nil {
@@ -305,7 +335,7 @@ func TestMissingMainUnitWithForeignEffectiveDropInIsNotClean(t *testing.T) {
 	for _, tc := range []struct{ name, dropIns, needReload string }{
 		{"foreign runtime drop-in", "/run/systemd/system/simple-tun-link-restore.service.d/foreign.conf", ""},
 		{"foreign type-wide drop-in", "/etc/systemd/system/service.d/site.conf", ""},
-		{"stale manager without main unit", "", "yes"},
+		{"unrecognized reload status", "", "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, runner, p := absentEffectiveUnitFixture(t)
@@ -733,5 +763,155 @@ func TestFreshAbsentEffectiveUnitAllowsFirstInstallAndGuardedRetirement(t *testi
 	}
 	if runner.showCount < 8 {
 		t.Fatalf("first-install and retirement did not re-attest manager identity: %v", runner.commands)
+	}
+}
+
+// NeedDaemonReload is a global flag on some supported managers. Exercise
+// every public absent-state path and the existing publication/undo lifecycle.
+func TestStaleButAbsentRestoreUnitAllowsReadOnlyAndFirstInstall(t *testing.T) {
+	for _, listExit := range []int{0, 1} {
+		t.Run(fmt.Sprintf("empty-list-exit-%d", listExit), func(t *testing.T) {
+			path, runner, p := absentEffectiveUnitFixture(t)
+			runner.needReload = "yes"
+			// Unrelated unit references and empty drop-in directories are harmless.
+			base := filepath.Dir(path)
+			if err := os.Mkdir(filepath.Join(base, "other.target.wants"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("../other.service", filepath.Join(base, "other.target.wants", "other.service")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("other.service", filepath.Join(base, "other-alias.service")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(base, "service.d"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if listExit != 0 {
+				runner.unitFilesErr = &CommandError{Command: "systemctl", ExitCode: listExit}
+			}
+			if digest, err := p.ObserveRestorePersistence(context.Background()); err != nil || digest == "" {
+				t.Fatalf("clean absent baseline rejected: %q %v", digest, err)
+			}
+			if installed, err := p.IsRestoreInstalled(context.Background()); err != nil || installed {
+				t.Fatalf("clean absent unit rejected: installed=%t err=%v", installed, err)
+			}
+			if err := p.RemoveRestore(context.Background()); err != nil {
+				t.Fatalf("absent cleanup rejected: %v", err)
+			}
+			if countRunnerSystemctl(runner.commands, "daemon-reload") != 0 ||
+				countRunnerSystemctl(runner.commands, "enable") != 0 ||
+				countRunnerSystemctl(runner.commands, "disable") != 0 {
+				t.Fatalf("read-only vacancy or absent cleanup mutated manager: %v", runner.commands)
+			}
+			runner.afterSystemctl = func(args []string, result CommandResult, err error) (CommandResult, error) {
+				if len(args) == 1 && args[0] == "daemon-reload" {
+					runner.needReload = "no"
+				}
+				return result, err
+			}
+			undo, changed, err := p.EnsureRestore(context.Background(), "/usr/local/bin/stl")
+			if err != nil || !changed || undo == nil || !runner.enabled[restoreSystemdUnitName] {
+				t.Fatalf("first publication after stale but vacant manager failed: %v", err)
+			}
+			if countRunnerSystemctl(runner.commands, "daemon-reload") != 1 {
+				t.Fatalf("unnecessary pre-publication reload: %v", runner.commands)
+			}
+			if err := undo(context.Background()); err != nil {
+				t.Fatalf("owned rollback failed: %v", err)
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) || runner.enabled[restoreSystemdUnitName] {
+				t.Fatalf("rollback did not restore vacancy: %v", err)
+			}
+		})
+	}
+}
+
+func TestStaleAbsentRestoreUnitPreservesForeignAndUnknownIdentities(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(*testing.T, *effectiveLoadedUnitRunner, string)
+	}{
+		{"active missing identity", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.staleExtraProperties = "ActiveState=active\nSourcePath=\nUnitFileState=\n"
+		}},
+		{"foreign source", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.staleExtraProperties = "ActiveState=inactive\nSourcePath=/etc/init.d/foreign\nUnitFileState=\n"
+		}},
+		{"disabled foreign unit", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.staleExtraProperties = "ActiveState=inactive\nSourcePath=\nUnitFileState=disabled\n"
+		}},
+		{"foreign installed file listing", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.unitFilesStdout = []byte(restoreSystemdUnitName + " disabled enabled\n")
+		}},
+		{"failed installed file listing", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.unitFilesErr = &CommandError{Command: "systemctl", ExitCode: 1}
+			r.unitFilesStderr = []byte("failed inspection")
+		}},
+		{"timed out installed file listing", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.unitFilesErr = &CommandError{Command: "systemctl", ExitCode: 1, TimedOut: true}
+		}},
+		{"missing unit search paths", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.unitPaths = []string{}
+		}},
+		{"relative unit search path", func(_ *testing.T, r *effectiveLoadedUnitRunner, _ string) {
+			r.unitPaths = []string{"relative"}
+		}},
+		{"dormant alternate fragment", func(t *testing.T, r *effectiveLoadedUnitRunner, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, restoreSystemdUnitName), []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dormant mask", func(t *testing.T, r *effectiveLoadedUnitRunner, dir string) {
+			if err := os.Symlink("/dev/null", filepath.Join(dir, restoreSystemdUnitName)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dormant prefix drop-in", func(t *testing.T, r *effectiveLoadedUnitRunner, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, "simple-tun-.service.d"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "simple-tun-.service.d", "foreign.conf"), []byte("[Service]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dormant foreign alias", func(t *testing.T, r *effectiveLoadedUnitRunner, dir string) {
+			if err := os.Symlink(restoreSystemdUnitName, filepath.Join(dir, "unrelated-alias.service")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dormant dependency", func(t *testing.T, r *effectiveLoadedUnitRunner, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, "other.target.wants"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("../"+restoreSystemdUnitName, filepath.Join(dir, "other.target.wants", restoreSystemdUnitName)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, runner, p := absentEffectiveUnitFixture(t)
+			runner.needReload = "yes"
+			alternate := t.TempDir()
+			runner.unitPaths = []string{filepath.Dir(path), alternate}
+			tc.alter(t, runner, alternate)
+			if installed, err := p.IsRestoreInstalled(context.Background()); err == nil || installed {
+				t.Fatalf("unverified absent unit accepted: %t %v", installed, err)
+			}
+			if err := p.RemoveRestore(context.Background()); err == nil {
+				t.Fatal("unverified absent cleanup accepted")
+			}
+			if _, _, err := p.EnsureRestore(context.Background(), "/usr/local/bin/stl"); err == nil {
+				t.Fatal("unverified vacancy authorized first publication")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed admission published a unit: %v", err)
+			}
+			for _, verb := range []string{"enable", "disable", "daemon-reload"} {
+				if countRunnerSystemctl(runner.commands, verb) != 0 {
+					t.Fatalf("unsafe admission dispatched %s: %v", verb, runner.commands)
+				}
+			}
+		})
 	}
 }

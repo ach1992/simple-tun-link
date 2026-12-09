@@ -17,6 +17,10 @@ func TestNativeMissingVendorUnitPropertiesRequiresCompleteAbsentProof(t *testing
 	if !nativeMissingVendorUnitProperties([]byte(good)) {
 		t.Fatal("complete empty-unit status rejected")
 	}
+	if !nativeMissingVendorUnitProperties([]byte(strings.Replace(good, "NeedDaemonReload=no", "NeedDaemonReload=yes", 1))) {
+		t.Fatal("manager-wide reload flag incorrectly denied otherwise absent vendor")
+	}
+
 	for _, tc := range []struct{ name, content string }{
 		{"missing fields", strings.Replace(good, "DropInPaths=\n", "", 1)},
 		{"loaded", strings.Replace(good, "LoadState=not-found", "LoadState=loaded", 1)},
@@ -27,7 +31,7 @@ func TestNativeMissingVendorUnitPropertiesRequiresCompleteAbsentProof(t *testing
 		{"distro fragment", strings.Replace(good, "FragmentPath=", "FragmentPath=/lib/systemd/system/ipsec.service", 1)},
 		{"foreign source", strings.Replace(good, "SourcePath=", "SourcePath=/etc/init.d/ipsec", 1)},
 		{"foreign drop in", strings.Replace(good, "DropInPaths=", "DropInPaths=/etc/systemd/system/override.conf", 1)},
-		{"pending reload", strings.Replace(good, "NeedDaemonReload=no", "NeedDaemonReload=yes", 1)},
+		{"unknown reload status", strings.Replace(good, "NeedDaemonReload=no", "NeedDaemonReload=unknown", 1)},
 		{"duplicate field", good + "LoadState=not-found\n"},
 		{"extra field", good + "PSK=PRIVATE\n"},
 		{"truncated", strings.TrimSuffix(good, "\n")},

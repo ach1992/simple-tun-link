@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -14,6 +15,36 @@ const (
 	restoreLinkTimeoutEnv     = "STL_RESTORE_LINK_TIMEOUT"
 	defaultRestoreLinkTimeout = 30 * time.Minute
 )
+
+// The same setting is consumed by standalone Bash/curl installers. Seconds
+// avoid a second duration grammar in shell; the only upper bound is Go's
+// representable time.Duration. This never changes transfer byte limits.
+const downloadTimeoutEnv = "STL_DOWNLOAD_TIMEOUT_SECONDS"
+
+func configuredDownloadTimeout(fallback time.Duration) (time.Duration, error) {
+	raw := os.Getenv(downloadTimeoutEnv)
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != raw || n > uint64((1<<63-1)/time.Second) {
+		return 0, fmt.Errorf("%s must be nonnegative integer seconds (for example 900, or 0 without a transfer deadline)", downloadTimeoutEnv)
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+// Forward only this validated data value through clean privileged child
+// environments. An absent value preserves each transfer path's default.
+func withDownloadTimeoutEnvironment(env []string) ([]string, error) {
+	if os.Getenv(downloadTimeoutEnv) == "" {
+		return env, nil
+	}
+	d, err := configuredDownloadTimeout(0)
+	if err != nil {
+		return nil, err
+	}
+	return append(env, fmt.Sprintf("%s=%d", downloadTimeoutEnv, d/time.Second)), nil
+}
 
 // An unset value preserves the caller's existing default. Explicit zero
 // disables only the outer operation deadline, not individual tool,

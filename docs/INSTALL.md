@@ -217,14 +217,42 @@ show the last **reported** stage (not proof of host effects), the actual
 child exit code when available, a typed reason, and a read-only recovery
 check. Quick Install likewise preserves real download, Bash and installer
 errors instead of silently suppressing diagnostics. The canonical APT index
-refresh streams progress continuously while only retrying verified lists-lock
-failures; the read-only APT simulation streams complete diagnostics and retains
+refresh streams progress continuously, retrying verified lists-lock failures
+and once retrying a positively identified transient mirror synchronization
+size mismatch. Every retry is a complete authenticated refresh; signature
+failures or other repository errors still stop preparation; the read-only APT simulation streams complete diagnostics and retains
 only exact install/removal facts in private temporary storage. Guided PREPARE
 cross-checks the complete selected plan before and after confirmation; large
 plans use the SHA256 of the **exact full package=version list** so OS argv
 limits cannot truncate the authorization. No extra packages, upgrades,
 removals or foreign repositories are silently approved.
-Minimal Debian/Ubuntu images without the official **gpgv** verifier must install that package from authenticated distribution APT (or separately verified offline media) before STL can independently attest archive signatures. The installer reports this as **distro_signature_verifier_missing** and never downgrades the trust checks.\nNever infer that a transaction completed just because a status line printed.
+When a PREPARE operation already has a complete verified dependency plan,
+STL uses native APT index-to-source metadata where available to refresh the
+configured source files that supply the selected packages, rather than
+requiring separately configured unrelated repositories to be reachable.
+It copies the complete selected files into temporary operation-local
+configuration, verifies that native APT sees every selected index there,
+and keeps the native list locks and unrelated cached indexes. It then
+re-resolves the exact package plan and signed index identities using the
+original configuration. No original source file is rewritten. Unsupported
+or changed source metadata falls back to the normal complete authenticated
+refresh; a genuine selected-source refresh failure still stops preparation.
+A source file containing both selected and unrelated entries is retained
+whole, and fresh installation without an index-derived plan still requires
+the normal initial refresh. Explicit trust-bypass sources remain rejected.
+STL uses an available distribution archive verifier: existing gpgv retains its signature-status checks, while sqv supports hosts such as Debian 13 without gpgv. Both verify against the official distribution keyring; missing co-signers are harmless only when a valid official signature remains, and invalid co-signatures still fail. The selected package source and APT's own authentication remain required. STL never retries a failed signature using another verifier. Only if neither verifier is usable does it report **distro_signature_verifier_missing**; restore the distribution-supported verifier through authenticated APT or verified offline media.
+Official GitHub release-list and exact-tag lookups use a cancellable 30-second default deadline. For slow networks, set `STL_RELEASE_LOOKUP_TIMEOUT=2m` in the STL process environment (or `0` to remove the outer deadline while retaining signal cancellation). The trusted HTTPS origin and release identity checks are unchanged.
+For slow asset transfers, set the optional `STL_DOWNLOAD_TIMEOUT_SECONDS` to
+integer seconds (for example `900`, or `0` without a total transfer deadline)
+in the installed STL process or an already downloaded standalone installer /
+bootstrap. This applies to selected online companion downloads, verified
+HTTPS Update snapshots and canonical release-file transfers. Unset retains
+each existing transfer default. Connection limits, outer installer/transaction
+deadlines, cancellation, HTTPS/source checks, hashes and byte limits remain
+independent. The hardened public first-hop command is unchanged; to use the
+override after installation, for example run
+`sudo env STL_DOWNLOAD_TIMEOUT_SECONDS=900 stl menu`.
+Never infer that a transaction completed just because a status line printed.
 Review outputs before sharing them externally, since repository or host details
 may be sensitive; protected Link/PSK/Setup-Link material remains absent from
 general-purpose machine/status output.
@@ -1325,8 +1353,15 @@ enablement must match. In addition, a bounded read-only inspection of the
 owned disable or removal. The installed Engine rechecks this evidence after
 external systemctl inspections and before deleting the main unit; a missing
 unit must independently show an absent effective identity without leftover
-drop-ins. Unknown, altered, stale, or foreign effective configurations must
-not be adopted, disabled or deleted by STL. Foreign drop-ins are never purged
+drop-ins. Some systemd releases report a manager-wide `NeedDaemonReload=yes`
+even for unrelated, genuinely absent units. STL distinguishes that flag from
+a selected-unit identity conflict: for a missing unit it independently checks
+the installed file inventory and the manager's actual unit search paths for
+the selected fragment, applicable drop-ins, aliases and installed dependencies.
+Read-only inspection never reloads the manager. First publication retains
+the existing daemon-reload and fresh loaded-unit verification before enablement.
+Unknown, altered, stale loaded, or foreign effective configurations must not
+be adopted, disabled or deleted by STL. Foreign drop-ins are never purged
 by STL. These checks also cover **failed-operation compensation**: after
 partial enable/disable, the manager-loaded unit is re-attested before any
 compensating systemctl operation; after guarded source-inode restoration, a

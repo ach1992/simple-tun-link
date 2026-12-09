@@ -166,7 +166,7 @@ func packageInventoryFailure(stderr string, ctxErr error) error {
 		issue.next = "Inspect /etc/os-release and docs/SUPPORTED-ENVIRONMENTS.md (read-only); do not change OS identity."
 	case strings.HasPrefix(message, "cannot verify distribution archive signatures"):
 		issue.reason = "distro_signature_verifier_missing"
-		issue.next = "Install the official gpgv package using authenticated distribution APT or independently verified offline media, then retry the read-only inventory; STL does not bypass signature verification."
+		issue.next = "Restore a usable distribution-supported archive verifier (gpgv or sqv) using authenticated distribution APT or independently verified offline media, then retry the read-only inventory; STL does not bypass signature verification."
 	case strings.HasPrefix(message, "APT plan would remove packages"),
 		strings.HasPrefix(message, "APT plan would upgrade an installed package"):
 		issue.reason = "apt_plan_would_modify_installed_packages"
@@ -254,6 +254,13 @@ func runEmbeddedInstaller(ctx context.Context, stdout, stderr io.Writer, args ..
 	// Noninteractive root Bash must not inherit BASH_ENV, arbitrary PATH,
 	// injected env hooks or user-controlled loader variables.
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "LANG=C", "HOME=/root"}
+	if len(args) > 0 && args[0] == "update" {
+		var err error
+		cmd.Env, err = withDownloadTimeoutEnvironment(cmd.Env)
+		if err != nil {
+			return err
+		}
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {

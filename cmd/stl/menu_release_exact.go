@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"time"
 )
 
 // Exact-tag lookup uses the same official asset/immutability gates as the
@@ -51,14 +50,5 @@ func fetchMenuReleaseTag(ctx context.Context, tag string) (menuOfficialRelease, 
 		return menuOfficialRelease{}, errors.New("invalid exact release tag")
 	}
 	endpoint := "https://api.github.com/repos/ach1992/simple-tun-link/releases/tags/" + url.PathEscape(tag)
-	client := &http.Client{
-		Timeout: 6 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" || req.URL.Host != "api.github.com" || len(via) > 2 {
-				return errors.New("release API redirected outside official origin")
-			}
-			return nil
-		},
-	}
-	return fetchMenuReleaseTagAt(ctx, client, endpoint, tag)
+	return fetchMenuReleaseTagAt(ctx, menuReleaseHTTPClient(), endpoint, tag)
 }

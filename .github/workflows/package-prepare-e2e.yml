@@ -21,6 +21,8 @@ jobs:
             image: ubuntu:24.04
           - runner: ubuntu-22.04
             image: debian:bookworm
+          - runner: ubuntu-22.04
+            image: debian:trixie
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
