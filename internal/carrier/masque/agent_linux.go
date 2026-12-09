@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"golang.org/x/sys/unix"
@@ -52,10 +53,7 @@ type DialAgentConfig struct {
 }
 
 func AgentInterfaceName(id domain.LinkID) (string, error) {
-	if err := id.Validate(); err != nil {
-		return "", err
-	}
-	return "stlm" + string(id)[4:15], nil
+	return composition.MASQUEInterfaceName(id)
 }
 
 func (cfg DialAgentConfig) Validate() (netip.Addr, netip.Addr, error) {

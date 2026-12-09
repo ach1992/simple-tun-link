@@ -101,7 +101,8 @@ func (g QUICGeneration) Validate(link domain.Link) error {
 // fresh Version 1 operations participate in canonical committed lifecycle.
 // This intent is immutable until its exact atomic commit/removal transition.
 type QUICManagedOperation struct {
-	Version int `json:"version"`
+	SenderHandoffSHA256 string `json:"sender_handoff_sha256,omitempty"`
+	Version             int    `json:"version"`
 	// The attempt's trusted kernel generation is recorded BEFORE any effect.
 	// OriginalGeneration may be older during restore and cannot replace this.
 	KernelBootID       string         `json:"kernel_boot_id"`
@@ -134,6 +135,9 @@ func (op QUICCrashOperation) ValidateManaged() error {
 	host, err := composition.QUICHostPlanForLink(m.Intent)
 	if err != nil || host != op.Plan || m.Intent.Addresses != op.Addresses || m.Intent.WireGuard != op.WireGuard {
 		return fmt.Errorf("managed QUIC public identity differs from journal")
+	}
+	if m.SenderHandoffSHA256 != "" && (m.HadCommittedLink || m.Operation != "ensure" || !validIPsecPendingDigest(m.SenderHandoffSHA256)) {
+		return fmt.Errorf("invalid QUIC sender handoff receipt")
 	}
 	if m.HadCommittedLink {
 		if err := m.OriginalGeneration.Validate(m.Intent); err != nil {

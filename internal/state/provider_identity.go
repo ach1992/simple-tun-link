@@ -63,6 +63,9 @@ func SavedIntentEqual(a, b LinkRecord) bool {
 // manufacture historical ownership evidence.
 func (next LinkRecord) WithProviderIdentity(prior LinkRecord, establish bool) (LinkRecord, error) {
 	next.ProviderIdentity = prior.ProviderIdentity
+	if prior.Desired.ID == next.Desired.ID {
+		next.PairingReceipt = prior.PairingReceipt
+	}
 	if prior.Desired.ID != next.Desired.ID {
 		next.ProviderIdentity = ProviderIdentity{}
 	}
@@ -90,6 +93,9 @@ func (next LinkRecord) WithProviderIdentity(prior LinkRecord, establish bool) (L
 func validateProviderTransition(previous map[domain.LinkID]LinkRecord, snapshot Snapshot) error {
 	for _, next := range snapshot.Links {
 		prior, found := previous[next.Desired.ID]
+		if found && next.PairingReceipt != prior.PairingReceipt {
+			return fmt.Errorf("committed pairing receipt cannot be changed")
+		}
 		if !found || prior.ProviderIdentity == (ProviderIdentity{}) {
 			continue
 		}

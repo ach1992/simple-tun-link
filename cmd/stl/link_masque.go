@@ -391,11 +391,15 @@ func createMASQUE(in io.Reader, output string, local masqueLocalOptions, jsonOut
 		return masqueCommandError(op, jsonOutput, id, stlerr.CodeInvalid, timeoutErr.Error(), out, errOut)
 	}
 	defer cancel()
-	result, err := engine.EnsureWithMASQUEProvision(ctx, sender, func() error {
-		if err := masquehost.StageFiles(runtime.stateRoot, sender, ownFiles); err != nil {
-			return err
+	ctx = app.WithCarrierSenderHandoff(ctx, setupLinkConfirmation(string(encoded)), func() error {
+		publish := writeSensitiveHandoff
+		if options != nil && options.writeHandoff != nil {
+			publish = options.writeHandoff
 		}
-		return writeSensitiveHandoff(output, append(encoded, '\n'))
+		return publish(output, append(encoded, '\n'))
+	})
+	result, err := engine.EnsureWithMASQUEProvision(ctx, sender, func() error {
+		return masquehost.StageFiles(runtime.stateRoot, sender, ownFiles)
 	}, nil)
 	if err != nil {
 		return lifecycleFailureWithEvidence(out, errOut, jsonOutput, stlerr.CodeOf(err),
@@ -495,11 +499,11 @@ func importOrResumeMASQUE(op string, in io.Reader, confirmation string, local ma
 			}
 			return masquehost.VerifyLocalUnderlay(link.Underlay.Local)
 		}
-		result, err = engine.EnsureWithMASQUEProvision(ctx, offer.Receiver, func() error {
+		result, err = engine.EnsureWithMASQUEProvision(app.WithCarrierRecipient(ctx), offer.Receiver, func() error {
 			return masquehost.StageFiles(runtime.stateRoot, offer.Receiver, offer.ReceiverMaterial)
 		}, admission)
 	} else {
-		result, err = engine.Ensure(ctx, offer.Sender)
+		result, err = engine.ResumeCarrierSenderHandoff(ctx, app.CarrierSenderHandoff{Sender: offer.Sender, Receiver: offer.Receiver, Digest: setupLinkConfirmation(string(raw)), PeerMaterial: offer.ReceiverMaterial, VerifyLocalPair: verifyMASQUESenderPair})
 	}
 	if err != nil {
 		return lifecycleFailureWithEvidence(out, errOut, jsonOutput, stlerr.CodeOf(err),

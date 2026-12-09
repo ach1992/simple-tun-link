@@ -254,7 +254,7 @@ func TestRecoverHandoffRefusesAmbiguousOrUnsafeFilesWithoutMoving(t *testing.T) 
 }
 
 func TestRecoverIPsecSenderHandoffRequiresExactOriginAndProtectedPSK(t *testing.T) {
-	for _, kind := range []string{"sender", "recipient-origin", "missing-psk", "wrong-digest"} {
+	for _, kind := range []string{"sender", "recipient-origin", "missing-psk", "wrong-digest", "committed", "committed-legacy", "committed-wrong-digest", "committed-recipient", "committed-missing-psk"} {
 		t.Run(kind, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "state")
 			parent := filepath.Join(t.TempDir(), "private")
@@ -304,10 +304,29 @@ func TestRecoverIPsecSenderHandoffRequiresExactOriginAndProtectedPSK(t *testing.
 					t.Fatal("test must stop before IPsec activation")
 				}
 			}
+			committed := strings.HasPrefix(kind, "committed")
+			if committed {
+				receipt := state.PairingReceipt{Origin: "sender", HandoffSHA256: setupLinkConfirmation(url)}
+				switch kind {
+				case "committed-legacy":
+					receipt = state.PairingReceipt{}
+				case "committed-recipient":
+					receipt = state.PairingReceipt{Origin: "recipient"}
+				case "committed-wrong-digest":
+					receipt.HandoffSHA256 = strings.Repeat("a", 64)
+				}
+				if err := state.NewFileStore(root).Update(context.Background(), func(s *state.Snapshot) error {
+					s.DeletePendingIPsec(link.ID)
+					s.Upsert(state.LinkRecord{Desired: link, PairingReceipt: receipt})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := os.WriteFile(source, []byte(url+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if kind == "missing-psk" {
+			if kind == "missing-psk" || kind == "committed-missing-psk" {
 				if err := os.Remove(filepath.Join(root, "credentials", string(link.ID)+".ipsecpsk")); err != nil {
 					t.Fatal(err)
 				}
@@ -321,9 +340,23 @@ func TestRecoverIPsecSenderHandoffRequiresExactOriginAndProtectedPSK(t *testing.
 				}
 			}
 			opts := &runtimeOptions{stateRoot: root}
+			before, err := os.ReadFile(filepath.Join(root, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "committed" || kind == "committed-legacy" {
+				code, stdout, _ := creatorRun([]string{"link", "verify-handoff", "--backend", "ipsec", "--stdin", "--confirm", setupLinkConfirmation(url), "--json"}, url, opts)
+				want := "original_digest"
+				if kind == "committed-legacy" {
+					want = "legacy_credential_intent"
+				}
+				if code != 0 || !strings.Contains(stdout, want) || !strings.Contains(stdout, "committed") || strings.Contains(stdout, url) {
+					t.Fatalf("committed verification failed or leaked: %d", code)
+				}
+			}
 			code, stdout, stderr := creatorRun([]string{"link", "recover-handoff", "--source", source, "--output",
 				output, "--confirm", string(link.ID), "--json"}, "", opts)
-			if kind == "sender" {
+			if kind == "sender" || kind == "committed" || kind == "committed-legacy" {
 				if code != 0 || stderr != "" {
 					t.Fatalf("original IPsec sender recovery refused: %d %q %q", code, stdout, stderr)
 				}
@@ -340,8 +373,12 @@ func TestRecoverIPsecSenderHandoffRequiresExactOriginAndProtectedPSK(t *testing.
 				}
 			}
 			after, err := state.NewFileStore(root).Load(context.Background())
-			if err != nil || len(after.Links) != 0 || len(after.PendingIPsec) != 1 {
+			if err != nil || (committed && (len(after.Links) != 1 || len(after.PendingIPsec) != 0)) || (!committed && (len(after.Links) != 0 || len(after.PendingIPsec) != 1)) {
 				t.Fatal("handoff-only recovery mutated canonical IPsec Link state", err)
+			}
+			rawAfter, err := os.ReadFile(filepath.Join(root, "state.json"))
+			if err != nil || !bytes.Equal(before, rawAfter) {
+				t.Fatal("verification/recovery rewrote State")
 			}
 		})
 	}

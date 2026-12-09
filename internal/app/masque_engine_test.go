@@ -1169,3 +1169,99 @@ func TestMASQUEMTUEditInterruptedJournalPreservesOriginal(t *testing.T) {
 		})
 	}
 }
+
+// Fake host and material verifier isolate the canonical Engine's transaction
+// ordering. Real protected material and host lifecycle are separate checks.
+func TestMASQUESenderPublicationInterruptionAndCommittedResume(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	host := &managedMASQUEFakeHost{}
+	retirer := &managedMASQUERetirer{}
+	engine, store := testMASQUEEngine(t, root, host, retirer)
+	link := testMASQUEDesired()
+	digest := strings.Repeat("a", 64)
+	provisions, publications := 0, 0
+	publish := func() error {
+		publications++
+		s, err := store.Load(ctx)
+		if err != nil {
+			return err
+		}
+		pending, found := s.FindPendingSender(link.ID)
+		if !found || pending.Link != link || pending.HandoffSHA256 != digest || len(s.Links) != 0 || provisions != 1 || host.starts != 0 {
+			t.Fatal("original sender evidence not durable before private publication")
+		}
+		return errors.New("simulated creator result interruption")
+	}
+	if _, err := engine.EnsureWithMASQUEProvision(WithCarrierSenderHandoff(ctx, digest, publish), link, func() error { provisions++; return nil }, nil); err == nil {
+		t.Fatal("interrupted publication claimed success")
+	}
+	before, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.PendingSenders) != 1 || len(before.MASQUEOperations) != 0 || len(before.Links) != 0 || host.starts != 0 || publications != 1 {
+		t.Fatal("interrupted publication lost original intent or applied host effects")
+	}
+	restarted, _ := testMASQUEEngine(t, root, host, retirer)
+	receiver := link
+	receiver.Underlay.Local, receiver.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
+	receiver.Addresses.Local, receiver.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
+	receiver.MASQUE.Role = "listen"
+	receiver.MASQUE.MaterialSHA256 = strings.Repeat("b", 64)
+	verifyCalls := 0
+	offer := CarrierSenderHandoff{Sender: link, Receiver: receiver, Digest: digest, VerifyLocalPair: func(_ string, own, peer domain.Link, _ state.LinkRecord, _ map[string][]byte) error {
+		verifyCalls++
+		if !own.SameMASQUEOriginal(link) || peer != receiver {
+			return fmt.Errorf("original identity changed")
+		}
+		return nil
+	}}
+	proof, err := restarted.VerifyCarrierSenderHandoff(ctx, offer)
+	if err != nil || proof.Phase != "pending" || proof.Proof != "original_digest" || proof.ReconciliationRequired || host.starts != 0 {
+		t.Fatalf("wrong pending proof: %+v %v", proof, err)
+	}
+	changed := offer
+	changed.Digest = strings.Repeat("c", 64)
+	if _, err := restarted.ResumeCarrierSenderHandoff(ctx, changed); err == nil || host.starts != 0 {
+		t.Fatal("different handoff reached host")
+	}
+	after, err := store.Load(ctx)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatal("verification modified durable intent")
+	}
+	res, err := restarted.ResumeCarrierSenderHandoff(ctx, offer)
+	if err != nil || !res.Changed || host.starts != 1 || provisions != 1 || publications != 1 {
+		t.Fatalf("original resume failed: %+v %v", res, err)
+	}
+	committed, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, found := committed.Find(link.ID)
+	if !found || record.PairingReceipt != (state.PairingReceipt{Origin: "sender", HandoffSHA256: digest}) || len(committed.PendingSenders) != 0 || len(committed.MASQUEOperations) != 0 {
+		t.Fatal("commit lost original issuance evidence")
+	}
+	queue := domain.TXQueuePolicy{Managed: true, Packets: 37}
+	if _, err := restarted.SetTXQueue(ctx, link.ID, queue, ActivationRequest{Expected: &record.Desired}); err != nil {
+		t.Fatal(err)
+	}
+	tuned, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts, stops := host.starts, host.stops
+	again, _ := testMASQUEEngine(t, root, host, retirer)
+	proof, err = again.VerifyCarrierSenderHandoff(ctx, offer)
+	if err != nil || proof.Phase != "committed" || proof.Proof != "original_digest" || proof.ReconciliationRequired {
+		t.Fatalf("committed proof: %+v %v", proof, err)
+	}
+	res, err = again.ResumeCarrierSenderHandoff(ctx, offer)
+	if err != nil || res.Changed || host.starts != starts || host.stops != stops || verifyCalls < 4 {
+		t.Fatalf("committed resume repeated host effects: %+v %v", res, err)
+	}
+	final, err := store.Load(ctx)
+	if err != nil || !reflect.DeepEqual(tuned, final) {
+		t.Fatal("committed resume modified saved tuning or provenance")
+	}
+}

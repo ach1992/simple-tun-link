@@ -276,13 +276,13 @@ func linkWSSCommand(args []string, in io.Reader, out, errOut io.Writer, options 
 		if operation == "import-wss" {
 			secret := []byte(offer.ReceiverWGKey)
 			defer clear(secret)
-			result, err = engine.EnsureWithWSSCredentialAdmitted(ctx, offer.Receiver, secret, keys,
+			result, err = engine.EnsureWithWSSCredentialAdmitted(app.WithCarrierRecipient(ctx), offer.Receiver, secret, keys,
 				func() error { return wss.Stage(options.stateRoot, offer.Receiver, offer.ReceiverTLS) },
 				lockedImportReceiverAdmission(options))
 		} else {
 			// Resume uses the EXACT sender-oriented Link from the original
 			// handoff and previously staged credentials; never generate keys.
-			result, err = engine.Ensure(ctx, offer.Sender)
+			result, err = engine.ResumeCarrierSenderHandoff(ctx, app.CarrierSenderHandoff{Sender: offer.Sender, Receiver: offer.Receiver, Digest: setupLinkConfirmation(string(raw)), Keys: keys, PeerMaterial: offer.ReceiverTLS, VerifyLocalPair: wss.VerifySenderPair})
 		}
 		if err != nil {
 			return wssActivationFailure(operation, jsonOut, offer.Sender.ID, result, err,
@@ -379,11 +379,15 @@ func createWSS(in io.Reader, output string, out, errOut io.Writer, jsonOut bool,
 	defer cancel()
 	secret := []byte(local.SecretWireValue())
 	defer clear(secret)
-	result, err := engine.EnsureWithWSSCredential(ctx, sender, secret, keys, func() error {
-		if err := wss.Stage(options.stateRoot, sender, own); err != nil {
-			return err
+	ctx = app.WithCarrierSenderHandoff(ctx, setupLinkConfirmation(string(encoded)), func() error {
+		publish := writeSensitiveHandoff
+		if options.writeHandoff != nil {
+			publish = options.writeHandoff
 		}
-		return writeSensitiveHandoff(output, append(encoded, '\n'))
+		return publish(output, append(encoded, '\n'))
+	})
+	result, err := engine.EnsureWithWSSCredential(ctx, sender, secret, keys, func() error {
+		return wss.Stage(options.stateRoot, sender, own)
 	})
 	if err != nil {
 		return wssActivationFailure(operation, jsonOut, id, result, err,

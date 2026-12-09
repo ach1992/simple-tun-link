@@ -365,6 +365,7 @@ stl link export <link-id> [--json]
 stl link create-wireguard --stdin --output <private-file> [--expected-absent] [--json]
 stl link create-ipsec --stdin --output <private-file> [--json]
 stl link resume-wireguard --stdin --confirm <setup-digest> [--json]
+stl link verify-handoff --backend BACKEND --stdin --confirm SHA256 [--json]
 stl link recover-handoff --source <private-temp> --output <private-file> --confirm <link-id> [--json]
 stl link credential retire <link-id> --confirm <link-id> --public-key <local-public-key> [--json]
 
@@ -1133,6 +1134,55 @@ retired explicitly when no longer needed. That command performs no Link
 mutation, rekeying, service startup or remote transfer.
 Lost/unsafe/orphaned original material requires explicit operator
 reconciliation, not wildcard deletion.
+
+### Native sender verification contract (version 1)
+
+Discover support per mode in `stl link capabilities --json`:
+`sender_verification_version: 1` indicates support for IPsec (ESP/NATT),
+WireGuard-WSS, WireGuard-QUIC and MASQUE.
+
+```text
+stl link verify-handoff --backend BACKEND --stdin --confirm SHA256 --json
+```
+
+Supply the retained original private handoff on stdin; BACKEND is one of
+`ipsec`, `wireguard-wss`, `wireguard-quic`, `masque`. SHA256 is the
+existing setup/offer confirmation digest, computed by the canonical preview
+contract (the terminal newline is not part of the offer digest). Do not
+put the private offer in argv, logs or normal job output.
+
+The successful JSON envelope contains `schema_version`, `operation`
+(`link_verify_handoff`), `link_id`, `backend` and `verification`:
+
+- `phase`: `pending`, `committed` or `staged_legacy`.
+- `proof`: `original_digest` means durable original issuance digest and
+  protected local material matched. `legacy_credential_intent` means
+  matching public intent and protected credential evidence but no original
+  issuance digest. Do not infer exact historical issuance from that result.
+- `reconciliation_required`: an unresolved host operation must be handled
+  through the corresponding existing reconciliation contract; do not
+  interpret verification as permission to replay it.
+
+Verification does not activate, reconfigure, issue keys or commit Link
+State. It proves neither host health nor delivery to a remote peer.
+An invalid, foreign, retired, mismatched or missing identity returns a
+nonzero status with a secret-safe error. For automated recovery, require
+the original-digest proof and the expected phase and independently verify
+any required host health; historical credential equivalence is not exact
+issuance proof. No command can reconstruct an original lost private offer
+from its digest.
+
+IPsec `recover-handoff` also accepts a matching committed sender with its
+existing PSK and returns the verification object. The original protected
+inode and no-clobber publication checks still apply. Native WireGuard's
+pending recovery behavior is unchanged. Carrier-specific `resume-wss`,
+`resume-quic` and `resume-masque` retain manual repair behavior but first
+verify the original sender, retain current saved local tuning, and refuse
+unresolved host journals. They do not generate new credentials.
+The established manual WSS `link ensure` retry with the exact reserved
+intent remains available after proven owner-scoped host reconciliation,
+using the existing protected local credentials and provider checks. It
+does not verify the private handoff; use `verify-handoff` for that proof.
 
 After successful WireGuard Remove and independent resource-absence
 checks, `link credential retire` requires the exact removal receipt
