@@ -207,4 +207,39 @@ func TestVerifyOriginalWSSPendingSender(t *testing.T) {
 	if got, err := keys.LocalPublicIdentity(sender.ID); err != nil || got != pub {
 		t.Fatal("verification changed credential")
 	}
+	// Model a completed creator whose response was lost. Use real protected
+	// keys and recorded WSS file fingerprints; no network setup in this unit test.
+	restrictions := filepath.Join(root, "credentials", "wss", string(sender.ID), "restrictions.yaml")
+	if err := wss.WritePrivateNoReplace(restrictions, []byte("fixture-only-original-policy\n")); err != nil {
+		t.Fatal(err)
+	}
+	files, err := wss.CaptureFileIdentity(root, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuned := sender
+	tuned.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
+	store := state.NewFileStore(root)
+	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+		s.DeletePendingSender(sender.ID)
+		s.Upsert(state.LinkRecord{Desired: tuned, WSSFiles: files, WSSOrigin: strings.Repeat("a", 32),
+			PairingReceipt: state.PairingReceipt{Origin: "sender", HandoffSHA256: digest}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err = os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, out, _ := creatorRun([]string{"link", "verify-handoff", "--backend", "wireguard-wss", "--stdin", "--confirm", digest, "--json"}, string(raw), opts)
+	var verified handoffVerificationResult
+	if rc != 0 || json.Unmarshal([]byte(out), &verified) != nil || verified.LinkID != sender.ID ||
+		verified.Verification != (app.SenderHandoffVerification{Phase: "committed", Proof: "original_digest"}) || strings.Contains(out, peer.SecretWireValue()) {
+		t.Fatal("incorrect committed original verification")
+	}
+	after, err = os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("committed verification rewrote State")
+	}
 }

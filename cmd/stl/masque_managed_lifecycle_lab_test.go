@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ach1992/simple-tun-link/internal/app"
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	grebackend "github.com/ach1992/simple-tun-link/internal/backend/gre"
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
@@ -431,6 +432,26 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Encode the real private peer offer using the provider's canonical
+		// source root, distinct from this lab's second endpoint runtime root.
+		// The lab's endpoint-local queue setting is not transferable.
+		receiver := peer
+		receiver.TXQueue = domain.TXQueuePolicy{}
+		receiver, originalFiles, offerErr := masquehost.BuildMaterial(localRoot, receiver, pair)
+		if offerErr != nil {
+			t.Fatal("cannot build original fixture handoff")
+		}
+		defer masquehost.ClearFiles(originalFiles)
+		offer := masqueOfferV1{SchemaVersion: 1, Sender: link, Receiver: receiver, ReceiverMaterial: originalFiles}
+		if err := offer.Validate(localRoot); err != nil {
+			t.Fatal("invalid original fixture handoff")
+		}
+		originalRaw, offerErr := json.Marshal(offer)
+		if offerErr != nil {
+			t.Fatal("cannot encode original fixture handoff")
+		}
+		defer clear(originalRaw)
+		originalDigest := setupLinkConfirmation(string(originalRaw))
 		peer, files, err := masquehost.BuildMaterial(peerRoot, peer, pair)
 		pair.Clear()
 		if err != nil {
@@ -445,14 +466,43 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 		}
 		f := &fixture{link: link, peer: peer, peerRoot: peerRoot}
 		links = append(links, f)
-		_, err = engine.EnsureWithMASQUEProvision(ctx, link, func() error { return masquehost.StageFiles(localRoot, link, own) }, nil)
+		senderCtx := app.WithCarrierSenderHandoff(ctx, originalDigest, func() error {
+			snap, err := state.NewFileStore(localRoot).Load(ctx)
+			if err != nil {
+				return err
+			}
+			pending, found := snap.FindPendingSender(link.ID)
+			if !found || pending.Link != link || pending.HandoffSHA256 != originalDigest {
+				return errors.New("original sender reservation not durable before publication")
+			}
+			return nil
+		})
+		_, err = engine.EnsureWithMASQUEProvision(senderCtx, link, func() error { return masquehost.StageFiles(localRoot, link, own) }, nil)
 		masquehost.ClearFiles(own)
 		if err != nil {
 			t.Fatalf("actual managed Ensure without running peer: %v", err)
 		}
-		if !observe(f).RuntimeReady {
+		originalHost := observe(f)
+		if !originalHost.RuntimeReady {
 			t.Fatal("original systemd invocation/TUN not ready")
 		}
+		before := saved(f)
+		var verificationOut, verificationErr bytes.Buffer
+		if code := linkVerifyHandoffCommand([]string{"--backend", "masque", "--stdin", "--confirm", originalDigest, "--json"},
+			bytes.NewReader(originalRaw), &verificationOut, &verificationErr, opts); code != 0 {
+			t.Fatal("real committed MASQUE verification rejected original material")
+		}
+		var verified handoffVerificationResult
+		if err := json.Unmarshal(verificationOut.Bytes(), &verified); err != nil ||
+			verified.LinkID != link.ID || verified.Verification != (app.SenderHandoffVerification{Phase: "committed", Proof: "original_digest"}) {
+			t.Fatal("incorrect original MASQUE proof")
+		}
+		currentHost := observe(f)
+		if !reflect.DeepEqual(before, saved(f)) || currentHost.InvocationID != originalHost.InvocationID ||
+			currentHost.InterfaceIndex != originalHost.InterfaceIndex {
+			t.Fatal("saved-only original verification changed state or real host identity")
+		}
+		t.Logf("MASQUE_ORIGINAL_SENDER_VERIFICATION=PASS role=%s transport=%s", role, transport)
 		startPeer(f)
 		traffic(f)
 		return f

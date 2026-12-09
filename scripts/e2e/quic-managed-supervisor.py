@@ -812,7 +812,18 @@ def run_lab():
         confirmation = preview["import_confirmation" if native else "confirmation_sha256"]
         cli("beta", ["import" if native else "import-quic", "--stdin", "--confirm", confirmation, "--json"], raw)
         if not native:
+            state_path = pathlib.Path("/lab/alpha-state/state.json")
+            before = state_path.read_bytes()
+            verified = cli("alpha", ["verify-handoff", "--backend", "wireguard-quic",
+                                     "--stdin", "--confirm", confirmation, "--json"], raw)
+            proof = verified.get("verification", {})
+            if (verified.get("link_id") != link or proof != {
+                    "phase": "committed", "proof": "original_digest", "reconciliation_required": False}
+                    or state_path.read_bytes() != before):
+                reject("committed original sender verification changed State or lacked issuance proof")
             cli("alpha", ["resume-quic", "--stdin", "--confirm", confirmation, "--json"], raw)
+            if state_path.read_bytes() != before:
+                reject("original committed sender resume rewrote canonical State")
         return raw
 
     native_id = "lnk_" + "73" * 16
@@ -1542,6 +1553,12 @@ def run_lab():
     interrupted_raw = pathlib.Path(interrupted_file).read_bytes()
     confirmation = hashlib.sha256(interrupted_raw.removesuffix(b"\n")).hexdigest()
     journal_before = pathlib.Path("/lab/alpha-state/state.json").read_bytes()
+    verified = cli("alpha", ["verify-handoff", "--backend", "wireguard-quic",
+                             "--stdin", "--confirm", confirmation, "--json"], interrupted_raw)
+    if (verified.get("link_id") != interrupted_id or verified.get("verification") != {
+            "phase": "pending", "proof": "original_digest", "reconciliation_required": True}
+            or pathlib.Path("/lab/alpha-state/state.json").read_bytes() != journal_before):
+        reject("interrupted sender did not retain exact read-only original proof")
     cli("alpha", ["resume-quic", "--stdin", "--confirm", confirmation, "--json"], interrupted_raw, succeeds=False)
     if pathlib.Path("/lab/alpha-state/state.json").read_bytes() != journal_before:
         reject("interrupted first creation was silently replayed")
