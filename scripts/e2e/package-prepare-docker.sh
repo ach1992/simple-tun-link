@@ -117,7 +117,30 @@ bash "$bootstrap" unpack --archive "$verified_archive" \
 [[ -z $(find /root -maxdepth 1 -name ".stl-unpack.*" -print -quit) ]] ||
   fail authenticated_unpacked_snapshot_retained
 cmp -s /mnt/stl-install.sh /root/stl-e2e-bundle/install.sh || fail noncanonical_archived_installer
-bash /root/stl-e2e-bundle/install.sh install --bundle /root/stl-e2e-bundle --backends native
+# Stock disposable container only: the initial install must recover a
+# complete signed dependency plan even when an unrelated source is
+# unavailable and no cached Packages/InRelease inventory exists.
+initial_key=/usr/share/keyrings/debian-archive-keyring.gpg
+if grep -qx "ID=ubuntu" /etc/os-release; then
+  initial_key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+fi
+initial_broken=/etc/apt/sources.list.d/stl-e2e-initial-offline.list
+test ! -e "$initial_broken" || fail existing_initial_source_fixture
+find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock -delete
+test -z "$(find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock -print -quit)" || fail initial_index_not_empty
+printf "deb [signed-by=%s] http://127.0.0.1:9/stl-e2e-initial-offline stable main\n" "$initial_key" > "$initial_broken"
+initial_digest=$(sha256sum -- "$initial_broken")
+if ! bash /root/stl-e2e-bundle/install.sh install --bundle /root/stl-e2e-bundle --backends native > /tmp/stl-e2e-initial-install.log 2>&1; then
+  cat /tmp/stl-e2e-initial-install.log >&2
+  fail empty_index_install_with_unrelated_source
+fi
+grep -Fq "Initial APT refresh reported an unreachable source" /tmp/stl-e2e-initial-install.log ||
+  { cat /tmp/stl-e2e-initial-install.log >&2; fail initial_source_failure_not_observed; }
+grep -Fq "Refreshing verified selected APT source" /tmp/stl-e2e-initial-install.log ||
+  { cat /tmp/stl-e2e-initial-install.log >&2; fail initial_scope_not_refreshed; }
+[[ $(sha256sum -- "$initial_broken") == "$initial_digest" ]] || fail initial_source_modified
+rm -- "$initial_broken"
+echo "APT_FRESH_EMPTY_INDEX_UNRELATED_SOURCE_RECOVERY=PASS"
 test -x /usr/local/bin/stl && test -L /usr/local/bin/stlink || fail canonical_install_failed
 if grep -qx "VERSION_CODENAME=trixie" /etc/os-release; then
   # The installed candidate has already exercised real signed APT. Also
