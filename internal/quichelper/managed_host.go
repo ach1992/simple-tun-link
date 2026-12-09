@@ -20,6 +20,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/quicguard"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
 
@@ -767,6 +768,12 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 		err.NextStep = "complete canonical pairing or inspect the pending managed operation before retrying"
 	case "helper_not_absent", "guard_not_absent", "wireguard_not_absent", "udp_not_absent":
 		err.NextStep = "complete or reconcile the exact managed Remove before retiring private material"
+	}
+	if errors.Is(cause, systemdunit.ErrDefinitionReloadUnverified) {
+		// Preserve the existing reason code and the operation's effect evidence.
+		// Do not describe an ambiguous freshness flag as proven foreign ownership.
+		err.Detail += "; systemd reports pending unit-definition changes; freshness is unverified"
+		err.NextStep = "inspect pending local systemd unit changes and reconcile the selected unit and any pending STL operation before retrying; STL has not automatically reloaded the manager"
 	}
 	err.Evidence = &stlerr.OperationEvidence{Stage: stage, HostMutation: mutation, DesiredState: "not_committed", Rollback: "not_attempted"}
 	return err

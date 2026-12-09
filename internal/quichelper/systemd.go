@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
 
@@ -419,7 +420,13 @@ func (systemdHost) observe(ctx context.Context, s unitSpec) (*processPin, error)
 		return nil, e
 	}
 	again, e := queryUnit(ctx, s.Name)
-	if e != nil || verifyUnitProperties(again, s) != nil || again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] {
+	if e != nil || again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] {
+		return nil, fmt.Errorf("original QUIC systemd invocation changed")
+	}
+	if err := verifyUnitProperties(again, s); err != nil {
+		if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("original QUIC systemd invocation changed")
 	}
 	if e := verifyEffectiveUnitDependencies(ctx, s, again, false); e != nil {

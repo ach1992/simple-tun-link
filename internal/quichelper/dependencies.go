@@ -127,7 +127,7 @@ func verifyLegacyUnitGraphState(snapshot systemdunit.LegacyUnitSnapshot, s unitS
 	}
 	expected := map[string]string{
 		"Unit Load State": "loaded", "Unit Active State": activeState,
-		"Need Daemon Reload": "no", "Transient": "yes",
+		"Transient":     "yes",
 		"Fragment Path": "/run/systemd/transient/" + s.Name, "StopWhenUnneeded": "no",
 	}
 	if vacant {
@@ -150,7 +150,7 @@ func verifyLegacyUnitGraphState(snapshot systemdunit.LegacyUnitSnapshot, s unitS
 			return fmt.Errorf("QUIC unit identity differs in manager snapshot: %s", field)
 		}
 	}
-	return nil
+	return systemdunit.VerifyDefinitionReloadStatus(snapshot.Fields["Need Daemon Reload"])
 }
 
 // The caller has already checked the complete UnitPath directory chain.

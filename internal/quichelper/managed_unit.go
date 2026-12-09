@@ -12,6 +12,7 @@ import (
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,7 +53,7 @@ func verifyManagedUnitProperties(v map[string]string, s unitSpec, requireActive 
 		return err
 	}
 	for key, want := range map[string]string{"Id": s.Name, "Names": s.Name, "LoadState": "loaded", "Transient": "yes",
-		"Description": s.Description, "FragmentPath": "/run/systemd/transient/" + s.Name, "UnitFileState": "transient", "NeedDaemonReload": "no"} {
+		"Description": s.Description, "FragmentPath": "/run/systemd/transient/" + s.Name, "UnitFileState": "transient"} {
 		if got, ok := v[key]; !ok || got != want {
 			return fmt.Errorf("managed QUIC unit identity differs: %s", key)
 		}
@@ -94,7 +95,7 @@ func verifyManagedUnitProperties(v map[string]string, s unitSpec, requireActive 
 			return fmt.Errorf("managed QUIC start timestamp is invalid")
 		}
 	}
-	return nil
+	return systemdunit.VerifyDefinitionReloadStatus(v["NeedDaemonReload"])
 }
 
 func canonicalUint(value string) (uint64, error) {

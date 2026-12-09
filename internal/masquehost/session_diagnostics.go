@@ -15,6 +15,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 func sessionInvocationID(s string) bool {
@@ -117,6 +118,9 @@ func (h *Host) DiagnoseSession(ctx context.Context, link domain.Link) (masquebac
 		return out, err
 	}
 	exists, owned, active, err := h.verifyUnitProperties(link, props)
+	if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+		return out, err
+	}
 	if err != nil || (exists && !owned) {
 		return out, errors.New("original MASQUE unit identity unverified")
 	}

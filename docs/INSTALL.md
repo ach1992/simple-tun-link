@@ -1384,6 +1384,15 @@ STL-owned source file may still be restored without granting authority to
 re-enable the service. These checks are deliberately fail-closed; preserve
 any uncertain host resources and reconcile them explicitly.
 Interrupted/uncertain systemctl or foreign units remain blocked.
+For a loaded QUIC or MASQUE transient helper, a pending
+`NeedDaemonReload=yes` alone cannot establish whether the selected
+definition is stale or only an unrelated unit changed. Even identical
+current fragment bytes are not proof of the manager's loaded definition.
+STL retains its existing refusal in this ambiguous case and distinguishes
+the freshness diagnostic from observed identity conflicts. Review pending
+local unit changes and reconcile the selected service and any pending STL
+operation before retrying. STL does not automatically reload the entire
+manager as a diagnostic or recovery shortcut.
 Do **not** delete interfaces, route/firewall rules, or the restore unit
 manually as a shortcut.
 

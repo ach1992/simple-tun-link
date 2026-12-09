@@ -8,6 +8,7 @@ import (
 
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 func TestProvisionalMASQUEAgentTunCannotAdoptForeignResource(t *testing.T) {
@@ -74,6 +75,20 @@ func TestMASQUEUnitExactCommandAndVacancy(t *testing.T) {
 		if _, owned, _, _ := h.verifyUnitProperties(link, bad); owned {
 			t.Fatalf("foreign %s accepted", key)
 		}
+	}
+	pending := maps.Clone(v)
+	pending["NeedDaemonReload"] = "yes"
+	if exists, owned, active, err := h.verifyUnitProperties(link, pending); !exists || owned || active || !errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+		t.Fatal("loaded reload ambiguity did not preserve refusal", err)
+	}
+	pending["NoNewPrivileges"] = "no"
+	if _, owned, _, err := h.verifyUnitProperties(link, pending); owned || errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+		t.Fatal("actual protection mismatch concealed by reload flag", err)
+	}
+	pending = maps.Clone(v)
+	delete(pending, "NeedDaemonReload")
+	if _, owned, _, err := h.verifyUnitProperties(link, pending); owned || err != nil {
+		t.Fatal("missing flag did not retain historical refusal", err)
 	}
 	vac := map[string]string{"Id": name, "Names": name, "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ExecMainPID": "0", "FragmentPath": "", "ControlGroup": "", "Transient": "no"}
 	if exists, _, _, err := h.verifyUnitProperties(link, vac); err != nil || exists {
