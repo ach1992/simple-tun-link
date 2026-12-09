@@ -111,3 +111,67 @@ func TestOriginalReloadDiagnosticRetainsAttemptAndRedactsCause(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingReloadVacancyRequiresExplicitNativeAbsence(t *testing.T) {
+	s := managedTestSpec(t)
+	good := vacantProperties(s)
+	good["NeedDaemonReload"] = "yes"
+	for _, key := range []string{"SourcePath", "DropInPaths", "UnitFileState"} {
+		good[key] = ""
+	}
+	if err := verifyPendingReloadVacancyProperties(good, s); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(verifyUnitVacant(good, s), systemdunit.ErrDefinitionReloadUnverified) {
+		t.Fatal("absence evidence promoted into original start authority")
+	}
+	for _, key := range []string{"SourcePath", "DropInPaths", "UnitFileState", "LoadState", "MainPID", "Names", "TriggeredBy", "NeedDaemonReload"} {
+		bad := cloneProperties(good)
+		bad[key] = "foreign"
+		if err := verifyPendingReloadVacancyProperties(bad, s); err == nil {
+			t.Fatal("contradictory property admitted:", key)
+		}
+		bad = cloneProperties(good)
+		delete(bad, key)
+		if err := verifyPendingReloadVacancyProperties(bad, s); err == nil {
+			t.Fatal("missing property admitted:", key)
+		}
+	}
+}
+
+func TestManagedPendingReloadVacancyPermitsRetirementNotLaunch(t *testing.T) {
+	for _, operation := range []string{"ensure", "remove", "pause"} {
+		t.Run(operation, func(t *testing.T) {
+			f := newManagedHostFixture(t)
+			prior := f.host.ops.inspect
+			f.host.ops.inspect = func(c context.Context, s unitSpec) (managedUnitObservation, error) {
+				obs, err := prior(c, s)
+				if !obs.Loaded {
+					obs.VacantPendingReload = true
+					obs.Values = vacantProperties(s)
+					obs.Values["NeedDaemonReload"] = "yes"
+				}
+				return obs, err
+			}
+			ctx, release := f.beginCommitted(t, operation)
+			defer release()
+			err := f.host.Preflight(ctx, f.link, true)
+			if operation == "ensure" {
+				if !errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+					t.Fatal("launch preflight admitted unreconciled manager", err)
+				}
+			} else if err != nil {
+				t.Fatal("proven vacancy blocked retirement preflight", err)
+			}
+			if _, err := f.host.StopHelper(ctx, f.link); err != nil {
+				t.Fatal("already absent helper did not converge", err)
+			}
+			if _, err := f.host.StartHelper(ctx, f.link); !errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+				t.Fatal("pending absence promoted to launch", err)
+			}
+			if f.starts != 0 || f.stops != 0 || f.resets != 0 {
+				t.Fatal("unexpected service mutation")
+			}
+		})
+	}
+}

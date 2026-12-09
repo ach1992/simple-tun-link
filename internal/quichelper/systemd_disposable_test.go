@@ -583,6 +583,7 @@ func verifyDisposableReloadReconciliation(t *testing.T, ctx context.Context, spe
 	if err != nil || current["NeedDaemonReload"] != expect {
 		t.Fatalf("real manager reload flag differs from runner evidence: got %q want %q err=%v", current["NeedDaemonReload"], expect, err)
 	}
+	verifyDisposablePendingVacancy(t, ctx, spec, expect)
 	for _, key := range []string{"MainPID", "InvocationID", "ExecMainStartTimestampMonotonic", "Description", "FragmentPath", "SourcePath", "DropInPaths", "ExecStart", "ExecStartEx"} {
 		if current[key] != baseline[key] {
 			t.Fatal("unrelated unit change altered selected fixture:", key)
@@ -629,4 +630,54 @@ func verifyDisposableReloadReconciliation(t *testing.T, ctx context.Context, spe
 		t.Fatal("explicit reconciliation did not preserve original invocation")
 	}
 	t.Logf("NATIVE_QUIC_DEFINITION_RELOAD_RECONCILIATION=PASS flag=%s", expect)
+}
+
+// Check actual vacant-unit inventory with a directory that systemd ignores,
+// then a real .conf that must not be mistaken for vacancy. No service with
+// this name is created, and no global configuration is edited.
+func verifyDisposablePendingVacancy(t *testing.T, ctx context.Context, original unitSpec, flag string) {
+	t.Helper()
+	s := original
+	s.Name = "stl-disposable-vacancy-" + original.Name
+	dir := filepath.Join("/run/systemd/system", s.Name+".d")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal("refusing existing vacancy fixture directory", err)
+	}
+	defer func() {
+		if err := os.Remove(dir); err != nil {
+			t.Error("vacancy fixture directory cleanup failed", err)
+		}
+	}()
+	readme := filepath.Join(dir, "README.txt")
+	if err := os.WriteFile(readme, []byte("not systemd configuration"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Remove(readme); err != nil {
+			t.Error("vacancy fixture file cleanup failed", err)
+		}
+	}()
+	obs, err := inspectManagedUnit(ctx, s)
+	if obs.Process != nil {
+		_ = obs.Process.Close()
+	}
+	if err != nil || obs.Loaded || obs.Active || obs.Values["NeedDaemonReload"] != flag || obs.VacantPendingReload != (flag == "yes") {
+		t.Fatalf("native proven vacancy not distinguished from launch: flag=%s pending=%t err=%v", flag, obs.VacantPendingReload, err)
+	}
+	conf := filepath.Join(dir, "stl-disposable-probe.conf")
+	if err := os.WriteFile(conf, []byte("[Service]\nNice=0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Remove(conf); err != nil {
+			t.Error("vacancy configuration fixture cleanup failed", err)
+		}
+	}()
+	if obs, err := inspectManagedUnit(ctx, s); err == nil {
+		if obs.Process != nil {
+			_ = obs.Process.Close()
+		}
+		t.Fatal("applicable configuration admitted as vacancy")
+	}
+	t.Logf("NATIVE_QUIC_VACANCY_WITH_UNRELATED_RELOAD=PASS flag=%s", flag)
 }

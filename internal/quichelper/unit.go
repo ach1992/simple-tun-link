@@ -145,6 +145,13 @@ func noForeignHooks(values map[string]string) error {
 }
 
 func verifyUnitVacant(v map[string]string, s unitSpec) error {
+	if err := verifyUnitVacantIdentity(v, s); err != nil {
+		return err
+	}
+	return systemdunit.VerifyDefinitionReloadStatus(v["NeedDaemonReload"])
+}
+
+func verifyUnitVacantIdentity(v map[string]string, s unitSpec) error {
 	if err := noForeignHooks(v); err != nil {
 		return err
 	}
@@ -157,7 +164,7 @@ func verifyUnitVacant(v map[string]string, s unitSpec) error {
 	if v["ExecStart"] != "" || v["ExecStartEx"] != "" || v["InvocationID"] != "" || v["ControlGroup"] != "" {
 		return fmt.Errorf("contradictory QUIC helper unit vacancy")
 	}
-	return systemdunit.VerifyDefinitionReloadStatus(v["NeedDaemonReload"])
+	return nil
 }
 
 func matchesCommand(value string, s unitSpec, extended bool) bool {

@@ -409,12 +409,16 @@ func (h *Host) HelperLoaded(ctx context.Context, link domain.Link) (bool, error)
 }
 
 func (h *Host) Preflight(ctx context.Context, link domain.Link, guardPresent bool) error {
-	if _, err := h.scope(ctx, link, false); err != nil {
+	scope, err := h.scope(ctx, link, false)
+	if err != nil {
 		return err
 	}
 	obs, err := h.inspect(ctx, link)
 	if err != nil {
 		return err
+	}
+	if obs.VacantPendingReload && (!scope.hasOperation || scope.operation.Managed.Operation == "ensure") {
+		return managedError(link, "helper_inspect", "unit_unverified", "managed QUIC launch requires reconciled manager definition state", systemdunit.ErrDefinitionReloadUnverified, false)
 	}
 	if err := h.guard.Preflight(ctx, link, guardPresent); err != nil {
 		return err
@@ -484,6 +488,9 @@ func (h *Host) StartHelper(ctx context.Context, link domain.Link) (core.Rollback
 	if obs.Active {
 		return func(context.Context) error { return nil }, nil
 	}
+	if obs.VacantPendingReload {
+		return nil, managedError(link, "helper_start", "unit_unverified", "managed QUIC launch requires reconciled manager definition state", systemdunit.ErrDefinitionReloadUnverified, false)
+	}
 	spec, err := h.spec(ctx, link)
 	if err != nil {
 		return nil, err
@@ -504,6 +511,9 @@ func (h *Host) StartHelper(ctx context.Context, link domain.Link) (core.Rollback
 		obs, err = h.inspect(ctx, link)
 		if err != nil || obs.Loaded {
 			return nil, h.startFailure(ctx, s, spec, "start_after_reset_unverified", "QUIC helper vacancy changed after terminal reset; preserve the operation journal", err)
+		}
+		if obs.VacantPendingReload {
+			return nil, h.startFailure(ctx, s, spec, "start_after_reset_unverified", "QUIC terminal helper collected but launch requires reconciled manager definition state", systemdunit.ErrDefinitionReloadUnverified)
 		}
 	}
 	if err := requireHelperSocket(ctx, link, obs.Active, h.ops.udpVacant); err != nil {

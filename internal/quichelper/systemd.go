@@ -227,10 +227,11 @@ func checkUnitSearchPathsPolicy(ctx context.Context, raw, name string, allowTran
 		return fmt.Errorf("systemd unit search path unverified")
 	}
 	stem := strings.TrimSuffix(name, ".service")
-	entries := []string{name, name + ".d", name + ".wants", name + ".requires", name + ".upholds", "service.d"}
+	entries := []string{name, name + ".wants", name + ".requires", name + ".upholds"}
+	dropins := []string{name + ".d", "service.d"}
 	for i, c := range stem {
 		if c == '-' {
-			entries = append(entries, stem[:i+1]+".service.d")
+			dropins = append(dropins, stem[:i+1]+".service.d")
 		}
 	}
 	for _, path := range paths {
@@ -263,6 +264,11 @@ func checkUnitSearchPathsPolicy(ctx context.Context, raw, name string, allowTran
 			_, err := os.Lstat(filepath.Join(path, entry))
 			if !os.IsNotExist(err) {
 				return fmt.Errorf("foreign QUIC unit file, dependency or drop-in exists or cannot be excluded")
+			}
+		}
+		for _, entry := range dropins {
+			if err := verifyNoApplicableDropIn(ctx, filepath.Join(path, entry), 0); err != nil {
+				return err
 			}
 		}
 		if err := checkUnitReverseReferencesPolicy(ctx, path, name, allowTransient && path == "/run/systemd/transient"); err != nil {
