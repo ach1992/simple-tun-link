@@ -171,11 +171,37 @@ jobs:
           trap 'rm -rf -- "$fixture"' EXIT
           go build -o "$fixture/stl" ./cmd/stl
           go test -c -o "$fixture/persistence.test" ./internal/linux
-          sudo install -m 0755 "$fixture/stl" /usr/local/bin/stl
+          # Hosted runners allow non-root writes to /usr/local. Qualify
+          # a real canonical root-protected installation without weakening
+          # the product's executable trust check. Restore original metadata
+          # and remove only the fixture on the disposable runner.
           sudo env GITHUB_ACTIONS=true GITHUB_RUN_ID="$GITHUB_RUN_ID" \
             STL_RESTORE_SYSTEMD_DISPOSABLE=approved \
             STL_RESTORE_EXPECT_RELOAD_FLAG="$STL_RESTORE_EXPECT_RELOAD_FLAG" \
-            "$fixture/persistence.test" -test.run '^TestDisposableRestoreMissingWithManagerReloadFlag$' -test.v
+            bash -euo pipefail -s -- "$fixture" <<'FIXTURE'
+          fixture=$1
+          paths=(/usr/local /usr/local/bin)
+          for d in "${paths[@]}"; do
+            test -d "$d" && test ! -L "$d"
+          done
+          test ! -e /usr/local/bin/stl && test ! -L /usr/local/bin/stl
+          read -r u0 g0 m0 < <(stat -c '%u %g %a' /usr/local)
+          read -r u1 g1 m1 < <(stat -c '%u %g %a' /usr/local/bin)
+          cleanup() {
+            if cmp -s "$fixture/stl" /usr/local/bin/stl; then
+              rm -f -- /usr/local/bin/stl
+            fi
+            chown "$u1:$g1" /usr/local/bin
+            chmod "$m1" /usr/local/bin
+            chown "$u0:$g0" /usr/local
+            chmod "$m0" /usr/local
+          }
+          trap cleanup EXIT
+          chown 0:0 "${paths[@]}"
+          chmod go-w "${paths[@]}"
+          install -o root -g root -m 0755 "$fixture/stl" /usr/local/bin/stl
+          "$fixture/persistence.test" -test.run '^TestDisposableRestoreMissingWithManagerReloadFlag$' -test.v
+          FIXTURE
 
   # The public CLI/Engine owns both peers and every lifecycle transition.
   # WireGuard, nftables and pinned Hysteria are real; manager/boot attribution
