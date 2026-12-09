@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,16 +11,18 @@ import (
 	masquebackend "github.com/ach1992/simple-tun-link/internal/backend/masque"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 type masqueSessionDiagnosticFixture struct {
 	backend.Backend
 	report masquebackend.SessionDiagnostics
+	err    error
 }
 
 func (*masqueSessionDiagnosticFixture) Kind() domain.Backend { return domain.BackendMASQUE }
 func (f *masqueSessionDiagnosticFixture) DiagnoseSession(context.Context, domain.Link) (masquebackend.SessionDiagnostics, error) {
-	return f.report, nil
+	return f.report, f.err
 }
 
 func TestMASQUESessionCLIShowsUnavailableSeparatelyFromZero(t *testing.T) {
@@ -72,5 +75,26 @@ func TestMASQUESessionCLIShowsUnavailableSeparatelyFromZero(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMASQUESessionReloadDiagnosticPreservesErrorCodeAndRedactsCause(t *testing.T) {
+	request := masqueInputTestRequest()
+	link, _, err := request.makePair(request.LinkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link.MASQUE.MaterialSHA256 = strings.Repeat("a", 64)
+	root := t.TempDir()
+	if err := state.NewFileStore(root).Update(context.Background(), func(snapshot *state.Snapshot) error {
+		snapshot.Upsert(state.LinkRecord{Desired: link, MASQUELastEffectNonce: strings.Repeat("c", 64)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture := &masqueSessionDiagnosticFixture{err: errors.Join(systemdunit.ErrDefinitionReloadUnverified, errors.New("PRIVATE-CAUSE-MUST-NOT-LEAK"))}
+	code, out, stderr := readCLI(t, root, []backend.Backend{fixture}, "link", "diagnose-masque", string(link.ID), "--json")
+	if code == 0 || !strings.Contains(out, "inspect_failed") || !strings.Contains(out, "NeedDaemonReload=yes") || strings.Contains(out+stderr, "PRIVATE-CAUSE-MUST-NOT-LEAK") {
+		t.Fatalf("unexpected diagnostic: %d %q %q", code, out, stderr)
 	}
 }
