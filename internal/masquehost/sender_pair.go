@@ -3,6 +3,7 @@ package masquehost
 import (
 	"bytes"
 	"crypto/subtle"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -41,6 +42,15 @@ func VerifySenderPair(root string, sender, receiver domain.Link, peer map[string
 	if materialDigest(own) != sender.MASQUE.MaterialSHA256 {
 		return fmt.Errorf("MASQUE original material changed")
 	}
+	if err := verifySenderPairMaterial(sender, own, peer); err != nil {
+		return err
+	}
+	return VerifyStagedFiles(root, sender)
+}
+
+// Both bundles have already passed their respective generation checks.
+// This cross-check proves their reciprocal authentication relationship.
+func verifySenderPairMaterial(sender domain.Link, own, peer map[string][]byte) error {
 	listen, dial := own, peer
 	if sender.MASQUE.Role == "dial" {
 		listen, dial = peer, own
@@ -60,16 +70,24 @@ func VerifySenderPair(root string, sender, receiver domain.Link, peer map[string
 		}
 	}
 	if sender.MASQUE.ServerTrust != domain.MASQUEServerTrustSystem {
-		leaf, err := senderPairCertificate(listen["server-cert.pem"])
+		// Native issuance writes the server leaf followed by its CA, not a
+		// single PEM certificate. Use the same TLS key-pair parser as the
+		// provider's material validation, then verify the actual leaf against
+		// the dialer's original trust anchor. Never change either bundle.
+		identity, err := tls.X509KeyPair(listen["server-cert.pem"], listen["server-key.pem"])
 		if err != nil {
-			return err
+			return fmt.Errorf("MASQUE peer server certificate/key invalid")
+		}
+		leaf, err := x509.ParseCertificate(identity.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("MASQUE peer server leaf invalid")
 		}
 		ca, err := senderPairCertificate(dial["server-ca.pem"])
 		if err != nil || leaf.CheckSignatureFrom(ca) != nil {
 			return fmt.Errorf("MASQUE peer server trust differs")
 		}
 	}
-	return VerifyStagedFiles(root, sender)
+	return nil
 }
 
 func senderPairCertificate(raw []byte) (*x509.Certificate, error) {

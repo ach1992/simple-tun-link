@@ -656,6 +656,16 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 		return Result{}, blocked
 	}
 	if pending, found := snapshot.FindPendingSender(desired.ID); found {
+		// Keep the established manual WSS retry after owner-scoped host
+		// reconciliation. It operates only on the exact already-staged
+		// reservation using the ordinary provider validation; it cannot
+		// import or provision credentials. Carry forward the durable
+		// issuance digest, without asserting the offer was re-verified.
+		if !hasSender && !rejectReconfiguration && provision == nil && admission == nil &&
+			ctx.Value(carrierRecipientKey{}) != true && desired.Backend == domain.BackendWireGuardWSS &&
+			pending.Link == desired {
+			sender, hasSender = carrierSenderIntent{digest: pending.HandoffSHA256}, true
+		}
 		if !hasSender || sender.create || pending.Link != desired || pending.HandoffSHA256 != sender.digest {
 			return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend),
 				"Link has reserved sender intent; use exact-handoff Resume instead")

@@ -242,4 +242,62 @@ func TestVerifyOriginalWSSPendingSender(t *testing.T) {
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("committed verification rewrote State")
 	}
+	for _, tc := range []struct {
+		name      string
+		receipt   state.PairingReceipt
+		wantProof string
+	}{
+		{"historical", state.PairingReceipt{}, "legacy_credential_intent"},
+		{"recipient", state.PairingReceipt{Origin: "recipient"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Independently model a historical or imported Link; never
+			// rewrite an immutable receipt in an existing State.
+			root := filepath.Join(t.TempDir(), "state")
+			keys, err := wg.NewKeyStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := keys.PutRecipient(sender.ID, []byte(local.SecretWireValue()), pub); err != nil {
+				t.Fatal(err)
+			}
+			if err := wss.Stage(root, sender, server); err != nil {
+				t.Fatal(err)
+			}
+			if err := wss.WritePrivateNoReplace(filepath.Join(root, "credentials", "wss", string(sender.ID), "restrictions.yaml"), []byte("fixture-only-original-policy\n")); err != nil {
+				t.Fatal(err)
+			}
+			files, err := wss.CaptureFileIdentity(root, sender)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := state.NewFileStore(root).Update(context.Background(), func(s *state.Snapshot) error {
+				s.Upsert(state.LinkRecord{Desired: tuned, WSSFiles: files, WSSOrigin: strings.Repeat("a", 32), PairingReceipt: tc.receipt})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			opts := &runtimeOptions{stateRoot: root}
+			before, err := os.ReadFile(filepath.Join(root, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc, out, _ := creatorRun([]string{"link", "verify-handoff", "--backend", "wireguard-wss", "--stdin", "--confirm", digest, "--json"}, string(raw), opts)
+			if tc.wantProof == "" {
+				if rc == 0 {
+					t.Fatal("recipient receipt was accepted as sender")
+				}
+			} else {
+				var got handoffVerificationResult
+				if rc != 0 || json.Unmarshal([]byte(out), &got) != nil ||
+					got.Verification != (app.SenderHandoffVerification{Phase: "committed", Proof: tc.wantProof}) {
+					t.Fatal("historical material equivalence did not retain its weaker proof")
+				}
+			}
+			after, err := os.ReadFile(filepath.Join(root, "state.json"))
+			if err != nil || !bytes.Equal(before, after) || strings.Contains(out, peer.SecretWireValue()) {
+				t.Fatal("provenance verification mutated State or exposed private material")
+			}
+		})
+	}
 }

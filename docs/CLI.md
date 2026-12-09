@@ -1179,6 +1179,10 @@ pending recovery behavior is unchanged. Carrier-specific `resume-wss`,
 `resume-quic` and `resume-masque` retain manual repair behavior but first
 verify the original sender, retain current saved local tuning, and refuse
 unresolved host journals. They do not generate new credentials.
+The established manual WSS `link ensure` retry with the exact reserved
+intent remains available after proven owner-scoped host reconciliation,
+using the existing protected local credentials and provider checks. It
+does not verify the private handoff; use `verify-handoff` for that proof.
 
 After successful WireGuard Remove and independent resource-absence
 checks, `link credential retire` requires the exact removal receipt
