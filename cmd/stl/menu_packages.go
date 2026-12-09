@@ -166,7 +166,7 @@ func packageInventoryFailure(stderr string, ctxErr error) error {
 		issue.next = "Inspect /etc/os-release and docs/SUPPORTED-ENVIRONMENTS.md (read-only); do not change OS identity."
 	case strings.HasPrefix(message, "cannot verify distribution archive signatures"):
 		issue.reason = "distro_signature_verifier_missing"
-		issue.next = "Install the official gpgv package using authenticated distribution APT or independently verified offline media, then retry the read-only inventory; STL does not bypass signature verification."
+		issue.next = "Restore a usable distribution-supported archive verifier (gpgv or sqv) using authenticated distribution APT or independently verified offline media, then retry the read-only inventory; STL does not bypass signature verification."
 	case strings.HasPrefix(message, "APT plan would remove packages"),
 		strings.HasPrefix(message, "APT plan would upgrade an installed package"):
 		issue.reason = "apt_plan_would_modify_installed_packages"

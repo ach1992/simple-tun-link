@@ -136,6 +136,7 @@ func TestSelectedPackagePreviewErrorsAreActionableAndRedacted(t *testing.T) {
 		{"APT trust", "stl installer [FAILED]: APT candidate InRelease has no valid distribution archive signature or contains an invalid signature: secret", "apt_source_trust_unverified", "apt-cache policy", nil},
 		{"installed broken dependency", "stl installer [FAILED]: installed selected prerequisite iproute2 is unusable; inspect/repair its actual tool or package without automatic reinstall/upgrade. No APT attempted.", "installed_prerequisite_unusable", "will not reinstall or upgrade", nil},
 		{"missing gpgv", "stl installer [FAILED]: cannot verify distribution archive signatures; official distro gpgv is missing.", "distro_signature_verifier_missing", "gpgv", nil},
+		{"no native verifier", "stl installer [FAILED]: cannot verify distribution archive signatures; no usable distro archive verifier (gpgv or sqv) is available.", "distro_signature_verifier_missing", "sqv", nil},
 		{"APT plan", "stl installer [FAILED]: APT cannot resolve the complete selected dependency plan: secret", "apt_dependency_plan_unverified", "apt-cache policy", nil},
 		{"APT removal proposal", "stl installer [FAILED]: APT plan would remove packages; secret", "apt_plan_would_modify_installed_packages", "do not force this plan", nil},
 		{"APT upgrade proposal", "stl installer [FAILED]: APT plan would upgrade an installed package; secret", "apt_plan_would_modify_installed_packages", "do not force this plan", nil},

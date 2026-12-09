@@ -133,8 +133,18 @@ func menuPublicReleases(ctx context.Context, options *runtimeOptions) ([]menuOff
 	if options != nil && options.menuReleases != nil {
 		return options.menuReleases(ctx)
 	}
-	client := &http.Client{
-		Timeout: 6 * time.Second,
+	return fetchMenuOfficialReleases(ctx, menuReleaseHTTPClient(), menuOfficialReleasesURL)
+}
+
+const (
+	releaseLookupTimeoutEnv     = "STL_RELEASE_LOOKUP_TIMEOUT"
+	defaultReleaseLookupTimeout = 30 * time.Second
+)
+
+// The caller's cancellable operation context owns the lookup deadline.
+// Catalogue and exact-tag requests use the same policy.
+func menuReleaseHTTPClient() *http.Client {
+	return &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" || req.URL.Host != "api.github.com" || len(via) > 2 {
 				return errors.New("release API redirected outside trusted origin")
@@ -142,7 +152,15 @@ func menuPublicReleases(ctx context.Context, options *runtimeOptions) ([]menuOff
 			return nil
 		},
 	}
-	return fetchMenuOfficialReleases(ctx, client, menuOfficialReleasesURL)
+}
+
+func menuReleaseLookupContext() (context.Context, context.CancelFunc, error) {
+	d, err := configuredOperationTimeout(releaseLookupTimeoutEnv, defaultReleaseLookupTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := signalOperationContext(d)
+	return ctx, cancel, nil
 }
 
 // RC updates are limited to forward candidates on the same major/minor/patch
@@ -313,6 +331,9 @@ func menuUpdateFailureCategory(err error) string {
 func menuReleaseLookupGuidance(err error) (reason, next string) {
 	if err == nil {
 		return "", ""
+	}
+	if strings.HasPrefix(err.Error(), releaseLookupTimeoutEnv+" must be ") {
+		return "release_lookup_timeout_invalid", "Set STL_RELEASE_LOOKUP_TIMEOUT to a valid duration, for example 30s or 2m (0 disables the outer deadline), then retry."
 	}
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
@@ -579,9 +600,12 @@ func menuUpdatePinned(input io.Reader, reader *bufio.Reader, out, errOut io.Writ
 func menuUpdateOfficial(input io.Reader, reader *bufio.Reader, out, errOut io.Writer, options *runtimeOptions) int {
 	menuScreen(out, "Update / choose official release")
 	menuField(out, "Installed", safeMenuText(version.Version))
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-	releases, lookupErr := menuPublicReleases(ctx, options)
-	cancel()
+	var releases []menuOfficialRelease
+	ctx, cancel, lookupErr := menuReleaseLookupContext()
+	if lookupErr == nil {
+		releases, lookupErr = menuPublicReleases(ctx, options)
+		cancel()
+	}
 	if lookupErr != nil {
 		reason, next := menuReleaseLookupGuidance(lookupErr)
 		menuNotice(out, "WARNING", "Cannot verify the official release list right now. No update was started.")
@@ -670,11 +694,13 @@ func menuUpdateOfficial(input io.Reader, reader *bufio.Reader, out, errOut io.Wr
 			}
 		}
 		if !official && (options == nil || options.menuReleases == nil) {
-			ctx, stop := context.WithTimeout(context.Background(), 7*time.Second)
-			exact, err := fetchMenuReleaseTag(ctx, selected)
-			stop()
+			ctx, stop, err := menuReleaseLookupContext()
 			if err == nil {
-				selectedRelease, official = exact, true
+				exact, lookupErr := fetchMenuReleaseTag(ctx, selected)
+				stop()
+				if lookupErr == nil {
+					selectedRelease, official = exact, true
+				}
 			}
 		}
 		if !official {

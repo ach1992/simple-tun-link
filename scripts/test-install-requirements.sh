@@ -164,6 +164,35 @@ printf '[GNUPG:] VALIDSIG 4CB50190207B4758A3F73A796ED0E7B82643E131\n[GNUPG:] ERR
 if apt_archive_signature_status_valid 2 "$bad_status"; then fail 'unpaired NO_PUBKEY accepted'; fi
 echo 'APT_OFFICIAL_COSIGNATURE_MISSING_KEY_AND_INVALID_SIGNER_GATES=PASS'
 
+sed -n '/^apt_archive_verifier() {/,/^}/p; /^apt_sqv_archive_diagnostics_valid() {/,/^}/p; /^apt_verify_archive_signature() {/,/^}/p' "$installer" > "$root/stl-native-verifier.sh"
+source "$root/stl-native-verifier.sh"
+(
+  mkdir -p "$root/verifier-bin"
+  export PATH="$root/verifier-bin"
+  if apt_archive_verifier; then fail 'absent verifier accepted'; fi
+  printf '#!/bin/sh\nprintf "%%s\\n" "--cleartext --output --keyring"\n' > "$root/verifier-bin/sqv"
+  /bin/chmod +x "$root/verifier-bin/sqv"
+  [[ $(apt_archive_verifier) == sqv ]] || fail 'available sqv rejected without gpgv'
+  printf '#!/bin/sh\nexit 1\n' > "$root/verifier-bin/gpgv"
+  /bin/chmod +x "$root/verifier-bin/gpgv"
+  [[ $(apt_archive_verifier) == sqv ]] || fail 'broken gpgv blocked available sqv'
+  printf '#!/bin/sh\nexit 0\n' > "$root/verifier-bin/gpgv"
+  [[ $(apt_archive_verifier) == gpgv ]] || fail 'existing gpgv path changed'
+)
+echo 'APT_NATIVE_VERIFIER_SELECTION=PASS'
+# The native threshold alone is not equivalent to the established
+# known-invalid co-signature rejection. Preserve explicit cryptographic
+# errors without rejecting harmless missing-key or informational diagnostics.
+: > "$root/sqv-diagnostics"
+apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics" || fail 'quiet native verifier rejected'
+printf 'Missing key 1234567890ABCDEF, which is needed to verify signature.\n' > "$root/sqv-diagnostics"
+apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics" || fail 'missing native co-signer rejected'
+printf 'Warning: advisory diagnostic\n' >> "$root/sqv-diagnostics"
+apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics" || fail 'advisory native diagnostic rejected'
+printf 'Verifying signature:\n           Message has been manipulated\n' >> "$root/sqv-diagnostics"
+if apt_sqv_archive_diagnostics_valid "$root/sqv-diagnostics"; then fail 'invalid native co-signer accepted'; fi
+echo 'APT_NATIVE_SQV_COSIGNER_DIAGNOSTICS=PASS'
+
 # Exercise the ACTUAL canonical function, extracted verbatim without running
 # the installer or mutating the host. A Go doctor query can leave a harmless
 # private-unit LOAD=not-found placeholder that is not a foreign service.

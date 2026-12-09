@@ -1052,6 +1052,72 @@ apt_archive_signature_status_valid() {
   ' "$status_file"
 }
 
+# Select a native verifier before checking any archive; absence of one
+# implementation is not an unsupported distribution. Keep the existing gpgv
+# status contract when it is available. Debian 13's APT uses sqv, whose
+# documented success status establishes a valid signature from the supplied
+# keyring. Never try a different verifier after a signature failure.
+apt_archive_verifier() {
+  local help
+  if command -v gpgv >/dev/null && gpgv --version >/dev/null 2>&1; then
+    printf '%s\n' gpgv
+  elif command -v sqv >/dev/null && help=$(LC_ALL=C sqv --help 2>/dev/null) &&
+       [[ $help == *--cleartext* && $help == *--output* && $help == *--keyring* ]]; then
+    printf '%s\n' sqv
+  else
+    return 1
+  fi
+}
+
+apt_sqv_archive_diagnostics_valid() {
+  # sqv reports its positive signer threshold through the exit status, but
+  # its diagnostics also distinguish known-invalid co-signatures. Treat
+  # concrete negative evidence as failure; informational messages are not
+  # an additional authorization criterion.
+  LC_ALL=C awk '
+    /^(Malformed signature:|Signature is malformed:|Verifying signature:)/ { invalid = 1 }
+    /^Signing key on .* is (not bound|bad):/ { invalid = 1 }
+    /^Signature by .* was created (before|after) the --not-(before|after) date[.]$/ { invalid = 1 }
+    END { exit invalid }
+  ' "$1"
+}
+
+apt_verify_archive_signature() {
+  local verifier=$1 anchor=$2 release=$3 origin=$4
+  local status_file gpgv_rc=0 output_dir rc=0
+  case "$verifier" in
+    gpgv)
+      status_file=$(mktemp /tmp/stl-archive-gpgv.XXXXXXXX) || return 1
+      gpgv --quiet --status-fd 3 --keyring "$anchor" "$release" 3> "$status_file" ||
+        gpgv_rc=$?
+      apt_archive_signature_status_valid "$gpgv_rc" "$status_file" || rc=1
+      rm -f -- "$status_file"
+      (( rc == 0 )) && grep -qx "Origin: $origin" "$release"
+      ;;
+    sqv)
+      # sqv writes authenticated cleartext to a new file, and returns success
+      # only when its native cryptographic policy accepts the required signer.
+      # Use a private, operation-local directory, not an existing output file.
+      output_dir=$(mktemp -d /tmp/stl-archive-sqv.XXXXXXXX) || return 1
+      # The native verifier can accept a valid co-signer alongside an
+      # invalid one. Preserve the existing archive-signature contract:
+      # reject known-invalid co-signers, not unrelated advisory output.
+      # Forward all diagnostics.
+      LC_ALL=C sqv --keyring "$anchor" --cleartext --output "$output_dir/release" "$release" \
+        > /dev/null 2> "$output_dir/diagnostics" || rc=1
+      cat -- "$output_dir/diagnostics" >&2 || rc=1
+      if (( rc == 0 )); then
+        apt_sqv_archive_diagnostics_valid "$output_dir/diagnostics" &&
+          grep -qx "Origin: $origin" "$output_dir/release" || rc=1
+      fi
+      rm -f -- "$output_dir/release" "$output_dir/diagnostics"
+      rmdir -- "$output_dir" || return 1
+      (( rc == 0 ))
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # Verify the source of each SELECTED candidate, not merely its APT-trusted
 # Release Origin/Label. A third-party source may sign its own Release metadata
 # with a trusted key and claim "Ubuntu" or "Debian". The signed InRelease that
@@ -1061,21 +1127,23 @@ apt_archive_signature_status_valid() {
 apt_verify_distro_candidates() {
   local anchor keyring_package index_targets row description filename component architecture
   local target identifier release suffix index_file pkg_version pkg version policy_line selected=0
-  local source candidate=0 matches policy status_file gpgv_rc
+  local source candidate=0 matches policy verifier origin
   local -A indices=() release_verified=()
   if [[ $os_id == ubuntu ]]; then
     anchor=/usr/share/keyrings/ubuntu-archive-keyring.gpg
     keyring_package=ubuntu-keyring
+    origin=Ubuntu
   else
     anchor=/usr/share/keyrings/debian-archive-keyring.gpg
     keyring_package=debian-archive-keyring
+    origin=Debian
   fi
   [[ -r $anchor && -f $anchor && $(stat -Lc %u "$anchor") == 0 ]] ||
     fail 'official distribution archive signing keyring unavailable'
   [[ $(dpkg-query -S "$anchor" 2>/dev/null) == "$keyring_package: "* ]] ||
     fail 'official archive keyring package ownership unverified'
   package_installed "$keyring_package" || fail 'distribution archive keyring package not fully installed'
-  command -v gpgv >/dev/null || fail 'cannot verify distribution archive signatures; official distro gpgv is missing. Install gpgv from authenticated distribution APT or separately verified offline media, then retry; STL will not bypass signature checks.'
+  verifier=$(apt_archive_verifier) || fail 'cannot verify distribution archive signatures; no usable distro archive verifier (gpgv or sqv) is available. Restore the distribution-supported verifier using authenticated APT or verified offline media, then retry.'
   # indextargets reports the exact local Packages indices APT associates
   # with the configured sources. Match its Description to apt-cache policy's
   # per-version source line; never accept a matching label alone.
@@ -1148,31 +1216,11 @@ apt_verify_distro_candidates() {
         if [[ -z ${release_verified[$release]+present} ]]; then
           [[ -f $release && ! -L $release && $(stat -c %u "$release") == 0 ]] ||
             fail 'APT candidate InRelease is missing or untrusted'
-          # An InRelease may have several co-signatures. gpgv exits 2 when
-          # *one* signer is not in this installed archive keyring even if
-          # another official signer VALIDLY authenticated the same bytes.
-          # Trust ONLY actual VALIDSIG records emitted by this verifier with
-          # the package-owned distribution keyring; never trust a claimed
-          # Origin/Label or a signature from a foreign APT keyring.
-          status_file=$(mktemp /tmp/stl-archive-gpgv.XXXXXXXX) ||
-            fail 'cannot capture official archive signature status'
-          gpgv_rc=0
-          gpgv --quiet --status-fd 3 --keyring "$anchor" "$release" 3> "$status_file" ||
-            gpgv_rc=$?
-          if ! apt_archive_signature_status_valid "$gpgv_rc" "$status_file"; then
-            rm -f -- "$status_file"
-            fail 'APT candidate InRelease has no valid distribution archive signature or contains an invalid signature'
-          fi
-          rm -f -- "$status_file"
-          # A verified signer is decisive. These metadata fields are just an
-          # additional consistency check, never an alternative to the key.
-          if [[ $os_id == ubuntu ]]; then
-            grep -qx 'Origin: Ubuntu' "$release" ||
-              fail 'official Ubuntu archive metadata does not match the host'
-          else
-            grep -qx 'Origin: Debian' "$release" ||
-              fail 'official Debian archive metadata does not match the host'
-          fi
+          # Trust only the native verifier's result against the explicit
+          # distribution keyring, not a claimed Origin/Label. The authenticated
+          # Release must also identify this distribution.
+          apt_verify_archive_signature "$verifier" "$anchor" "$release" "$origin" ||
+            fail 'APT candidate InRelease has no valid distribution archive signature or contains an invalid signature or mismatched distribution metadata'
           release_verified["$release"]=1
         fi
         ((matches+=1))

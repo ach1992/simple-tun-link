@@ -224,7 +224,9 @@ cross-checks the complete selected plan before and after confirmation; large
 plans use the SHA256 of the **exact full package=version list** so OS argv
 limits cannot truncate the authorization. No extra packages, upgrades,
 removals or foreign repositories are silently approved.
-Minimal Debian/Ubuntu images without the official **gpgv** verifier must install that package from authenticated distribution APT (or separately verified offline media) before STL can independently attest archive signatures. The installer reports this as **distro_signature_verifier_missing** and never downgrades the trust checks.\nNever infer that a transaction completed just because a status line printed.
+STL uses an available distribution archive verifier: existing gpgv retains its signature-status checks, while sqv supports hosts such as Debian 13 without gpgv. Both verify against the official distribution keyring; missing co-signers are harmless only when a valid official signature remains, and invalid co-signatures still fail. The selected package source and APT's own authentication remain required. STL never retries a failed signature using another verifier. Only if neither verifier is usable does it report **distro_signature_verifier_missing**; restore the distribution-supported verifier through authenticated APT or verified offline media.
+Official GitHub release-list and exact-tag lookups use a cancellable 30-second default deadline. For slow networks, set `STL_RELEASE_LOOKUP_TIMEOUT=2m` in the STL process environment (or `0` to remove the outer deadline while retaining signal cancellation). The trusted HTTPS origin and release identity checks are unchanged.
+Never infer that a transaction completed just because a status line printed.
 Review outputs before sharing them externally, since repository or host details
 may be sensitive; protected Link/PSK/Setup-Link material remains absent from
 general-purpose machine/status output.

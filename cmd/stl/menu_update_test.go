@@ -109,6 +109,52 @@ func TestMenuReleaseCatalogueFailsClosedOnTruncatedOrInvalidData(t *testing.T) {
 	}
 }
 
+func TestMenuReleaseLookupTimeoutUsesOperatorConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    time.Duration
+		invalid bool
+	}{
+		{"", 30 * time.Second, false},
+		{"2m", 2 * time.Minute, false},
+		{"0", 0, false},
+		{"invalid", 0, true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv(releaseLookupTimeoutEnv, tc.value)
+			before := time.Now()
+			ctx, cancel, err := menuReleaseLookupContext()
+			if tc.invalid {
+				if err == nil {
+					cancel()
+					t.Fatal("invalid lookup setting was accepted")
+				}
+				reason, next := menuReleaseLookupGuidance(err)
+				if reason != "release_lookup_timeout_invalid" || !strings.Contains(next, releaseLookupTimeoutEnv) {
+					t.Fatalf("invalid setting lacks actionable guidance: %s %s", reason, next)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			deadline, ok := ctx.Deadline()
+			if tc.want == 0 {
+				if ok {
+					t.Fatal("explicit zero retained lookup deadline")
+				}
+			} else if !ok || deadline.Before(before.Add(tc.want)) || deadline.After(time.Now().Add(tc.want)) {
+				t.Fatalf("unexpected lookup deadline: %v", deadline)
+			}
+			cancel()
+			if ctx.Err() != context.Canceled {
+				t.Fatal("lookup context not cancellable")
+			}
+		})
+	}
+}
+
 func TestReleaseLookupGuidanceClassifiesFailuresWithoutLeakingNetworkError(t *testing.T) {
 	tests := []struct {
 		name       string
