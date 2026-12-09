@@ -573,6 +573,121 @@ source <(sed -n '/^apt_collect_index_targets() {/,/^}/p' "$installer")
 )
 echo 'APT_SELECTED_INDEX_MAPPING_AND_UNRELATED_AMBIGUITY=PASS'
 
+# Native .list positions are physical lines; deb822 positions count
+# paragraphs with content, including disabled records. Preserve every
+# option and continuation in selected records, never split a paragraph.
+source <(sed -n '/^apt_copy_selected_source_records() {/,/^}/p' "$installer")
+cat > "$root/mixed.list" <<'LIST'
+# first comment
+deb [signed-by=/usr/share/keyrings/fixture.gpg] https://official.invalid stable main
+
+deb https://unrelated.invalid stable main
+# another comment
+deb [arch=amd64] https://official.invalid stable-updates main
+LIST
+printf '%s\n' \
+  'deb [signed-by=/usr/share/keyrings/fixture.gpg] https://official.invalid stable main' \
+  'deb [arch=amd64] https://official.invalid stable-updates main' > "$root/records-expected"
+apt_copy_selected_source_records "$root/mixed.list" "$root/records-actual" list 6 2 ||
+  fail 'selected one-line records could not be copied'
+cmp -s "$root/records-expected" "$root/records-actual" ||
+  fail 'one-line selection changed options or order'
+if apt_copy_selected_source_records "$root/mixed.list" "$root/records-actual" list 3; then
+  fail 'an invalid native one-line position was selected'
+fi
+cat > "$root/mixed.sources" <<'SOURCES'
+# comment-only paragraph
+
+Types: deb
+URIs: https://disabled.invalid
+Suites: stable
+Components: main
+Enabled: no
+
+# another comment-only paragraph
+
+# chosen original paragraph
+Types: deb
+URIs: https://official.invalid
+Suites: stable stable-updates
+Components: main
+Signed-By:
+ -----BEGIN PGP PUBLIC KEY BLOCK-----
+ .
+ placeholder
+ -----END PGP PUBLIC KEY BLOCK-----
+
+Types: deb
+URIs: https://unrelated.invalid
+Suites: stable
+Components: main
+
+Types: deb
+URIs: https://official.invalid
+Suites: stable-security
+Components: main
+Architectures: amd64
+SOURCES
+cat > "$root/records-expected" <<'SOURCES'
+# chosen original paragraph
+Types: deb
+URIs: https://official.invalid
+Suites: stable stable-updates
+Components: main
+Signed-By:
+ -----BEGIN PGP PUBLIC KEY BLOCK-----
+ .
+ placeholder
+ -----END PGP PUBLIC KEY BLOCK-----
+
+Types: deb
+URIs: https://official.invalid
+Suites: stable-security
+Components: main
+Architectures: amd64
+SOURCES
+apt_copy_selected_source_records "$root/mixed.sources" "$root/records-actual" deb822 4 2 ||
+  fail 'selected deb822 records could not be copied'
+cmp -s "$root/records-expected" "$root/records-actual" ||
+  fail 'deb822 selection changed complete records or order'
+if apt_copy_selected_source_records "$root/mixed.sources" "$root/records-actual" deb822 5; then
+  fail 'an unavailable deb822 position was selected'
+fi
+printf 'Types: deb\nURIs: https://official.invalid\n \nSuites: stable\nComponents: main\n' > "$root/ambiguous.sources"
+if apt_copy_selected_source_records "$root/ambiguous.sources" "$root/records-actual" deb822 1; then
+  fail 'ambiguous deb822 whitespace was reinterpreted'
+fi
+echo 'APT_SELECTED_COMPLETE_SOURCE_RECORDS=PASS'
+
+# Native scope coverage alone is not enough to refine a selected file:
+# the original snapshot must report the same selected record association.
+source <(sed -n '/^apt_scope_covers_selected_indexes() {/,/^}/p' "$installer")
+(
+  desc='https://official.invalid stable/main amd64 Packages'
+  fixture_release='/var/lib/apt/lists/official_dists_stable_InRelease'
+  apt_selected_index_rows=("$desc"$'\t'"$fixture_release")
+  apt_selected_index_source_rows=("$desc"$'\t'"/etc/apt/sources.list.d/official.sources:2")
+  apt_collect_index_targets() {
+    index_map["$desc"]=$fixture_release
+    entry_map["$desc"]=$observed
+  }
+  observed=/snapshot/parts/official.sources:2
+  apt_scope_covers_selected_indexes /snapshot || fail 'exact original source association rejected'
+  observed=/snapshot/parts/official.sources:1
+  if apt_scope_covers_selected_indexes /snapshot; then
+    fail 'changed original source association admitted to record refinement'
+  fi
+  apt_scope_covers_selected_indexes "" ||
+    fail 'optional record association broke the complete-file coverage fallback'
+  apt_collect_index_targets() {
+    index_map["$desc"]=/var/lib/apt/lists/another_InRelease
+  }
+  if apt_scope_covers_selected_indexes ""; then
+    fail 'changed signed index identity accepted'
+  fi
+)
+echo 'APT_NATIVE_SOURCE_RECORD_ASSOCIATION_AND_COVERAGE=PASS'
+
 # Test the scoped refresh coordinator independently of root filesystem and
 # package effects; the real signed APT guests exercise actual file selection.
 source <(sed -n '/^apt_refresh_prepared_plan() {/,/^}/p' "$installer")
