@@ -418,6 +418,29 @@ simulated supervisor **do not prove** physical-host connectivity, true PID1
 systemd behavior, automatic reboot recovery, or Chrome TLS fingerprint parity.
 For those claims use their separate authorized acceptance environments.
 
+### Native WSS original sender recovery regression
+
+With the same private fixture and exact candidate build, the existing
+partial-WireGuard-configuration crash case verifies the retained original
+handoff before and after owner-scoped compensation. Run each supported
+retry path separately:
+
+~~~sh
+STL_WSS_R4_PARTIAL_WG_TEST=key-port STL_WSS_PAIRING_RETRY_MODE=manual \
+  bash scripts/e2e/wss-managed-wireguard-r1.sh
+STL_WSS_R4_PARTIAL_WG_TEST=key-port STL_WSS_PAIRING_RETRY_MODE=handoff \
+  bash scripts/e2e/wss-managed-wireguard-r1.sh
+~~~
+
+The tests require pending original-digest proof, denial of premature Resume,
+a consumed original host journal, preservation of the sender reservation,
+and one committed receipt with unchanged saved State after repeated Resume.
+The normal mTLS and Public TLS fixtures additionally verify committed sender
+proof and reject verification on the imported recipient without changing its
+State. The fixture never prints the private offer. These are actual
+namespace-local kernel/helper tests with a disposable supervisor, not
+physical WAN or native PID1 WSS sender acceptance.
+
 ### Managed WSS local lifecycle regression
 
 Use the same staged rootless fixture and freshly built candidate executable:
