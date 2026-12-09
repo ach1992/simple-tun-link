@@ -351,7 +351,20 @@ func createManagedQUIC(t *testing.T, e *Engine, b *managedQUICBackend, link doma
 
 func TestManagedQUICJournalStageHandoffScopeAndAtomicCommit(t *testing.T) {
 	e, b, link := managedQUICEngineFixture(t)
-	result, err := e.EnsureWithQUICCredential(context.Background(), link, []byte("sensitive fixture"), managedQUICKeyStore{b: b}, quic.CredentialBundle{}, func() error { b.events = append(b.events, "handoff"); return nil })
+	digest := strings.Repeat("a", 64)
+	publish := func() error {
+		snap, err := b.store.Load(context.Background())
+		if err != nil {
+			return err
+		}
+		op, ok := snap.FindQUICCrashOperation(link.ID)
+		if !ok || op.Managed == nil || op.Managed.SenderHandoffSHA256 != digest {
+			return fmt.Errorf("original digest not durable before publication")
+		}
+		b.events = append(b.events, "handoff")
+		return nil
+	}
+	result, err := e.EnsureWithQUICCredential(WithCarrierSenderHandoff(context.Background(), digest, publish), link, []byte("sensitive fixture"), managedQUICKeyStore{b: b}, quic.CredentialBundle{}, publish)
 	if err != nil || !result.Changed {
 		t.Fatalf("managed creation failed: %+v %v", result, err)
 	}
@@ -364,7 +377,7 @@ func TestManagedQUICJournalStageHandoffScopeAndAtomicCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok := s.Find(link.ID)
-	if !ok || r.QUICGeneration.Validate(link) != nil || len(s.QUICCrashOperations) != 0 {
+	if !ok || r.PairingReceipt != (state.PairingReceipt{Origin: "sender", HandoffSHA256: digest}) || r.QUICGeneration.Validate(link) != nil || len(s.QUICCrashOperations) != 0 {
 		t.Fatal("verified original generation did not atomically replace journal")
 	}
 	calls := b.applyCount

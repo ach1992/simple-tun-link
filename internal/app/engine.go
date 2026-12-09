@@ -597,6 +597,16 @@ func (e *Engine) executeEnsureLocked(ctx context.Context, desired domain.Link, s
 
 func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired domain.Link, snapshot state.Snapshot,
 	rejectReconfiguration bool, provision func() error, admission ReceiverAdmission, activation backend.Request) (Result, error) {
+	sender, hasSender := carrierSender(ctx)
+	if hasSender {
+		if !isCarrierSenderBackend(desired.Backend) || !validSenderDigest(sender.digest) ||
+			(sender.create && sender.publish == nil) {
+			return Result{}, stlerr.New(stlerr.CodeInvalid, "carrier_sender", string(desired.ID), string(desired.Backend), "invalid sender transaction")
+		}
+		if _, present := snapshot.Find(desired.ID); sender.create && present {
+			return Result{}, stlerr.New(stlerr.CodeConflict, "carrier_sender", string(desired.ID), string(desired.Backend), "sender creation cannot replace committed Link")
+		}
+	}
 	var reconcileErr error
 	snapshot, reconcileErr = e.reconcileLocalHostLocked(ctx, snapshot, desired.ID)
 	if reconcileErr != nil {
@@ -645,9 +655,11 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	if blocked := WSSRecoveryRequired(snapshot, desired.ID, "ensure"); blocked != nil {
 		return Result{}, blocked
 	}
-	if _, pending := snapshot.FindPendingSender(desired.ID); pending {
-		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend),
-			"Link has reserved WireGuard sender intent; use exact-hand-off Resume instead")
+	if pending, found := snapshot.FindPendingSender(desired.ID); found {
+		if !hasSender || sender.create || pending.Link != desired || pending.HandoffSHA256 != sender.digest {
+			return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend),
+				"Link has reserved sender intent; use exact-handoff Resume instead")
+		}
 	}
 	if _, pending := snapshot.FindPendingIPsec(desired.ID); pending {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend),
@@ -753,6 +765,23 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 					DesiredState: "no_commit_attempted", Rollback: "not_required", CredentialProvision: "attempted"})
 		}
 	}
+	if hasSender && sender.create && desired.Backend != domain.BackendWireGuardQUIC {
+		if provision == nil {
+			return Result{}, stlerr.New(stlerr.CodeInvalid, "carrier_sender", string(desired.ID), string(desired.Backend), "protected sender provisioning required")
+		}
+		if err := e.stageCarrierSender(ctx, desired, sender); err != nil {
+			return Result{}, err
+		}
+	}
+	var senderDigest string
+	if hasSender && desired.Backend != domain.BackendWireGuardQUIC {
+		if sender.create {
+			senderDigest = sender.digest
+		}
+		if _, pending := snapshot.FindPendingSender(desired.ID); pending {
+			senderDigest = sender.digest
+		}
+	}
 	var prior *domain.Link
 	if exists {
 		previous := record.Desired
@@ -768,8 +797,8 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 			return provision()
 		}
 	}
-	result, err := e.executeLockedWithSpoofProvision(ctx,
-		backend.Request{Operation: backend.OperationEnsure, Prior: prior, Link: desired, EditMTU: activation.EditMTU, ResumePaused: activation.ResumePaused, RestartLocal: activation.RestartLocal, AllowDependent: activation.AllowDependent, ExpectedDependents: activation.ExpectedDependents}, record, spoofProvision)
+	result, err := e.executeLockedWithIPsecAndSpoofProvision(ctx,
+		backend.Request{Operation: backend.OperationEnsure, Prior: prior, Link: desired, EditMTU: activation.EditMTU, ResumePaused: activation.ResumePaused, RestartLocal: activation.RestartLocal, AllowDependent: activation.AllowDependent, ExpectedDependents: activation.ExpectedDependents}, record, senderDigest, false, spoofProvision)
 	if err != nil && credentialProvisionAttempted {
 		if observed := stlerr.EvidenceOf(err); observed != nil {
 			observed.CredentialProvision = "attempted"
@@ -2235,6 +2264,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	evidence.DesiredState = "commit_attempted"
 	remaining := -1
 	var publishedIdentity state.ProviderIdentity
+	var publishedPairing state.PairingReceipt
 	var identityPrepared bool
 	commitErr := e.store.Update(ctx, func(snapshot *state.Snapshot) error {
 		if preparedLocal.Nonce != "" && (!localHostJournalMatches(*snapshot, preparedLocal) || !stateMatchesPrior(*snapshot, link.ID, prior)) {
@@ -2272,8 +2302,16 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				return identityErr
 			}
 			publishedIdentity, identityPrepared = next.ProviderIdentity, true
+			publishedPairing = next.PairingReceipt
 			snapshot.Upsert(next)
 		case backend.OperationEnsure:
+			pairingReceipt := prior.PairingReceipt
+			if prior.Desired.ID == "" && isCarrierSenderBackend(link.Backend) && ctx.Value(carrierRecipientKey{}) == true {
+				pairingReceipt = state.PairingReceipt{Origin: "recipient"}
+			}
+			if preparedQUIC.Managed != nil && preparedQUIC.Managed.SenderHandoffSHA256 != "" {
+				pairingReceipt = state.PairingReceipt{Origin: "sender", HandoffSHA256: preparedQUIC.Managed.SenderHandoffSHA256}
+			}
 			if requiresIPsecDevice {
 				device, exists := snapshot.FindIPsecXFRMOperation(link.ID)
 				if !exists || device != verifiedIPsecDevice ||
@@ -2310,6 +2348,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 						break
 					}
 				}
+				pairingReceipt = state.PairingReceipt{Origin: pending.Origin, HandoffSHA256: pending.HandoffSHA256}
 				if !snapshot.DeletePendingIPsec(link.ID) {
 					return fmt.Errorf("IPsec pending intent could not be consumed")
 				}
@@ -2323,6 +2362,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				if senderDigest == "" || pending.Link != link || pending.HandoffSHA256 != senderDigest {
 					return fmt.Errorf("pending sender intent changed before commit")
 				}
+				pairingReceipt = state.PairingReceipt{Origin: "sender", HandoffSHA256: pending.HandoffSHA256}
 				snapshot.DeletePendingSender(link.ID)
 			} else if senderDigest != "" {
 				committed, exists := snapshot.Find(link.ID)
@@ -2370,7 +2410,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if preparedMASQUE.Nonce != "" && request.Operation == backend.OperationEnsure {
 				masqueNonce = preparedMASQUE.Nonce
 			}
-			next, identityErr := (state.LinkRecord{Desired: publicationRequest.Link, OwnedResources: resources, MASQUELastEffectNonce: masqueNonce, QUICGeneration: quicGeneration,
+			next, identityErr := (state.LinkRecord{PairingReceipt: pairingReceipt, Desired: publicationRequest.Link, OwnedResources: resources, MASQUELastEffectNonce: masqueNonce, QUICGeneration: quicGeneration,
 				WSSFiles: wssFiles, WSSOrigin: originalNonce,
 				WSSKernelBootID: birthBoot, WSSKernelBootSource: birthSource,
 				WSSColdBootRestore: restoreProof}).WithProviderIdentity(prior, true)
@@ -2378,6 +2418,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				return identityErr
 			}
 			publishedIdentity, identityPrepared = next.ProviderIdentity, true
+			publishedPairing = next.PairingReceipt
 			snapshot.Upsert(next)
 		case backend.OperationRemove:
 			if _, operational := impl.(*ipsec.OperationalBackend); operational && link.Backend == domain.BackendIPsec {
@@ -2532,7 +2573,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		}
 		if request.Operation != backend.OperationRemove {
 			committed, present := visible.Find(link.ID)
-			published = published && identityPrepared && present && committed.ProviderIdentity == publishedIdentity
+			published = published && identityPrepared && present && committed.ProviderIdentity == publishedIdentity && committed.PairingReceipt == publishedPairing
 		}
 		var publicationErr *state.PublicationError
 		indeterminate := errors.As(commitErr, &publicationErr)
@@ -2816,7 +2857,7 @@ func stateMatchesPrior(snapshot state.Snapshot, id domain.LinkID, prior state.Li
 	if prior.Desired.ID == "" {
 		return !exists
 	}
-	return exists && record.ProviderIdentity == prior.ProviderIdentity && record.Paused == prior.Paused && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
+	return exists && record.ProviderIdentity == prior.ProviderIdentity && record.PairingReceipt == prior.PairingReceipt && record.Paused == prior.Paused && record.Desired == prior.Desired && record.QUICGeneration == prior.QUICGeneration &&
 		record.MASQUELastEffectNonce == prior.MASQUELastEffectNonce &&
 		record.WSSFiles == prior.WSSFiles && record.WSSOrigin == prior.WSSOrigin &&
 		record.WSSKernelBootID == prior.WSSKernelBootID &&

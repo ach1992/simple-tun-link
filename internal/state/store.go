@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	SchemaVersion                     = 13
+	SchemaVersion                     = 14
+	prePairingReceiptSchemaVersion    = 13
 	preLocalHostRecoverySchemaVersion = 12
 	preProviderContractSchemaVersion  = 11
 	preMASQUEMTUTuningSchemaVersion   = 10
@@ -48,6 +49,7 @@ func (e *PublicationError) Error() string {
 func (e *PublicationError) Unwrap() error { return e.Cause }
 
 type LinkRecord struct {
+	PairingReceipt        PairingReceipt         `json:"pairing_receipt,omitzero"`
 	ProviderIdentity      ProviderIdentity       `json:"provider_identity,omitzero"`
 	Paused                bool                   `json:"paused,omitempty"`
 	QUICGeneration        QUICGeneration         `json:"quic_generation,omitzero"`
@@ -409,6 +411,15 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
 	}
+	if snapshot.SchemaVersion <= prePairingReceiptSchemaVersion {
+		var document any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			return Snapshot{}, err
+		}
+		if containsStateField(document, "pairing_receipt", "sender_handoff_sha256") {
+			return Snapshot{}, fmt.Errorf("pre-pairing-receipt State cannot carry original handoff authority")
+		}
+	}
 	if snapshot.SchemaVersion <= preLocalHostRecoverySchemaVersion {
 		var document any
 		if err := json.Unmarshal(raw, &document); err != nil {
@@ -462,6 +473,7 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 			return Snapshot{}, err
 		}
 	}
+
 	if err := rejectLegacyMTUFields(raw, snapshot.SchemaVersion); err != nil {
 		return Snapshot{}, err
 	}
@@ -479,6 +491,13 @@ func (s *FileStore) loadUnlocked() (Snapshot, error) {
 				if strings.EqualFold(key, "paused") {
 					return Snapshot{}, fmt.Errorf("pre-activation State cannot carry paused intent")
 				}
+			}
+		}
+	}
+	if snapshot.SchemaVersion > legacySchemaVersion && snapshot.SchemaVersion <= prePairingReceiptSchemaVersion {
+		for _, pending := range snapshot.PendingSenders {
+			if pending.Link.Backend != domain.BackendWireGuard {
+				return Snapshot{}, fmt.Errorf("pre-pairing-receipt State cannot carry carrier sender reservations")
 			}
 		}
 	}
@@ -575,7 +594,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case preLocalHostRecoverySchemaVersion, preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
+	case prePairingReceiptSchemaVersion, preLocalHostRecoverySchemaVersion, preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:
@@ -681,6 +700,9 @@ func validateSnapshot(snapshot Snapshot) error {
 	}
 	seen := make(map[domain.LinkID]struct{}, len(snapshot.Links))
 	for _, record := range snapshot.Links {
+		if err := record.PairingReceipt.Validate(record.Desired.Backend); err != nil {
+			return err
+		}
 		if err := record.ProviderIdentity.Validate(); err != nil {
 			return err
 		}

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
@@ -156,31 +155,7 @@ func (p plan) Empty() bool                       { return !p.start && !p.stop }
 func (p plan) Resources() []domain.ResourceClaim { return slices.Clone(p.resources) }
 
 func expectedClaims(link domain.Link) ([]domain.ResourceClaim, error) {
-	name, err := masque.AgentInterfaceName(link.ID)
-	if err != nil {
-		return nil, err
-	}
-	r := []domain.ResourceClaim{
-		{Kind: domain.ResourceInterface, Key: name},
-		{Kind: domain.ResourceLinkAddress, Key: link.Addresses.Local.Addr().String()},
-		{Kind: domain.ResourceLinkSubnet, Key: link.Addresses.Local.Masked().String()},
-		{Kind: domain.ResourceRoute, Key: "masque/peer/" + link.Addresses.Peer.String()},
-		{Kind: domain.ResourceBackendID, Key: "masque/unit/" + string(link.ID)},
-		{Kind: domain.ResourceBackendID, Key: "masque/material/" + string(link.ID) + "/" + link.MASQUE.MaterialSHA256},
-	}
-	if link.MASQUE.Role == "listen" {
-		kind := domain.ResourceTCPListenPort
-		if link.MASQUE.TransportName() == domain.MASQUETransportH3 {
-			kind = domain.ResourceUDPListenPort
-		}
-		r = append(r, domain.ResourceClaim{Kind: kind, Key: strconv.Itoa(int(link.MASQUE.Port()))})
-	}
-	for _, c := range r {
-		if err := c.Validate(); err != nil {
-			return nil, err
-		}
-	}
-	return r, nil
+	return composition.MASQUEProviderClaims(link)
 }
 
 // ValidateTopology is the canonical side-effect-free admission for public

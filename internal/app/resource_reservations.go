@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/ach1992/simple-tun-link/internal/backend/ipsec"
-	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -128,7 +127,7 @@ func visitResourceConflicts(snapshot state.Snapshot, id domain.LinkID, wanted []
 		if pending.Link.ID == id {
 			continue
 		}
-		reserved, err := composition.WireGuardProviderClaims(pending.Link.ID, pending.Link.Addresses.Local, pending.Link.WireGuard)
+		reserved, err := pending.ResourceClaims()
 		if err != nil {
 			return stlerr.Wrap(stlerr.CodeState, "validate_resources", string(id), "", "cannot inspect reserved WireGuard sender claims", err)
 		}

@@ -456,6 +456,12 @@ operations and checks optional caller preconditions inside existing Link and
 resource admission. Public intent is an allowlisted projection, not the
 State serialization; live status still requires native observation.
 
+State v14 preserves original sender issuance digests across atomic pairing
+commit. WSS/MASQUE reuse durable sender reservations; QUIC retains the
+digest in its existing managed crash journal; IPsec retains the staged
+sender or recipient origin. The separate read-only verification contract
+never treats historical credential equivalence as exact issuance proof.
+
 State v13 adds `local_host_operations` to the same State store for GRE,
 IPIP, L2TPv3, native WireGuard and Spoof. An immutable public intent, prior
 committed record digest, resource claims and targeted host observation bind

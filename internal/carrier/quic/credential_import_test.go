@@ -3,6 +3,7 @@ package quic
 import (
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -93,5 +94,44 @@ func TestQUICImportCredentialBundleRejectsForeignAndMalformedPayload(t *testing.
 	if got, err := ImportCredentialBundle(plan, files); err == nil {
 		got.Clear()
 		t.Fatal("another Link identity accepted")
+	}
+}
+
+func TestQUICSenderPairReciprocalTrust(t *testing.T) {
+	server, client, err := GeneratePair(domainTestLinkID(), "quic-probe.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Clear()
+	defer client.Clear()
+	foreignServer, foreignClient, err := GeneratePair(domainTestLinkID(), "quic-probe.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreignServer.Clear()
+	defer foreignClient.Clear()
+	for _, tt := range []struct {
+		local, remote      Role
+		own, peer, foreign CredentialBundle
+	}{
+		{Listen, Dial, server, client, foreignClient}, {Dial, Listen, client, server, foreignServer},
+	} {
+		t.Run(string(tt.local), func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "state")
+			local, remote := materialPlan(domainTestLinkID(), tt.local), materialPlan(domainTestLinkID(), tt.remote)
+			if _, err := StageCredentials(root, local, tt.own); err != nil {
+				t.Fatal(err)
+			}
+			peer := tt.peer.ProtectedFiles()
+			defer clearRoleFiles(peer)
+			if err := VerifySenderPeer(root, local, remote, peer); err != nil {
+				t.Fatal(err)
+			}
+			foreign := tt.foreign.ProtectedFiles()
+			defer clearRoleFiles(foreign)
+			if err := VerifySenderPeer(root, local, remote, foreign); err == nil {
+				t.Fatal("foreign pair accepted")
+			}
+		})
 	}
 }
