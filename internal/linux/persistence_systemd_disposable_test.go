@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,7 +20,8 @@ func TestDisposableRestoreMissingWithManagerReloadFlag(t *testing.T) {
 	}
 	container, _ := os.ReadFile("/run/systemd/container")
 	gha := os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("GITHUB_RUN_ID") != ""
-	if os.Geteuid() != 0 || (!gha && len(strings.TrimSpace(string(container))) == 0) {
+	vm := os.Getenv("STL_RESTORE_SYSTEMD_DISPOSABLE_VM") == "approved" && exec.Command("/usr/bin/systemd-detect-virt", "--vm", "--quiet").Run() == nil
+	if os.Geteuid() != 0 || (!gha && !vm && len(strings.TrimSpace(string(container))) == 0) {
 		t.Fatal("requires root in the disposable test environment")
 	}
 	pid1, err := os.ReadFile("/proc/1/comm")
