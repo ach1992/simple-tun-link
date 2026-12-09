@@ -302,7 +302,34 @@ if ! grep -q "manually select an accessible official signed Debian/Ubuntu mirror
 fi
 mv -- /tmp/stl-package-guest-apt-mirror-original "$mirror_apt"
 echo "APT_MIRROR_OUTAGE_GUIDED_RECOVERY_FIXTURE=PASS"
-bash /mnt/stl-install.sh prepare --backends native,wireguard --expected-missing wireguard-tools
+# A genuinely unavailable, separately configured repository must not
+# prevent preparation of a fully verified selected package plan. Use a
+# loopback port with no listener and an official keyring; no trust bypass.
+scope_key=/usr/share/keyrings/debian-archive-keyring.gpg
+if grep -qx "ID=ubuntu" /etc/os-release; then
+  scope_key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+fi
+broken=/etc/apt/sources.list.d/stl-e2e-unrelated-offline.list
+test ! -e "$broken" || fail existing_unrelated_fixture
+printf "deb [signed-by=%s] http://127.0.0.1:9/stl-e2e-unrelated stable main\n" "$scope_key" > "$broken"
+broken_digest=$(sha256sum -- "$broken")
+if LC_ALL=C apt-get -o Acquire::Retries=0 -o APT::Update::Error-Mode=any update > /tmp/stl-full-refresh.log 2>&1; then
+  fail full_apt_refresh_accepted_unreachable_source
+fi
+grep -Fq "127.0.0.1:9/stl-e2e-unrelated" /tmp/stl-full-refresh.log || fail full_refresh_missing_unrelated_diagnostic
+selected_plan=$(bash /mnt/stl-install.sh requirements --backends native,wireguard) || fail unrelated_source_prevented_signed_preview
+selected_digest=$(sed -n "s/^apt_install_sha256=//p" <<< "$selected_plan")
+[[ $selected_digest =~ ^[0-9a-f]{64}$ ]] || fail missing_scoped_plan_digest
+if ! bash /mnt/stl-install.sh prepare --backends native,wireguard \
+    --expected-missing wireguard-tools --expected-apt-plan-sha256 "$selected_digest" > /tmp/stl-selected-refresh.log 2>&1; then
+  cat /tmp/stl-selected-refresh.log >&2
+  fail unrelated_source_prevented_selected_refresh
+fi
+grep -Fq "Refreshing verified selected APT source files" /tmp/stl-selected-refresh.log ||
+  { cat /tmp/stl-selected-refresh.log >&2; fail native_source_scope_not_used; }
+[[ $(sha256sum -- "$broken") == "$broken_digest" ]] || fail unrelated_source_modified
+rm -- "$broken"
+echo "APT_UNRELATED_OFFLINE_REPOSITORY_SELECTED_REFRESH=PASS"
 dpkg-query -W -f="\${Status}" wireguard-tools | grep -qx "install ok installed" || fail wireguard_tools_not_installed
 after_bin=$(sha256sum /usr/local/bin/stl | awk "{print \$1}")
 after_record=$(sha256sum /usr/local/lib/simple-tun-link/install-record | awk "{print \$1}")

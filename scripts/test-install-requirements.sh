@@ -540,6 +540,77 @@ done
 unset -f apt-get apt_sources_must_be_authenticated apt_verify_distro_candidates package_installed
 printf 'APT_SIMULATION_SELECTIVE_CAPTURE_AND_FULL_DIAGNOSTICS=PASS\n'
 
+# Exercise the production native inventory collector without network/dpkg.
+# Distinct ambiguous unselected rows must not erase a valid selected mapping.
+source <(sed -n '/^apt_collect_index_targets() {/,/^}/p' "$installer")
+(
+  local_test_inventory() {
+    local -A index_map=() entry_map=() ambiguous_map=()
+    apt-get() {
+      [[ "${*: -1}" == indextargets ]] || return 91
+      printf '%s\n' \
+        'Description: https://official.invalid stable/main amd64 Packages' \
+        'Filename: /var/lib/apt/lists/official_dists_stable_main_binary-amd64_Packages.lz4' \
+        'Component: main' 'Architecture: amd64' 'Identifier: Packages' 'Target-Of: deb' \
+        'Sourcesentry: /etc/apt/sources.list.d/official.sources:1' '' \
+        'Description: https://unrelated.invalid stable/main amd64 Packages' \
+        'Filename: /var/lib/apt/lists/unrelated_a_main_binary-amd64_Packages' \
+        'Component: main' 'Architecture: amd64' 'Identifier: Packages' 'Target-Of: deb' '' \
+        'Description: https://unrelated.invalid stable/main amd64 Packages' \
+        'Filename: /var/lib/apt/lists/unrelated_b_main_binary-amd64_Packages' \
+        'Component: main' 'Architecture: amd64' 'Identifier: Packages' 'Target-Of: deb'
+    }
+    apt_collect_index_targets || fail 'native index inventory failed'
+    local selected='https://official.invalid stable/main amd64 Packages'
+    local unrelated='https://unrelated.invalid stable/main amd64 Packages'
+    [[ ${index_map[$selected]} == /var/lib/apt/lists/official_dists_stable_InRelease &&
+       ${entry_map[$selected]} == /etc/apt/sources.list.d/official.sources:1 &&
+       -z ${ambiguous_map[$selected]+present} &&
+       -n ${ambiguous_map[$unrelated]+present} ]] ||
+      fail 'selected and unrelated index identities were confused'
+  }
+  local_test_inventory
+)
+echo 'APT_SELECTED_INDEX_MAPPING_AND_UNRELATED_AMBIGUITY=PASS'
+
+# Test the scoped refresh coordinator independently of root filesystem and
+# package effects; the real signed APT guests exercise actual file selection.
+source <(sed -n '/^apt_refresh_prepared_plan() {/,/^}/p' "$installer")
+for mode in scoped_success unavailable selected_failure changed_plan changed_index changed_source; do
+  : > "$root/apt-scope-calls"
+  rc=0
+  (
+    apt_plan=wireguard-tools=1.2.3
+    apt_candidate_index_digest=before
+    scope_resolved=0
+    apt_selected_sources_digest() {
+      if [[ $mode == changed_source && $scope_resolved == 1 ]]; then printf 'changed\n'; else printf 'source\n'; fi
+    }
+    apt_refresh_selected_source_files() {
+      printf 'scoped\n' >> "$root/apt-scope-calls"
+      case $mode in unavailable) return 42 ;; selected_failure) return 1 ;; esac
+    }
+    apt_update_indexes() { printf 'full\n' >> "$root/apt-scope-calls"; }
+    apt_resolve_plan() {
+      scope_resolved=1
+      printf 'resolve\n' >> "$root/apt-scope-calls"
+      if [[ $mode == changed_plan ]]; then apt_plan=wireguard-tools=2.0; fi
+      if [[ $mode == changed_index ]]; then apt_candidate_index_digest=changed; fi
+      return 0
+    }
+    apt_refresh_prepared_plan "$apt_plan"
+  ) > "$root/apt-scope.out" 2> "$root/apt-scope.err" || rc=$?
+  calls=$(< "$root/apt-scope-calls")
+  case $mode in
+    scoped_success) [[ $rc == 0 && $calls == $'scoped\nresolve' ]] ;;
+    unavailable) [[ $rc == 0 && $calls == $'scoped\nfull\nresolve' ]] ;;
+    selected_failure) [[ $rc != 0 && $calls == scoped ]] ;;
+    changed_plan) [[ $rc != 0 && $calls == $'scoped\nresolve' ]] ;;
+    changed_index|changed_source) [[ $rc == 0 && $calls == $'scoped\nresolve\nfull\nresolve' ]] ;;
+  esac || fail "incorrect scoped-refresh recovery for $mode: status=$rc calls=$calls"
+done
+echo 'APT_SCOPED_REFRESH_PLAN_SOURCE_DRIFT_AND_FAILURE=PASS'
+
 # Package names are not the admission contract when an existing tool is
 # usable. Exercise the exact production helper, not a duplicate test policy;
 # nothing below runs APT or alters the host package database.
