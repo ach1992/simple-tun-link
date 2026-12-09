@@ -84,7 +84,8 @@ if [[ "${1:-}" != --inside && "${1:-}" != --nsroot ]]; then
       [[ -f "$lab/bin/shims/wg" && ! -L "$lab/bin/shims/wg" &&
          $(stat -c %u "$lab/bin/shims/wg") == $(id -u) &&
          ( $(head -n 2 "$lab/bin/shims/wg" | tail -n 1) == '"""Bounded test-only WG host-effect crash; rootless namespace only."""' ||
-           $(head -n 2 "$lab/bin/shims/wg" | tail -n 1) == '"""Disposable namespace-only foreign WG listener injection at Remove guard gate.' ) ]] || {
+           $(head -n 2 "$lab/bin/shims/wg" | tail -n 1) == '"""Disposable namespace-only foreign WG listener injection at Remove guard gate.' ||
+           $(sha256sum "$lab/bin/shims/wg" | cut -d' ' -f1) == $(sha256sum "$repo/scripts/e2e/wss-r4-partial-wg.py" | cut -d' ' -f1) ) ]] || {
            echo "foreign WG test executable; refusing to overwrite" >&2; exit 2;
          }
     fi
@@ -238,6 +239,17 @@ invoke(){
     exec /usr/local/bin/stl-lab -test.run ^TestWSSLabCLI$ -test.v=false
   ' _ "$lab/$side-state"
 }
+# Verify the actual private original without displaying its contents, and
+# prove that the saved-only verification did not rewrite either endpoint.
+verify_sender() {
+  local side=$1 phase=$2 reconcile=$3 confirm=$4 before
+  before=$(sha256sum "$lab/$side-state/state.json" | cut -d' ' -f1)
+  invoke "$side" link verify-handoff --backend wireguard-wss --stdin --confirm "$confirm" --json \
+    < "$lab/alpha-state/handoff/receiver.json" > "$lab/$side/sender-proof.json"
+  grep -m1 '^{' "$lab/$side/sender-proof.json" | jq -e --arg phase "$phase" --argjson reconcile "$reconcile" \
+    '.verification.phase==$phase and .verification.proof=="original_digest" and .verification.reconciliation_required==$reconcile' >/dev/null
+  [[ $(sha256sum "$lab/$side-state/state.json" | cut -d' ' -f1) == "$before" ]]
+}
 if [[ ${STL_WSS_R4_PARTIAL_WG_TEST:-} == key-port ]]; then
   echo "WSS R4: CRASH AFTER PARTIAL ORIGINAL KERNEL WG CONFIGURATION"
   id=lnk_0123456789abcdef0123456789abcdef
@@ -254,6 +266,17 @@ if [[ ${STL_WSS_R4_PARTIAL_WG_TEST:-} == key-port ]]; then
   if invoke alpha link ensure --stdin < "$lab/alpha/partial-retry.json" > "$lab/alpha/partial-retry-denied.log" 2>&1; then
     echo "FAIL: partial original crash allowed ordinary operation replay" >&2; exit 1;
   fi
+  # The creator died after publication and a partial kernel effect. The
+  # original bytes and reservation must survive; verification is read-only
+  # and Resume cannot replay an unresolved journal.
+  invoke alpha link preview-wss --stdin --json < "$lab/alpha-state/handoff/receiver.json" > "$lab/alpha/partial-preview.json"
+  confirm=$(grep -m1 '^{' "$lab/alpha/partial-preview.json" | jq -er .confirmation_sha256)
+  jq -e --arg digest "$confirm" '(.pending_senders|length)==1 and .pending_senders[0].handoff_sha256==$digest' "$lab/alpha-state/state.json" >/dev/null
+  verify_sender alpha pending true "$confirm"
+  if invoke alpha link resume-wss --stdin --confirm "$confirm" --json < "$lab/alpha-state/handoff/receiver.json" > "$lab/alpha/partial-resume-denied.json" 2>&1; then
+    echo "FAIL: original Resume replayed an unresolved host journal" >&2; exit 1
+  fi
+  verify_sender alpha pending true "$confirm"
   invoke alpha link reconcile-wss-original "$id" --confirm "$id"
   if ip netns exec alpha ip link show stlwg0123456789 >/dev/null 2>&1 ||
     ip netns exec alpha /usr/sbin/nft list table inet "$guard" >/dev/null 2>&1; then
@@ -264,6 +287,21 @@ if [[ ${STL_WSS_R4_PARTIAL_WG_TEST:-} == key-port ]]; then
     echo "FAIL: original partial journal was consumed twice" >&2; exit 1;
   fi
   echo "SUCCESS NONCE_TAGGED_ORIGINAL_PARTIAL_WG_CRASH_RECOVERY"
+  verify_sender alpha pending false "$confirm"
+  # End the one-shot fault before exercising the original reserved intent.
+  unset STL_WSS_R4_PARTIAL_WG_TEST
+  case "${STL_WSS_PAIRING_RETRY_MODE:-manual}" in
+    manual) invoke alpha link ensure --stdin < "$lab/alpha/partial-retry.json" ;;
+    handoff) invoke alpha link resume-wss --stdin --confirm "$confirm" --json < "$lab/alpha-state/handoff/receiver.json" ;;
+    *) echo "invalid disposable pairing retry mode" >&2; exit 2 ;;
+  esac
+  jq -e --arg digest "$confirm" '(.pending_senders//[]|length)==0 and (.wss_crash_operations//[]|length)==0 and (.links|length)==1 and .links[0].pairing_receipt.origin=="sender" and .links[0].pairing_receipt.handoff_sha256==$digest' "$lab/alpha-state/state.json" >/dev/null
+  verify_sender alpha committed false "$confirm"
+  before=$(sha256sum "$lab/alpha-state/state.json" | cut -d' ' -f1)
+  invoke alpha link resume-wss --stdin --confirm "$confirm" --json < "$lab/alpha-state/handoff/receiver.json" > "$lab/alpha/repeat-resume.json"
+  [[ $(sha256sum "$lab/alpha-state/state.json" | cut -d' ' -f1) == "$before" ]]
+  echo "SUCCESS ORIGINAL_WSS_SENDER_RECOVERY_AND_COMMITTED_REPEAT: ${STL_WSS_PAIRING_RETRY_MODE:-manual}"
+  invoke alpha link remove "$id" --confirm "$id"
   exit 0
 fi
 if [[ -n "${STL_WSS_R2_AMBIGUOUS_TEST:-}" ]]; then
@@ -729,6 +767,13 @@ test -f "$lab/alpha-state/handoff/receiver.json"
 invoke beta link preview-wss --stdin --json < "$lab/alpha-state/handoff/receiver.json" | tee "$lab/beta/preview.json"
 confirm=$(grep -m1 '^{' "$lab/beta/preview.json" | jq -r .confirmation_sha256)
 invoke beta link import-wss --stdin --confirm "$confirm" < "$lab/alpha-state/handoff/receiver.json"
+verify_sender alpha committed false "$confirm"
+before=$(sha256sum "$lab/beta-state/state.json" | cut -d' ' -f1)
+if invoke beta link verify-handoff --backend wireguard-wss --stdin --confirm "$confirm" --json < "$lab/alpha-state/handoff/receiver.json" > "$lab/beta/sender-denied.json" 2>&1; then
+  echo "FAIL: native recipient accepted sender verification" >&2; exit 1
+fi
+[[ $(sha256sum "$lab/beta-state/state.json" | cut -d' ' -f1) == "$before" ]]
+echo "SUCCESS ORIGINAL_WSS_COMMITTED_SENDER_AND_RECIPIENT_PROVENANCE"
 
 if [[ "${STL_WSS_PUBLIC_TLS_E2E:-}" == approved ]]; then
   # The same issued per-Link CA must verify under strict OpenSSL semantics,

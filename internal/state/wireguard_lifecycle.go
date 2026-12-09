@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/ach1992/simple-tun-link/internal/composition"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 )
 
@@ -92,6 +93,28 @@ func (s *Snapshot) DeleteRemovalReceipt(id domain.LinkID) bool {
 	return false
 }
 
+// ResourceClaims projects the existing canonical provider reservations.
+func (entry PendingSender) ResourceClaims() ([]domain.ResourceClaim, error) {
+	link := entry.Link
+	if err := link.Validate(); err != nil {
+		return nil, err
+	}
+	switch link.Backend {
+	case domain.BackendWireGuard:
+		if link.Encapsulation != domain.EncapUDP || link.WireGuard.ListenPort == 0 || link.WireGuard.PeerPort == 0 ||
+			!link.Underlay.Local.Is4() || !link.Underlay.Peer.Is4() {
+			return nil, fmt.Errorf("invalid WireGuard pending sender configuration")
+		}
+		return composition.WireGuardProviderClaims(link.ID, link.Addresses.Local, link.WireGuard)
+	case domain.BackendWireGuardWSS:
+		return requiredWSSCrashClaims(WSSCrashOperation{Intent: link, Operation: "ensure"})
+	case domain.BackendMASQUE:
+		return composition.MASQUEProviderClaims(link)
+	default:
+		return nil, fmt.Errorf("unsupported pending sender provider")
+	}
+}
+
 func validateWireGuardLifecycle(s Snapshot) error {
 	pending := make(map[domain.LinkID]bool, len(s.PendingSenders))
 	for _, entry := range s.PendingSenders {
@@ -99,10 +122,20 @@ func validateWireGuardLifecycle(s Snapshot) error {
 		if err := link.Validate(); err != nil {
 			return fmt.Errorf("invalid pending sender Link: %w", err)
 		}
-		if link.Backend != domain.BackendWireGuard || link.Encapsulation != domain.EncapUDP ||
-			link.WireGuard.ListenPort == 0 || link.WireGuard.PeerPort == 0 ||
-			!link.Underlay.Local.Is4() || !link.Underlay.Peer.Is4() {
-			return fmt.Errorf("invalid WireGuard pending sender configuration")
+		if _, err := entry.ResourceClaims(); err != nil {
+			return err
+		}
+		if op, found := s.FindWSSCrashOperation(link.ID); found && (op.Intent != link || op.HadCommittedLink || op.Operation != "ensure") {
+			return fmt.Errorf("pending sender conflicts with WSS journal")
+		}
+		if op, found := s.FindMASQUEOperation(link.ID); found && (op.Intent != link || op.HadCommittedLink || op.Operation != "ensure") {
+			return fmt.Errorf("pending sender conflicts with MASQUE journal")
+		}
+		if _, found := s.FindMASQUERemovalReceipt(link.ID); found {
+			return fmt.Errorf("pending sender conflicts with MASQUE retirement")
+		}
+		if _, found := s.FindSpoofRemovalReceipt(link.ID); found {
+			return fmt.Errorf("pending sender conflicts with Spoof retirement")
 		}
 		if len(entry.HandoffSHA256) != 64 {
 			return fmt.Errorf("invalid pending sender digest length")

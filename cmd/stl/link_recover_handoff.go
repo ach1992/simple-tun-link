@@ -23,12 +23,13 @@ import (
 )
 
 type handoffRecoveryResult struct {
-	SchemaVersion int            `json:"schema_version"`
-	Operation     string         `json:"operation"`
-	LinkID        domain.LinkID  `json:"link_id"`
-	Backend       domain.Backend `json:"backend"`
-	HandoffFile   string         `json:"handoff_file"`
-	Recovered     bool           `json:"recovered"`
+	SchemaVersion int                            `json:"schema_version"`
+	Operation     string                         `json:"operation"`
+	LinkID        domain.LinkID                  `json:"link_id"`
+	Backend       domain.Backend                 `json:"backend"`
+	HandoffFile   string                         `json:"handoff_file"`
+	Recovered     bool                           `json:"recovered"`
+	Verification  *app.SenderHandoffVerification `json:"verification,omitempty"`
 }
 
 // A hard crash during the atomic no-clobber handoff writer may leave a
@@ -172,6 +173,7 @@ func linkRecoverHandoffCommand(args []string, out, errOut io.Writer, opts *runti
 			"cannot load protected sender recovery runtime")
 	}
 	var kind domain.Backend
+	var verification *app.SenderHandoffVerification
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	err = withVerifiedHandoffTemporary(args[2], args[4], allowReservedMove, func(raw string, publish func() error) error {
@@ -207,7 +209,11 @@ func linkRecoverHandoffCommand(args []string, out, errOut io.Writer, opts *runti
 			}
 			secret := offer.RecipientCredential()
 			defer clear(secret)
-			return engine.RecoverIPsecSenderHandoff(ctx, link, digest, secret, keys, publish)
+			proof, err := engine.VerifyIPsecSenderHandoff(ctx, link, digest, secret, keys, publish)
+			if err == nil {
+				verification = &proof
+			}
+			return err
 		default:
 			return stlerr.New(stlerr.CodeUnsupported, op, string(id), "", "unsupported backend for protected handoff recovery")
 		}
@@ -228,13 +234,19 @@ func linkRecoverHandoffCommand(args []string, out, errOut io.Writer, opts *runti
 	}
 	if isJSON {
 		if err := json.NewEncoder(out).Encode(handoffRecoveryResult{SchemaVersion: jsonSchemaVersion,
-			Operation: op, LinkID: id, Backend: kind, HandoffFile: args[4], Recovered: true}); err != nil {
+			Operation: op, LinkID: id, Backend: kind, HandoffFile: args[4], Recovered: true, Verification: verification}); err != nil {
 			fmt.Fprintln(errOut, "SENSITIVE handoff may be recovered, but output is uncertain; inspect the private destination")
 			return 1
 		}
 		return 0
 	}
-	fmt.Fprintf(out, "Recovered exact original SENSITIVE %s sender handoff for Link %s into the private destination.\n", kind, id)
+	fmt.Fprintf(out, "Recovered protected SENSITIVE %s sender handoff for Link %s into the private destination.\n", kind, id)
+	if verification != nil {
+		fmt.Fprintf(out, "Saved sender verification: %s (%s).\n", verification.Phase, verification.Proof)
+		if verification.Phase == "committed" {
+			return 0
+		}
+	}
 	fmt.Fprintln(out, "Verify original peer delivery, then use the existing confirmed WireGuard Resume or staged IPsec Activate flow. No peer handshake, traffic, or host networking was changed.")
 	return 0
 }

@@ -544,6 +544,119 @@ func TestWSSCommittedRepairVacantPreservesOriginalOwnerAndRecreates(t *testing.T
 	}
 }
 
+type senderRecoveryTestKeys struct {
+	recoveryPublicKeyOnly
+	writes int
+}
+
+func (k *senderRecoveryTestKeys) EnsureRecipient(_ domain.LinkID, _ []byte, pub string) error {
+	if k.writes != 0 || pub != k.key {
+		return errors.New("unexpected key provisioning")
+	}
+	k.writes++
+	return nil
+}
+
+func TestWSSSenderReceiptSurvivesOriginalCompensation(t *testing.T) {
+	for _, mode := range []string{"handoff-resume", "manual-ensure"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			host := &crashWSSBackend{fakeBackend: newFakeBackend(), crashAfterHost: true}
+			e, store := crashWSSEngine(t, host)
+			e.kernelBootID = func() (string, error) { return testWSSBootBefore, nil }
+			host.store = store
+			link := journalTestLink(t)
+			peer := link
+			peer.Underlay.Local, peer.Underlay.Peer = link.Underlay.Peer, link.Underlay.Local
+			peer.Addresses.Local, peer.Addresses.Peer = link.Addresses.Peer, link.Addresses.Local
+			peer.WireGuard.LocalPublicKey, peer.WireGuard.PeerPublicKey = link.WireGuard.PeerPublicKey, link.WireGuard.LocalPublicKey
+			peer.WireGuard.ListenPort, peer.WireGuard.PeerPort = link.WireGuard.PeerPort, link.WireGuard.ListenPort
+			peer.WSS.Role, peer.WSS.ForwardUDPPort = "dial", 51822
+			digest := strings.Repeat("c", 64)
+			keys := &senderRecoveryTestKeys{recoveryPublicKeyOnly: recoveryPublicKeyOnly{key: link.WireGuard.LocalPublicKey}}
+			published, staged := 0, 0
+			creator := WithCarrierSenderHandoff(ctx, digest, func() error {
+				pending, ok := mustLoadCrashSnapshot(t, store).FindPendingSender(link.ID)
+				if !ok || pending.Link != link || pending.HandoffSHA256 != digest || host.applyCount != 0 || keys.writes != 1 || staged != 1 {
+					t.Fatal("handoff publication preceded original reservation or staging")
+				}
+				published++
+				return nil
+			})
+			causeCrash(t, func() {
+				_, _ = e.EnsureWithWSSCredential(creator, link, []byte("fixture"), keys, func() error { staged++; return nil })
+			})
+			offer := CarrierSenderHandoff{
+				Sender: link, Receiver: peer, Digest: digest, Keys: keys,
+				VerifyLocalPair: func(_ string, local, remote domain.Link, _ state.LinkRecord, _ map[string][]byte) error {
+					if local != link || remote != peer {
+						return errors.New("unexpected provider material identity")
+					}
+					return nil
+				},
+			}
+			before := mustLoadCrashSnapshot(t, store)
+			proof, err := e.VerifyCarrierSenderHandoff(ctx, offer)
+			if err != nil || proof != (SenderHandoffVerification{Phase: "pending", Proof: "original_digest", ReconciliationRequired: true}) {
+				t.Fatalf("incorrect interrupted sender proof: %+v, %v", proof, err)
+			}
+			if _, err := e.ResumeCarrierSenderHandoff(ctx, offer); err == nil || host.applyCount != 1 {
+				t.Fatal("unresolved original host effect was replayed")
+			}
+			if _, err := e.Ensure(ctx, link); err == nil || host.applyCount != 1 {
+				t.Fatal("manual Ensure replayed unresolved original host effect")
+			}
+			if !reflect.DeepEqual(before, mustLoadCrashSnapshot(t, store)) {
+				t.Fatal("verification or refused resume changed State")
+			}
+			if _, err := e.ReconcileWSSCrashOriginal(ctx, link.ID); err != nil {
+				t.Fatal(err)
+			}
+			proof, err = e.VerifyCarrierSenderHandoff(ctx, offer)
+			if err != nil || proof != (SenderHandoffVerification{Phase: "pending", Proof: "original_digest"}) {
+				t.Fatalf("compensation lost exact sender reservation: %+v, %v", proof, err)
+			}
+			if mode == "manual-ensure" {
+				if _, err := e.EnsureImported(ctx, link); err == nil {
+					t.Fatal("import used the manual reserved-sender path")
+				}
+				if _, err := e.EnsureWithWSSCredential(ctx, link, []byte("fixture"), keys, func() error { staged++; return nil }); err == nil || keys.writes != 1 || staged != 1 {
+					t.Fatal("reserved manual retry admitted new credential provisioning")
+				}
+				changed := link
+				changed.DisplayName += "-different"
+				if _, err := e.Ensure(ctx, changed); err == nil {
+					t.Fatal("manual Ensure accepted different reserved intent")
+				}
+				if _, err := e.Ensure(ctx, link); err != nil {
+					t.Fatalf("established manual retry rejected after proven original compensation: %v", err)
+				}
+			} else if _, err := e.ResumeCarrierSenderHandoff(ctx, offer); err != nil {
+				t.Fatal(err)
+			}
+			committed := mustLoadCrashSnapshot(t, store)
+			rec, ok := committed.Find(link.ID)
+			if !ok || rec.PairingReceipt != (state.PairingReceipt{Origin: "sender", HandoffSHA256: digest}) {
+				t.Fatal("successful resume lost original issuance receipt")
+			}
+			if _, pending := committed.FindPendingSender(link.ID); pending {
+				t.Fatal("successful resume retained pending reservation")
+			}
+			proof, err = e.VerifyCarrierSenderHandoff(ctx, offer)
+			if err != nil || proof != (SenderHandoffVerification{Phase: "committed", Proof: "original_digest"}) {
+				t.Fatalf("incorrect committed sender proof: %+v, %v", proof, err)
+			}
+			if _, err := e.ResumeCarrierSenderHandoff(ctx, offer); err != nil {
+				t.Fatal(err)
+			}
+			if host.applyCount != 2 || host.recoveryCount != 1 || keys.writes != 1 || staged != 1 || published != 1 ||
+				!reflect.DeepEqual(committed, mustLoadCrashSnapshot(t, store)) {
+				t.Fatal("committed resume changed original State, republished or repeated an effect")
+			}
+		})
+	}
+}
+
 // The actual rootless kernel/WSS E2E exercises original nft, staged kernel,
 // helper and Remove compensation. These isolated Engine tests additionally
 // assert durable State/receipt and foreign-drift rejection around every

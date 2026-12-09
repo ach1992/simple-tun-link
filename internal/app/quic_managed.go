@@ -199,6 +199,12 @@ func (e *Engine) prepareManagedQUIC(ctx context.Context, req backend.Request, pr
 		CertificateSHA256: expected.Credentials.CertificateSHA256, TrustCASHA256: expected.Credentials.TrustCASHA256, AuthorizationSHA256: expected.Credentials.AuthorizationSHA256, ObfuscationSHA256: expected.Credentials.ObfuscationSHA256, HelperConfigSHA256: expected.ConfigSHA256,
 		ExecutablePath: quic.DefaultExecutable, ExecutableSHA256: expected.Executable.SHA256, ExecutableDevice: expected.Executable.Device, ExecutableInode: expected.Executable.Inode,
 		Managed: &state.QUICManagedOperation{Version: 1, KernelBootID: boot, KernelBootSource: hostidentity.VerifiedHostBootSourceV1, Intent: req.Link, Operation: string(req.Operation), HadCommittedLink: committed, OriginalGeneration: prior.QUICGeneration, RetainedActivation: retainedIndex > 0, PriorPaused: prior.Paused}}
+	if sender, ok := carrierSender(ctx); ok && sender.create {
+		if committed || provision == nil || provision.publishHandoff == nil || !validSenderDigest(sender.digest) {
+			return nil, state.QUICCrashOperation{}, fmt.Errorf("invalid QUIC creator handoff transaction")
+		}
+		op.Managed.SenderHandoffSHA256 = sender.digest
+	}
 	if err := op.Validate(); err != nil {
 		return nil, state.QUICCrashOperation{}, err
 	}
@@ -313,7 +319,7 @@ func consumeManagedQUIC(s *state.Snapshot, expected state.QUICCrashOperation) er
 }
 
 func sameQUICRecord(a, b state.LinkRecord) bool {
-	return a.ProviderIdentity == b.ProviderIdentity && a.Desired == b.Desired && a.Paused == b.Paused && a.QUICGeneration == b.QUICGeneration && slices.Equal(a.OwnedResources, b.OwnedResources)
+	return a.PairingReceipt == b.PairingReceipt && a.ProviderIdentity == b.ProviderIdentity && a.Desired == b.Desired && a.Paused == b.Paused && a.QUICGeneration == b.QUICGeneration && slices.Equal(a.OwnedResources, b.OwnedResources)
 }
 
 func quicPublished(s state.Snapshot, req backend.Request, resources []domain.ResourceClaim, generation state.QUICGeneration, prior state.LinkRecord, termination string) bool {

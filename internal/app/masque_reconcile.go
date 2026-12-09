@@ -100,6 +100,7 @@ func (e *Engine) ReconcileMASQUE(ctx context.Context, id domain.LinkID) (result 
 		}
 		switch {
 		case pending.Operation == "ensure" && !pending.HadCommittedLink:
+			snapshot.DeletePendingSender(id)
 			result.Recovery = "abandoned_uncommitted"
 			purpose = "abandoned"
 			snapshot.MASQUERemovalReceipts = append(snapshot.MASQUERemovalReceipts, state.MASQUERemovalReceipt{

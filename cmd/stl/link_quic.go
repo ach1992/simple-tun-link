@@ -492,12 +492,12 @@ func linkQUICCommand(args []string, in io.Reader, out, errOut io.Writer, options
 				return quicCommandError(operation, jsonOut, offer.Receiver.ID, stlerr.CodeInvalid, "invalid receiver protected material", out, errOut)
 			}
 			defer bundle.Clear()
-			result, err = engine.EnsureWithQUICCredentialAdmitted(ctx, offer.Receiver, secret, keys, bundle, nil,
+			result, err = engine.EnsureWithQUICCredentialAdmitted(app.WithCarrierRecipient(ctx), offer.Receiver, secret, keys, bundle, nil,
 				lockedImportReceiverAdmission(options))
 		} else {
 			// Resume uses the EXACT sender-oriented Link from the original
 			// handoff and previously staged credentials; never generate keys.
-			result, err = engine.Ensure(ctx, offer.Sender)
+			result, err = engine.ResumeCarrierSenderHandoff(ctx, app.CarrierSenderHandoff{Sender: offer.Sender, Receiver: offer.Receiver, Digest: setupLinkConfirmation(string(raw)), Keys: keys, PeerMaterial: offer.ReceiverTLS})
 		}
 		if err != nil {
 			return quicActivationFailure(operation, jsonOut, offer.Sender.ID, result, err,
@@ -592,13 +592,15 @@ func createQUIC(in io.Reader, output string, out, errOut io.Writer, jsonOut bool
 	defer cancel()
 	secret := []byte(local.SecretWireValue())
 	defer clear(secret)
-	result, err := engine.EnsureWithQUICCredential(ctx, sender, secret, keys, own, func() error {
+	publishHandoff := func() error {
 		publish := writeSensitiveHandoff
 		if options.writeHandoff != nil {
 			publish = options.writeHandoff
 		}
 		return publish(output, append(encoded, '\n'))
-	})
+	}
+	ctx = app.WithCarrierSenderHandoff(ctx, setupLinkConfirmation(string(encoded)), publishHandoff)
+	result, err := engine.EnsureWithQUICCredential(ctx, sender, secret, keys, own, publishHandoff)
 	if err != nil {
 		return quicActivationFailure(operation, jsonOut, id, result, err,
 			"QUIC activation unconfirmed; preserve the original handoff, protected material and journal; inspect State before recovery", out, errOut)

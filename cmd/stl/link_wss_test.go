@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -132,6 +136,167 @@ func TestWSSActivationErrorRetainsTypedEvidenceWithoutLeakingCause(t *testing.T)
 				output.Outcome != "unconfirmed" || !output.ReconciliationRequired ||
 				output.PartialResult == nil || output.PartialResult.LinkID != id {
 				t.Fatalf("missing safe field-recovery evidence: %#v", output)
+			}
+		})
+	}
+}
+
+func TestVerifyOriginalWSSPendingSender(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	r := testWSSCreateRequest()
+	local, pub, err := wg.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Zeroize()
+	peer, peerPub, err := wg.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Zeroize()
+	sender, receiver, err := makeWSSPair(r, r.LinkID, pub, peerPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, client, err := wss.GeneratePair(r.LinkID, "198.51.100.21")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Clear()
+	defer client.Clear()
+	keys, err := wg.NewKeyStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.PutRecipient(sender.ID, []byte(local.SecretWireValue()), pub); err != nil {
+		t.Fatal(err)
+	}
+	if err := wss.Stage(root, sender, server); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(wssOffer{SchemaVersion: 1, Sender: sender, Receiver: receiver, ReceiverWGKey: peer.SecretWireValue(), ReceiverTLS: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(raw)
+	digest := setupLinkConfirmation(string(raw))
+	if err := state.NewFileStore(root).Update(context.Background(), func(s *state.Snapshot) error {
+		s.PendingSenders = append(s.PendingSenders, state.PendingSender{Link: sender, HandoffSHA256: digest})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &runtimeOptions{stateRoot: root}
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{{string(raw), true}, {string(raw) + " ", false}} {
+		rc, out, _ := creatorRun([]string{"link", "verify-handoff", "--backend", "wireguard-wss", "--stdin", "--confirm", setupLinkConfirmation(tc.raw), "--json"}, tc.raw, opts)
+		if (rc == 0) != tc.want || (tc.want && (!strings.Contains(out, "original_digest") || !strings.Contains(out, "pending"))) || strings.Contains(out, peer.SecretWireValue()) {
+			t.Fatalf("incorrect pending sender verification: rc=%d want=%v", rc, tc.want)
+		}
+	}
+	after, err := os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("verification changed State")
+	}
+	if got, err := keys.LocalPublicIdentity(sender.ID); err != nil || got != pub {
+		t.Fatal("verification changed credential")
+	}
+	// Model a completed creator whose response was lost. Use real protected
+	// keys and recorded WSS file fingerprints; no network setup in this unit test.
+	restrictions := filepath.Join(root, "credentials", "wss", string(sender.ID), "restrictions.yaml")
+	if err := wss.WritePrivateNoReplace(restrictions, []byte("fixture-only-original-policy\n")); err != nil {
+		t.Fatal(err)
+	}
+	files, err := wss.CaptureFileIdentity(root, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuned := sender
+	tuned.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
+	store := state.NewFileStore(root)
+	if err := store.Update(context.Background(), func(s *state.Snapshot) error {
+		s.DeletePendingSender(sender.ID)
+		s.Upsert(state.LinkRecord{Desired: tuned, WSSFiles: files, WSSOrigin: strings.Repeat("a", 32),
+			PairingReceipt: state.PairingReceipt{Origin: "sender", HandoffSHA256: digest}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err = os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, out, _ := creatorRun([]string{"link", "verify-handoff", "--backend", "wireguard-wss", "--stdin", "--confirm", digest, "--json"}, string(raw), opts)
+	var verified handoffVerificationResult
+	if rc != 0 || json.Unmarshal([]byte(out), &verified) != nil || verified.LinkID != sender.ID ||
+		verified.Verification != (app.SenderHandoffVerification{Phase: "committed", Proof: "original_digest"}) || strings.Contains(out, peer.SecretWireValue()) {
+		t.Fatal("incorrect committed original verification")
+	}
+	after, err = os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("committed verification rewrote State")
+	}
+	for _, tc := range []struct {
+		name      string
+		receipt   state.PairingReceipt
+		wantProof string
+	}{
+		{"historical", state.PairingReceipt{}, "legacy_credential_intent"},
+		{"recipient", state.PairingReceipt{Origin: "recipient"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Independently model a historical or imported Link; never
+			// rewrite an immutable receipt in an existing State.
+			root := filepath.Join(t.TempDir(), "state")
+			keys, err := wg.NewKeyStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := keys.PutRecipient(sender.ID, []byte(local.SecretWireValue()), pub); err != nil {
+				t.Fatal(err)
+			}
+			if err := wss.Stage(root, sender, server); err != nil {
+				t.Fatal(err)
+			}
+			if err := wss.WritePrivateNoReplace(filepath.Join(root, "credentials", "wss", string(sender.ID), "restrictions.yaml"), []byte("fixture-only-original-policy\n")); err != nil {
+				t.Fatal(err)
+			}
+			files, err := wss.CaptureFileIdentity(root, sender)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := state.NewFileStore(root).Update(context.Background(), func(s *state.Snapshot) error {
+				s.Upsert(state.LinkRecord{Desired: tuned, WSSFiles: files, WSSOrigin: strings.Repeat("a", 32), PairingReceipt: tc.receipt})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			opts := &runtimeOptions{stateRoot: root}
+			before, err := os.ReadFile(filepath.Join(root, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc, out, _ := creatorRun([]string{"link", "verify-handoff", "--backend", "wireguard-wss", "--stdin", "--confirm", digest, "--json"}, string(raw), opts)
+			if tc.wantProof == "" {
+				if rc == 0 {
+					t.Fatal("recipient receipt was accepted as sender")
+				}
+			} else {
+				var got handoffVerificationResult
+				if rc != 0 || json.Unmarshal([]byte(out), &got) != nil ||
+					got.Verification != (app.SenderHandoffVerification{Phase: "committed", Proof: tc.wantProof}) {
+					t.Fatal("historical material equivalence did not retain its weaker proof")
+				}
+			}
+			after, err := os.ReadFile(filepath.Join(root, "state.json"))
+			if err != nil || !bytes.Equal(before, after) || strings.Contains(out, peer.SecretWireValue()) {
+				t.Fatal("provenance verification mutated State or exposed private material")
 			}
 		})
 	}
