@@ -248,12 +248,12 @@ func observeManagedProcess(ctx context.Context, s unitSpec, v map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyManagedUnitProperties(again, s, true); err != nil {
-		return nil, err
-	}
 	if again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] ||
 		again["UnsetEnvironment"] != v["UnsetEnvironment"] {
 		return nil, fmt.Errorf("managed QUIC invocation changed during inspection")
+	}
+	if err := verifyManagedUnitProperties(again, s, true); err != nil {
+		return nil, err
 	}
 	second, err := observeProcessEnvironment(pid, s, again, true)
 	if err != nil || first != second || pin.alive() != nil {

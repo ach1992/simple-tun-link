@@ -141,6 +141,9 @@ func (h *Host) DiagnoseSession(ctx context.Context, link domain.Link) (masquebac
 	}
 	if active {
 		observed, err := h.Inspect(ctx, link)
+		if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+			return out, err
+		}
 		if err != nil || !observed.UnitOwned || !observed.UnitActive || observed.InvocationID != props["InvocationID"] {
 			return out, errors.New("MASQUE original active invocation changed during session observation")
 		}

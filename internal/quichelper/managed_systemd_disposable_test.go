@@ -102,6 +102,12 @@ func TestQUICHelperDisposableSystemdManaged(t *testing.T) {
 		}
 	}
 	checkJournal(first)
+	t.Run("definition_reload_reconciliation", func(t *testing.T) {
+		verifyDisposableReloadReconciliation(t, ctx, spec, first.Process, func(c context.Context) (*processPin, error) {
+			obs, err := inspectManagedUnit(c, spec)
+			return obs.Process, err
+		})
+	})
 	limitRaw, err := managerCommand(ctx, "systemctl", "--system", "show", spec.Name, "--property=StartLimitIntervalUSec,StartLimitBurst", "--no-pager", "--all")
 	if err != nil {
 		t.Fatalf("fixture start-limit readback failed: %v", err)

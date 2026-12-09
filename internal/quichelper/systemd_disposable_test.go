@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,6 +82,12 @@ func TestQUICHelperDisposableSystemdOriginal(t *testing.T) {
 	if err := verifyUnitProperties(values, spec); err != nil {
 		t.Fatalf("production verifier rejected actual systemd properties: %v", err)
 	}
+
+	t.Run("definition_reload_reconciliation", func(t *testing.T) {
+		verifyDisposableReloadReconciliation(t, ctx, spec, pin, func(c context.Context) (*processPin, error) {
+			return host.observe(c, spec)
+		})
+	})
 
 	// An existing exact-looking unit is not vacancy or a second original
 	// start. Rejection must leave the first process and invocation intact.
@@ -482,4 +489,144 @@ func disposeOriginalProcess(t *testing.T, pin *processPin) {
 		}
 	}
 	t.Error("original bounded fixture exit was not confirmed; no other process was signaled")
+}
+
+// This test helper is called only by the guarded hosted PID1 fixtures. It
+// uses an unrelated, never-started oneshot, not a real Link or helper. The
+// explicit daemon-reload is TEST administration after removing the fixture;
+// it is not part of the production observer or an automatic recovery path.
+func verifyDisposableReloadReconciliation(t *testing.T, ctx context.Context, spec unitSpec, retained *processPin, observe func(context.Context) (*processPin, error)) {
+	t.Helper()
+	expect := os.Getenv("STL_QUIC_EXPECT_RELOAD_FLAG")
+	if expect != "yes" && expect != "no" {
+		t.Fatal("hosted reload capability expectation missing")
+	}
+	if retained == nil || retained.alive() != nil {
+		t.Fatal("original fixture process unavailable")
+	}
+	baseline, err := queryUnit(ctx, spec.Name)
+	if err != nil || baseline["NeedDaemonReload"] != "no" {
+		t.Fatal("fixture manager not initially reconciled", err)
+	}
+	name := "stl-disposable-reload-" + strings.TrimSuffix(spec.Name, ".service") + ".service"
+	path := filepath.Join("/run/systemd/system", name)
+	link := filepath.Join("/run/systemd/system/multi-user.target.wants", name)
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatal("refusing existing fixture enablement")
+	}
+	const content = "[Unit]\nDescription=Disposable unrelated freshness probe\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n[Install]\nWantedBy=multi-user.target\n"
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal("refusing existing fixture unit", err)
+	}
+	info, statErr := f.Stat()
+	_, writeErr := f.WriteString(content)
+	closeErr := f.Close()
+	if statErr != nil || writeErr != nil || closeErr != nil {
+		// Publication failed before enabling the unit. Remove only the
+		// original just-created inode if it is still independently present.
+		if current, err := os.Lstat(path); statErr == nil && err == nil && os.SameFile(info, current) {
+			if err := os.Remove(path); err != nil {
+				t.Error("incomplete fixture cleanup failed", err)
+			}
+		}
+		t.Fatal("fixture publication failed")
+	}
+	cleaned := false
+	cleanup := func() {
+		if cleaned {
+			return
+		}
+		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		current, e := os.Lstat(path)
+		raw, readErr := os.ReadFile(path)
+		if e != nil || !os.SameFile(info, current) || readErr != nil || string(raw) != content {
+			t.Error("test fixture identity changed; no cleanup dispatch")
+			return
+		}
+		if target, e := os.Readlink(link); e == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(link), target)
+			}
+			if filepath.Clean(target) != path {
+				t.Error("test fixture enablement changed; no cleanup dispatch")
+				return
+			}
+			if _, e = managerCommand(c, "systemctl", "--system", "disable", "--runtime", "--no-reload", name); e != nil {
+				t.Error("test fixture disable failed", e)
+				return
+			}
+		} else if !os.IsNotExist(e) {
+			t.Error("test fixture enablement unverified")
+			return
+		}
+		if e := os.Remove(path); e != nil {
+			t.Error("test fixture removal failed", e)
+			return
+		}
+		if _, e := managerCommand(c, "systemctl", "--system", "daemon-reload"); e != nil {
+			t.Error("explicit disposable test reconciliation failed", e)
+			return
+		}
+		if _, e := os.Lstat(link); !os.IsNotExist(e) {
+			t.Error("test fixture enablement retained")
+			return
+		}
+		cleaned = true
+	}
+	defer cleanup()
+	if _, err := managerCommand(ctx, "systemctl", "--system", "enable", "--runtime", "--no-reload", name); err != nil {
+		t.Fatal("unrelated fixture enable failed", err)
+	}
+	current, err := queryUnit(ctx, spec.Name)
+	if err != nil || current["NeedDaemonReload"] != expect {
+		t.Fatalf("real manager reload flag differs from runner evidence: got %q want %q err=%v", current["NeedDaemonReload"], expect, err)
+	}
+	for _, key := range []string{"MainPID", "InvocationID", "ExecMainStartTimestampMonotonic", "Description", "FragmentPath", "SourcePath", "DropInPaths", "ExecStart", "ExecStartEx"} {
+		if current[key] != baseline[key] {
+			t.Fatal("unrelated unit change altered selected fixture:", key)
+		}
+	}
+	p, err := observe(ctx)
+	if expect == "yes" {
+		if p != nil {
+			_ = p.Close()
+		}
+		if p != nil || !errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+			t.Fatal("pending freshness did not retain read-only refusal", err)
+		}
+	} else {
+		if p == nil || err != nil {
+			if p != nil {
+				_ = p.Close()
+			}
+			t.Fatal("unaffected legacy observation failed", err)
+		}
+		same := p.Observation == retained.Observation
+		_ = p.Close()
+		if !same {
+			t.Fatal("unaffected legacy process changed")
+		}
+	}
+	after, err := queryUnit(ctx, spec.Name)
+	if err != nil || after["NeedDaemonReload"] != expect || retained.alive() != nil {
+		t.Fatal("observation mutated the manager or original process", err)
+	}
+	cleanup()
+	if !cleaned {
+		t.Fatal("disposable reconciliation incomplete")
+	}
+	p, err = observe(ctx)
+	if p == nil || err != nil {
+		if p != nil {
+			_ = p.Close()
+		}
+		t.Fatal("reconciled original fixture not independently verified", err)
+	}
+	defer p.Close()
+	if p.Observation != retained.Observation || retained.alive() != nil {
+		t.Fatal("explicit reconciliation did not preserve original invocation")
+	}
+	t.Logf("NATIVE_QUIC_DEFINITION_RELOAD_RECONCILIATION=PASS flag=%s", expect)
 }

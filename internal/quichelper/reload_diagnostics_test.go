@@ -1,6 +1,7 @@
 package quichelper
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -66,5 +67,47 @@ func TestReloadDiagnosticPreservesMachineCodeAndUncertainEffects(t *testing.T) {
 			errors.Is(err, core.ErrIndeterminateHostEffect) != changed {
 			t.Fatalf("incorrect diagnostic/effect evidence: %+v", public)
 		}
+	}
+}
+
+func TestOriginalReloadDiagnosticRetainsAttemptAndRedactsCause(t *testing.T) {
+	for _, stage := range []string{"preflight", "first-observation", "post-receipt"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newOriginFixture(t)
+			const secret = "PRIVATE-CAUSE-MUST-NOT-LEAK"
+			cause := errors.Join(systemdunit.ErrDefinitionReloadUnverified, errors.New(secret))
+			if stage == "preflight" {
+				prior := f.ops.preflight
+				f.ops.preflight = func(c context.Context, s unitSpec) (hostIdentity, error) {
+					h, _ := prior(c, s)
+					return h, cause
+				}
+			} else {
+				prior := f.ops.observe
+				calls := 0
+				f.ops.observe = func(c context.Context, s unitSpec) (*processPin, error) {
+					calls++
+					if stage == "first-observation" || calls == 2 {
+						return nil, cause
+					}
+					return prior(c, s)
+				}
+			}
+			_, err := startAdmitted(context.Background(), f.root, f.plan, f.op, f.ops)
+			if !errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) || strings.Contains(err.Error(), secret) {
+				t.Fatal("missing or unsafe freshness diagnostic", err)
+			}
+			wantAttempt := stage != "preflight"
+			if markerExists(t, f, false) != wantAttempt || markerExists(t, f, true) != (stage == "post-receipt") {
+				t.Fatal("freshness failure changed durable quarantine evidence")
+			}
+			if wantAttempt {
+				if _, err := startAdmitted(context.Background(), f.root, f.plan, f.op, f.ops); err == nil || f.starts != 1 {
+					t.Fatal("original attempt was replayed")
+				}
+			} else if f.starts != 0 {
+				t.Fatal("preflight failure dispatched a start")
+			}
+		})
 	}
 }
