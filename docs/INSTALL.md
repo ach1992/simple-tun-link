@@ -227,19 +227,21 @@ plans use the SHA256 of the **exact full package=version list** so OS argv
 limits cannot truncate the authorization. No extra packages, upgrades,
 removals or foreign repositories are silently approved.
 When a PREPARE operation already has a complete verified dependency plan,
-STL uses native APT index-to-source metadata where available to refresh the
-configured source files that supply the selected packages, rather than
-requiring separately configured unrelated repositories to be reachable.
-It copies the complete selected files into temporary operation-local
-configuration, verifies that native APT sees every selected index there,
-and keeps the native list locks and unrelated cached indexes. It then
-re-resolves the exact package plan and signed index identities using the
-original configuration. No original source file is rewritten. Unsupported
-or changed source metadata falls back to the normal complete authenticated
-refresh; a genuine selected-source refresh failure still stops preparation.
-A source file containing both selected and unrelated entries is retained
-whole, and fresh installation without an index-derived plan still requires
-the normal initial refresh. Explicit trust-bypass sources remain rejected.
+STL uses native APT index-to-source metadata where available to refresh
+the configured source records that supply the selected packages, rather
+than requiring unrelated repositories to be reachable. It snapshots
+complete selected files, checks native APT's source-record associations,
+and preserves complete one-line or Deb822 records, including options and
+multiline keys. Native APT must identify all selected signed indexes in
+the temporary scope. Native list locks and unrelated cached indexes are
+retained. STL then re-resolves the exact plan, signed index and source
+identities using the original configuration. No original source file is
+rewritten. Unavailable record metadata or ambiguous record syntax falls
+back to the qualified whole-file scope or normal complete authenticated
+refresh. A genuine selected-source refresh failure still stops preparation.
+Multiple suites, URIs or components within one selected Deb822 record are
+retained together. Fresh installation without an index-derived plan still
+requires the normal initial refresh. Explicit trust-bypass sources remain rejected.
 STL uses an available distribution archive verifier: existing gpgv retains its signature-status checks, while sqv supports hosts such as Debian 13 without gpgv. Both verify against the official distribution keyring; missing co-signers are harmless only when a valid official signature remains, and invalid co-signatures still fail. The selected package source and APT's own authentication remain required. STL never retries a failed signature using another verifier. Only if neither verifier is usable does it report **distro_signature_verifier_missing**; restore the distribution-supported verifier through authenticated APT or verified offline media.
 Official GitHub release-list and exact-tag lookups use a cancellable 30-second default deadline. For slow networks, set `STL_RELEASE_LOOKUP_TIMEOUT=2m` in the STL process environment (or `0` to remove the outer deadline while retaining signal cancellation). The trusted HTTPS origin and release identity checks are unchanged.
 For slow asset transfers, set the optional `STL_DOWNLOAD_TIMEOUT_SECONDS` to

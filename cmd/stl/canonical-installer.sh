@@ -1182,8 +1182,10 @@ apt_collect_index_targets() {
 apt_verify_distro_candidates() {
   local anchor keyring_package release pkg_version pkg version policy_line selected=0
   local source candidate=0 matches policy verifier origin source_entry source_file
-  local -A index_map=() release_verified=() entry_map=() ambiguous_map=() selected_files=()
+  local -A index_map=() release_verified=() entry_map=() ambiguous_map=() selected_files=() selected_entries=()
   apt_selected_source_files=()
+  apt_selected_source_entries=()
+  apt_selected_index_source_rows=()
   apt_selected_index_rows=()
   apt_source_scope_available=1
   apt_candidate_index_digest=
@@ -1236,9 +1238,14 @@ apt_verify_distro_candidates() {
         # Optional scope discovery. Unsupported metadata or layout leaves
         # the existing authenticated complete-refresh path available.
         if [[ $source_entry =~ ^/etc/apt/(sources[.]list|sources[.]list[.]d/[A-Za-z0-9_.-]+[.](list|sources)):[1-9][0-9]*$ ]]; then
+          apt_selected_index_source_rows+=("$source"$'\t'"$source_entry")
           if [[ -z ${selected_files[$source_file]+present} ]]; then
             selected_files["$source_file"]=1
             apt_selected_source_files+=("$source_file")
+          fi
+          if [[ -z ${selected_entries[$source_entry]+present} ]]; then
+            selected_entries["$source_entry"]=1
+            apt_selected_source_entries+=("$source_entry")
           fi
         else
           apt_source_scope_available=0
@@ -1502,19 +1509,155 @@ apt_selected_sources_digest() {
     [[ $hash =~ ^[0-9a-f]{64}$ ]] || return 1
     hashes+=("$file"$'\t'"$hash")
   done
-  printf '%s\0' "${hashes[@]}" | LC_ALL=C sort -z | sha256sum | cut -d' ' -f1
+  # The association is from the original native inventory. Snapshot paths
+  # are normalized by the separate whole-file scope proof below.
+  printf '%s\0' "${hashes[@]}" "${apt_selected_index_source_rows[@]}" | LC_ALL=C sort -zu | sha256sum | cut -d' ' -f1
 }
 
-# Refresh the configured files backing a verified plan, using APT itself
-# to prove that all selected indexes are represented in the scope. Keep
-# native list locks and disable cleanup of unrelated cached indexes.
-# Return 42 only when scope discovery is unavailable BEFORE refresh.
-# An actual selected-source refresh failure retains the normal error.
+# APT identifies a one-line .list entry by its physical line number and
+# a deb822 .sources entry by its (non-comment) paragraph number. Preserve
+# complete records, including options and multiline Signed-By values.
+# Unknown syntax/positions only disable record selection; the caller can
+# still use complete selected source files. Never rewrite the original.
+apt_copy_selected_source_records() {
+  local input=$1 output=$2 format=$3
+  shift 3
+  (( $# > 0 )) || return 1
+  local positions="$*"
+  LC_ALL=C awk -v positions="$positions" -v format="$format" '
+    BEGIN {
+      if (format != "list" && format != "deb822") exit 1
+      n=split(positions, ids, " ")
+      for (i=1;i<=n;i++) {
+        if (ids[i] !~ /^[1-9][0-9]*$/) { invalid=1; exit 1 }
+        wanted[ids[i]]=1
+      }
+    }
+    function emit_paragraph() {
+      if (content) {
+        record++
+        if (record in wanted) {
+          if (emitted++) printf "\n"
+          printf "%s", paragraph
+          seen[record]=1
+        }
+      }
+      content=0
+      paragraph=""
+    }
+    format=="list" {
+      if (NR in wanted) {
+        if ($0 !~ /^[ \t]*deb[ \t]+/) { invalid=1; exit 1 }
+        print
+        seen[NR]=1
+      }
+      next
+    }
+    # A real empty line (including CRLF) ends a deb822 paragraph.
+    # Whitespace-only continuations are ambiguous across parsers; do
+    # not reinterpret them. Inline PGP keys use an indented dot.
+    /^\r?$/ { emit_paragraph(); next }
+    /^[ \t]+\r?$/ { invalid=1; exit 1 }
+    {
+      paragraph=paragraph $0 "\n"
+      if ($0 !~ /^#/) content=1
+    }
+    END {
+      if (invalid) exit 1
+      if (format=="deb822") emit_paragraph()
+      for (id in wanted) if (!(id in seen)) exit 1
+    }
+  ' "$input" > "$output"
+}
+
+# Copy only native-identified source records from the protected snapshot.
+# Do not split multiple suites/URIs/components inside a deb822 paragraph.
+apt_create_source_record_scope() {
+  local original=$1 scoped=$2 file src dst format entry
+  local -a positions=()
+  local -A all_entries=()
+  [[ ${#apt_selected_source_entries[@]} -gt 0 ]] || return 1
+  mkdir -m 0700 -- "$scoped" "$scoped/parts" || return 1
+  : > "$scoped/sources.list" || return 1
+  for entry in "${apt_selected_source_entries[@]}"; do
+    all_entries["$entry"]=1
+  done
+  for file in "${apt_selected_source_files[@]}"; do
+    if [[ $file == /etc/apt/sources.list ]]; then
+      src=$original/sources.list
+      dst=$scoped/sources.list
+      format=list
+    else
+      src=$original/parts/${file##*/}
+      dst=$scoped/parts/${file##*/}
+      case "$file" in *.sources) format=deb822 ;; *) format=list ;; esac
+    fi
+    positions=()
+    for entry in "${!all_entries[@]}"; do
+      [[ ${entry%:*} != "$file" ]] || positions+=("${entry##*:}")
+    done
+    apt_copy_selected_source_records "$src" "$dst" "$format" "${positions[@]}" || return 1
+  done
+}
+
+# Skip the optional narrowed refresh when it would be the exact original
+# source configuration. No extra tool or package dependency.
+apt_record_scope_differs() {
+  local original=$1 scoped=$2 file relative
+  for file in "${apt_selected_source_files[@]}"; do
+    if [[ $file == /etc/apt/sources.list ]]; then
+      relative=sources.list
+    else
+      relative=parts/${file##*/}
+    fi
+    cmp -s -- "$original/$relative" "$scoped/$relative" || return 0
+  done
+  return 1
+}
+
+# Native APT must independently identify every selected signed index in
+# the candidate temporary scope. Reinitialize the maps for each attempt.
+apt_scope_covers_selected_indexes() {
+  local original=$1 row description release source_entry relative expected
+  shift
+  local -A index_map=() entry_map=() ambiguous_map=()
+  apt_collect_index_targets "$@" || return 1
+  for row in "${apt_selected_index_rows[@]}"; do
+    description=${row%$'\t'*}
+    release=${row##*$'\t'}
+    [[ -n ${index_map[$description]+present} &&
+       -z ${ambiguous_map[$description]+present} &&
+       ${index_map[$description]} == "$release" ]] || return 1
+  done
+  if [[ -n $original ]]; then
+    for row in "${apt_selected_index_source_rows[@]}"; do
+      description=${row%$'\t'*}
+      source_entry=${row##*$'\t'}
+      if [[ $source_entry == /etc/apt/sources.list:* ]]; then
+        relative=sources.list:${source_entry##*:}
+      else
+        relative=parts/${source_entry##*/}
+      fi
+      expected=$original/$relative
+      [[ ${entry_map[$description]:-} == "$expected" ]] || return 1
+    done
+  fi
+}
+
+# Refresh a verified plan with native APT. Record filtering is an optional
+# refinement of the already qualified whole-file scope. Before dispatch,
+# validate the exact full source snapshot, copied records, and native
+# selected index coverage. Keep native locks and unrelated cached lists.
+# Return 42 only when no safe useful scope can be established BEFORE
+# refresh; never turn a real selected-source refresh failure into success.
 apt_refresh_selected_source_files() {
   (
-    local expected_sources=$1 config file other=0 dir dest row description release
-    local -a options=()
-    local -A chosen=() index_map=() entry_map=() ambiguous_map=()
+    local expected_sources=$1 config file other=0 dir original scoped dest
+    local -a options=() record_options=() common_options=(
+      -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+      -o APT::Get::List-Cleanup=false
+    )
+    local -A chosen=()
     config=$(LC_ALL=C apt-config shell STL_LIST Dir::Etc::sourcelist/f STL_PARTS Dir::Etc::sourceparts/d STL_LISTS Dir::State::lists/d) || exit 42
     # Compare native configuration as data, never execute it.
     [[ $config == $'STL_LIST=\x27/etc/apt/sources.list\x27\nSTL_PARTS=\x27/etc/apt/sources.list.d/\x27\nSTL_LISTS=\x27/var/lib/apt/lists/\x27' ]] || exit 42
@@ -1523,37 +1666,43 @@ apt_refresh_selected_source_files() {
       [[ -f $file ]] || continue
       [[ -n ${chosen[$file]+present} ]] || other=1
     done
-    (( other == 1 )) || exit 42
     dir=$(/usr/bin/mktemp -d /tmp/stl-apt-sources.XXXXXXXX) || exit 42
     trap 'rm -rf -- "$dir"' EXIT
-    mkdir -m 0700 -- "$dir/parts" || exit 42
-    : > "$dir/sources.list" || exit 42
+    original=$dir/original
+    scoped=$dir/records
+    mkdir -m 0700 -- "$original" "$original/parts" || exit 42
+    : > "$original/sources.list" || exit 42
     for file in "${apt_selected_source_files[@]}"; do
       if [[ $file == /etc/apt/sources.list ]]; then
-        dest=$dir/sources.list
+        dest=$original/sources.list
       else
-        dest=$dir/parts/${file##*/}
+        dest=$original/parts/${file##*/}
       fi
       cp -- "$file" "$dest" && cmp -s -- "$file" "$dest" || exit 42
     done
-    [[ $(apt_selected_sources_digest "$dir") == "$expected_sources" ]] || exit 42
-    # Check the exact copied source bytes, not just a prior live inventory.
-    apt_sources_must_be_authenticated "$dir/sources.list" "$dir/parts/"*.list "$dir/parts/"*.sources
+    [[ $(apt_selected_sources_digest "$original") == "$expected_sources" ]] || exit 42
+    apt_sources_must_be_authenticated "$original/sources.list" "$original/parts/"*.list "$original/parts/"*.sources
     [[ $(apt_selected_sources_digest) == "$expected_sources" ]] || exit 42
-    options=(-o "Dir::Etc::sourcelist=$dir/sources.list"
-             -o "Dir::Etc::sourceparts=$dir/parts"
-             -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
-             -o APT::Get::List-Cleanup=false)
-    apt_collect_index_targets "${options[@]}" || exit 42
-    for row in "${apt_selected_index_rows[@]}"; do
-      description=${row%$'\t'*}
-      release=${row##*$'\t'}
-      [[ -n ${index_map[$description]+present} &&
-         -z ${ambiguous_map[$description]+present} &&
-         ${index_map[$description]} == "$release" ]] || exit 42
-    done
+    options=(-o "Dir::Etc::sourcelist=$original/sources.list"
+             -o "Dir::Etc::sourceparts=$original/parts"
+             "${common_options[@]}")
+    record_options=(-o "Dir::Etc::sourcelist=$scoped/sources.list"
+                    -o "Dir::Etc::sourceparts=$scoped/parts"
+                    "${common_options[@]}")
+    if apt_scope_covers_selected_indexes "$original" "${options[@]}" &&
+       apt_create_source_record_scope "$original" "$scoped" &&
+       { (( other == 1 )) || apt_record_scope_differs "$original" "$scoped"; } &&
+       apt_scope_covers_selected_indexes "" "${record_options[@]}"; then
+      apt_sources_must_be_authenticated "$scoped/sources.list" "$scoped/parts/"*.list "$scoped/parts/"*.sources
+      options=("${record_options[@]}")
+      printf '[INFO] Refreshing verified selected APT source records without rewriting original sources or requesting cleanup of unrelated cached indexes.\n' >&2
+    elif (( other == 1 )) && apt_scope_covers_selected_indexes "" "${options[@]}"; then
+      printf '[INFO] Refreshing verified selected APT source files without rewriting sources or requesting cleanup of unrelated cached indexes.\n' >&2
+    else
+      exit 42
+    fi
+    [[ $(apt_selected_sources_digest "$original") == "$expected_sources" ]] || exit 42
     [[ $(apt_selected_sources_digest) == "$expected_sources" ]] || exit 42
-    printf '[INFO] Refreshing verified selected APT source files without rewriting sources or requesting cleanup of unrelated cached indexes.\n' >&2
     apt_update_indexes "${options[@]}"
   )
 }
