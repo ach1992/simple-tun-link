@@ -302,34 +302,61 @@ if ! grep -q "manually select an accessible official signed Debian/Ubuntu mirror
 fi
 mv -- /tmp/stl-package-guest-apt-mirror-original "$mirror_apt"
 echo "APT_MIRROR_OUTAGE_GUIDED_RECOVERY_FIXTURE=PASS"
-# A genuinely unavailable, separately configured repository must not
-# prevent preparation of a fully verified selected package plan. Use a
-# loopback port with no listener and an official keyring; no trust bypass.
+# A genuinely unavailable unrelated repository must not prevent
+# preparation of an already verified selected package plan, even when
+# configured in the SAME file. Keep complete source records, and prove
+# that neither the original files nor the approved package plan change.
 scope_key=/usr/share/keyrings/debian-archive-keyring.gpg
 if grep -qx "ID=ubuntu" /etc/os-release; then
   scope_key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
 fi
 broken=/etc/apt/sources.list.d/stl-e2e-unrelated-offline.list
 test ! -e "$broken" || fail existing_unrelated_fixture
+# These are stock disposable guest files. Back up their exact contents
+# before adding a distinct unreachable record to each configured file.
+scope_backup=$(mktemp -d /tmp/stl-source-record-fixture.XXXXXXXX)
+source_files=()
+source_digests=()
+for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+  [[ -f $f ]] || continue
+  i=${#source_files[@]}
+  source_files+=("$f")
+  cp -- "$f" "$scope_backup/$i"
+  if [[ $f == *.sources ]]; then
+    printf "\n\nTypes: deb\nURIs: http://127.0.0.1:9/stl-e2e-mixed-%s\nSuites: stable\nComponents: main\nSigned-By: %s\n" "$i" "$scope_key" >> "$f"
+  else
+    printf "\ndeb [signed-by=%s] http://127.0.0.1:9/stl-e2e-mixed-%s stable main\n" "$scope_key" "$i" >> "$f"
+  fi
+  source_digests+=("$(sha256sum -- "$f")")
+done
+(( ${#source_files[@]} > 0 )) || fail missing_stock_source_fixture
 printf "deb [signed-by=%s] http://127.0.0.1:9/stl-e2e-unrelated stable main\n" "$scope_key" > "$broken"
 broken_digest=$(sha256sum -- "$broken")
 if LC_ALL=C apt-get -o Acquire::Retries=0 -o APT::Update::Error-Mode=any update > /tmp/stl-full-refresh.log 2>&1; then
   fail full_apt_refresh_accepted_unreachable_source
 fi
 grep -Fq "127.0.0.1:9/stl-e2e-unrelated" /tmp/stl-full-refresh.log || fail full_refresh_missing_unrelated_diagnostic
+grep -Fq "127.0.0.1:9/stl-e2e-mixed-" /tmp/stl-full-refresh.log || fail full_refresh_missing_mixed_source_diagnostic
 selected_plan=$(bash /mnt/stl-install.sh requirements --backends native,wireguard) || fail unrelated_source_prevented_signed_preview
 selected_digest=$(sed -n "s/^apt_install_sha256=//p" <<< "$selected_plan")
 [[ $selected_digest =~ ^[0-9a-f]{64}$ ]] || fail missing_scoped_plan_digest
 if ! bash /mnt/stl-install.sh prepare --backends native,wireguard \
     --expected-missing wireguard-tools --expected-apt-plan-sha256 "$selected_digest" > /tmp/stl-selected-refresh.log 2>&1; then
   cat /tmp/stl-selected-refresh.log >&2
-  fail unrelated_source_prevented_selected_refresh
+  fail mixed_source_prevented_selected_refresh
 fi
-grep -Fq "Refreshing verified selected APT source files" /tmp/stl-selected-refresh.log ||
-  { cat /tmp/stl-selected-refresh.log >&2; fail native_source_scope_not_used; }
+grep -Fq "Refreshing verified selected APT source records" /tmp/stl-selected-refresh.log ||
+  { cat /tmp/stl-selected-refresh.log >&2; fail native_record_scope_not_used; }
 [[ $(sha256sum -- "$broken") == "$broken_digest" ]] || fail unrelated_source_modified
+for i in "${!source_files[@]}"; do
+  f=${source_files[$i]}
+  [[ $(sha256sum -- "$f") == "${source_digests[$i]}" ]] || fail mixed_source_modified
+  cat "$scope_backup/$i" > "$f"
+done
 rm -- "$broken"
+rm -rf -- "$scope_backup"
 echo "APT_UNRELATED_OFFLINE_REPOSITORY_SELECTED_REFRESH=PASS"
+echo "APT_MIXED_FILE_SELECTED_RECORD_REFRESH=PASS"
 dpkg-query -W -f="\${Status}" wireguard-tools | grep -qx "install ok installed" || fail wireguard_tools_not_installed
 after_bin=$(sha256sum /usr/local/bin/stl | awk "{print \$1}")
 after_record=$(sha256sum /usr/local/lib/simple-tun-link/install-record | awk "{print \$1}")
