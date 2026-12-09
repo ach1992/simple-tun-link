@@ -15,7 +15,10 @@ import (
 // Permit a secondary observation only when the effective manager explicitly
 // reports a missing, inactive, never-loaded unit and every canonical disk
 // identity is also absent. A loaded/disabled vendor unit is handled by the
-// normal is-active/is-enabled contract, not this fallback.
+// normal is-active/is-enabled contract, not this fallback. A known yes/no
+// reload flag is not an ownership signal for an absent unit: newer systemd
+// managers also report unrelated global unit-file changes. The independent
+// complete disk-identity proof below remains mandatory.
 func nativeMissingVendorUnitProperties(raw []byte) bool {
 	if len(raw) == 0 || len(raw) > 1024 || raw[len(raw)-1] != '\n' {
 		return false
@@ -43,7 +46,7 @@ func nativeMissingVendorUnitProperties(raw []byte) bool {
 		fields["FragmentPath"] == "" &&
 		fields["SourcePath"] == "" &&
 		fields["DropInPaths"] == "" &&
-		fields["NeedDaemonReload"] == "no"
+		(fields["NeedDaemonReload"] == "no" || fields["NeedDaemonReload"] == "yes")
 }
 
 func nativeKnownVendorUnit(name string) bool {

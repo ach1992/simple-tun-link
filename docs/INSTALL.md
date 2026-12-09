@@ -1327,8 +1327,15 @@ enablement must match. In addition, a bounded read-only inspection of the
 owned disable or removal. The installed Engine rechecks this evidence after
 external systemctl inspections and before deleting the main unit; a missing
 unit must independently show an absent effective identity without leftover
-drop-ins. Unknown, altered, stale, or foreign effective configurations must
-not be adopted, disabled or deleted by STL. Foreign drop-ins are never purged
+drop-ins. Some systemd releases report a manager-wide `NeedDaemonReload=yes`
+even for unrelated, genuinely absent units. STL distinguishes that flag from
+a selected-unit identity conflict: for a missing unit it independently checks
+the installed file inventory and the manager's actual unit search paths for
+the selected fragment, applicable drop-ins, aliases and installed dependencies.
+Read-only inspection never reloads the manager. First publication retains
+the existing daemon-reload and fresh loaded-unit verification before enablement.
+Unknown, altered, stale loaded, or foreign effective configurations must not
+be adopted, disabled or deleted by STL. Foreign drop-ins are never purged
 by STL. These checks also cover **failed-operation compensation**: after
 partial enable/disable, the manager-loaded unit is re-attested before any
 compensating systemctl operation; after guarded source-inode restoration, a

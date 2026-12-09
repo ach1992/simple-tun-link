@@ -158,6 +158,24 @@ jobs:
       - name: QUIC original and managed canonical execution, restart and owner identity
         shell: bash
         run: bash scripts/e2e/quic-helper-systemd.sh
+      - name: Shared restore persistence with unrelated manager reload state
+        shell: bash
+        env:
+          STL_RESTORE_EXPECT_RELOAD_FLAG: ${{ matrix.runner == 'ubuntu-22.04' && 'no' || 'yes' }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test ! -e /usr/local/bin/stl
+          test ! -L /usr/local/bin/stl
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          go build -o "$fixture/stl" ./cmd/stl
+          go test -c -o "$fixture/persistence.test" ./internal/linux
+          sudo install -m 0755 "$fixture/stl" /usr/local/bin/stl
+          sudo env GITHUB_ACTIONS=true GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            STL_RESTORE_SYSTEMD_DISPOSABLE=approved \
+            STL_RESTORE_EXPECT_RELOAD_FLAG="$STL_RESTORE_EXPECT_RELOAD_FLAG" \
+            "$fixture/persistence.test" -test.run '^TestDisposableRestoreMissingWithManagerReloadFlag$' -test.v
 
   # The public CLI/Engine owns both peers and every lifecycle transition.
   # WireGuard, nftables and pinned Hysteria are real; manager/boot attribution

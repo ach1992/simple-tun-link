@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -36,22 +37,8 @@ func (p SystemdPersistence) readSystemdEffectiveProperties(ctx context.Context, 
 		expected[key] = true
 		args = append(args, "-p", key)
 	}
-	const stdoutLimit = 4096
-	const stderrLimit = 1024
-	var result CommandResult
-	var err error
-	if bounded, ok := p.Runner.(BoundedRunner); ok {
-		result, err = bounded.RunBounded(ctx, CaptureLimits{Stdout: stdoutLimit, Stderr: stderrLimit},
-			systemctl, args...)
-	} else if p.forceEffectiveInspectionForTest {
-		// This test-only fallback remains post-hoc bounded; the real
-		// ExecRunner is a BoundedRunner and limits capture during execution.
-		result, err = p.Runner.Run(ctx, systemctl, args...)
-	} else {
-		return nil, errors.New("bounded systemd effective-unit inspector unavailable")
-	}
-	if ctx.Err() != nil || err != nil ||
-		len(result.Stderr) != 0 || len(result.Stdout) > stdoutLimit || len(result.Stdout) == 0 {
+	result, err := p.runSystemdIdentityQuery(ctx, systemctl, args...)
+	if err != nil || len(result.Stdout) == 0 {
 		return nil, errors.New("cannot prove complete manager-loaded restore-unit identity")
 	}
 	props := make(map[string]string, len(keys))
@@ -69,6 +56,25 @@ func (p SystemdPersistence) readSystemdEffectiveProperties(ctx context.Context, 
 		return nil, errors.New("manager-loaded restore unit returned incomplete metadata")
 	}
 	return props, nil
+}
+
+// Keep every identity query bounded and separate from mutating systemctl calls.
+func (p SystemdPersistence) runSystemdIdentityQuery(ctx context.Context, systemctl string, args ...string) (CommandResult, error) {
+	const stdoutLimit = 4096
+	const stderrLimit = 1024
+	var result CommandResult
+	var err error
+	if bounded, ok := p.Runner.(BoundedRunner); ok {
+		result, err = bounded.RunBounded(ctx, CaptureLimits{Stdout: stdoutLimit, Stderr: stderrLimit}, systemctl, args...)
+	} else if p.forceEffectiveInspectionForTest {
+		result, err = p.Runner.Run(ctx, systemctl, args...)
+	} else {
+		return CommandResult{}, errors.New("bounded systemd effective-unit inspector unavailable")
+	}
+	if ctx.Err() != nil || len(result.Stderr) != 0 || len(result.Stdout) > stdoutLimit {
+		return CommandResult{}, errors.New("cannot prove complete systemd unit identity")
+	}
+	return result, err
 }
 
 // verifyEffectiveRestoreUnit admits the complete canonical *loaded* service.
@@ -172,9 +178,175 @@ func (p SystemdPersistence) verifyAbsentEffectiveRestoreUnit(ctx context.Context
 	if err != nil {
 		return err
 	}
-	if props["LoadState"] != "not-found" || props["FragmentPath"] != "" ||
-		props["DropInPaths"] != "" || props["NeedDaemonReload"] != "no" {
-		return errors.New("systemd missing restore unit has a foreign drop-in, fragment or stale manager configuration")
+	if props["LoadState"] != "not-found" || props["FragmentPath"] != "" || props["DropInPaths"] != "" {
+		return errors.New("systemd missing restore unit has a foreign drop-in or fragment")
+	}
+	switch props["NeedDaemonReload"] {
+	case "no":
+		return nil
+	case "yes":
+		// On newer managers this is also a manager-wide unit-file-change
+		// flag (for example an unrelated enable --no-reload). A missing
+		// unit has no loaded definition to refresh. Prove its actual
+		// disk vacancy without triggering a global reload during inspection.
+		return p.verifyStaleAbsentRestoreUnit(ctx, systemctl)
+	default:
+		return errors.New("systemd missing restore unit reload status is unknown")
+	}
+}
+
+// A stale manager is not evidence that the unit is foreign, but its cached
+// absence alone is not enough either. Use native installed-file inventory
+// and the actual manager search paths; do not shadow a dormant foreign unit
+// or applicable drop-in. Normal publication still reloads and attests the
+// complete canonical loaded service before enabling it.
+func (p SystemdPersistence) verifyStaleAbsentRestoreUnit(ctx context.Context, systemctl string) error {
+	props, err := p.readSystemdEffectiveProperties(ctx, systemctl,
+		"LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "ActiveState", "SourcePath", "UnitFileState")
+	if err != nil {
+		return err
+	}
+	if props["LoadState"] != "not-found" || props["ActiveState"] != "inactive" ||
+		props["FragmentPath"] != "" || props["SourcePath"] != "" || props["DropInPaths"] != "" ||
+		props["UnitFileState"] != "" ||
+		(props["NeedDaemonReload"] != "no" && props["NeedDaemonReload"] != "yes") {
+		return errors.New("systemd missing restore unit has contradictory effective identity")
+	}
+	result, err := p.runSystemdIdentityQuery(ctx, systemctl, "list-unit-files",
+		"--no-pager", "--no-legend", "--plain", restoreSystemdUnitName)
+	// systemd versions return either 0 or 1 for an empty exact listing.
+	// Exit 1 is only admissible with the successful independent absent
+	// manager observation above and completely empty stdout/stderr.
+	if err != nil {
+		var status *CommandError
+		if !errors.As(err, &status) || status.TimedOut || status.Canceled || status.ExitCode != 1 {
+			return errors.New("systemd installed restore-unit inventory unavailable")
+		}
+	}
+	if len(result.Stdout) != 0 || len(result.Stderr) != 0 {
+		return errors.New("systemd restore unit is not absent from installed unit-file inventory")
+	}
+	result, err = p.runSystemdIdentityQuery(ctx, systemctl, "show", "--no-pager", "--value", "-p", "UnitPath")
+	if err != nil {
+		return errors.New("systemd unit search paths unavailable")
+	}
+	paths := strings.Fields(string(result.Stdout))
+	if len(paths) == 0 {
+		return errors.New("systemd unit search paths unavailable")
+	}
+	if err := verifyAbsentRestoreDiskPaths(ctx, paths); err != nil {
+		return err
+	}
+	// A dormant SysV script could materialize as a service on reload.
+	// Isolated fake-manager fixtures do not inspect the host's init scripts.
+	if p.VerifyUnitPath == nil {
+		if _, err := os.Lstat("/etc/init.d/" + strings.TrimSuffix(restoreSystemdUnitName, ".service")); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("systemd restore unit has a possible legacy service source")
+		}
+	}
+	return nil
+}
+
+func verifyAbsentRestoreDiskPaths(ctx context.Context, paths []string) error {
+	stem := strings.TrimSuffix(restoreSystemdUnitName, ".service")
+	dropins := []string{restoreSystemdUnitName + ".d", "service.d"}
+	for i, ch := range stem {
+		if ch == '-' {
+			dropins = append(dropins, stem[:i+1]+".service.d")
+		}
+	}
+	for _, dir := range paths {
+		if ctx.Err() != nil || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" ||
+			strings.ContainsAny(dir, "\\\\\x00") {
+			return errors.New("systemd unit search path is unverified")
+		}
+		// Lstat also finds masks and dangling symlinks.
+		if _, err := os.Lstat(filepath.Join(dir, restoreSystemdUnitName)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("systemd restore unit already exists in a unit search path or cannot be inspected")
+		}
+		// An unrelated unit-file change must not block this operation, but
+		// a dormant alias or dependency referring to the selected unit is
+		// an actual conflicting identity even when no main fragment exists.
+		if err := verifyAbsentRestoreReferences(ctx, dir); err != nil {
+			return err
+		}
+		for _, name := range dropins {
+			entries, err := os.ReadDir(filepath.Join(dir, name))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return errors.New("systemd applicable restore-unit drop-ins cannot be inspected")
+			}
+			for _, entry := range entries {
+				if strings.HasSuffix(entry.Name(), ".conf") {
+					return errors.New("systemd restore unit has an applicable on-disk drop-in")
+				}
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// Inspect only references to the selected name. Unrelated units and
+// dependency directories are not a conflict, and there is no unit-count cap.
+func verifyAbsentRestoreReferences(ctx context.Context, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("systemd unit search directory cannot be inspected")
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		path := filepath.Join(dir, name)
+		if strings.HasSuffix(name, ".service") {
+			if err := verifyNoRestoreAlias(path, entry); err != nil {
+				return err
+			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".wants") && !strings.HasSuffix(name, ".requires") && !strings.HasSuffix(name, ".upholds") {
+			continue
+		}
+		edges, err := os.ReadDir(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return errors.New("systemd installed dependency directory cannot be inspected")
+		}
+		for _, edge := range edges {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if edge.Name() == restoreSystemdUnitName {
+				return errors.New("systemd restore unit has a pre-existing installed dependency")
+			}
+			if strings.HasSuffix(edge.Name(), ".service") {
+				if err := verifyNoRestoreAlias(filepath.Join(path, edge.Name()), edge); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func verifyNoRestoreAlias(path string, entry os.DirEntry) error {
+	if entry.Type()&os.ModeSymlink == 0 {
+		return nil
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return errors.New("systemd unit alias cannot be inspected")
+	}
+	if filepath.Base(target) == restoreSystemdUnitName {
+		return errors.New("systemd restore unit has a pre-existing alias")
 	}
 	return nil
 }
