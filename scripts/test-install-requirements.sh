@@ -282,7 +282,7 @@ echo 'IPSEC_SYSTEMCTL_INDEPENDENT_STDOUT_STDERR_AND_EXIT_BOUNDARY=PASS'
 
 # Exercise the canonical index-refresh helpers against a fake APT process and
 # fake clock. Never run the host's apt-get, sleep, dpkg or package hooks.
-sed -n '/^apt_update_only_lists_lock_stream() {/,/^}/p' "$installer" > "$root/apt-update-functions.sh"
+sed -n '/^apt_update_retryable_stream() {/,/^}/p' "$installer" > "$root/apt-update-functions.sh"
 sed -n '/^apt_update_indexes() {/,/^}/p' "$installer" >> "$root/apt-update-functions.sh"
 [[ $(grep -c '^apt_update_indexes() {' "$root/apt-update-functions.sh") == 1 ]] || fail 'canonical APT refresh function unavailable'
 # shellcheck source=/dev/null
@@ -299,6 +299,11 @@ apt-get() {
   case "$fake_apt_mode" in
     transient) if (( calls == 0 )); then fake_apt_lock; return 100; fi ;;
     permanent) fake_apt_lock; return 100 ;;
+    mirror_sync) if (( calls == 0 )); then fake_mirror_sync; return 100; fi ;;
+    mirror_sync_permanent) fake_mirror_sync; return 100 ;;
+    mirror_sync_with_signature) fake_mirror_sync; printf 'W: GPG error: invalid signature.\nE: The repository is not signed.\n' >&2; return 100 ;;
+    mirror_sync_with_other_error) fake_mirror_sync; printf 'E: Failed to fetch another repository index.\n' >&2; return 100 ;;
+    mirror_sync_wrong_exit) fake_mirror_sync; return 17 ;;
     untrusted) printf 'E: The repository is not signed.\n' >&2; return 100 ;;
     mixed) fake_apt_lock; printf 'E: The repository is not signed.\n' >&2; return 100 ;;
     mixed_warning) fake_apt_lock; printf 'W: GPG error: the repository signature is invalid.\n' >&2; return 100 ;;
@@ -324,6 +329,13 @@ apt-get() {
   esac
   printf 'Reading package lists... Done\n'
 }
+fake_mirror_sync() {
+  printf '%s\n' 'Get:1 signed distribution InRelease [120 kB]' \
+    'E: Failed to fetch https://mirror.example.invalid/dists/stable/main/binary-amd64/Packages.gz  File has unexpected size (4656002 != 4656009). Mirror sync in progress? [IP: 192.0.2.1 443]' \
+    '   Hashes of expected file:' '    - Filesize:4656009 [weak]' \
+    '   Release file created at: Wed, 09 Dec 2026 14:15:01 +0000' \
+    'E: Some index files failed to download. They have been ignored, or old ones used instead.' >&2
+}
 fake_apt_lock() {
   printf 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 840337 (apt-get)\nN: Be aware that removing the lock file is not a solution and may break your system.\nE: Unable to lock directory /var/lib/apt/lists/\n' >&2
 }
@@ -343,7 +355,18 @@ for fake_apt_mode in transient_progress transient_old_lock; do
   [[ $(cat "$root/apt-calls") == 2 && $(wc -l < "$root/apt-waits") == 1 ]] ||
     fail "legitimate APT lock variant was not retried once: $fake_apt_mode"
 done
-for fake_apt_mode in untrusted mixed mixed_warning mixed_err mixed_unrelated mixed_progress missing_primary wrong_exit partial_index; do
+reset_fake_apt
+fake_apt_mode=mirror_sync
+apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" || fail 'transient mirror synchronization failure was not recovered'
+[[ $(cat "$root/apt-calls") == 2 && $(wc -l < "$root/apt-waits") == 1 ]] || fail 'mirror retry was not exactly one complete refresh'
+grep -Fq 'Mirror sync in progress?' "$root/apt.err" || fail 'original mirror failure diagnostics were lost'
+reset_fake_apt
+fake_apt_mode=mirror_sync_permanent
+if ( apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" ); then
+  fail 'failed mirror retry was accepted'
+fi
+[[ $(cat "$root/apt-calls") == 2 && $(wc -l < "$root/apt-waits") == 1 ]] || fail 'persistent mirror failure retried more than once'
+for fake_apt_mode in untrusted mixed mixed_warning mixed_err mixed_unrelated mixed_progress missing_primary wrong_exit partial_index mirror_sync_with_signature mirror_sync_with_other_error mirror_sync_wrong_exit; do
   reset_fake_apt
   if ( apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" ); then
     fail "APT refresh accepted non-lock error: $fake_apt_mode"
@@ -385,19 +408,20 @@ grep -Fq 'Reading package lists... Done' "$root/apt-progress.err" ||
 # non-retryable line is longer than its bounded read chunk or lacks newline.
 printf 'E: Could not get lock /var/lib/apt/lists/lock - open (11: Resource temporarily unavailable)\n' > "$root/apt-raw.txt"
 printf '%02100d\n' 0 >> "$root/apt-raw.txt"
-if apt_update_only_lists_lock_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
+if apt_update_retryable_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
   fail 'long APT diagnostic was mistakenly classified as lists-lock-only'
 fi
 cmp -s "$root/apt-raw.txt" "$root/apt-raw.err" ||
   fail 'long APT diagnostic was truncated or modified'
 printf 'E: Could not get lock /var/lib/apt/lists/lock - truncated' > "$root/apt-raw.txt"
-if apt_update_only_lists_lock_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
+if apt_update_retryable_stream < "$root/apt-raw.txt" 2> "$root/apt-raw.err"; then
   fail 'non-newline-terminated lock diagnostic was retried'
 fi
 cmp -s "$root/apt-raw.txt" "$root/apt-raw.err" ||
   fail 'non-newline-terminated APT diagnostic was lost or modified'
-unset -f apt-get sleep fake_apt_lock reset_fake_apt
-printf 'APT_CANONICAL_LOCK_RETRY_AND_NONLOCK_FAIL_CLOSED=PASS\n'
+unset -f apt-get sleep fake_apt_lock fake_mirror_sync reset_fake_apt
+printf 'APT_CANONICAL_LOCK_RETRY_AND_NONRETRYABLE_FAILURE=PASS\n'
+printf 'APT_AUTHENTICATED_MIRROR_SYNC_RETRY=PASS\n'
 printf 'APT_PARTIAL_INDEX_ERROR_MODE_ANY=PASS\n'
 
 

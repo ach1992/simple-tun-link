@@ -1241,14 +1241,17 @@ apt_safety=(-o APT::Get::AllowUnauthenticated=false
             -o APT::Get::AllowRemoveEssential=false
             -o APT::Get::AllowChangeHeldPackages=false)
 # APT's DPkg::Lock::Timeout does not cover the package-index lists lock on
-# supported Debian/Ubuntu releases. Retry ONLY a positively classified lists
-# lock failure before the package transaction, never repository trust errors.
+# supported Debian/Ubuntu releases. Retry a positively classified lists
+# lock failure or a proven transient mirror synchronization mismatch before
+# any package transaction. Every retry is a fresh strict authenticated
+# refresh; never accept a failed index, ignore a trust error or use stale
+# metadata as a substitute for successful refresh.
 # Forward every APT refresh byte live through tee; inspect only small,
-# fixed-size lines for the specific APT lists lock retry exception. A lengthy
+# fixed-size lines for the specific retryable refresh conditions. A lengthy
 # or unfamiliar line can NEVER authorize another attempt.
-apt_update_only_lists_lock_stream() {
+apt_update_retryable_stream() {
   local LC_ALL=C
-  local chunk lock_seen=0 unrelated=0
+  local chunk lock_seen=0 unrelated=0 mirror_seen=0 mirror_error=0
   # APT output is a stream, not a command-substitution buffer. Read at
   # most 2048 characters at a time and write each fragment immediately,
   # preserving even long/unknown lines while never retrying on them.
@@ -1258,6 +1261,7 @@ apt_update_only_lists_lock_stream() {
       if (( ${#chunk} >= 2048 )); then
         printf '%s' "$chunk" >&2 || return 2
         unrelated=1
+        mirror_error=1
         continue
       fi
       printf '%s\n' "$chunk" >&2 || return 2
@@ -1268,40 +1272,58 @@ apt_update_only_lists_lock_stream() {
         'Reading package lists...' | 'Reading package lists... Done' | '') ;;
         *) unrelated=1 ;;
       esac
+      # This diagnosis only authorizes another strict update, never use of
+      # the failed index. Recognize the native final APT error rather than
+      # treating every download failure or hash mismatch as transient.
+      case "$chunk" in
+        'E: Failed to fetch '*"File has unexpected size "*'Mirror sync in progress?'*)
+          mirror_seen=1 ;;
+        'E: Some index files failed to download. They have been ignored, or old ones used instead.') ;;
+        E:*|W:*) mirror_error=1 ;;
+      esac
     else
       [[ -z $chunk ]] && break
       # EOF without a newline: preserve bytes, but never classify as a
       # safe lists-lock-only failure because the diagnostic is incomplete.
       printf '%s' "$chunk" >&2 || return 2
       unrelated=1
+      mirror_error=1
       break
     fi
   done
-  (( lock_seen == 1 && unrelated == 0 ))
+  if (( lock_seen == 1 && unrelated == 0 )); then return 0; fi
+  if (( mirror_seen == 1 && mirror_error == 0 && lock_seen == 0 )); then return 3; fi
+  return 1
 }
 
 apt_update_indexes() {
-  local attempt
+  local attempt mirror_retried=0
   local -a outcomes=()
   # No command substitution: APT progress and failure evidence must not
   # accumulate in unbounded shell memory or wait for the process to finish.
   # A single bounded-line consumer forwards every fragment directly to
-  # the operator and classifies only a proven lists-lock-only failure.
+  # the operator and classifies only a proven retryable failure.
   # No async tee subprocess or unbounded replay buffer is involved.
   for ((attempt=1; attempt<=12; attempt++)); do
     if LC_ALL=C DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
        apt-get "${apt_safety[@]}" -o Acquire::Retries=2 \
          -o APT::Update::Error-Mode=any update 2>&1 |
-       apt_update_only_lists_lock_stream; then
+       apt_update_retryable_stream; then
       outcomes=("${PIPESTATUS[@]}")
     else
       outcomes=("${PIPESTATUS[@]}")
     fi
-    if (( ${#outcomes[@]} != 2 || outcomes[1] > 1 )); then
+    if (( ${#outcomes[@]} != 2 || outcomes[1] == 2 || outcomes[1] > 3 )); then
       fail 'APT_INDEX_REFRESH diagnostics could not be streamed completely; no retry or package install attempted.'
     fi
     if (( outcomes[0] == 0 )); then
       return 0
+    fi
+    if (( outcomes[0] == 100 && outcomes[1] == 3 && mirror_retried == 0 && attempt < 12 )); then
+      mirror_retried=1
+      printf 'stl installer [INFO]: APT reported a mirror index synchronization mismatch; retrying the complete authenticated index refresh once.\n' >&2
+      sleep 5
+      continue
     fi
     if (( outcomes[0] != 100 || outcomes[1] != 0 )); then
       fail "APT_INDEX_REFRESH failed; missing selected packages: ${missing[*]}; apt_get_exit=${outcomes[0]}. No package install attempted. Inspect the APT output and signature trust. If current repositories are unreachable, manually select an accessible official signed Debian/Ubuntu mirror (including a suitable Iranian/regional mirror), update your APT configuration yourself, then rerun. STL will not edit repositories or disable signatures."
@@ -2368,6 +2390,13 @@ if [[ -n $bundle ]]; then
   [[ $version =~ ^(v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?|dev-[0-9a-f]{12})$ ]] || fail 'invalid bundle version'
 fi
 asset="stl_${version}_linux_${arch}"
+if [[ -z $bundle ]]; then
+  download_timeout=${STL_DOWNLOAD_TIMEOUT_SECONDS:-120}
+  # Match the Go duration range and decimal syntax. No arbitrary lower
+  # operational limit; zero disables only curl's total transfer deadline.
+  [[ $download_timeout =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( download_timeout <= 9223372036 )) ||
+    fail 'STL_DOWNLOAD_TIMEOUT_SECONDS must be nonnegative integer seconds (for example 900 or 0)'
+fi
 for file in SHA256SUMS BUILD-MANIFEST.txt LICENSE THIRD-PARTY-NOTICES.txt "$asset"; do
   if [[ -n $bundle ]]; then
     is_regular "$bundle/$file" || fail "bundle file missing or unsafe: $file"
@@ -2385,11 +2414,11 @@ for file in SHA256SUMS BUILD-MANIFEST.txt LICENSE THIRD-PARTY-NOTICES.txt "$asse
     transfer_rc=0
     if [[ -n $release_base ]]; then
       url="$release_base/$file"
-      curl -fsSs --proto '=https' --proto-redir '=https' --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 2 --max-filesize "$transfer_limit" "$url" |
+      curl -fsSs --proto '=https' --proto-redir '=https' --max-redirs 0 --tlsv1.2 --connect-timeout 10 --max-time "$download_timeout" --retry 2 --max-filesize "$transfer_limit" "$url" |
         head -c "$((transfer_limit + 1))" > "$stage/$file" || transfer_rc=$?
     else
       url="https://github.com/ach1992/simple-tun-link/releases/download/${version}/${file}"
-      curl -fLSs --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 2 --max-filesize "$transfer_limit" "$url" |
+      curl -fLSs --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time "$download_timeout" --retry 2 --max-filesize "$transfer_limit" "$url" |
         head -c "$((transfer_limit + 1))" > "$stage/$file" || transfer_rc=$?
     fi
     transfer_bytes=$(wc -c < "$stage/$file") || fail "cannot inspect downloaded size for $file"

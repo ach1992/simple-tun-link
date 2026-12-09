@@ -286,6 +286,11 @@ func menuRunCanonicalUpdateProcess(ctx context.Context, path, tag string, out io
 	// Do not let caller-controlled shell startup/loader environment execute
 	// before the canonical root installer (also used by PREPARE).
 	command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "LANG=C", "HOME=/root"}
+	var err error
+	command.Env, err = withDownloadTimeoutEnvironment(command.Env)
+	if err != nil {
+		return err
+	}
 	menuNotice(out, "INFO", "Running canonical updater. Detailed installer output follows; final status will appear below.")
 	if err := command.Run(); err != nil {
 		childOutput.failure(out, "update", err, ctx)

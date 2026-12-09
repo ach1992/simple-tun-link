@@ -125,6 +125,8 @@ func menuCompanionFailure(err error) (code, explanation string) {
 		return "companion_acquisition_unverified", "The selected asset could not be inspected or verified; no installer was started."
 	}
 	switch known {
+	case menuCompanionTimeoutConfigError:
+		explanation = "STL_DOWNLOAD_TIMEOUT_SECONDS must be nonnegative integer seconds (for example 900 or 0). No download started."
 	case menuCompanionNetworkError:
 		explanation = "Cannot reach the official HTTPS asset; check DNS, network, proxy or provider reachability. A timeout is also possible."
 	case menuCompanionSourceError:
@@ -144,13 +146,14 @@ func menuCompanionFailure(err error) (code, explanation string) {
 }
 
 const (
-	menuCompanionNetworkError menuCompanionError = "official_download_unreachable"
-	menuCompanionSourceError  menuCompanionError = "official_download_rejected"
-	menuCompanionSizeError    menuCompanionError = "companion_size_unverified"
-	menuCompanionHashError    menuCompanionError = "companion_sha256_mismatch"
-	menuCompanionReadError    menuCompanionError = "companion_source_read_incomplete"
-	menuCompanionLocalError   menuCompanionError = "local_source_unavailable_or_unsafe"
-	menuCompanionStagingError menuCompanionError = "private_staging_unavailable"
+	menuCompanionTimeoutConfigError menuCompanionError = "download_timeout_invalid"
+	menuCompanionNetworkError       menuCompanionError = "official_download_unreachable"
+	menuCompanionSourceError        menuCompanionError = "official_download_rejected"
+	menuCompanionSizeError          menuCompanionError = "companion_size_unverified"
+	menuCompanionHashError          menuCompanionError = "companion_sha256_mismatch"
+	menuCompanionReadError          menuCompanionError = "companion_source_read_incomplete"
+	menuCompanionLocalError         menuCompanionError = "local_source_unavailable_or_unsafe"
+	menuCompanionStagingError       menuCompanionError = "private_staging_unavailable"
 )
 
 func menuCompanionClient() *http.Client {
@@ -222,7 +225,15 @@ func menuCopyPinnedAsset(src io.Reader, target, digest string) error {
 }
 
 func menuDownloadPinnedCompanion(ctx context.Context, spec menuCompanionSpec, target string) error {
-	return menuDownloadPinnedCompanionWithClient(ctx, spec, target, menuCompanionClient())
+	d, err := configuredDownloadTimeout(90 * time.Second)
+	if err != nil {
+		return menuCompanionTimeoutConfigError
+	}
+	client := menuCompanionClient()
+	client.Timeout = d
+	ctx, cancel := operationContext(ctx, d)
+	defer cancel()
+	return menuDownloadPinnedCompanionWithClient(ctx, spec, target, client)
 }
 
 func menuDownloadPinnedCompanionWithClient(ctx context.Context, spec menuCompanionSpec, target string, client *http.Client) error {
@@ -392,12 +403,14 @@ func menuEnsureCompanion(input io.Reader, reader *bufio.Reader, out io.Writer,
 		result := func() bool {
 			defer os.RemoveAll(stage)
 			destination := filepath.Join(stage, spec.asset)
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
-			defer cancel()
 			var acquisitionErr error
 			if choice == "1" {
 				menuNotice(out, "INFO", "Downloading only the selected official companion; verifying the pinned SHA-256 before installation.")
+				// The production downloader owns its configurable deadline.
+				// Scope signal cancellation to acquisition, not publication.
+				ctx, cancel := signalOperationContext(0)
 				acquisitionErr = ops.download(ctx, spec, destination)
+				cancel()
 			} else {
 				menuNotice(out, "INFO", "Verifying the exact local asset before installation.")
 				acquisitionErr = ops.copyLocal(spec, ops.localFile, destination)
