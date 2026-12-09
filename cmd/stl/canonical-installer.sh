@@ -1294,7 +1294,7 @@ apt_safety=(-o APT::Get::AllowUnauthenticated=false
 # or unfamiliar line can NEVER authorize another attempt.
 apt_update_retryable_stream() {
   local LC_ALL=C
-  local chunk lock_seen=0 unrelated=0 mirror_seen=0 mirror_error=0
+  local chunk lock_seen=0 unrelated=0 mirror_seen=0 mirror_error=0 unreachable_seen=0 unreachable_error=0
   # APT output is a stream, not a command-substitution buffer. Read at
   # most 2048 characters at a time and write each fragment immediately,
   # preserving even long/unknown lines while never retrying on them.
@@ -1305,6 +1305,7 @@ apt_update_retryable_stream() {
         printf '%s' "$chunk" >&2 || return 2
         unrelated=1
         mirror_error=1
+        unreachable_error=1
         continue
       fi
       printf '%s\n' "$chunk" >&2 || return 2
@@ -1324,6 +1325,22 @@ apt_update_retryable_stream() {
         'E: Some index files failed to download. They have been ignored, or old ones used instead.') ;;
         E:*|W:*) mirror_error=1 ;;
       esac
+      # A native transport failure can leave usable signed indexes from
+      # other sources. This classification permits ONLY a later strict,
+      # independently verified selected-source refresh during initial
+      # installation. Unknown errors, trust warnings and incomplete
+      # diagnostics never qualify; failed indexes never authorize install.
+      case "$chunk" in
+        'E: Failed to fetch '*"  Could not connect to "*'Connection refused'*| \
+        'E: Failed to fetch '*"  Could not connect to "*'Connection timed out'*| \
+        'E: Failed to fetch '*"  Unable to connect to "*| \
+        'E: Failed to fetch '*"  Temporary failure resolving "*| \
+        'E: Failed to fetch '*"  Could not resolve "*| \
+        'E: Failed to fetch '*"  Connection timed out"*)
+          unreachable_seen=1 ;;
+        'E: Some index files failed to download. They have been ignored, or old ones used instead.') ;;
+        E:*|W:*) unreachable_error=1 ;;
+      esac
     else
       [[ -z $chunk ]] && break
       # EOF without a newline: preserve bytes, but never classify as a
@@ -1331,17 +1348,23 @@ apt_update_retryable_stream() {
       printf '%s' "$chunk" >&2 || return 2
       unrelated=1
       mirror_error=1
+      unreachable_error=1
       break
     fi
   done
   if (( lock_seen == 1 && unrelated == 0 )); then return 0; fi
   if (( mirror_seen == 1 && mirror_error == 0 && lock_seen == 0 )); then return 3; fi
+  if (( unreachable_seen == 1 && unreachable_error == 0 && lock_seen == 0 )); then return 4; fi
   return 1
 }
 
 apt_update_indexes() {
-  local attempt mirror_retried=0
+  local attempt mirror_retried=0 initial_recovery=0
   local -a outcomes=()
+  if [[ ${1:-} == --initial-source-recovery ]]; then
+    initial_recovery=1
+    shift
+  fi
   # No command substitution: APT progress and failure evidence must not
   # accumulate in unbounded shell memory or wait for the process to finish.
   # A single bounded-line consumer forwards every fragment directly to
@@ -1356,7 +1379,7 @@ apt_update_indexes() {
     else
       outcomes=("${PIPESTATUS[@]}")
     fi
-    if (( ${#outcomes[@]} != 2 || outcomes[1] == 2 || outcomes[1] > 3 )); then
+    if (( ${#outcomes[@]} != 2 || outcomes[1] == 2 || outcomes[1] > 4 )); then
       fail 'APT_INDEX_REFRESH diagnostics could not be streamed completely; no retry or package install attempted.'
     fi
     if (( outcomes[0] == 0 )); then
@@ -1367,6 +1390,10 @@ apt_update_indexes() {
       printf 'stl installer [INFO]: APT reported a mirror index synchronization mismatch; retrying the complete authenticated index refresh once.\n' >&2
       sleep 5
       continue
+    fi
+    if (( outcomes[0] == 100 && outcomes[1] == 4 && initial_recovery == 1 )); then
+      printf '[INFO] Initial APT refresh reported an unreachable source; checking whether a complete selected plan can be independently refreshed and authenticated. No package install attempted.\n' >&2
+      return 44
     fi
     if (( outcomes[0] != 100 || outcomes[1] != 0 )); then
       fail "APT_INDEX_REFRESH failed; missing selected packages: ${missing[*]}; apt_get_exit=${outcomes[0]}. No package install attempted. Inspect the APT output and signature trust. If current repositories are unreachable, manually select an accessible official signed Debian/Ubuntu mirror (including a suitable Iranian/regional mirror), update your APT configuration yourself, then rerun. STL will not edit repositories or disable signatures."
@@ -1708,7 +1735,7 @@ apt_refresh_selected_source_files() {
 }
 
 apt_refresh_prepared_plan() {
-  local before_plan=$1 before_indices=$apt_candidate_index_digest source_digest rc
+  local before_plan=$1 before_indices=$apt_candidate_index_digest source_digest rc require_scope=${2:-0}
   if source_digest=$(apt_selected_sources_digest); then
     if apt_refresh_selected_source_files "$source_digest"; then
       # Re-resolve against the complete original configuration. Do not
@@ -1720,11 +1747,17 @@ apt_refresh_prepared_plan() {
          [[ $(apt_selected_sources_digest) == "$source_digest" ]]; then
         return 0
       fi
+      if (( require_scope )); then
+        fail 'APT_INDEX_REFRESH failed; selected source inventory changed after the incomplete initial refresh; no package install attempted.'
+      fi
       printf '[INFO] APT selected source inventory changed; performing the complete authenticated refresh.\n' >&2
     else
       rc=$?
       (( rc == 42 )) || exit "$rc"
     fi
+  fi
+  if (( require_scope )); then
+    fail 'APT_INDEX_REFRESH failed; incomplete initial refresh and no independently verified selected source scope; no package install attempted. Inspect configured signed repositories.'
   fi
   apt_update_indexes
   apt_resolve_plan
@@ -2141,7 +2174,7 @@ ipsec_report_interrupted_apt() {
 }
 
 ensure_packages() {
-  local pkg missing_ipsec=0 before_plan
+  local pkg missing_ipsec=0 before_plan partial_initial=0 refresh_status
   local -a missing=()
   select_kernel_extra_package
   for pkg in "${packages[@]}"; do
@@ -2194,7 +2227,13 @@ ensure_packages() {
   # Already-installed STL "prepare" must instead compare its prior read-only
   # exact plan, refresh indexes and refuse any changed plan.
   if [[ $action != prepare ]]; then
-    apt_update_indexes
+    if apt_update_indexes --initial-source-recovery; then
+      :
+    else
+      refresh_status=$?
+      (( refresh_status == 44 )) || exit "$refresh_status"
+      partial_initial=1
+    fi
   fi
   apt_resolve_plan
   before_plan=$apt_plan
@@ -2208,8 +2247,8 @@ ensure_packages() {
     ipsec_clean_host_before_apt
   fi
   printf '[INFO] Installing verified missing packages on %s %s: %s\n' "$os_id" "$os_version" "$before_plan" >&2
-  if [[ $action == prepare ]]; then
-    apt_refresh_prepared_plan "$before_plan"
+  if [[ $action == prepare || $partial_initial == 1 ]]; then
+    apt_refresh_prepared_plan "$before_plan" "$partial_initial"
   fi
   if [[ $missing_ipsec == 1 ]]; then
     ipsec_clean_host_before_apt

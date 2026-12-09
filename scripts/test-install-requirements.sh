@@ -304,6 +304,16 @@ apt-get() {
     mirror_sync_with_signature) fake_mirror_sync; printf 'W: GPG error: invalid signature.\nE: The repository is not signed.\n' >&2; return 100 ;;
     mirror_sync_with_other_error) fake_mirror_sync; printf 'E: Failed to fetch another repository index.\n' >&2; return 100 ;;
     mirror_sync_wrong_exit) fake_mirror_sync; return 17 ;;
+    initial_unreachable|initial_unreachable_signature|initial_unreachable_other_error|initial_unreachable_wrong_exit)
+      printf '%s\n' 'Get:1 official distribution InRelease [140 kB]' \
+        'E: Failed to fetch http://127.0.0.1:9/fixture/dists/trixie/InRelease  Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)' \
+        'E: Some index files failed to download. They have been ignored, or old ones used instead.' >&2
+      case $fake_apt_mode in
+        initial_unreachable_signature) printf 'W: GPG error: invalid signature.\n' >&2 ;;
+        initial_unreachable_other_error) printf 'E: Failed to fetch other index: Hash Sum mismatch\n' >&2 ;;
+        initial_unreachable_wrong_exit) return 17 ;;
+      esac
+      return 100 ;;
     untrusted) printf 'E: The repository is not signed.\n' >&2; return 100 ;;
     mixed) fake_apt_lock; printf 'E: The repository is not signed.\n' >&2; return 100 ;;
     mixed_warning) fake_apt_lock; printf 'W: GPG error: the repository signature is invalid.\n' >&2; return 100 ;;
@@ -377,6 +387,26 @@ for fake_apt_mode in untrusted mixed mixed_warning mixed_err mixed_unrelated mix
       fail 'partial APT index failure passed without actionable diagnostics'
   fi
 done
+# An incomplete initial update is never success. Only the recognized
+# network-only failure may return the internal scoped-recovery status.
+reset_fake_apt
+fake_apt_mode=initial_unreachable
+rc=0
+( apt_update_indexes --initial-source-recovery > "$root/apt.out" 2> "$root/apt.err" ) || rc=$?
+[[ $rc == 44 && $(cat "$root/apt-calls") == 1 && ! -e $root/apt-waits ]] ||
+  fail 'initial partial index recovery did not require independent refresh'
+for fake_apt_mode in initial_unreachable initial_unreachable_signature initial_unreachable_other_error initial_unreachable_wrong_exit; do
+  reset_fake_apt
+  rc=0
+  if [[ $fake_apt_mode == initial_unreachable ]]; then
+    ( apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" ) || rc=$?
+  else
+    ( apt_update_indexes --initial-source-recovery > "$root/apt.out" 2> "$root/apt.err" ) || rc=$?
+  fi
+  [[ $rc != 0 && $rc != 44 && $(cat "$root/apt-calls") == 1 && ! -e $root/apt-waits ]] ||
+    fail "incomplete or non-network APT error admitted to initial recovery: $fake_apt_mode"
+done
+echo 'APT_INITIAL_PARTIAL_REFRESH_CLASSIFICATION=PASS'
 reset_fake_apt
 fake_apt_mode=permanent
 if ( apt_update_indexes > "$root/apt.out" 2> "$root/apt.err" ); then
@@ -691,8 +721,13 @@ echo 'APT_NATIVE_SOURCE_RECORD_ASSOCIATION_AND_COVERAGE=PASS'
 # Test the scoped refresh coordinator independently of root filesystem and
 # package effects; the real signed APT guests exercise actual file selection.
 source <(sed -n '/^apt_refresh_prepared_plan() {/,/^}/p' "$installer")
-for mode in scoped_success unavailable selected_failure changed_plan changed_index changed_source; do
+for mode in scoped_success unavailable selected_failure changed_plan changed_index changed_source initial_scoped_success initial_unavailable initial_selected_failure initial_changed_plan initial_changed_index initial_changed_source; do
   : > "$root/apt-scope-calls"
+  require_scope=0
+  if [[ $mode == initial_* ]]; then
+    require_scope=1
+    mode=${mode#initial_}
+  fi
   rc=0
   (
     apt_plan=wireguard-tools=1.2.3
@@ -713,9 +748,17 @@ for mode in scoped_success unavailable selected_failure changed_plan changed_ind
       if [[ $mode == changed_index ]]; then apt_candidate_index_digest=changed; fi
       return 0
     }
-    apt_refresh_prepared_plan "$apt_plan"
+    apt_refresh_prepared_plan "$apt_plan" "$require_scope"
   ) > "$root/apt-scope.out" 2> "$root/apt-scope.err" || rc=$?
   calls=$(< "$root/apt-scope-calls")
+  if (( require_scope )); then
+    case $mode in
+      scoped_success) [[ $rc == 0 && $calls == $'scoped\nresolve' ]] ;;
+      unavailable|selected_failure) [[ $rc != 0 && $calls == scoped ]] ;;
+      changed_plan|changed_index|changed_source) [[ $rc != 0 && $calls == $'scoped\nresolve' ]] ;;
+    esac || fail "incorrect initial scoped recovery for $mode: status=$rc calls=$calls"
+    continue
+  fi
   case $mode in
     scoped_success) [[ $rc == 0 && $calls == $'scoped\nresolve' ]] ;;
     unavailable) [[ $rc == 0 && $calls == $'scoped\nfull\nresolve' ]] ;;

@@ -240,8 +240,15 @@ rewritten. Unavailable record metadata or ambiguous record syntax falls
 back to the qualified whole-file scope or normal complete authenticated
 refresh. A genuine selected-source refresh failure still stops preparation.
 Multiple suites, URIs or components within one selected Deb822 record are
-retained together. Fresh installation without an index-derived plan still
-requires the normal initial refresh. Explicit trust-bypass sources remain rejected.
+retained together. Fresh installation first attempts the normal complete
+authenticated refresh. If that returns a positively identified network-only
+failure, successfully downloaded metadata may be used to resolve a complete
+verified dependency plan, **not** as permission to install. STL must then
+successfully refresh all selected authenticated source records/files and
+re-resolve the identical plan, index identities and source association
+before package installation. Unknown diagnostics, trust errors, unresolved
+scope, changed plans or failed selected refreshes still stop installation.
+No original source is rewritten. Explicit trust-bypass sources remain rejected.
 STL uses an available distribution archive verifier: existing gpgv retains its signature-status checks, while sqv supports hosts such as Debian 13 without gpgv. Both verify against the official distribution keyring; missing co-signers are harmless only when a valid official signature remains, and invalid co-signatures still fail. The selected package source and APT's own authentication remain required. STL never retries a failed signature using another verifier. Only if neither verifier is usable does it report **distro_signature_verifier_missing**; restore the distribution-supported verifier through authenticated APT or verified offline media.
 Official GitHub release-list and exact-tag lookups use a cancellable 30-second default deadline. For slow networks, set `STL_RELEASE_LOOKUP_TIMEOUT=2m` in the STL process environment (or `0` to remove the outer deadline while retaining signal cancellation). The trusted HTTPS origin and release identity checks are unchanged.
 For slow asset transfers, set the optional `STL_DOWNLOAD_TIMEOUT_SECONDS` to
