@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
@@ -324,11 +325,13 @@ func menuFieldValue(out io.Writer, label, value string) string {
 func menuProse(out io.Writer, message string) {
 	// Keep the explicitly authored administrator command on its own line.
 	// Surrounding guidance may wrap, but the command remains copyable.
-	if before, after, ok := strings.Cut(message, "\n"+systemdunit.DefinitionReloadCommand+"\n"); ok {
-		menuProse(out, before)
-		fmt.Fprintln(out, systemdunit.DefinitionReloadCommand)
-		menuProse(out, after)
-		return
+	for _, command := range []string{systemdunit.DefinitionReloadCommand, diagnostics.IPsecStaleExecutableRestart} {
+		if before, after, ok := strings.Cut(message, "\n"+command+"\n"); ok {
+			menuProse(out, before)
+			fmt.Fprintln(out, command)
+			menuProse(out, after)
+			return
+		}
 	}
 	cols := menuColumns(out)
 	if cols == 0 {

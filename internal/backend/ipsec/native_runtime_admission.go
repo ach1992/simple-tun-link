@@ -2,6 +2,7 @@ package ipsec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,11 @@ import (
 const nativeServiceName = "simple-tun-link-ipsec.service"
 const nativeStrongSwanExecutable = "/usr/sbin/charon-systemd"
 const nativeBusctl = "/usr/bin/busctl"
+
+// ErrNativeExecutableStale reports the specific, denied admission case where
+// the running process still references the unlinked original executable.
+// It is observational, never a permit to restart or adopt a service.
+var ErrNativeExecutableStale = errors.New("running strongSwan executable was replaced and remains in use")
 
 var nativeUnitObject = regexp.MustCompile("^/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+$")
 
@@ -197,7 +203,7 @@ func verifyTrustedNativeExecutable(processExe, installedPath string) error {
 	file := os.NewFile(uintptr(fd), "native-strongswan-executable")
 	defer file.Close()
 	installed, err := file.Stat()
-	if err != nil || !rootControlledExecutableMetadata(installed, false) || !os.SameFile(process, installed) {
+	if err != nil || !rootControlledExecutableMetadata(installed, false) {
 		return fmt.Errorf("native executable origin or root ownership unverified")
 	}
 	path, err := os.Lstat(installedPath)
@@ -207,7 +213,27 @@ func verifyTrustedNativeExecutable(processExe, installedPath string) error {
 	if err := checkAncestors(); err != nil {
 		return err
 	}
+	if !os.SameFile(process, installed) {
+		// Inode inequality alone is NOT evidence of a package replacement.
+		// Classify only a root-controlled, unlinked original canonical file
+		// with a consistent current procfs observation. All other mismatches
+		// remain the generic denial; none changes admission.
+		target, linkErr := os.Readlink(processExe)
+		current, statErr := os.Stat(processExe)
+		if linkErr == nil && statErr == nil && os.SameFile(process, current) &&
+			staleNativeExecutable(current, target, installedPath) {
+			return ErrNativeExecutableStale
+		}
+		return fmt.Errorf("native executable origin or root ownership unverified")
+	}
 	return nil
+}
+
+func staleNativeExecutable(process os.FileInfo, target, installedPath string) bool {
+	if !rootControlledExecutableMetadata(process, false) {
+		return false
+	}
+	return process.Sys().(*syscall.Stat_t).Nlink == 0 && target == installedPath+" (deleted)"
 }
 
 func verifyNativeProcess(pid uint32) error {

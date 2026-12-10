@@ -94,6 +94,13 @@ encapsulations/IPsec remain discoverable.
   only a fresh, qualified exclusive preflight permits **Create tunnel →
   Advanced types → IPsec → PREPARE**, with separate consent for
   actual Link creation. The doctor never repairs an unowned VPN.
+  If `ipsec_native_executable_stale` is reported, the running process
+  references an unlinked original `charon-systemd` executable after a
+  possible package replacement. Admission remains blocked. Verify the
+  exact STL service and installed package, review all active IPsec sessions
+  and pending operations, and arrange maintenance before any manual
+  service restart. Follow the doctor's conditional restart and recheck
+  guidance; STL never restarts it automatically for this diagnostic.
   The separate, exact `STOP strongswan.service` restriction is
   documented in [installer ownership](INSTALL.md#installation-and-runtime-ownership).
 - When **WireGuard/WSS** or **WireGuard/QUIC** is selected in Create

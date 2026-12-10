@@ -41,6 +41,11 @@ func ObserveIPsec(ctx context.Context, link domain.Link, inspector IPsecInspecto
 	}
 	state, err := inspector.DiagnosticState(ctx, link)
 	if err != nil {
+		if check, ok := IPsecStaleExecutableCheck(err); ok {
+			public := stlerr.Wrap(stlerr.CodeInspect, "diagnose_ipsec", string(link.ID), "ipsec", check.Summary, ipsecbackend.ErrNativeExecutableStale)
+			public.ReasonCode, public.NextStep = check.ReasonCode, check.NextStep
+			return IPsecReport{}, public
+		}
 		return IPsecReport{}, stlerr.New(stlerr.CodeInspect, "diagnose_ipsec", string(link.ID), "ipsec", "cannot verify private strongSwan connection and XFRM interface")
 	}
 	p, err := ipsecbackend.NewProfile(link)

@@ -24,10 +24,15 @@ const ipsecUnregisteredHelp = "IPsec operational runtime is not available in thi
 // ipsecUnregisteredError uses the normal v1 error JSON/human/exit path but
 // adds the validated Link identity and a specific stable recovery reason.
 // No probe runs here; the operator can choose the read-only doctor explicitly.
-func ipsecUnregisteredError(stdout, stderr io.Writer, jsonOutput bool, operation string, id domain.LinkID) int {
+func ipsecUnregisteredError(stdout, stderr io.Writer, jsonOutput bool, operation string, id domain.LinkID, options *runtimeOptions) int {
 	public := stlerr.New(stlerr.CodeUnsupported, operation, string(id), string(domain.BackendIPsec), ipsecUnregisteredHelp)
 	public.ReasonCode = diagnostics.IPsecRuntimeNotRegisteredReason
 	public.NextStep = ipsecDoctorNextStep
+	if options != nil {
+		if check, ok := diagnostics.IPsecStaleExecutableCheck(options.ipsecAdmissionFailure); ok {
+			public.ReasonCode, public.Detail, public.NextStep = check.ReasonCode, check.Summary, check.NextStep
+		}
+	}
 	return readCommandPublicError(stdout, stderr, jsonOutput, public)
 }
 
@@ -44,6 +49,17 @@ func renderIPsecDoctorHuman(out io.Writer, report diagnostics.IPsecHostReport) {
 	}
 
 	menuSection(out, "IPsec / NOT READY")
+	for _, check := range report.Checks {
+		if check.Name == "operational_runtime" && check.ReasonCode == diagnostics.IPsecStaleExecutableReason {
+			menuField(out, "Reason", check.ReasonCode)
+			menuProse(out, check.Summary)
+			menuSection(out, "Next: one safe action")
+			menuProse(out, check.NextStep)
+			menuCopyLine(out, "Details / all reason codes and next steps", "stl doctor ipsec --json")
+			menuProse(out, "Other registered backends are independent of this IPsec limitation.")
+			return
+		}
+	}
 	var observed, unknown int
 	var blocked, uncertain []diagnostics.IPsecHostCheck
 	var conflict, runtimeMissing bool
@@ -118,6 +134,20 @@ func renderIPsecDoctorHuman(out io.Writer, report diagnostics.IPsecHostReport) {
 	menuProse(out, "Other registered backends are independent of this IPsec limitation.")
 }
 
+// menuIPsecStaleExecutable explains a specific denied admission without
+// entering PREPARE or starting/stopping a service.
+func menuIPsecStaleExecutable(out io.Writer, err error) bool {
+	check, ok := diagnostics.IPsecStaleExecutableCheck(err)
+	if !ok {
+		return false
+	}
+	menuNotice(out, "WARNING", check.Summary)
+	menuField(out, "Reason", check.ReasonCode)
+	menuSection(out, "Next: one safe action")
+	menuProse(out, check.NextStep)
+	return true
+}
+
 // ipsecDoctorCommand is observational. It must never call the application
 // Engine, enable a service, fetch keys, invoke VICI writes or touch the host.
 // Its diagnostic result is not an IPsec activation authorization.
@@ -143,6 +173,24 @@ func ipsecDoctorCommand(args []string, stdout, stderr io.Writer, options *runtim
 		admissionCtx, cancel := context.WithTimeout(context.Background(), ipsecDoctorTimeout)
 		_, admitted := activeIPsecBackend(admissionCtx, options)
 		cancel()
+		if check, stale := diagnostics.IPsecStaleExecutableCheck(admitted); stale {
+			// Fallback inventory cannot distinguish this observed process
+			// from a foreign daemon. Report the actual failed admission
+			// instead, without claiming that later gates passed.
+			report := diagnostics.IPsecHostReport{
+				SchemaVersion: 1, Backend: "ipsec", RuntimeMode: "native_exclusive",
+				Checks: []diagnostics.IPsecHostCheck{check},
+			}
+			if jsonOutput {
+				if err := json.NewEncoder(stdout).Encode(report); err != nil {
+					fmt.Fprintln(stderr, "cannot encode safe diagnostic report")
+					return 1
+				}
+			} else {
+				renderIPsecDoctorHuman(stdout, report)
+			}
+			return 4
+		}
 		if admitted == nil {
 			report := diagnostics.IPsecHostReport{
 				SchemaVersion: 1, Backend: "ipsec", RuntimeMode: "native_exclusive",

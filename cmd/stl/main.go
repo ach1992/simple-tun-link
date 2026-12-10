@@ -41,11 +41,12 @@ const usage = "simple-tun-link (stl)\n\nUsage:\n  stl help\n  stl menu\n  stl up
 const jsonSchemaVersion = 1
 
 type runtimeOptions struct {
-	stateRoot           string
-	stateStore          state.Store // test-only publication failure injection
-	localEffectTracking bool        // canonical assembly only
-	backends            []backend.Backend
-	probeRunner         linux.Runner
+	stateRoot             string
+	stateStore            state.Store // test-only publication failure injection
+	localEffectTracking   bool        // canonical assembly only
+	backends              []backend.Backend
+	ipsecAdmissionFailure error // only a recognized, read-only diagnostic; never authority
+	probeRunner           linux.Runner
 	// Test-only owner-scoped WSS host observation seam. Nil uses real nft,
 	// systemd and kernel WireGuard readback after exact saved-State admission.
 	wssObserver func(context.Context, string, linux.BoundedRunner, domain.Link) (WSSLinkDiagnostics, error)
@@ -503,9 +504,12 @@ func assembleRuntimeBackendOptions(stateRoot string, selectedBackends ...domain.
 	if wants(domain.BackendIPsec) {
 		nativeAdmission := ipsecbackend.NewNativeRuntimeAdmission()
 		gateCtx, gateCancel := context.WithTimeout(context.Background(), 8*time.Second)
-		admitted := nativeAdmission.Authorize(gateCtx) == nil
+		admissionErr := nativeAdmission.Authorize(gateCtx)
 		gateCancel()
-		if admitted {
+		if errors.Is(admissionErr, ipsecbackend.ErrNativeExecutableStale) {
+			options.ipsecAdmissionFailure = ipsecbackend.ErrNativeExecutableStale
+		}
+		if admissionErr == nil {
 			protectedKeys, keyErr := ipsecbackend.NewPSKStore(options.stateRoot)
 			writer, writerErr := ipsecbackend.NewScopedWriter(ipsecbackend.NativeExclusiveVICIPath)
 			if keyErr == nil && writerErr == nil {

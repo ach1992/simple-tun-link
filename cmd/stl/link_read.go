@@ -662,7 +662,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	selected := selectReadBackend(options, record.Desired.Backend)
 	if selected == nil {
 		if record.Desired.Backend == domain.BackendIPsec {
-			return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_status", id)
+			return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_status", id, options)
 		}
 		if record.Desired.Backend.SupportsLocalActivation() {
 			return writeNativeStatusFailure(ctx, stdout, stderr, jsonOutput, record, nil,
@@ -682,7 +682,7 @@ func linkReadCommand(args []string, stdout, stderr io.Writer, options *runtimeOp
 	case domain.BackendIPsec:
 		inspector, ok := selected.(*ipsecbackend.OperationalBackend)
 		if !ok {
-			return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_status", id)
+			return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_status", id, options)
 		}
 		observed, err := inspector.DiagnosticState(ctx, record.Desired)
 		if err != nil {
@@ -844,6 +844,11 @@ func statusInspectionPublicError(ctx context.Context, observed error) *stlerr.Er
 	}
 	if ctx.Err() != nil || errors.Is(observed, context.Canceled) || errors.Is(observed, context.DeadlineExceeded) {
 		return stlerr.WithGuidance(stlerr.New(stlerr.CodeInspect, "link_status", "", "", "live diagnostic inspection was interrupted"))
+	}
+	if check, ok := diagnostics.IPsecStaleExecutableCheck(observed); ok {
+		public := stlerr.New(stlerr.CodeInspect, "link_status", "", string(domain.BackendIPsec), check.Summary)
+		public.ReasonCode, public.NextStep = check.ReasonCode, check.NextStep
+		return public
 	}
 	if known := linux.FOUReceiveObservationError(observed); known != nil {
 		public := stlerr.New(stlerr.CodeInspect, "link_status", known.ObjectID, known.Backend, known.Detail)

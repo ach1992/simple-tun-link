@@ -49,6 +49,10 @@ func menuCreateIPsecWithAssembler(input io.Reader, reader *bufio.Reader, out, er
 	_, admitted := activeIPsecBackend(pre, options)
 	done()
 	if admitted != nil {
+		if menuIPsecStaleExecutable(out, admitted) {
+			menuIPsecBlockedNotice(out, false)
+			return 4
+		}
 		menuNotice(out, "WARNING", "IPsec cannot start: the STL-exclusive strongSwan runtime is not verified.")
 		menuSection(out, "IPsec / prerequisites")
 		menuField(out, "Packages", "strongswan-swanctl, charon-systemd, crypto plugins")
