@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // Human-only terminal rendering. Machine CLI/JSON and redirected output never
@@ -320,6 +322,14 @@ func menuFieldValue(out io.Writer, label, value string) string {
 // wrap long prose only in a real terminal; never split opaque Setup Links,
 // exact shell commands or remote URLs that operators must copy byte-for-byte.
 func menuProse(out io.Writer, message string) {
+	// Keep the explicitly authored administrator command on its own line.
+	// Surrounding guidance may wrap, but the command remains copyable.
+	if before, after, ok := strings.Cut(message, "\n"+systemdunit.DefinitionReloadCommand+"\n"); ok {
+		menuProse(out, before)
+		fmt.Fprintln(out, systemdunit.DefinitionReloadCommand)
+		menuProse(out, after)
+		return
+	}
 	cols := menuColumns(out)
 	if cols == 0 {
 		// A real PTY can report a zero-sized window before the terminal

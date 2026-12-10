@@ -157,6 +157,8 @@ jobs:
         run: bash scripts/e2e/wss-reconnect-systemd.sh
       - name: QUIC original and managed canonical execution, restart and owner identity
         shell: bash
+        env:
+          STL_QUIC_EXPECT_RELOAD_FLAG: ${{ matrix.runner == 'ubuntu-22.04' && 'no' || 'yes' }}
         run: bash scripts/e2e/quic-helper-systemd.sh
       - name: Shared restore persistence with unrelated manager reload state
         shell: bash

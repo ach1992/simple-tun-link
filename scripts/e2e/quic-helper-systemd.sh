@@ -29,6 +29,7 @@ sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
   GITHUB_REPOSITORY=ach1992/simple-tun-link \
   GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
   STL_QUIC_HELPER_DISPOSABLE_SYSTEMD=approved \
+  STL_QUIC_EXPECT_RELOAD_FLAG="$STL_QUIC_EXPECT_RELOAD_FLAG" \
   "$scratch/quichelper.test" \
   -test.run '^TestQUICHelperDisposableSystemd(Original|Managed)$' -test.count=1 -test.v -test.timeout=120s
 

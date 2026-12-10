@@ -127,7 +127,7 @@ func verifyLegacyUnitGraphState(snapshot systemdunit.LegacyUnitSnapshot, s unitS
 	}
 	expected := map[string]string{
 		"Unit Load State": "loaded", "Unit Active State": activeState,
-		"Need Daemon Reload": "no", "Transient": "yes",
+		"Transient":     "yes",
 		"Fragment Path": "/run/systemd/transient/" + s.Name, "StopWhenUnneeded": "no",
 	}
 	if vacant {
@@ -150,7 +150,7 @@ func verifyLegacyUnitGraphState(snapshot systemdunit.LegacyUnitSnapshot, s unitS
 			return fmt.Errorf("QUIC unit identity differs in manager snapshot: %s", field)
 		}
 	}
-	return nil
+	return systemdunit.VerifyDefinitionReloadStatus(snapshot.Fields["Need Daemon Reload"])
 }
 
 // The caller has already checked the complete UnitPath directory chain.
@@ -259,4 +259,48 @@ func rejectUnitAlias(directory *os.File, entry, selected string) error {
 		return fmt.Errorf("foreign alias targets the QUIC helper")
 	}
 	return nil
+}
+
+// A trusted directory is harmless only when it has no applicable .conf
+// entry. Never follow a symlinked directory or admit any .conf, including
+// masks/dangling links. Other names are not unit configuration (systemd.unit).
+// Parent search-path trust is established by checkUnitSearchPathsPolicy.
+func verifyNoApplicableDropIn(ctx context.Context, path string, owner uint32) error {
+	if ctx == nil || ctx.Err() != nil {
+		return fmt.Errorf("QUIC drop-in inventory canceled")
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == unix.ENOENT {
+		// O_NOFOLLOW plus a separately observed absent final component.
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return ctx.Err()
+		}
+		return fmt.Errorf("QUIC drop-in directory identity is unverified")
+	}
+	if err != nil {
+		return fmt.Errorf("QUIC drop-in directory identity is unverified")
+	}
+	d := os.NewFile(uintptr(fd), path)
+	defer d.Close()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != owner || st.Mode&0o022 != 0 {
+		return fmt.Errorf("QUIC drop-in directory is untrusted")
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := d.ReadDir(64)
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".conf") {
+				return fmt.Errorf("foreign QUIC applicable drop-in exists")
+			}
+		}
+		if err == io.EOF {
+			return ctx.Err()
+		}
+		if err != nil {
+			return fmt.Errorf("QUIC drop-in inventory incomplete")
+		}
+	}
 }

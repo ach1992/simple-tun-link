@@ -87,7 +87,7 @@ func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (e
 	for key, want := range map[string]string{
 		"Id": name, "Names": name, "LoadState": "loaded", "Transient": "yes",
 		"FragmentPath":  "/run/systemd/transient/" + name,
-		"UnitFileState": "transient", "NeedDaemonReload": "no", "Type": "exec",
+		"UnitFileState": "transient", "Type": "exec",
 		"Restart": "on-failure", "CollectMode": "inactive-or-failed", "KillMode": "control-group",
 		"NoNewPrivileges": "yes", "UMask": "0077", "PrivateNetwork": "no", "RemainAfterExit": "no",
 	} {
@@ -121,6 +121,12 @@ func (h *Host) verifyUnitProperties(link domain.Link, data map[string]string) (e
 			data["ControlGroup"] != "/system.slice/"+name {
 			return true, false, false, errors.New("MASQUE active service invocation unverified")
 		}
+	}
+	if err := systemdunit.VerifyDefinitionReloadStatus(data["NeedDaemonReload"]); err != nil {
+		if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+			return true, false, false, err
+		}
+		return true, false, false, nil
 	}
 	return true, true, active, nil
 }

@@ -291,3 +291,67 @@ func cloneProperties(source map[string]string) map[string]string {
 	}
 	return copy
 }
+
+func TestApplicableDropInInventoryUsesActualConfigurations(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "selected.service.d")
+	owner := uint32(os.Geteuid())
+	check := func() error { return verifyNoApplicableDropIn(context.Background(), dir, owner) }
+	if err := check(); err != nil {
+		t.Fatal("absent directory refused", err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatal("empty directory refused", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.txt"), []byte("not a configuration"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatal("nonconfiguration file refused", err)
+	}
+	for _, kind := range []string{"file", "mask", "dangling", "directory"} {
+		p := filepath.Join(dir, "example.conf")
+		var err error
+		switch kind {
+		case "file":
+			err = os.WriteFile(p, []byte("[Service]\nNice=0\n"), 0600)
+		case "mask":
+			err = os.Symlink("/dev/null", p)
+		case "dangling":
+			err = os.Symlink("not-present", p)
+		case "directory":
+			err = os.Mkdir(p, 0700)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := check(); err == nil {
+			t.Fatal("applicable or ambiguous configuration admitted:", kind)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("writable configuration directory admitted")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	actual := filepath.Join(root, "actual")
+	if err := os.Rename(dir, actual); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(actual, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("symlinked configuration directory admitted")
+	}
+}

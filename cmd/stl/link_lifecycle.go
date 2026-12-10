@@ -22,6 +22,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 const (
@@ -790,6 +791,12 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "This backend binds MTU or configuration to its original protected generation. No in-place edit is implemented; preserve the original Link and plan a replacement or an explicit supported transition."
 		}
+	}
+	// Only the canonical typed freshness error grants this diagnostic hint.
+	// Keep the existing outcome, reason code and stage-specific recovery advice,
+	// especially when the initiating failure or rollback left uncertain effects.
+	if errors.Is(observed, systemdunit.ErrDefinitionReloadUnverified) && !strings.Contains(safe.NextStep, systemdunit.DefinitionReloadGuidance) {
+		safe.NextStep += " " + systemdunit.DefinitionReloadGuidance
 	}
 	out := lifecycleFailureResponse{
 		SchemaVersion:          jsonSchemaVersion,

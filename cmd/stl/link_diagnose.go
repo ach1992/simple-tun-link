@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // Default probes require at most 28 seconds (18 MTU x 1s, 5 quality x
@@ -157,6 +159,11 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 		case stlerr.CodeUnsupported:
 			return readCommandError(stdout, stderr, jsonOutput, code, "link_diagnose", "Link diagnosis unsupported on this host")
 		default:
+			if ctx.Err() == nil && errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+				public := stlerr.New(stlerr.CodeInspect, "link_diagnose", "", "", systemdunit.ErrDefinitionReloadUnverified.Error())
+				public.NextStep = systemdunit.DefinitionReloadGuidance
+				return readCommandPublicError(stdout, stderr, jsonOutput, public)
+			}
 			return readCommandError(stdout, stderr, jsonOutput, stlerr.CodeInspect, "link_diagnose", "Link diagnostic observation failed")
 		}
 	}

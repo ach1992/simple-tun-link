@@ -20,6 +20,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/quicguard"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
 
@@ -408,12 +409,16 @@ func (h *Host) HelperLoaded(ctx context.Context, link domain.Link) (bool, error)
 }
 
 func (h *Host) Preflight(ctx context.Context, link domain.Link, guardPresent bool) error {
-	if _, err := h.scope(ctx, link, false); err != nil {
+	scope, err := h.scope(ctx, link, false)
+	if err != nil {
 		return err
 	}
 	obs, err := h.inspect(ctx, link)
 	if err != nil {
 		return err
+	}
+	if obs.VacantPendingReload && (!scope.hasOperation || scope.operation.Managed.Operation == "ensure") {
+		return managedError(link, "helper_inspect", "unit_unverified", "managed QUIC launch requires reconciled manager definition state", systemdunit.ErrDefinitionReloadUnverified, false)
 	}
 	if err := h.guard.Preflight(ctx, link, guardPresent); err != nil {
 		return err
@@ -483,6 +488,9 @@ func (h *Host) StartHelper(ctx context.Context, link domain.Link) (core.Rollback
 	if obs.Active {
 		return func(context.Context) error { return nil }, nil
 	}
+	if obs.VacantPendingReload {
+		return nil, managedError(link, "helper_start", "unit_unverified", "managed QUIC launch requires reconciled manager definition state", systemdunit.ErrDefinitionReloadUnverified, false)
+	}
 	spec, err := h.spec(ctx, link)
 	if err != nil {
 		return nil, err
@@ -503,6 +511,9 @@ func (h *Host) StartHelper(ctx context.Context, link domain.Link) (core.Rollback
 		obs, err = h.inspect(ctx, link)
 		if err != nil || obs.Loaded {
 			return nil, h.startFailure(ctx, s, spec, "start_after_reset_unverified", "QUIC helper vacancy changed after terminal reset; preserve the operation journal", err)
+		}
+		if obs.VacantPendingReload {
+			return nil, h.startFailure(ctx, s, spec, "start_after_reset_unverified", "QUIC terminal helper collected but launch requires reconciled manager definition state", systemdunit.ErrDefinitionReloadUnverified)
 		}
 	}
 	if err := requireHelperSocket(ctx, link, obs.Active, h.ops.udpVacant); err != nil {
@@ -767,6 +778,12 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 		err.NextStep = "complete canonical pairing or inspect the pending managed operation before retrying"
 	case "helper_not_absent", "guard_not_absent", "wireguard_not_absent", "udp_not_absent":
 		err.NextStep = "complete or reconcile the exact managed Remove before retiring private material"
+	}
+	if errors.Is(cause, systemdunit.ErrDefinitionReloadUnverified) {
+		// Preserve the existing reason code and the operation's effect evidence.
+		// Do not describe an ambiguous freshness flag as proven foreign ownership.
+		err.Detail += "; systemd reports pending unit-definition changes; freshness is unverified"
+		err.NextStep = systemdunit.DefinitionReloadGuidance
 	}
 	err.Evidence = &stlerr.OperationEvidence{Stage: stage, HostMutation: mutation, DesiredState: "not_committed", Rollback: "not_attempted"}
 	return err

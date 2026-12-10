@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/quichelper"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // The helper owns bounded journal attribution and classification. Only its
@@ -31,7 +33,7 @@ func observeQUICHelperDetails(ctx context.Context, link domain.Link, record stat
 	partial := ""
 	if err != nil {
 		if !details.GuardObserved || !details.HelperObserved || details.JournalState != "unavailable" {
-			return nil, "", quicHealthError(link, "quic_helper_unverified", "current owned helper process or protected material could not be observed")
+			return nil, "", quicHealthObservationError(link, "quic_helper_unverified", "current owned helper process or protected material could not be observed", err)
 		}
 		partial = "quic_journal_unavailable"
 	}
@@ -119,5 +121,9 @@ func readQUICInspectionError(ctx context.Context, out, errOut io.Writer, jsonOut
 	fixed := stlerr.New(stlerr.CodeInspect, "quic_health", id, string(domain.BackendWireGuardQUIC), detail)
 	fixed.ReasonCode = public.ReasonCode
 	fixed.NextStep = "Preserve original credentials and unresolved journals; inspect the selected Link's protected State and current helper/guard/kernel evidence."
+	if errors.Is(observed, systemdunit.ErrDefinitionReloadUnverified) {
+		fixed.Detail = systemdunit.ErrDefinitionReloadUnverified.Error()
+		fixed.NextStep += " " + systemdunit.DefinitionReloadGuidance
+	}
 	return readCommandPublicError(out, errOut, jsonOutput, fixed)
 }

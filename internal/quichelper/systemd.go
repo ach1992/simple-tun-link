@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
 
@@ -226,10 +227,11 @@ func checkUnitSearchPathsPolicy(ctx context.Context, raw, name string, allowTran
 		return fmt.Errorf("systemd unit search path unverified")
 	}
 	stem := strings.TrimSuffix(name, ".service")
-	entries := []string{name, name + ".d", name + ".wants", name + ".requires", name + ".upholds", "service.d"}
+	entries := []string{name, name + ".wants", name + ".requires", name + ".upholds"}
+	dropins := []string{name + ".d", "service.d"}
 	for i, c := range stem {
 		if c == '-' {
-			entries = append(entries, stem[:i+1]+".service.d")
+			dropins = append(dropins, stem[:i+1]+".service.d")
 		}
 	}
 	for _, path := range paths {
@@ -262,6 +264,11 @@ func checkUnitSearchPathsPolicy(ctx context.Context, raw, name string, allowTran
 			_, err := os.Lstat(filepath.Join(path, entry))
 			if !os.IsNotExist(err) {
 				return fmt.Errorf("foreign QUIC unit file, dependency or drop-in exists or cannot be excluded")
+			}
+		}
+		for _, entry := range dropins {
+			if err := verifyNoApplicableDropIn(ctx, filepath.Join(path, entry), 0); err != nil {
+				return err
 			}
 		}
 		if err := checkUnitReverseReferencesPolicy(ctx, path, name, allowTransient && path == "/run/systemd/transient"); err != nil {
@@ -419,7 +426,13 @@ func (systemdHost) observe(ctx context.Context, s unitSpec) (*processPin, error)
 		return nil, e
 	}
 	again, e := queryUnit(ctx, s.Name)
-	if e != nil || verifyUnitProperties(again, s) != nil || again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] {
+	if e != nil || again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] {
+		return nil, fmt.Errorf("original QUIC systemd invocation changed")
+	}
+	if err := verifyUnitProperties(again, s); err != nil {
+		if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("original QUIC systemd invocation changed")
 	}
 	if e := verifyEffectiveUnitDependencies(ctx, s, again, false); e != nil {

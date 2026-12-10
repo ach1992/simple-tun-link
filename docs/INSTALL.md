@@ -1384,6 +1384,36 @@ STL-owned source file may still be restored without granting authority to
 re-enable the service. These checks are deliberately fail-closed; preserve
 any uncertain host resources and reconcile them explicitly.
 Interrupted/uncertain systemctl or foreign units remain blocked.
+For a loaded QUIC or MASQUE transient helper, a pending
+`NeedDaemonReload=yes` alone cannot establish whether the selected
+definition is stale or only an unrelated unit changed. Even identical
+current fragment bytes are not proof of the manager's loaded definition.
+STL retains its existing refusal for a loaded definition in this
+ambiguous case and distinguishes the freshness diagnostic from observed
+identity conflicts. For managed QUIC only, independently established
+not-found/inactive vacancy, an empty effective unit identity, complete
+trusted disk inventory and dependency checks can establish absence even
+when the manager has unrelated pending changes. This permits observation
+and already-absent cleanup/retirement, not a new service launch. Empty
+trusted drop-in directories (including non-configuration documentation
+files) do not themselves configure the unit; actual .conf entries,
+foreign references, untrusted directories and unknown identity remain
+conflicts. If systemd reports pending changes and the loaded definition
+is unverified, review the pending unit changes on this host. If appropriate,
+the administrator may run `sudo systemctl daemon-reload` manually (this
+reloads the entire manager, not just the selected Unit). Verify the selected
+Link and reconcile any pending STL operation before retrying if safe.
+STL does not automatically reload the entire manager as a diagnostic or
+recovery shortcut.
+
+Managed QUIC's existing cold-boot provenance requires the initial PID
+namespace and an unshadowed, kernel-issued boot identifier. A container
+restart or virtualized boot ID cannot replace that witness. A full VM with
+its own Linux kernel can meet this requirement; a nested container cannot
+be qualified for that lifecycle merely by making its systemd sandbox
+properties match. Other supported backends retain their separate capability
+checks. Do not change the host's type-wide security settings simply to
+make one STL helper start.
 Do **not** delete interfaces, route/firewall rules, or the restore unit
 manually as a shortcut.
 

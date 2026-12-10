@@ -224,6 +224,17 @@ func TestQUICHelperDisposableSystemdManaged(t *testing.T) {
 		recovered.Process.Observation.ExecutableDevice != uint64(executable.Dev) || recovered.Process.Observation.ExecutableInode != executable.Ino {
 		t.Fatalf("recreated managed invocation was not independently verified: %v", err)
 	}
+	// Qualify administrative reconciliation only after the independent
+	// two-start exhaustion and recreation checks. systemd 249 does not
+	// serialize the start-rate counter across daemon-reload (unit-serialize.c);
+	// injecting a reload before exhaustion changes that fixture's premise.
+	// The recreated bounded process still exercises the full native observer.
+	t.Run("definition_reload_reconciliation", func(t *testing.T) {
+		verifyDisposableReloadReconciliation(t, ctx, spec, recovered.Process, func(c context.Context) (*processPin, error) {
+			obs, err := inspectManagedUnit(c, spec)
+			return obs.Process, err
+		})
+	})
 	if _, err := managerCommand(ctx, "systemctl", "--system", "stop", spec.Name, "--no-pager"); err != nil {
 		t.Fatalf("verified explicit managed stop failed: %v", err)
 	}

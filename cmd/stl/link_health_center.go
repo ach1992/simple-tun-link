@@ -20,6 +20,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // A v1, read-only, multi-Link health inventory. Each check is independent:
@@ -363,6 +364,9 @@ func healthDiagnosticFailure(link domain.Link, err error) healthLinkCheck {
 	if link.Backend == domain.BackendIPIP && isIPIPInventoryUnverified(err) {
 		return healthUnavailable(link, "ipip_kernel_inventory_unverified",
 			ipipInventoryReadSummary, ipipInventoryReadNext)
+	}
+	if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+		return healthUnavailable(link, "diagnostic_observation_unverified", systemdunit.ErrDefinitionReloadUnverified.Error(), systemdunit.DefinitionReloadGuidance)
 	}
 	return healthUnavailable(link, "diagnostic_observation_unverified",
 		"Backend identity, network probe or current Link observation could not be verified.",

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -16,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/pinnedexec"
 	"github.com/ach1992/simple-tun-link/internal/quicwgorigin"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // OriginalObservation describes this call's positive first-start witness.
@@ -142,9 +144,16 @@ func startAdmitted(ctx context.Context, root string, plan quic.Plan, op state.QU
 	}()
 	err = ops.material(ctx, root, plan, op, func() error {
 		stageFail := func(stage string) error { _, e := fail(stage); return e }
+		observationFail := func(stage string, cause error) error {
+			base := stageFail(stage)
+			if errors.Is(cause, systemdunit.ErrDefinitionReloadUnverified) {
+				return fmt.Errorf("%s: %w", base, systemdunit.ErrDefinitionReloadUnverified)
+			}
+			return base
+		}
 		host, err := ops.preflight(ctx, spec)
 		if err != nil {
-			return stageFail("manager preflight")
+			return observationFail("manager preflight", err)
 		}
 		wg, err := ops.wg(ctx, root, plan.LinkID, op.Nonce, op.WireGuard)
 		if err != nil || wg.KernelBootID != host.BootID || wg.NetworkNS != host.NetworkNS {
@@ -183,7 +192,7 @@ func startAdmitted(ctx context.Context, root string, plan quic.Plan, op state.QU
 		}
 		pin, err := ops.observe(ctx, spec)
 		if err != nil || pin == nil {
-			return stageFail("original process readback")
+			return observationFail("original process readback", err)
 		}
 		retained = pin
 		now, err := ops.now()
@@ -210,7 +219,7 @@ func startAdmitted(ctx context.Context, root string, plan quic.Plan, op state.QU
 		defer birthPin.Close()
 		last, err := ops.observe(ctx, spec)
 		if err != nil || last == nil {
-			return stageFail("post-receipt process observation")
+			return observationFail("post-receipt process observation", err)
 		}
 		defer last.Close()
 		if last.Observation != p || pin.alive() != nil || store.verifyBirth(birth, birthPin) != nil || store.verifyAttempt(attempt, attemptPin) != nil || ctx.Err() != nil {

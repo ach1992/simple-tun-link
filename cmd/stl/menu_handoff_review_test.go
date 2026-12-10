@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/masquehost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // An ordinary `stl menu` starts with nil runtime options. The guided
@@ -880,5 +882,132 @@ func TestMASQUELocalTuningPreservesOriginalHandoff(t *testing.T) {
 	offer.Receiver.TXQueue = domain.TXQueuePolicy{Managed: true, Packets: 37}
 	if err := offer.Validate(fixture.options.stateRoot); err == nil {
 		t.Fatal("peer handoff acquired a local queue policy")
+	}
+}
+
+// Compose the real Engine, State journal and CLI with the three failure
+// classes established in the production lifecycle observation-boundary tests.
+// These simulated effects do not touch a systemd manager or a network.
+type reloadDiagnosticMenuHost struct {
+	*interruptedMenuMASQUEHost
+	beforeStart, beforeStop, afterStop error
+	starts, stops                      int
+}
+
+func (h *reloadDiagnosticMenuHost) Start(ctx context.Context, link domain.Link, prior masquebackend.HostObservation) (masquebackend.HostObservation, core.Rollback, error) {
+	if h.beforeStart != nil {
+		return masquebackend.HostObservation{}, nil, h.beforeStart
+	}
+	h.starts++
+	return h.interruptedMenuMASQUEHost.Start(ctx, link, prior)
+}
+
+func (h *reloadDiagnosticMenuHost) Stop(ctx context.Context, link domain.Link, prior masquebackend.HostObservation) (core.Rollback, error) {
+	if h.beforeStop != nil {
+		return nil, h.beforeStop
+	}
+	h.stops++
+	undo, err := h.interruptedMenuMASQUEHost.Stop(ctx, link, prior)
+	if err == nil && h.afterStop != nil {
+		return nil, errors.Join(h.afterStop, core.ErrIndeterminateHostEffect)
+	}
+	return undo, err
+}
+
+func TestMASQUELifecycleReloadGuidanceThroughEngineAndCLI(t *testing.T) {
+	const private = "PRIVATE-CAUSE-MUST-NOT-LEAK"
+	for _, phase := range []string{"before-start", "before-stop", "collection"} {
+		t.Run(phase, func(t *testing.T) {
+			var baseline lifecycleFailureResponse
+			for _, test := range []struct{ known, machine bool }{{false, true}, {true, true}, {true, false}} {
+				f := newMenuMASQUEFixture(t, false)
+				op := "remove"
+				if phase == "before-start" {
+					var out, stderr bytes.Buffer
+					if code := runWithRuntime([]string{"link", "pause", string(f.id), "--confirm", string(f.id), "--json"}, &out, &stderr, f.options); code != 0 {
+						t.Fatalf("cannot prepare paused fixture: %d %s %s", code, out.String(), stderr.String())
+					}
+					op = "resume"
+				}
+				before, err := f.store.Load(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior, exists := before.Find(f.id)
+				if !exists || prior.Paused != (phase == "before-start") {
+					t.Fatal("fixture state incorrect")
+				}
+				cause := error(errors.New(private + " NeedDaemonReload=yes"))
+				if test.known {
+					cause = errors.Join(cause, systemdunit.ErrDefinitionReloadUnverified)
+				}
+				h := &reloadDiagnosticMenuHost{interruptedMenuMASQUEHost: f.host}
+				switch phase {
+				case "before-start":
+					h.beforeStart = cause
+				case "before-stop":
+					h.beforeStop = cause
+				case "collection":
+					h.afterStop = cause
+				}
+				impl, err := masquebackend.New(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.options.backends = []core.Backend{impl}
+				var out, stderr bytes.Buffer
+				args := []string{"link", op, string(f.id), "--confirm", string(f.id)}
+				if test.machine {
+					args = append(args, "--json")
+				}
+				code := runWithRuntime(args, &out, &stderr, f.options)
+				if code == 0 || strings.Contains(out.String()+stderr.String(), private) ||
+					strings.Contains(out.String()+stderr.String(), systemdunit.DefinitionReloadCommand) != test.known {
+					t.Fatalf("invalid failure/guidance: %d %s %s", code, out.String(), stderr.String())
+				}
+				wantStops := 0
+				if phase == "collection" {
+					wantStops = 1
+				}
+				if h.starts != 0 || h.stops != wantStops || h.observed.UnitActive != (phase == "before-stop") || f.retirement.calls != 0 {
+					t.Fatalf("effect/retirement or replay changed: start=%d stop=%d observed=%+v retirement=%d", h.starts, h.stops, h.observed, f.retirement.calls)
+				}
+				after, err := f.store.Load(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, exists := after.Find(f.id)
+				journal, pending := after.FindMASQUEOperation(f.id)
+				if !exists || !reflect.DeepEqual(saved, prior) || !pending || !journal.HadCommittedLink ||
+					journal.Intent != prior.Desired || journal.PriorEffectNonce != prior.MASQUELastEffectNonce || journal.PriorPaused != prior.Paused {
+					t.Fatalf("original committed state/journal not preserved: saved=%t pending=%t", exists, pending)
+				}
+				if _, retired := after.FindMASQUERemovalReceipt(f.id); retired {
+					t.Fatal("uncertain original retired")
+				}
+				if test.machine {
+					var got lifecycleFailureResponse
+					if stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &got) != nil || got.Error == nil || got.Error.Code != stlerr.CodeApply ||
+						got.Error.Evidence == nil || got.Error.Evidence.Stage != "apply" || got.Error.Evidence.HostMutation != "attempted" ||
+						got.Error.Evidence.DesiredState != "no_commit_attempted" || got.Error.Evidence.Rollback != "unavailable" ||
+						got.Outcome != "unconfirmed" || !got.ReconciliationRequired {
+						t.Fatalf("Engine effect classification changed: %s %s", out.String(), stderr.String())
+					}
+					if !test.known {
+						baseline = got
+						continue
+					}
+					if got.Error.ReasonCode != baseline.Error.ReasonCode || *got.Error.Evidence != *baseline.Error.Evidence ||
+						got.Error.Code != baseline.Error.Code || got.Error.Backend != baseline.Error.Backend ||
+						!strings.Contains(got.Error.NextStep, baseline.Error.NextStep) {
+						t.Fatalf("freshness guidance replaced classification/recovery evidence: %+v", got.Error)
+					}
+				} else if out.Len() != 0 || !strings.Contains(stderr.String(), "\n"+systemdunit.DefinitionReloadCommand+"\n") ||
+					!strings.Contains(stderr.String(), "stage=apply host_mutation=attempted desired_state=no_commit_attempted rollback=unavailable") ||
+					!strings.Contains(stderr.String(), baseline.Error.ReasonCode) {
+					t.Fatalf("human guidance/evidence mismatch: %s %s", out.String(), stderr.String())
+				}
+			}
+		})
 	}
 }

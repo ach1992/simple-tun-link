@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 func linkMASQUEDiagnoseCommand(args []string, out, errOut io.Writer, opts *runtimeOptions) int {
@@ -62,7 +64,15 @@ func linkMASQUEDiagnoseCommand(args []string, out, errOut io.Writer, opts *runti
 	}
 	report, err := observer.DiagnoseSession(ctx, link)
 	after, stillOwned := load()
-	if err != nil || !stillOwned || after != link {
+	if !stillOwned || after != link {
+		return fail(stlerr.CodeInspect, "original MASQUE session observation failed or changed")
+	}
+	if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+		public := stlerr.New(stlerr.CodeInspect, "diagnose_masque", "", "", systemdunit.ErrDefinitionReloadUnverified.Error())
+		public.NextStep = systemdunit.DefinitionReloadGuidance
+		return readCommandPublicError(out, errOut, isJSON, public)
+	}
+	if err != nil {
 		return fail(stlerr.CodeInspect, "original MASQUE session observation failed or changed")
 	}
 	if isJSON {

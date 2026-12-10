@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"github.com/ach1992/simple-tun-link/internal/carrier/quic"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,7 +54,7 @@ func verifyManagedUnitProperties(v map[string]string, s unitSpec, requireActive 
 		return err
 	}
 	for key, want := range map[string]string{"Id": s.Name, "Names": s.Name, "LoadState": "loaded", "Transient": "yes",
-		"Description": s.Description, "FragmentPath": "/run/systemd/transient/" + s.Name, "UnitFileState": "transient", "NeedDaemonReload": "no"} {
+		"Description": s.Description, "FragmentPath": "/run/systemd/transient/" + s.Name, "UnitFileState": "transient"} {
 		if got, ok := v[key]; !ok || got != want {
 			return fmt.Errorf("managed QUIC unit identity differs: %s", key)
 		}
@@ -94,7 +96,7 @@ func verifyManagedUnitProperties(v map[string]string, s unitSpec, requireActive 
 			return fmt.Errorf("managed QUIC start timestamp is invalid")
 		}
 	}
-	return nil
+	return systemdunit.VerifyDefinitionReloadStatus(v["NeedDaemonReload"])
 }
 
 func canonicalUint(value string) (uint64, error) {
@@ -132,9 +134,12 @@ func (e *managerFailure) Unwrap() error { return e.cause }
 
 type managedUnitObservation struct {
 	Loaded, Active bool
-	Host           hostIdentity
-	Values         map[string]string
-	Process        *processPin
+	// Proven absence of a loaded definition while the manager has pending
+	// changes is valid observation/retirement evidence, NOT launch authority.
+	VacantPendingReload bool
+	Host                hostIdentity
+	Values              map[string]string
+	Process             *processPin
 }
 
 func inspectManagedUnit(ctx context.Context, s unitSpec) (managedUnitObservation, error) {
@@ -178,10 +183,46 @@ func inspectManagedUnit(ctx context.Context, s unitSpec) (managedUnitObservation
 			return result, err
 		}
 	} else if err := verifyUnitVacant(values, s); err != nil {
-		return result, err
+		if !errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+			return result, err
+		}
+		// The selected definition is absent, not a loaded stale definition.
+		// The complete trusted search-path inventory above excluded dormant
+		// fragments, drop-ins, aliases and installed reverse references.
+		// Require independent explicit manager identity and no legacy source.
+		if err := verifyPendingReloadVacancy(values, s); err != nil {
+			return result, err
+		}
+		result.VacantPendingReload = true
 	}
 	if err := verifyManagedDependencies(ctx, s, values, !result.Loaded); err != nil {
 		return result, err
+	}
+	if result.VacantPendingReload {
+		// Re-read the selected native identity after the inventory and graph.
+		// Never promote an unknown or newly loaded object to vacancy.
+		fresh, err := queryManagedUnit(ctx, s.Name)
+		if err != nil {
+			return result, err
+		}
+		if err := verifyPendingReloadVacancy(fresh, s); err != nil {
+			return result, err
+		}
+		if err := verifyManagedDependencies(ctx, s, fresh, true); err != nil {
+			return result, err
+		}
+		raw, err := managerCommand(ctx, "systemctl", "--system", "show", "--property=UnitPath,Environment", "--no-pager", "--all")
+		if err != nil {
+			return result, err
+		}
+		freshManager, err := parseProperties(raw)
+		if err != nil || freshManager["UnitPath"] != manager["UnitPath"] || freshManager["Environment"] != env {
+			return result, fmt.Errorf("managed QUIC manager configuration changed during vacancy inspection")
+		}
+		if err := checkUnitSearchPathsPolicy(ctx, freshManager["UnitPath"], s.Name, false); err != nil {
+			return result, err
+		}
+		result.Values = fresh
 	}
 	result.Active = result.Loaded && values["ActiveState"] == "active" && values["SubState"] == "running"
 	if result.Active {
@@ -199,6 +240,36 @@ func inspectManagedUnit(ctx context.Context, s unitSpec) (managedUnitObservation
 		return result, fmt.Errorf("system manager identity changed during managed QUIC inspection")
 	}
 	return result, nil
+}
+
+// Used only with the independent trusted path and effective graph checks in
+// inspectManagedUnit. The legacy source path is not part of systemd UnitPath.
+func verifyPendingReloadVacancy(v map[string]string, s unitSpec) error {
+	if err := verifyPendingReloadVacancyProperties(v, s); err != nil {
+		return err
+	}
+	if !safeArgument(s.Name) || !strings.HasSuffix(s.Name, ".service") || strings.Contains(s.Name, "/") {
+		return fmt.Errorf("managed QUIC vacancy name invalid")
+	}
+	if _, err := os.Lstat(filepath.Join("/etc/init.d", strings.TrimSuffix(s.Name, ".service"))); !os.IsNotExist(err) {
+		return fmt.Errorf("managed QUIC possible legacy service source exists or cannot be excluded")
+	}
+	return nil
+}
+
+func verifyPendingReloadVacancyProperties(v map[string]string, s unitSpec) error {
+	if err := verifyUnitVacantIdentity(v, s); err != nil {
+		return err
+	}
+	if v["NeedDaemonReload"] != "yes" && v["NeedDaemonReload"] != "no" {
+		return fmt.Errorf("managed QUIC vacancy reload status unverified")
+	}
+	for _, key := range []string{"SourcePath", "DropInPaths", "UnitFileState"} {
+		if value, ok := v[key]; !ok || value != "" {
+			return fmt.Errorf("managed QUIC vacancy effective identity differs: %s", key)
+		}
+	}
+	return nil
 }
 
 func verifyManagedDependencies(ctx context.Context, s unitSpec, v map[string]string, vacant bool) error {
@@ -247,12 +318,12 @@ func observeManagedProcess(ctx context.Context, s unitSpec, v map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyManagedUnitProperties(again, s, true); err != nil {
-		return nil, err
-	}
 	if again["MainPID"] != v["MainPID"] || again["InvocationID"] != v["InvocationID"] || again["ExecMainStartTimestampMonotonic"] != v["ExecMainStartTimestampMonotonic"] ||
 		again["UnsetEnvironment"] != v["UnsetEnvironment"] {
 		return nil, fmt.Errorf("managed QUIC invocation changed during inspection")
+	}
+	if err := verifyManagedUnitProperties(again, s, true); err != nil {
+		return nil, err
 	}
 	second, err := observeProcessEnvironment(pid, s, again, true)
 	if err != nil || first != second || pin.alive() != nil {
@@ -341,7 +412,7 @@ func resetFailedManagedUnit(ctx context.Context, s unitSpec) error {
 			return errors.Join(core.ErrIndeterminateHostEffect, err)
 		}
 		if values["LoadState"] == "not-found" {
-			if err := verifyUnitVacant(values, s); err != nil {
+			if err := verifyUnitVacantIdentity(values, s); err != nil {
 				return errors.Join(core.ErrIndeterminateHostEffect, err)
 			}
 			after, err := inspectManagedUnit(bounded, s)

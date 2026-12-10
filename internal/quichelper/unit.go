@@ -145,10 +145,17 @@ func noForeignHooks(values map[string]string) error {
 }
 
 func verifyUnitVacant(v map[string]string, s unitSpec) error {
+	if err := verifyUnitVacantIdentity(v, s); err != nil {
+		return err
+	}
+	return systemdunit.VerifyDefinitionReloadStatus(v["NeedDaemonReload"])
+}
+
+func verifyUnitVacantIdentity(v map[string]string, s unitSpec) error {
 	if err := noForeignHooks(v); err != nil {
 		return err
 	}
-	for key, want := range map[string]string{"Id": s.Name, "Names": s.Name, "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead", "Transient": "no", "Description": s.Name, "FragmentPath": "", "Environment": "", "CollectMode": "inactive", "MainPID": "0", "ExecMainPID": "0", "Restart": "no", "NeedDaemonReload": "no"} {
+	for key, want := range map[string]string{"Id": s.Name, "Names": s.Name, "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead", "Transient": "no", "Description": s.Name, "FragmentPath": "", "Environment": "", "CollectMode": "inactive", "MainPID": "0", "ExecMainPID": "0", "Restart": "no"} {
 		got, ok := v[key]
 		if !ok || got != want {
 			return fmt.Errorf("QUIC helper unit is present or vacancy is unverified")
@@ -176,7 +183,7 @@ func verifyUnitProperties(v map[string]string, s unitSpec) error {
 	if err := noForeignHooks(v); err != nil {
 		return err
 	}
-	for key, want := range map[string]string{"Id": s.Name, "Names": s.Name, "LoadState": "loaded", "ActiveState": "active", "SubState": "running", "Transient": "yes", "Description": s.Description, "FragmentPath": "/run/systemd/transient/" + s.Name, "UnitFileState": "transient", "NRestarts": "0", "NeedDaemonReload": "no"} {
+	for key, want := range map[string]string{"Id": s.Name, "Names": s.Name, "LoadState": "loaded", "ActiveState": "active", "SubState": "running", "Transient": "yes", "Description": s.Description, "FragmentPath": "/run/systemd/transient/" + s.Name, "UnitFileState": "transient", "NRestarts": "0"} {
 		got, ok := v[key]
 		if !ok || got != want {
 			return fmt.Errorf("original QUIC unit identity differs: %s", key)
@@ -207,7 +214,7 @@ func verifyUnitProperties(v map[string]string, s unitSpec) error {
 	if e != nil || started == 0 || strconv.FormatUint(started, 10) != v["ExecMainStartTimestampMonotonic"] {
 		return fmt.Errorf("original QUIC helper start timestamp is invalid")
 	}
-	return nil
+	return systemdunit.VerifyDefinitionReloadStatus(v["NeedDaemonReload"])
 }
 
 func specSecurityProperties(s unitSpec) map[string]string {
