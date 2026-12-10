@@ -1398,11 +1398,13 @@ and already-absent cleanup/retirement, not a new service launch. Empty
 trusted drop-in directories (including non-configuration documentation
 files) do not themselves configure the unit; actual .conf entries,
 foreign references, untrusted directories and unknown identity remain
-conflicts. If a loaded definition is unverified, review pending local
-unit changes and reconcile the selected service and any pending STL
-operation before retrying. STL does not automatically reload the entire
-manager as a diagnostic or recovery shortcut. Native `daemon-reload`
-reloads the whole manager, not just the selected Unit.
+conflicts. If systemd reports pending changes and the loaded definition
+is unverified, review the pending unit changes on this host. If appropriate,
+the administrator may run `sudo systemctl daemon-reload` manually (this
+reloads the entire manager, not just the selected Unit). Verify the selected
+Link and reconcile any pending STL operation before retrying if safe.
+STL does not automatically reload the entire manager as a diagnostic or
+recovery shortcut.
 
 Managed QUIC's existing cold-boot provenance requires the initial PID
 namespace and an unshadowed, kernel-issued boot identifier. A container

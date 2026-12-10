@@ -62,7 +62,7 @@ func TestReloadDiagnosticPreservesMachineCodeAndUncertainEffects(t *testing.T) {
 		}
 		if public.ReasonCode != "quic_unit_unverified" || public.Evidence == nil || public.Evidence.HostMutation != want ||
 			!strings.Contains(public.Detail, "freshness is unverified") ||
-			!strings.Contains(public.NextStep, "pending STL operation") ||
+			!strings.Contains(public.NextStep, "pending STL operation") || !strings.Contains(public.NextStep, systemdunit.DefinitionReloadCommand) ||
 			!errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) ||
 			errors.Is(err, core.ErrIndeterminateHostEffect) != changed {
 			t.Fatalf("incorrect diagnostic/effect evidence: %+v", public)

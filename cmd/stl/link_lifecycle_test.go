@@ -20,6 +20,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 type lifecycleObserved struct{ present, down bool }
@@ -794,5 +795,51 @@ func TestDependencyDenialHumanMachineParity(t *testing.T) {
 		&runtimeOptions{stateRoot: root, backends: []backend.Backend{b}}, &parent, nil, &choice)
 	if code != 1 || !strings.Contains(out.String(), "saved_link_preview_changed") || len(b.applies) != before || b.down[parent.ID] {
 		t.Fatalf("stale consent or denial mutated host: %d %s %s", code, out.String(), errOut.String())
+	}
+}
+
+func TestLifecycleReloadGuidancePreservesEvidenceAndRedactsCause(t *testing.T) {
+	const secret = "PRIVATE-CAUSE-MUST-NOT-LEAK"
+	for _, evidence := range []stlerr.OperationEvidence{
+		{Stage: "inspect", HostMutation: "not_attempted", DesiredState: "no_commit_attempted", Rollback: "not_required"},
+		{Stage: "apply", HostMutation: "outcome_uncertain", DesiredState: "no_commit_attempted", Rollback: "incomplete"},
+	} {
+		t.Run(evidence.Stage, func(t *testing.T) {
+			var ordinary lifecycleFailureResponse
+			for _, known := range []bool{false, true} {
+				cause := error(errors.New(secret + " NeedDaemonReload=yes"))
+				if known {
+					cause = errors.Join(cause, systemdunit.ErrDefinitionReloadUnverified)
+				}
+				var out, stderr bytes.Buffer
+				code := lifecycleFailureWithEvidence(&out, &stderr, true, stlerr.CodeInspect, "link_ensure", nil, "Link operation failed", &evidence, cause)
+				var got lifecycleFailureResponse
+				if code == 0 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &got) != nil || got.Error == nil || got.Error.Evidence == nil ||
+					*got.Error.Evidence != evidence || strings.Contains(out.String(), secret) {
+					t.Fatalf("unsafe or incomplete response: %d %s %s", code, out.String(), stderr.String())
+				}
+				if strings.Contains(got.Error.NextStep, systemdunit.DefinitionReloadCommand) != known {
+					t.Fatal(got.Error.NextStep)
+				}
+				if !known {
+					ordinary = got
+					continue
+				}
+				if got.Error.Code != ordinary.Error.Code || got.Error.ReasonCode != ordinary.Error.ReasonCode || got.Outcome != ordinary.Outcome || got.ReconciliationRequired != ordinary.ReconciliationRequired || !strings.Contains(got.Error.NextStep, ordinary.Error.NextStep) {
+					t.Fatalf("classification or recovery changed: %+v", got)
+				}
+				out.Reset()
+				stderr.Reset()
+				code = lifecycleFailureWithEvidence(&out, &stderr, false, stlerr.CodeInspect, "link_ensure", nil, "Link operation failed", &evidence, cause)
+				if code == 0 || !strings.Contains(stderr.String(), "\n"+systemdunit.DefinitionReloadCommand+"\n") || strings.Contains(stderr.String(), secret) {
+					t.Fatal(stderr.String())
+				}
+				var terminal bytes.Buffer
+				renderTerminalLifecycleFailure(&terminal, got.Error, got.Error.Evidence)
+				if !strings.Contains(terminal.String(), "\n"+systemdunit.DefinitionReloadCommand+"\n") || strings.Contains(terminal.String(), secret) {
+					t.Fatal(terminal.String())
+				}
+			}
+		})
 	}
 }

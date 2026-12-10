@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 
 	"github.com/ach1992/simple-tun-link/internal/carrier/masque"
 	"github.com/ach1992/simple-tun-link/internal/diagnostics"
@@ -9,6 +10,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // An active ICMP probe requires exact, committed original ownership AND a
@@ -29,6 +31,9 @@ func inspectMASQUEQuality(ctx context.Context, link domain.Link, opts runtimeOpt
 	observed, err := inspectMASQUEHost(ctx, link, &opts)
 	if stlerr.CodeOf(err) == stlerr.CodeUnsupported {
 		return linkDiagnostic{}, err
+	}
+	if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
+		return linkDiagnostic{}, stlerr.Wrap(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", systemdunit.ErrDefinitionReloadUnverified.Error(), systemdunit.ErrDefinitionReloadUnverified)
 	}
 	if err != nil || !observed.RuntimeReady {
 		return linkDiagnostic{}, stlerr.New(stlerr.CodeInspect, "masque_health", string(link.ID), "masque", "owned local MASQUE service, TUN, route and credentials are not all verified")

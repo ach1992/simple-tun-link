@@ -68,7 +68,9 @@ func linkMASQUEDiagnoseCommand(args []string, out, errOut io.Writer, opts *runti
 		return fail(stlerr.CodeInspect, "original MASQUE session observation failed or changed")
 	}
 	if errors.Is(err, systemdunit.ErrDefinitionReloadUnverified) {
-		return fail(stlerr.CodeInspect, systemdunit.ErrDefinitionReloadUnverified.Error())
+		public := stlerr.New(stlerr.CodeInspect, "diagnose_masque", "", "", systemdunit.ErrDefinitionReloadUnverified.Error())
+		public.NextStep = systemdunit.DefinitionReloadGuidance
+		return readCommandPublicError(out, errOut, isJSON, public)
 	}
 	if err != nil {
 		return fail(stlerr.CodeInspect, "original MASQUE session observation failed or changed")

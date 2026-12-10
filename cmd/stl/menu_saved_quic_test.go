@@ -23,6 +23,8 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/quichelper"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // These synthetic public fields validate disclosure/UI behavior only. They
@@ -295,6 +297,50 @@ func TestQUICStatusBindsPrivateAttachmentToObservedIfIndex(t *testing.T) {
 			}
 			if runner.probes != 0 {
 				t.Fatal("status sent peer traffic")
+			}
+		})
+	}
+}
+
+func TestQUICReloadGuidanceSurvivesReadProjection(t *testing.T) {
+	options, offer, _, _ := quicSavedUIFixture(t)
+	name, _ := wg.InterfaceName(offer.Sender.ID)
+	const secret = "PRIVATE-CAUSE-MUST-NOT-LEAK"
+	for _, stage := range []string{"original", "helper"} {
+		t.Run(stage, func(t *testing.T) {
+			for _, known := range []bool{false, true} {
+				cause := error(errors.New(secret + " NeedDaemonReload=yes"))
+				if known {
+					cause = errors.Join(cause, systemdunit.ErrDefinitionReloadUnverified)
+				}
+				options.quicObserver = func(context.Context, domain.LinkID) (app.QUICInspection, error) {
+					if stage == "original" {
+						return app.QUICInspection{}, cause
+					}
+					return app.QUICInspection{Interface: name, IfIndex: 77, KernelPresent: true, GuardActive: true, HelperActive: true, HelperLoaded: true}, nil
+				}
+				options.quicHelperObserver = func(context.Context, domain.Link) (quichelper.HelperDiagnostics, error) {
+					return quichelper.HelperDiagnostics{}, cause
+				}
+				var out, stderr bytes.Buffer
+				code := linkQUICDiagnoseCommand([]string{"diagnose-quic", string(offer.Sender.ID), "--json"}, &out, &stderr, options)
+				var got linkReadErrorResponse
+				if code == 0 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &got) != nil || got.Error == nil || got.Error.Code != stlerr.CodeInspect || got.Error.ReasonCode != "quic_"+stage+"_unverified" || strings.Contains(out.String(), secret) || strings.Contains(got.Error.NextStep, systemdunit.DefinitionReloadCommand) != known {
+					t.Fatalf("invalid %s response: %d %s %s", stage, code, out.String(), stderr.String())
+				}
+				if known {
+					out.Reset()
+					stderr.Reset()
+					code = linkDiagnoseCommand([]string{"diagnose", string(offer.Sender.ID), "--json"}, &out, &stderr, options)
+					if code == 0 || !strings.Contains(out.String(), systemdunit.DefinitionReloadCommand) || strings.Contains(out.String()+stderr.String(), secret) {
+						t.Fatalf("generic diagnose lost guidance: %d %s %s", code, out.String(), stderr.String())
+					}
+					_, _, err := trustedQUICObservation(t.Context(), offer.Sender, *options)
+					check := healthDiagnosticFailure(offer.Sender, err)
+					if check.Status != "unknown" || check.ReasonCode != "diagnostic_observation_unverified" || !strings.Contains(check.NextStep, systemdunit.DefinitionReloadCommand) {
+						t.Fatalf("batch guidance: %+v", check)
+					}
+				}
 			}
 		})
 	}

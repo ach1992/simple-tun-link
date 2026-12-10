@@ -13,6 +13,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 func TestMenuFivePingResultIsNotCumulativeTrafficOrLongTermStability(t *testing.T) {
@@ -441,5 +442,19 @@ func TestCompactAllTunnelTableAvoidsAccidentalWrapOnNarrowPTY(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSystemdReloadGuidanceKeepsManualCommandCopyable(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "1")
+	master, slave := openMenuPTY(t)
+	if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 40}); err != nil {
+		t.Fatal(err)
+	}
+	menuProse(slave, "Inspect saved state first. "+systemdunit.DefinitionReloadGuidance)
+	got := readMenuPTYUntil(t, master, "before retrying if safe.")
+	if !strings.Contains(got, "\n"+systemdunit.DefinitionReloadCommand+"\r\n") && !strings.Contains(got, "\n"+systemdunit.DefinitionReloadCommand+"\n") {
+		t.Fatalf("command split or decorated: %q", got)
 	}
 }

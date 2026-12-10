@@ -783,7 +783,7 @@ func managedError(link domain.Link, stage, reason, detail string, cause error, c
 		// Preserve the existing reason code and the operation's effect evidence.
 		// Do not describe an ambiguous freshness flag as proven foreign ownership.
 		err.Detail += "; systemd reports pending unit-definition changes; freshness is unverified"
-		err.NextStep = "inspect pending local systemd unit changes and reconcile the selected unit and any pending STL operation before retrying; STL has not automatically reloaded the manager"
+		err.NextStep = systemdunit.DefinitionReloadGuidance
 	}
 	err.Evidence = &stlerr.OperationEvidence{Stage: stage, HostMutation: mutation, DesiredState: "not_committed", Rollback: "not_attempted"}
 	return err

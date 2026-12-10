@@ -24,6 +24,9 @@ func (*masqueSessionDiagnosticFixture) Kind() domain.Backend { return domain.Bac
 func (f *masqueSessionDiagnosticFixture) DiagnoseSession(context.Context, domain.Link) (masquebackend.SessionDiagnostics, error) {
 	return f.report, f.err
 }
+func (f *masqueSessionDiagnosticFixture) DiagnosticState(context.Context, domain.Link) (masquebackend.HostObservation, error) {
+	return masquebackend.HostObservation{}, f.err
+}
 
 func TestMASQUESessionCLIShowsUnavailableSeparatelyFromZero(t *testing.T) {
 	request := masqueInputTestRequest()
@@ -92,9 +95,27 @@ func TestMASQUESessionReloadDiagnosticPreservesErrorCodeAndRedactsCause(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	fixture := &masqueSessionDiagnosticFixture{err: errors.Join(systemdunit.ErrDefinitionReloadUnverified, errors.New("PRIVATE-CAUSE-MUST-NOT-LEAK"))}
-	code, out, stderr := readCLI(t, root, []backend.Backend{fixture}, "link", "diagnose-masque", string(link.ID), "--json")
-	if code == 0 || !strings.Contains(out, "inspect_failed") || !strings.Contains(out, "NeedDaemonReload=yes") || strings.Contains(out+stderr, "PRIVATE-CAUSE-MUST-NOT-LEAK") {
-		t.Fatalf("unexpected diagnostic: %d %q %q", code, out, stderr)
+	const secret = "PRIVATE-CAUSE-MUST-NOT-LEAK"
+	for _, known := range []bool{false, true} {
+		cause := error(errors.New(secret + " NeedDaemonReload=yes"))
+		if known {
+			cause = errors.Join(systemdunit.ErrDefinitionReloadUnverified, cause)
+		}
+		fixture := &masqueSessionDiagnosticFixture{err: cause}
+		for _, command := range []string{"diagnose-masque", "status", "diagnose"} {
+			for _, jsonOutput := range []bool{false, true} {
+				args := []string{"link", command, string(link.ID)}
+				if jsonOutput {
+					args = append(args, "--json")
+				}
+				code, out, stderr := readCLI(t, root, []backend.Backend{fixture}, args...)
+				public := out + stderr
+				if code == 0 || !strings.Contains(public, "inspect_failed") ||
+					strings.Contains(public, systemdunit.DefinitionReloadCommand) != known ||
+					strings.Contains(public, secret) {
+					t.Fatalf("%s known=%t: unexpected diagnostic: %d %q %q", command, known, code, out, stderr)
+				}
+			}
+		}
 	}
 }

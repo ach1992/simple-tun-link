@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/quichelper"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 // These are separately observed local facts. A running process never proves
@@ -52,6 +54,17 @@ func quicHealthError(link domain.Link, reason, detail string) error {
 	return e
 }
 
+// Retain only the authored freshness sentinel across the read projection.
+// Do not forward an arbitrary backend cause or change public reason codes.
+func quicHealthObservationError(link domain.Link, reason, detail string, cause error) error {
+	if !errors.Is(cause, systemdunit.ErrDefinitionReloadUnverified) {
+		return quicHealthError(link, reason, detail)
+	}
+	e := stlerr.Wrap(stlerr.CodeInspect, "quic_health", string(link.ID), string(link.Backend), systemdunit.ErrDefinitionReloadUnverified.Error(), systemdunit.ErrDefinitionReloadUnverified)
+	e.ReasonCode, e.NextStep = reason, systemdunit.DefinitionReloadGuidance
+	return e
+}
+
 // The canonical Engine binds the committed generation and re-inspects all
 // owned resources under its existing locks. CLI code does not adopt names,
 // receipts or arbitrary matching processes as ownership evidence.
@@ -78,7 +91,7 @@ func trustedQUICObservation(ctx context.Context, link domain.Link, options runti
 	}
 	observed, err := inspectQUICFromOptions(ctx, link.ID, options)
 	if err != nil {
-		return d, nil, quicHealthError(link, "quic_original_unverified", "original QUIC helper, guard or kernel generation is unverified")
+		return d, nil, quicHealthObservationError(link, "quic_original_unverified", "original QUIC helper, guard or kernel generation is unverified", err)
 	}
 	name, nameErr := wgbackend.InterfaceName(link.ID)
 	if nameErr != nil || (observed.KernelPresent && (observed.Interface != name || observed.IfIndex <= 0)) ||

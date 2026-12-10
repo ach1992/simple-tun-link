@@ -28,6 +28,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"github.com/ach1992/simple-tun-link/internal/systemdunit"
 )
 
 const readOperationTimeout = 12 * time.Second
@@ -851,6 +852,11 @@ func statusInspectionPublicError(ctx context.Context, observed error) *stlerr.Er
 	}
 	if isIPIPInventoryUnverified(observed) {
 		return ipipInventoryReadPublicError("link_status", "")
+	}
+	if errors.Is(observed, systemdunit.ErrDefinitionReloadUnverified) {
+		public := stlerr.New(stlerr.CodeInspect, "link_status", "", "", systemdunit.ErrDefinitionReloadUnverified.Error())
+		public.NextStep = systemdunit.DefinitionReloadGuidance
+		return public
 	}
 	return stlerr.New(stlerr.CodeInspect, "link_status", "", "", "live diagnostic state could not be verified")
 }
