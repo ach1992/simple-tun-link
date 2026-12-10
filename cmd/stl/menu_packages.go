@@ -684,6 +684,10 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		checkCtx, stop := context.WithTimeout(context.Background(), 12*time.Second)
 		_, admitted := activeIPsecBackend(checkCtx, options)
 		stop()
+		if plan.missing == "" && menuIPsecStaleExecutable(out, admitted) {
+			menuIPsecBlockedNotice(out, false)
+			return menuPackagePreparation{}
+		}
 		needsService = admitted != nil
 	}
 	if plan.missing == "" && !needsService {
@@ -832,6 +836,7 @@ func menuPrepareSelectedPackagesWithOps(input io.Reader, reader *bufio.Reader, o
 		_, err = activeIPsecBackend(verifyCtx, options)
 		end()
 		if err != nil {
+			menuIPsecStaleExecutable(out, err)
 			menuNotice(out, "FAILED", "Prepared private service has not passed runtime admission.")
 			return menuPackagePreparation{}
 		}

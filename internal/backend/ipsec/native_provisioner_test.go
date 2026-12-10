@@ -168,6 +168,10 @@ func TestIsolatedNativeExclusiveRealProvision(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(route)) != "" {
 		t.Fatal("fixture must have no default IPv4 route")
 	}
+	t.Run("stale executable observation", verifyNativeExecutableReplacementFixture)
+	if t.Failed() {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
 	defer cancel()
 	if err := NativeProvisionReadiness(ctx); err != nil {

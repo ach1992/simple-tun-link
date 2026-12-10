@@ -113,7 +113,7 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 		}
 	}
 	if record.Desired.Backend == domain.BackendIPsec && !hasOperationalIPsec(*options) {
-		return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_diagnose", id)
+		return ipsecUnregisteredError(stdout, stderr, jsonOutput, "link_diagnose", id, options)
 	}
 	measurement, err := inspectLinkDiagnostic(ctx, record.Desired, *options, manualMTU, sampleInner)
 	if err != nil {
@@ -135,6 +135,11 @@ func linkDiagnoseCommand(args []string, stdout, stderr io.Writer, options *runti
 				public.ReasonCode, public.NextStep = observation.ReasonCode, observation.NextStep
 				return readCommandPublicError(stdout, stderr, jsonOutput, public)
 			}
+		}
+		if check, ok := diagnostics.IPsecStaleExecutableCheck(err); ok && record.Desired.Backend == domain.BackendIPsec && ctx.Err() == nil {
+			public := stlerr.New(stlerr.CodeInspect, "link_diagnose", string(id), "ipsec", check.Summary)
+			public.ReasonCode, public.NextStep = check.ReasonCode, check.NextStep
+			return readCommandPublicError(stdout, stderr, jsonOutput, public)
 		}
 		if record.Desired.Backend == domain.BackendIPsec && stlerr.Public(err).ReasonCode == "ipsec_sa_not_established" {
 			public := stlerr.New(stlerr.CodeInspect, "link_diagnose", string(id), "ipsec",

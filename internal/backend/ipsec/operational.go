@@ -224,6 +224,9 @@ func (b *OperationalBackend) authorize(ctx context.Context) error {
 		return fmt.Errorf("IPsec context unavailable")
 	}
 	if err := b.Admission.Authorize(ctx); err != nil {
+		if errors.Is(err, ErrNativeExecutableStale) {
+			return ErrNativeExecutableStale
+		}
 		// The gate's raw error may contain sensitive process details.
 		return fmt.Errorf("exclusive IPsec daemon origin, runtime logging or writer boundary is unverified")
 	}

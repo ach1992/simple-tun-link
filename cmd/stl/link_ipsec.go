@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -87,10 +88,16 @@ func activeIPsecBackend(ctx context.Context, options *runtimeOptions) (*ipsecbac
 	for _, candidate := range options.backends {
 		if active, ok := candidate.(*ipsecbackend.OperationalBackend); ok && active != nil {
 			if err := active.CheckAdmission(ctx); err != nil {
+				if errors.Is(err, ipsecbackend.ErrNativeExecutableStale) {
+					return nil, ipsecbackend.ErrNativeExecutableStale
+				}
 				return nil, fmt.Errorf("native-exclusive IPsec service origin is not admitted")
 			}
 			return active, nil
 		}
+	}
+	if errors.Is(options.ipsecAdmissionFailure, ipsecbackend.ErrNativeExecutableStale) {
+		return nil, ipsecbackend.ErrNativeExecutableStale
 	}
 	return nil, fmt.Errorf("native-exclusive IPsec backend is not registered")
 }
@@ -211,7 +218,7 @@ func linkCreateIPsecCommand(args []string, input io.Reader, out, errOut io.Write
 	preCancel()
 	if admissionErr != nil {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeUnsupported, op, id,
-			"native-exclusive IPsec service is not admitted; no PSK generated", nil)
+			"native-exclusive IPsec service is not admitted; no PSK generated", admissionErr)
 	}
 	engine, err := buildRuntimeEngine(*opts)
 	if err != nil {
@@ -312,7 +319,7 @@ func executeIPsecRecipientImport(encoded, confirmation string, id domain.LinkID,
 	stop()
 	if admissionErr != nil {
 		return ipsecFailure(out, errOut, isJSON, stlerr.CodeUnsupported, op, id,
-			"native-exclusive IPsec runtime not admitted; no recipient key staged", nil)
+			"native-exclusive IPsec runtime not admitted; no recipient key staged", admissionErr)
 	}
 	engine, err := buildRuntimeEngine(*opts)
 	if err != nil {
@@ -382,7 +389,7 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 		stop()
 		if admissionErr != nil {
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeUnsupported, op, id,
-				"native-exclusive IPsec backend is unavailable; no mutation attempted", nil)
+				"native-exclusive IPsec backend is unavailable; no mutation attempted", admissionErr)
 		}
 	}
 	engine, err := buildRuntimeEngine(*opts)

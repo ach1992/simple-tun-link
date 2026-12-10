@@ -18,6 +18,7 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/backend"
 	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	wgbackend "github.com/ach1992/simple-tun-link/internal/backend/wireguard"
+	"github.com/ach1992/simple-tun-link/internal/diagnostics"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
 	"github.com/ach1992/simple-tun-link/internal/state"
@@ -797,6 +798,16 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 	// especially when the initiating failure or rollback left uncertain effects.
 	if errors.Is(observed, systemdunit.ErrDefinitionReloadUnverified) && !strings.Contains(safe.NextStep, systemdunit.DefinitionReloadGuidance) {
 		safe.NextStep += " " + systemdunit.DefinitionReloadGuidance
+	}
+	if check, ok := diagnostics.IPsecStaleExecutableCheck(observed); ok {
+		// Preserve all existing effect/rollback recovery semantics.
+		// Only a pre-admission refusal can use the new primary reason.
+		if evidence == nil && code == stlerr.CodeUnsupported {
+			safe.ReasonCode = check.ReasonCode
+			safe.Backend = string(domain.BackendIPsec)
+			safe.Detail += " " + check.Summary
+		}
+		safe.NextStep += " " + check.NextStep
 	}
 	out := lifecycleFailureResponse{
 		SchemaVersion:          jsonSchemaVersion,

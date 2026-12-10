@@ -870,7 +870,11 @@ host, **interactive** IPsec PREPARE may install signed distribution packages
 and provision only the verified STL-exclusive service; it will not adopt
 foreign VPN resources. The bootstrap itself does not provision IPsec. The read-only
 `sudo stl doctor ipsec --json` report now includes the independent
-`provisioning_readiness` check on a real host. Installed but
+`provisioning_readiness` check on a real host when the fallback
+prerequisite report is needed. A positively identified stale running
+`charon-systemd` executable instead reports
+`ipsec_native_executable_stale` and conditional manual restart/recheck
+guidance, not a new service preparation plan. Installed but
 **inactive and disabled** vendor StrongSwan is not by itself a
 request to stop a service; incomplete systemd ownership, an
 occupied socket/port, foreign daemon or private publication can

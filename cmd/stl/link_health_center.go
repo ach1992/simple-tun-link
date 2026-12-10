@@ -331,6 +331,9 @@ func healthDiagnosticFailure(link domain.Link, err error) healthLinkCheck {
 	if known := linux.FOUReceiveObservationError(err); known != nil {
 		return healthUnavailable(link, known.ReasonCode, known.Detail, known.NextStep)
 	}
+	if check, ok := diagnostics.IPsecStaleExecutableCheck(err); ok && link.Backend == domain.BackendIPsec {
+		return healthBlocked(link, check.ReasonCode, check.Summary, check.NextStep)
+	}
 	if link.Backend == domain.BackendIPsec && stlerr.Public(err).ReasonCode == "ipsec_sa_not_established" {
 		return healthBlocked(link, "ipsec_sa_not_established",
 			"IPsec is locally configured but has no matching security association; no peer ping was attempted.",
@@ -430,9 +433,13 @@ func healthObserveOne(ctx context.Context, link domain.Link, options runtimeOpti
 	case link.Backend == domain.BackendIPsec && !hasOperationalIPsec(options):
 		// Same condition, reason and machine action as per-Link status
 		// and diagnose; detailed read-only evidence lives in doctor.
-		check = healthBlocked(link, diagnostics.IPsecRuntimeNotRegisteredReason,
-			"IPsec operational runtime is unregistered. Run stl doctor ipsec to examine prerequisites without activation.",
-			ipsecDoctorNextStep)
+		if stale, ok := diagnostics.IPsecStaleExecutableCheck(options.ipsecAdmissionFailure); ok {
+			check = healthBlocked(link, stale.ReasonCode, stale.Summary, stale.NextStep)
+		} else {
+			check = healthBlocked(link, diagnostics.IPsecRuntimeNotRegisteredReason,
+				"IPsec operational runtime is unregistered. Run stl doctor ipsec to examine prerequisites without activation.",
+				ipsecDoctorNextStep)
+		}
 	case !runtimeAvailable:
 		check = healthUnavailable(link, "diagnostic_runtime_unavailable",
 			"Diagnostic runtime could not be initialized; no live observation was attempted.",
