@@ -291,15 +291,34 @@ func vacant(o masquebackend.HostObservation) bool {
 	return !o.UnitExists && !o.InterfaceExists && !o.UnitActive
 }
 
+// The referenced lifecycle phases are shared by the native adapter and
+// deterministic observation-boundary tests. Only Start/Stop acquire the
+// production lease and supply the native observers.
+type referencedUnit interface {
+	Job(context.Context, string) error
+	Create(context.Context, systemdunit.TransientService) error
+	Check(context.Context) error
+	Release(context.Context) error
+}
+
+type inspectRuntime func(context.Context, domain.Link) (masquebackend.HostObservation, error)
+type observePinnedRuntime func(context.Context, domain.Link) (masquebackend.HostObservation, *systemdunit.ProcessPin, error)
+
+// Preserve only the authored freshness diagnosis, never the raw observer
+// cause. A verified identity mismatch retains the existing generic refusal.
+func definitionObservationFailure(detail string, cause error) error {
+	if errors.Is(cause, systemdunit.ErrDefinitionReloadUnverified) {
+		return fmt.Errorf("%s: %w", detail, systemdunit.ErrDefinitionReloadUnverified)
+	}
+	return errors.New(detail)
+}
+
 // Start owns the system manager connection for one bounded
 // mutation and its readbacks. A process pidfd is only a lifetime witness;
 // it cannot prevent a unit from being garbage collected and recreated.
 func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebackend.HostObservation) (masquebackend.HostObservation, core.Rollback, error) {
 	fail := func(err error) (masquebackend.HostObservation, core.Rollback, error) {
 		return masquebackend.HostObservation{}, nil, err
-	}
-	uncertain := func(err error) (masquebackend.HostObservation, core.Rollback, error) {
-		return fail(errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
 	if err := h.Preflight(ctx, link, false); err != nil {
 		return fail(err)
@@ -316,11 +335,21 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 			return fail(err)
 		}
 	}
+	return h.startReferenced(op, link, expected, lease, h.Inspect)
+}
+
+func (h *Host) startReferenced(op context.Context, link domain.Link, expected masquebackend.HostObservation, lease referencedUnit, inspect inspectRuntime) (masquebackend.HostObservation, core.Rollback, error) {
+	fail := func(err error) (masquebackend.HostObservation, core.Rollback, error) {
+		return masquebackend.HostObservation{}, nil, err
+	}
+	uncertain := func(err error) (masquebackend.HostObservation, core.Rollback, error) {
+		return fail(errors.Join(err, core.ErrIndeterminateHostEffect))
+	}
 	// For an existing unit, observe under the reference; for vacancy,
 	// StartTransientUnit itself exclusively creates and pins the owner.
-	before, err := h.Inspect(op, link)
+	before, err := inspect(op, link)
 	if err != nil || !before.SameRuntime(expected) {
-		return fail(errors.New("MASQUE original host generation changed before start"))
+		return fail(definitionObservationFailure("MASQUE original host generation changed before start", err))
 	}
 	if before.RuntimeReady && before.MatchesTXQueue(link.TXQueue) && before.MatchesMTU(link) {
 		if err := lease.Release(op); err != nil {
@@ -364,7 +393,7 @@ func (h *Host) Start(ctx context.Context, link domain.Link, expected masquebacke
 		if err := lease.Check(wait); err != nil {
 			return uncertain(err)
 		}
-		now, e := h.Inspect(wait, link)
+		now, e := inspect(wait, link)
 		lastErr = e
 		if e == nil && (!now.UnitExists || !now.UnitOwned || now.UnitGeneration != generation) {
 			return uncertain(errors.New("MASQUE started unit owner changed"))
@@ -412,10 +441,14 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 	if err := lease.RefExisting(op); err != nil {
 		return nil, err
 	}
-	prior, pin, err := h.observeRuntime(op, link)
+	return h.stopReferenced(op, link, expected, lease, h.observeRuntime, h.Inspect)
+}
+
+func (h *Host) stopReferenced(op context.Context, link domain.Link, expected masquebackend.HostObservation, lease referencedUnit, observe observePinnedRuntime, inspect inspectRuntime) (core.Rollback, error) {
+	prior, pin, err := observe(op, link)
 	defer pin.Close()
 	if err != nil || !prior.SameRuntime(expected) {
-		return nil, errors.New("MASQUE original host generation changed before stop")
+		return nil, definitionObservationFailure("MASQUE original host generation changed before stop", err)
 	}
 	if !prior.UnitOwned || prior.InterfaceExists && !prior.InterfaceOwned ||
 		(prior.UnitActive && (pin == nil || !pin.Alive())) ||
@@ -428,7 +461,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 	if err := lease.Job(op, "Stop"); err != nil {
 		return nil, fmt.Errorf("MASQUE scoped stop effect unverified: %w", errors.Join(err, core.ErrIndeterminateHostEffect))
 	}
-	current, err := h.Inspect(op, link)
+	current, err := inspect(op, link)
 	if err != nil || !current.UnitExists || !current.UnitOwned || current.UnitGeneration != prior.UnitGeneration ||
 		current.UnitActive || current.ProcessID != 0 || current.InterfaceExists ||
 		(current.UnitState != "inactive/dead" && current.UnitState != "failed/failed") {
@@ -449,8 +482,17 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 	defer stopWait()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	var reloadCause error
 	for {
-		current, e := h.Inspect(wait, link)
+		current, e := inspect(wait, link)
+		// A later failed read cannot disprove established freshness
+		// ambiguity. Clear the hint only on a complete successful
+		// observation; the existing replacement and vacancy paths win.
+		if e == nil {
+			reloadCause = nil
+		} else if errors.Is(e, systemdunit.ErrDefinitionReloadUnverified) {
+			reloadCause = systemdunit.ErrDefinitionReloadUnverified
+		}
 		if e == nil && vacant(current) {
 			return func(c context.Context) error {
 				fresh, err := h.Inspect(c, link)
@@ -469,7 +511,7 @@ func (h *Host) Stop(ctx context.Context, link domain.Link, expected masquebacken
 		}
 		select {
 		case <-wait.Done():
-			return nil, fmt.Errorf("MASQUE stopped unit collection unverified: %w", errors.Join(wait.Err(), core.ErrIndeterminateHostEffect))
+			return nil, fmt.Errorf("MASQUE stopped unit collection unverified: %w", errors.Join(wait.Err(), core.ErrIndeterminateHostEffect, reloadCause))
 		case <-ticker.C:
 		}
 	}
