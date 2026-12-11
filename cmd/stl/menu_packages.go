@@ -236,7 +236,7 @@ func runEmbeddedInstaller(ctx context.Context, stdout, stderr io.Writer, args ..
 	if ctx == nil || len(canonicalInstaller) == 0 {
 		return errors.New("canonical installer unavailable")
 	}
-	if len(args) > 0 && args[0] == "prepare" {
+	if len(args) > 0 && (args[0] == "prepare" || args[0] == "companion-wss" || args[0] == "companion-quic") {
 		running, err := os.Open("/proc/self/exe")
 		if err != nil {
 			return fmt.Errorf("running STL identity unavailable")

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/linux"
@@ -12,26 +14,28 @@ import (
 )
 
 type providerMode struct {
-	SenderVerificationVersion int                  `json:"sender_verification_version,omitempty"`
-	Backend                   domain.Backend       `json:"backend"`
-	Encapsulation             domain.Encapsulation `json:"encapsulation"`
-	Implementation            string               `json:"implementation"`
-	UnderlayFamilies          []string             `json:"underlay_families"`
-	LinkAddressFamilies       []string             `json:"link_address_families"`
-	RoleSemantics             string               `json:"role_semantics"`
-	EnsureSchemas             []int                `json:"ensure_schema_versions"`
-	CreateCommand             string               `json:"create_command"`
-	CreateSchemas             []int                `json:"create_schema_versions"`
-	PairingFormat             string               `json:"pairing_format"`
-	PairingSchemas            []int                `json:"pairing_schema_versions"`
-	RoutedPeerPrefixes        bool                 `json:"routed_peer_prefixes"`
-	LocalActivation           bool                 `json:"local_activation"`
-	LocalMTUEdit              bool                 `json:"local_mtu_edit"`
-	LocalTXQueueEdit          bool                 `json:"local_tx_queue_edit"`
-	LocalPrerequisites        string               `json:"local_prerequisites"`
-	PrerequisiteScope         string               `json:"prerequisite_scope,omitempty"`
-	PrerequisiteReason        string               `json:"prerequisite_reason,omitempty"`
-	PrerequisitePlanCommand   string               `json:"prerequisite_plan_command"`
+	SenderVerificationVersion     int                  `json:"sender_verification_version,omitempty"`
+	Backend                       domain.Backend       `json:"backend"`
+	Encapsulation                 domain.Encapsulation `json:"encapsulation"`
+	Implementation                string               `json:"implementation"`
+	UnderlayFamilies              []string             `json:"underlay_families"`
+	LinkAddressFamilies           []string             `json:"link_address_families"`
+	RoleSemantics                 string               `json:"role_semantics"`
+	EnsureSchemas                 []int                `json:"ensure_schema_versions"`
+	CreateCommand                 string               `json:"create_command"`
+	CreateSchemas                 []int                `json:"create_schema_versions"`
+	PairingFormat                 string               `json:"pairing_format"`
+	PairingSchemas                []int                `json:"pairing_schema_versions"`
+	RoutedPeerPrefixes            bool                 `json:"routed_peer_prefixes"`
+	LocalActivation               bool                 `json:"local_activation"`
+	LocalMTUEdit                  bool                 `json:"local_mtu_edit"`
+	LocalTXQueueEdit              bool                 `json:"local_tx_queue_edit"`
+	LocalPrerequisites            string               `json:"local_prerequisites"`
+	PrerequisiteScope             string               `json:"prerequisite_scope,omitempty"`
+	PrerequisiteReason            string               `json:"prerequisite_reason,omitempty"`
+	PrerequisitePlanCommand       string               `json:"prerequisite_plan_command"`
+	RuntimePreparationPlanCommand string               `json:"runtime_preparation_plan_command,omitempty"`
+	RuntimePreparation            *runtimePreparation  `json:"runtime_preparation,omitempty"`
 }
 
 func providerModes() []providerMode {
@@ -49,6 +53,9 @@ func providerModes() []providerMode {
 			m.SenderVerificationVersion = 1
 		}
 		m.PrerequisitePlanCommand = "stl link prerequisites --backend " + string(b) + " --encapsulation " + string(e) + " --json"
+		if runtimePreparationKind(b) != "" {
+			m.RuntimePreparationPlanCommand = "stl link prerequisites --backend " + string(b) + " --encapsulation " + string(e) + " --runtime --json"
+		}
 		modes = append(modes, m)
 	}
 	plain := func(m *providerMode) {
@@ -133,9 +140,24 @@ func linkCapabilitiesCommand(args []string, out, errOut io.Writer, options *runt
 	modes := providerModes()
 	if local {
 		report := menuCapabilitySnapshot(options)
+		runtimeObservations := make(map[domain.Backend]runtimePreparation)
 		for i := range modes {
 			m := &modes[i]
 			m.LocalPrerequisites = "unknown"
+			if m.RuntimePreparationPlanCommand != "" {
+				observation, ok := runtimeObservations[m.Backend]
+				if !ok {
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					source := ""
+					if runtimePreparationKind(m.Backend) == "companion" {
+						source = "online"
+					}
+					observation = observeRuntimePreparation(ctx, tunnelOption{backend: m.Backend, mode: m.Encapsulation}, selectedPackagePreview{}, source)
+					cancel()
+					runtimeObservations[m.Backend] = observation
+				}
+				m.RuntimePreparation = &observation
+			}
 			capability := plainBackendCapability(m.Backend, m.Encapsulation)
 			switch m.Backend {
 			case domain.BackendWireGuard:

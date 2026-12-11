@@ -53,6 +53,33 @@ USAGE
   exit 2
 }
 fail() { printf 'stl installer [FAILED]: %s\n' "$*" >&2; exit 1; }
+# Both optional companion actions use the same source/prefix parser.
+# Installed-binary callers additionally bind the exact current core identity;
+# the standalone verified release installer retains its original path.
+parse_companion_args() {
+  local required=$1 prefix_supplied=0 identity_supplied=0
+  shift
+  [[ $# -ge 2 && $1 == "$required" ]] || usage
+  companion_source=$2
+  shift 2
+  companion_prefix=/usr/local
+  companion_expected_core=
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefix)
+        [[ $# -ge 2 && $prefix_supplied == 0 ]] || usage
+        companion_prefix=$2
+        prefix_supplied=1
+        shift 2 ;;
+      --expected-installed-sha256)
+        [[ $# -ge 2 && $identity_supplied == 0 && $2 =~ ^[0-9a-f]{64}$ ]] || usage
+        companion_expected_core=$2
+        identity_supplied=1
+        shift 2 ;;
+      *) usage ;;
+    esac
+  done
+}
 [[ $# -ge 1 ]] || usage
 action=$1
 shift
@@ -61,14 +88,7 @@ case "$action" in
     # Internal optional-companion operation. The ONE approved local STL
     # installer calls this after verifying/installing the core executable.
     # No Link, network, nft rule or service is created here.
-    [[ $# == 2 || $# == 4 ]] || usage
-    [[ $1 == --binary ]] || usage
-    companion_source=$2
-    companion_prefix=/usr/local
-    if [[ $# == 4 ]]; then
-      [[ $3 == --prefix ]] || usage
-      companion_prefix=$4
-    fi
+    parse_companion_args --binary "$@"
     [[ $companion_prefix == /* && $companion_prefix != / &&
        -d $companion_prefix && ! -L $companion_prefix &&
        $(realpath -e -- "$companion_prefix") == "$companion_prefix" ]] ||
@@ -152,6 +172,8 @@ case "$action" in
     [[ $core_hash =~ ^[0-9a-f]{64}$ &&
        $(sha256sum -- "$core_binary" | awk '{print $1}') == "$core_hash" ]] ||
       fail 'STL core executable differs from its ownership record'
+    [[ -z $companion_expected_core || $core_hash == "$companion_expected_core" ]] ||
+      fail 'installed STL identity changed since companion confirmation'
     target_dir="$companion_prefix/libexec/stl"
     target="$target_dir/hysteria"
     own_record="$companion_dir/quic-companion-record"
@@ -232,14 +254,7 @@ case "$action" in
     # Internal optional-companion operation. The ONE approved local STL
     # installer calls this after verifying/installing the core executable.
     # No Link, network, nft rule or service is created here.
-    [[ $# == 2 || $# == 4 ]] || usage
-    [[ $1 == --archive ]] || usage
-    companion_source=$2
-    companion_prefix=/usr/local
-    if [[ $# == 4 ]]; then
-      [[ $3 == --prefix ]] || usage
-      companion_prefix=$4
-    fi
+    parse_companion_args --archive "$@"
     [[ $companion_prefix == /* && $companion_prefix != / &&
        -d $companion_prefix && ! -L $companion_prefix &&
        $(realpath -e -- "$companion_prefix") == "$companion_prefix" ]] ||
@@ -300,6 +315,8 @@ case "$action" in
     [[ $core_hash =~ ^[0-9a-f]{64}$ &&
        $(sha256sum -- "$core_binary" | awk '{print $1}') == "$core_hash" ]] ||
       fail 'STL core executable differs from its ownership record'
+    [[ -z $companion_expected_core || $core_hash == "$companion_expected_core" ]] ||
+      fail 'installed STL identity changed since companion confirmation'
     target_dir="$companion_prefix/libexec/stl"
     target="$target_dir/wstunnel"
     own_record="$companion_dir/wss-companion-record"

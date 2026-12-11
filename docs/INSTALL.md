@@ -351,6 +351,15 @@ STL-owned identity before another attempt. Seeing a menu or declining
 install does not create a Link or enable a carrier: the later Link
 `YES` confirmation is independent.
 
+Authorized noninteractive consumers can use the same selected package,
+service and companion preparation with the installed STL executable:
+see [the versioned external provider contract](CLI.md#versioned-external-provider-contract).
+The explicit `--runtime` plan covers the selected IPsec private service
+or WSS/QUIC companion, with online/local source selection for companions.
+It does not replace Core, create a Link or authorize interruption of an
+existing foreign VPN. The existing pinned assets and ownership checks are
+shared with the guided workflow.
+
 The offline **one-file initial Core install** below remains separate and
 unchanged: `--with-wss` / `--with-quic` explicitly select locally
 transferred companion files. If signed distribution APT dependencies are

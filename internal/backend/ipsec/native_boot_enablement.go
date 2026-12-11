@@ -7,6 +7,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// NativeBootEnablementVerified reports the exact existing canonical boot
+// edge independently of live admission. It performs no service transition.
+func NativeBootEnablementVerified() bool {
+	return trustedNativeBootEnablementAt("/", 0)
+}
+
 // trustedNativeBootEnablementAt recognizes ONLY the canonical root-owned
 // systemd wants edge for the otherwise static STL-native service. An
 // administrator may deliberately schedule this already-published service at

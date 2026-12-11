@@ -2275,10 +2275,46 @@ or unavailable live witness does not establish readiness.
 
 For Spoof, `--manage-ingress` selects the optional firewall prerequisite;
 without it the unmanaged TUN path does not require that package.
-Helper provenance, IPsec service ownership/STOP consent, systemd/TUN and
-backend-specific runtime admission remain separate from package/artifact
-preparation. In particular, `requires_backend_admission` is not operational
-success. Use existing companion and service workflows for those actions.
+For IPsec and the WSS/QUIC modes, capability discovery additionally advertises
+`runtime_preparation_plan_command`. Add `--runtime` to the selected
+running-kernel plan and its confirmed apply to include the shared private
+service or companion phase. For example:
+
+```sh
+sudo stl link prerequisites --backend ipsec --encapsulation esp --runtime --json
+sudo stl link prepare-prerequisites --backend ipsec --encapsulation esp --runtime --confirm PLAN_SHA256 --json
+```
+
+For WSS/QUIC, select `--companion-source online` (default) or
+`--companion-source local` on both commands. The plan binds the chosen source,
+the exact pinned asset/digest, selected package/kernel evidence and observed
+shared resource state. The local option consumes the exact protected
+`/root/stl/` asset described by the plan. There is no automatic source fallback.
+The existing guided and machine surfaces reuse the same acquisition,
+canonical installer and postflight; an already verified helper is reused.
+
+`runtime_preparation` reports a separate `kind` and `status`:
+`ready`, `needs_prepare`, `requires_packages`, `blocked`, or `unverified`.
+`requires_packages` is conditional, not a proof of service eligibility:
+after the exact APT transaction, STL re-observes the real resource before
+publication. An already-ready resource is reused without a restart or
+reinstall; a changed plan, uncertain/foreign identity or incomplete
+publication reports an actionable reason. IPsec `ready` means actual local
+native admission; `boot_enablement` independently reports the canonical
+boot edge. A fresh private service publication must verify that edge,
+while an existing admitted service is not implicitly restarted or
+reconfigured. Ordinary preparation does not stop pre-existing vendor
+services, even when they are eligible for separately authorized operator
+reconciliation. Package or shared-resource effects may persist on failure.
+
+Static capability discovery does not inspect the host. `--local` additionally
+reports read-only shared resource observations for those modes; root is
+required for positive private ownership/admission evidence. This does not
+replace exact selected package planning. Artifact-only commands remain
+available, including non-running-kernel plans without `--runtime`.
+Systemd/TUN, per-Link admission and peer connectivity remain separate:
+`requires_backend_admission` is not operational Link success, including
+when shared runtime preparation succeeds.
 
 Intent reads one committed snapshot without native inspection or State
 publication. `saved_state` is committed, pending or absent in local State,

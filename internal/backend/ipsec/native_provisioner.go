@@ -36,7 +36,7 @@ func nativeProvisionInventoryUnoccupied(raw []byte) bool {
 }
 
 // NativeProvisionReadiness is a restrictive, read-only eligibility check.
-// The only operational caller is explicit, fresh root-TTY menu consent, and
+// Operational callers require fresh selected menu or machine consent, and
 // the producer repeats the same check under the installed maintenance lock.
 // It never changes foreign strongSwan process/service/policy identity.
 func NativeProvisionReadiness(ctx context.Context) error {

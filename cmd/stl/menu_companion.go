@@ -317,6 +317,69 @@ func menuOneLink(info os.FileInfo) bool {
 
 // Shared first-use WSS/QUIC operator flow. It does NOT prepare all optional
 // Carriers, does not initialize the Engine, and never modifies a Link.
+// The acquisition, canonical publication and postflight are shared by the
+// guided and machine preparation surfaces. The caller owns consent and
+// installed-executable admission; neither surface can substitute a source.
+type companionPreparationResult struct {
+	stage              string
+	err                error
+	attemptedInstall   bool
+	installInterrupted bool
+}
+
+func prepareSelectedCompanion(acquire context.Context, spec menuCompanionSpec, ops menuCompanionOps,
+	source string, installParent context.Context, stdout, stderr io.Writer, progress func(string)) companionPreparationResult {
+	if ops.inspect() == nil {
+		return companionPreparationResult{stage: "ready"}
+	}
+	if !menuCompanionAbsent(spec) {
+		return companionPreparationResult{stage: "identity_changed"}
+	}
+	stage, err := os.MkdirTemp(ops.stageParent, ".stl-companion-")
+	if err != nil {
+		return companionPreparationResult{stage: "staging", err: err}
+	}
+	defer os.RemoveAll(stage)
+	destination := filepath.Join(stage, spec.asset)
+	if progress != nil {
+		progress("acquisition")
+	}
+	switch source {
+	case "online":
+		err = ops.download(acquire, spec, destination)
+	case "local":
+		err = ops.copyLocal(spec, ops.localFile, destination)
+	default:
+		err = menuCompanionSourceError
+	}
+	if err != nil {
+		return companionPreparationResult{stage: "acquisition", err: err}
+	}
+	if acquire.Err() != nil {
+		return companionPreparationResult{stage: "acquisition", err: menuCompanionNetworkError}
+	}
+	// The canonical installer also rechecks under its maintenance lock.
+	// Reuse a concurrently verified helper without replacing it.
+	if ops.inspect() == nil {
+		return companionPreparationResult{stage: "ready"}
+	}
+	if !menuCompanionAbsent(spec) {
+		return companionPreparationResult{stage: "identity_changed"}
+	}
+	if progress != nil {
+		progress("installation")
+	}
+	installCtx, stop := context.WithTimeout(installParent, 50*time.Second)
+	defer stop()
+	if err := ops.install(installCtx, stdout, stderr, spec.action, spec.argument, destination); err != nil {
+		return companionPreparationResult{stage: "installation", err: err, attemptedInstall: true, installInterrupted: installCtx.Err() != nil}
+	}
+	if err := ops.inspect(); err != nil {
+		return companionPreparationResult{stage: "postflight", err: err, attemptedInstall: true}
+	}
+	return companionPreparationResult{stage: "ready", attemptedInstall: true}
+}
+
 func menuEnsureCompanion(input io.Reader, reader *bufio.Reader, out io.Writer,
 	spec menuCompanionSpec, ops menuCompanionOps) bool {
 	if ops.inspect == nil || ops.canInstall == nil || ops.download == nil ||
@@ -384,74 +447,64 @@ func menuEnsureCompanion(input io.Reader, reader *bufio.Reader, out io.Writer,
 			menuNotice(out, "INFO", "Installation cancelled before download or host changes.")
 			return false
 		}
-		// Reobserve immediately after consent; never turn a newly appeared
-		// foreign executable or record into an installer overwrite attempt.
-		if ops.inspect() == nil {
-			menuNotice(out, "OK", "The selected companion is already verified; continuing Create.")
+		var child menuInstallerOutput
+		stdout, stderr := child.streamsVisible(out, out)
+		source := map[string]string{"1": "online", "2": "local"}[choice]
+		acquire, cancel := signalOperationContext(0)
+		result := prepareSelectedCompanion(acquire, spec, ops, source, context.Background(), stdout, stderr, func(stage string) {
+			switch stage {
+			case "acquisition":
+				if source == "online" {
+					menuNotice(out, "INFO", "Downloading only the selected official companion; verifying the pinned SHA-256 before installation.")
+				} else {
+					menuNotice(out, "INFO", "Verifying the exact local asset before installation.")
+				}
+			case "installation":
+				// Stop handling acquisition signals before the installer,
+				// as in the original guided workflow.
+				cancel()
+				menuNotice(out, "INFO", "Verified download/source; canonical installer checking exact ownership and publishing companion.")
+			}
+		})
+		cancel()
+		switch result.stage {
+		case "ready":
+			if result.attemptedInstall {
+				menuNotice(out, "OK", "Approved companion installed and verified. Continuing the same Create wizard.")
+			} else {
+				menuNotice(out, "OK", "The selected companion is already verified; continuing Create.")
+			}
 			return true
-		}
-		if !menuCompanionAbsent(spec) {
-			menuNotice(out, "FAILED", "Companion ownership changed during review. No download or installation attempted.")
+		case "identity_changed":
+			menuNotice(out, "FAILED", "Companion ownership changed during review. No installation attempted.")
 			return false
-		}
-		stage, err := os.MkdirTemp(ops.stageParent, ".stl-companion-")
-		if err != nil {
+		case "staging":
 			menuNotice(out, "FAILED", "Cannot create protected temporary staging; nothing installed.")
 			return false
-		}
-		attemptedInstall := false
-		result := func() bool {
-			defer os.RemoveAll(stage)
-			destination := filepath.Join(stage, spec.asset)
-			var acquisitionErr error
+		case "acquisition":
+			reason, explanation := menuCompanionFailure(result.err)
+			menuNotice(out, "FAILED", "Selected companion could not be verified. No installer was started.")
+			menuField(out, "Why", explanation)
+			menuField(out, "Reason code", reason)
 			if choice == "1" {
-				menuNotice(out, "INFO", "Downloading only the selected official companion; verifying the pinned SHA-256 before installation.")
-				// The production downloader owns its configurable deadline.
-				// Scope signal cancellation to acquisition, not publication.
-				ctx, cancel := signalOperationContext(0)
-				acquisitionErr = ops.download(ctx, spec, destination)
-				cancel()
+				menuField(out, "Next", "The official source may be unreachable, blocked or unavailable; check HTTPS/DNS. For offline setup, transfer the exact official file and choose Install local.")
 			} else {
-				menuNotice(out, "INFO", "Verifying the exact local asset before installation.")
-				acquisitionErr = ops.copyLocal(spec, ops.localFile, destination)
+				menuField(out, "Next", "Transfer the unmodified official file to "+ops.localFile+" and check root ownership, mode and architecture.")
 			}
-			if acquisitionErr != nil {
-				reason, explanation := menuCompanionFailure(acquisitionErr)
-				menuNotice(out, "FAILED", "Selected companion could not be verified. No installer was started.")
-				menuField(out, "Why", explanation)
-				menuField(out, "Reason code", reason)
-				if choice == "1" {
-					menuField(out, "Next", "The official source may be unreachable, blocked or unavailable; check HTTPS/DNS. For offline setup, transfer the exact official file and choose Install local.")
-				} else {
-					menuField(out, "Next", "Transfer the unmodified official file to "+ops.localFile+" and check root ownership, mode and architecture.")
-				}
-				return false
-			}
-			var child menuInstallerOutput
-			stdout, stderr := child.streamsVisible(out, out)
-			menuNotice(out, "INFO", "Verified download/source; canonical installer checking exact ownership and publishing companion.")
-			attemptedInstall = true
-			installCtx, stop := context.WithTimeout(context.Background(), 50*time.Second)
-			defer stop()
-			if err := ops.install(installCtx, stdout, stderr, spec.action, spec.argument, destination); err != nil {
-				child.failure(out, "companion install", err, installCtx)
-				menuNotice(out, "FAILED", "Companion installation denied or incomplete. Retained installer identity must be reconciled before a new attempt.")
-				return false
-			}
-			if err := ops.inspect(); err != nil {
-				menuNotice(out, "FAILED", "Installer returned success, but the pinned companion identity is not verified. Do not create this Link.")
-				return false
-			}
-			menuNotice(out, "OK", "Approved companion installed and verified. Continuing the same Create wizard.")
-			return true
-		}()
-		if result {
-			return true
+		case "installation":
+			child.failureWithInterruption(out, "companion install", result.err, result.installInterrupted)
+			menuNotice(out, "FAILED", "Companion installation denied or incomplete. Retained installer identity must be reconciled before a new attempt.")
+			return false
+		case "postflight":
+			menuNotice(out, "FAILED", "Installer returned success, but the pinned companion identity is not verified. Do not create this Link.")
+			return false
+		default:
+			return false
 		}
 		// If only acquisition failed, another explicit selection can use
 		// the already transferred local asset without restarting the menu.
-		if attemptedInstall || !menuCompanionAbsent(spec) {
-			return false // an attempted installer requires fresh reconciliation, never blind retry
+		if result.attemptedInstall || !menuCompanionAbsent(spec) {
+			return false
 		}
 		menuScreen(out, "Companion not installed / choose recovery")
 		menuCopyLine(out, "Offline file", ops.localFile)

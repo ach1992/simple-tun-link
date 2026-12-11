@@ -83,6 +83,26 @@ bash "$installer" install --bundle "$root/v0.1.0" --prefix "$prefix"
    $(sha "$prefix/lib/simple-tun-link/install-record") == "$initial_record" &&
    $(stat -c %Y "$prefix/lib/simple-tun-link/install-record") == "$initial_record_mtime" ]] ||
   fail 'same-version local install did not preserve owned identities'
+# The embedded companion path binds its exact installed Core under the
+# existing lock. A stale identity must fail before staging/unpacking, even
+# when the on-disk core and receipt still agree. Synthetic bytes suffice
+# for this negative test; no third-party executable is acquired or run.
+for component in wss quic; do
+  case "$component" in
+    wss) name=wstunnel_11.0.0_linux_amd64.tar.gz; flag=--archive ;;
+    quic) name=hysteria-linux-amd64; flag=--binary ;;
+  esac
+  head -c 2048 /dev/zero > "$root/$name"
+  expect_failure bash "$installer" "companion-$component" "$flag" "$root/$name" \
+    --prefix "$prefix" --expected-installed-sha256 "$(printf '%064d' 0)"
+  grep -Fxq 'stl installer [FAILED]: installed STL identity changed since companion confirmation' "$root/err" ||
+    fail "stale $component confirmation not classified"
+  [[ ! -e "$prefix/libexec/stl" && ! -e "$prefix/lib/simple-tun-link/$component-companion-record" ]] ||
+    fail "stale $component confirmation published a helper"
+  expect_failure bash "$installer" "companion-$component" "$flag" "$root/$name" \
+    --prefix "$prefix" --expected-installed-sha256 "$original"
+  grep -Fq 'SHA-256 mismatch' "$root/err" || fail "exact $component core did not reach asset verification"
+done
 # A new version still requires explicit update; an existing version with
 # repacked bytes must not be silently admitted as the same published tag.
 cp -a "$root/v0.1.0" "$root/repacked"

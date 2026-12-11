@@ -39,6 +39,7 @@ type prerequisitePlan struct {
 	RuntimeStatus       string                      `json:"runtime_status"`
 	RuntimeReason       string                      `json:"runtime_reason,omitempty"`
 	NextStep            string                      `json:"next_step"`
+	RuntimePreparation  *runtimePreparation         `json:"runtime_preparation,omitempty"`
 	Confirmation        string                      `json:"confirmation_sha256,omitempty"`
 }
 
@@ -94,19 +95,24 @@ func makePrerequisitePlan(sel tunnelOption, inventory selectedPackagePreview, re
 		}
 		switch sel.backend {
 		case domain.BackendIPsec:
-			p.NextStep = "stl doctor ipsec --json; private service provisioning/foreign service STOP retain their separate ownership and consent checks."
+			p.NextStep = "Use the advertised --runtime prerequisite plan for STL-private IPsec service preparation; foreign service STOP remains separate."
 		case domain.BackendWireGuardWSS, domain.BackendWireGuardQUIC:
-			p.NextStep = "Verify the selected pinned companion and managed runtime; use the existing companion installation/provenance path."
+			p.NextStep = "Use the advertised --runtime prerequisite plan for the selected pinned companion; managed Link admission remains independent."
 		case domain.BackendMASQUE, domain.BackendSpoof:
 			p.NextStep = "Verify systemd and TUN runtime; selected Link admission remains independent."
 		}
 	}
 	// The digest binds selection, kernel release/scope, observed artifacts,
 	// exact signed package/dependency plan and possible runtime effects.
+	bindPrerequisitePlan(&p)
+	return p
+}
+
+func bindPrerequisitePlan(p *prerequisitePlan) {
+	p.Confirmation = ""
 	raw, _ := json.Marshal(p)
 	sum := sha256.Sum256(raw)
 	p.Confirmation = hex.EncodeToString(sum[:])
-	return p
 }
 
 func validPrerequisiteSelection(sel tunnelOption) bool {
@@ -122,10 +128,27 @@ func validPrerequisiteSelection(sel tunnelOption) bool {
 }
 
 type prerequisiteCommandOps struct {
-	preview  func(context.Context, tunnelOption, string) (selectedPackagePreview, error)
-	snapshot func(*runtimeOptions) linux.CapabilityReport
-	prepare  func(context.Context, tunnelOption, selectedPackagePreview) error
-	modules  menuKernelPreparationOps
+	preview        func(context.Context, tunnelOption, string) (selectedPackagePreview, error)
+	snapshot       func(*runtimeOptions) linux.CapabilityReport
+	prepare        func(context.Context, tunnelOption, selectedPackagePreview) error
+	modules        menuKernelPreparationOps
+	runtimeObserve func(context.Context, tunnelOption, selectedPackagePreview, string) runtimePreparation
+	runtimeApply   func(context.Context, tunnelOption, runtimePreparation) *runtimePreparationFailure
+}
+
+func verifyInstalledPreparationIdentity() error {
+	if os.Geteuid() != 0 || linux.VerifyTrustedSTLExecutable("/usr/local/bin/stl") != nil {
+		return fmt.Errorf("canonical installed root executable required")
+	}
+	current, e := os.Stat("/proc/self/exe")
+	if e != nil {
+		return e
+	}
+	target, e := os.Stat("/usr/local/bin/stl")
+	if e != nil || !os.SameFile(current, target) {
+		return fmt.Errorf("running executable is not the canonical installed identity")
+	}
+	return nil
 }
 
 func productionPrerequisiteOps(options *runtimeOptions) prerequisiteCommandOps {
@@ -137,16 +160,8 @@ func productionPrerequisiteOps(options *runtimeOptions) prerequisiteCommandOps {
 		prepare: func(ctx context.Context, sel tunnelOption, p selectedPackagePreview) error {
 			// Machine confirmation is explicit and noninteractive; ownership
 			// is the same canonical installed identity as the menu, not TTY.
-			if os.Geteuid() != 0 || linux.VerifyTrustedSTLExecutable("/usr/local/bin/stl") != nil {
-				return fmt.Errorf("canonical installed root executable required")
-			}
-			current, e := os.Stat("/proc/self/exe")
-			if e != nil {
-				return e
-			}
-			target, e := os.Stat("/usr/local/bin/stl")
-			if e != nil || !os.SameFile(current, target) {
-				return fmt.Errorf("running executable is not the canonical installed identity")
+			if err := verifyInstalledPreparationIdentity(); err != nil {
+				return &packagePreviewIssue{reason: "installed_identity_unverified", next: "Run the currently installed root STL executable and obtain a fresh preview."}
 			}
 			if p.missing == "" {
 				return nil
@@ -168,7 +183,9 @@ func productionPrerequisiteOps(options *runtimeOptions) prerequisiteCommandOps {
 			}
 			return err
 		},
-		modules: productionMenuKernelOps(options),
+		modules:        productionMenuKernelOps(options),
+		runtimeObserve: observeRuntimePreparation,
+		runtimeApply:   applyRuntimePreparation,
 	}
 }
 
@@ -183,6 +200,8 @@ func linkPrerequisiteCommandWithOps(action string, args []string, out, errOut io
 	mode := f.String("encapsulation", "", "")
 	release := f.String("kernel-release", "", "")
 	ingress := f.Bool("manage-ingress", false, "")
+	fullRuntime := f.Bool("runtime", false, "")
+	companionSource := f.String("companion-source", "", "")
 	confirm := f.String("confirm", "", "")
 	jsonOutput := f.Bool("json", false, "")
 	apply := action == "prepare-prerequisites"
@@ -204,6 +223,14 @@ func linkPrerequisiteCommandWithOps(action string, args []string, out, errOut io
 	if !validPrerequisiteSelection(sel) {
 		return fail(stlerr.CodeInvalid, "invalid_prerequisite_selection", "Unsupported selected mode or ingress option.", "stl link capabilities --json")
 	}
+	kind := runtimePreparationKind(sel.backend)
+	if (*fullRuntime && (kind == "" || ops.runtimeObserve == nil || ops.runtimeApply == nil)) ||
+		(*companionSource != "" && (!*fullRuntime || kind != "companion" || (*companionSource != "online" && *companionSource != "local"))) {
+		return fail(stlerr.CodeInvalid, "invalid_runtime_preparation_selection", "Select an advertised shared runtime preparation and, for companions, online or local source.", "stl link capabilities --json")
+	}
+	if *fullRuntime && kind == "companion" && *companionSource == "" {
+		*companionSource = "online"
+	}
 	preview := func() (selectedPackagePreview, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
@@ -222,7 +249,19 @@ func linkPrerequisiteCommandWithOps(action string, args []string, out, errOut io
 		if inv.kernelScope == "running" && (len(plainRequiredModules(sel)) != 0 || sel.backend == domain.BackendWireGuard) {
 			report = ops.snapshot(options)
 		}
-		return makePrerequisitePlan(sel, inv, report)
+		p := makePrerequisitePlan(sel, inv, report)
+		if *fullRuntime && inv.kernelScope == "running" {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			runtime := ops.runtimeObserve(ctx, sel, inv, *companionSource)
+			cancel()
+			p.RuntimePreparation = &runtime
+			p.NextStep = "Inspect the selected runtime_preparation state; actual Link admission remains independent."
+			bindPrerequisitePlan(&p)
+		}
+		return p
+	}
+	if *fullRuntime && inventory.kernelScope != "running" {
+		return fail(stlerr.CodeInvalid, "runtime_requires_running_kernel", "Shared live runtime preparation is independent of non-running kernel artifact preparation.", "Use artifact-only preparation for the selected installed kernel.")
 	}
 	plan := observe(inventory)
 	if !apply {
@@ -233,6 +272,9 @@ func linkPrerequisiteCommandWithOps(action string, args []string, out, errOut io
 	}
 	if *confirm != plan.Confirmation {
 		return fail(stlerr.CodeConflict, "prerequisite_plan_changed", "Selected prerequisite plan differs from the supplied confirmation; nothing prepared.", "Obtain a fresh selected prerequisites preview.")
+	}
+	if p := plan.RuntimePreparation; p != nil && p.Status != preparationReady && p.Status != preparationNeeded && p.Status != preparationAfterPackages {
+		return fail(stlerr.CodeConflict, p.Reason, "Selected runtime preparation is blocked or unverified; no preparation attempted.", p.NextStep)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
@@ -276,6 +318,40 @@ func linkPrerequisiteCommandWithOps(action string, args []string, out, errOut io
 			return fail(stlerr.CodeVerify, "post_module_inventory_unverified", "Module load completed but inventory is unverified.", "Inspect the selected kernel and refresh prerequisites.")
 		}
 		result = makePrerequisitePlan(sel, after, report)
+	}
+	if plan.RuntimePreparation != nil {
+		if result.PackageStatus != "verified" || result.ArtifactStatus != "verified" || result.RuntimePreparation == nil {
+			return fail(stlerr.CodeVerify, "runtime_prerequisite_inventory_unverified", "Selected packages or kernel artifacts remain unverified; no shared runtime preparation attempted.", "Inspect current package/kernel inventory; earlier package effects may remain.")
+		}
+		before, current := *plan.RuntimePreparation, *result.RuntimePreparation
+		if !runtimePreparationTransitionAllowed(before, current) {
+			reason, next := current.Reason, current.NextStep
+			if current.Status != preparationBlocked && current.Status != preparationUnknown || reason == "" {
+				reason, next = "runtime_preparation_plan_changed", "Obtain a fresh selected runtime preview."
+			}
+			return fail(stlerr.CodeConflict, reason, "Selected runtime preparation changed or is blocked after package checks; no shared runtime action attempted. Earlier package effects may remain.", next)
+		}
+		if current.Status != preparationReady {
+			// A companion download retains the existing configurable
+			// transfer deadline, not the APT transaction's deadline.
+			run, stop := signalOperationContext(0)
+			failure := ops.runtimeApply(run, sel, current)
+			stop()
+			if failure != nil {
+				return fail(failure.code, failure.reason, failure.detail+" Earlier package effects may remain.", failure.next)
+			}
+			final, err := preview()
+			if err != nil || final.missing != "" || final.kernelRelease != after.kernelRelease ||
+				final.kernelScope != after.kernelScope || selectedArtifactStatus(final.modules) != "verified" {
+				return fail(stlerr.CodeVerify, "runtime_postflight_inventory_unverified", "Shared runtime preparation ran, but final package/kernel inventory is unverified; retained effects may exist.", "Inspect the current selected prerequisites and obtain a fresh preview.")
+			}
+			result = observe(final)
+			if result.RuntimePreparation == nil || result.RuntimePreparation.Status != preparationReady ||
+				!sameRuntimePreparationTarget(current, *result.RuntimePreparation) ||
+				(current.Kind == "ipsec_private_service" && result.RuntimePreparation.BootEnablement != "verified") {
+				return fail(stlerr.CodeVerify, "runtime_preparation_postflight_unverified", "Shared runtime preparation did not pass independent postflight; retained effects may exist. No Link created.", "Inspect the current selected runtime and obtain a fresh preview.")
+			}
+		}
 	}
 	if json.NewEncoder(out).Encode(result) != nil {
 		return 1
