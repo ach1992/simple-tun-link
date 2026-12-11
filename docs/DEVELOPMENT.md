@@ -185,9 +185,11 @@ the required gate checks the complete job set and expected outcomes.
   skipped is **not** PASS. Main may reuse a successful same-repository PR
   run only when GitHub's merge association, exact effective tree, previous
   base, selection/package-scope receipt and successful required gate agree.
-  Missing, different or inaccessible evidence runs local validation as
-  normal. This is integrated source-tree evidence, not a new commit-specific
-  artifact build or release qualification. Independent review and release
+  The same successful PR plan also covers its selected documentation,
+  syntax and routing checks, so main does not repeat those on exact reuse.
+  Missing, different or inaccessible evidence runs all applicable local
+  validation as normal. This is integrated source-tree evidence, not a
+  new commit-specific artifact build or release qualification. Independent review and release
   verification remain separate gates.
 
 Apply `full-ci` before opening/reopening/updating the PR to request the full

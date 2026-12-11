@@ -177,6 +177,19 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(ci.count("bash scripts/ci/check_docs.sh"), 1)
         self.assertIn(".docs && !fromJSON(steps.scope.outputs.selection || '{}').bootstrap", ci)
         self.assertIn('source "$repo/scripts/ci/check_docs.sh"', (root / "scripts/test-quick-install.sh").read_text())
+        # Exact integrated evidence may cover the plan-side checks too. Each
+        # must still run normally if the reuse step has no accepted run ID.
+        reuse_index = ci.index("- name: Reuse exact previously validated integration inputs")
+        for title, flag in (
+            ("Documentation command contract", "docs"),
+            ("Tracked fixture syntax and canonical installer identity", "syntax"),
+            ("Qualification routing and gate regression", "routing"),
+        ):
+            index = ci.index("- name: " + title)
+            self.assertLess(reuse_index, index)
+            step = ci[index:].splitlines()[1]
+            self.assertIn("steps.reuse.outputs.run_id == ''", step)
+            self.assertIn("fromJSON(steps.scope.outputs.selection || '{}')." + flag, step)
         self.assertTrue(local_required({"docs", "bootstrap"}, False))
         self.assertTrue(local_required({"docs", "bootstrap"}, True))
 
@@ -282,9 +295,11 @@ class PlanTests(unittest.TestCase):
     def test_exact_tree_reuse(self):
         repo = "owner/repo"
         base, head, source, tree = (ch * 40 for ch in "abcd")
-        fingerprint = input_receipt(base, tree, {"core"}, {"internal/example": True})
-        self.assertNotEqual(fingerprint, input_receipt(base, tree, {"core"}, {"internal/example": False}))
-        self.assertNotEqual(fingerprint, input_receipt(head, tree, {"core"}, {"internal/example": True}))
+        selected = {"core", "docs", "bootstrap", "syntax", "routing"}
+        fingerprint = input_receipt(base, tree, selected, {"internal/example": True})
+        self.assertNotEqual(fingerprint, input_receipt(base, tree, selected, {"internal/example": False}))
+        self.assertNotEqual(fingerprint, input_receipt(head, tree, selected, {"internal/example": True}))
+        self.assertNotEqual(fingerprint, input_receipt(base, tree, selected - {"routing"}, {"internal/example": True}))
         merged = "2026-12-02T14:20:50Z"
         pr = {"merged_at": merged, "merge_commit_sha": head,
               "base": {"sha": base, "ref": "main", "repo": {"full_name": repo}},
@@ -314,6 +329,7 @@ class PlanTests(unittest.TestCase):
             lambda e: e["runs"]["workflow_runs"][0]["head_commit"].update(tree_id=source),
             lambda e: e["jobs"].update(total_count=4),
             lambda e: e["jobs"]["jobs"][0]["steps"][0].update(name="Validation inputs wrong"),
+            lambda e: e["jobs"]["jobs"][0].update(conclusion="failure"),
             lambda e: e["jobs"]["jobs"][1].update(conclusion="skipped"),
             lambda e: e["jobs"]["jobs"][2].update(conclusion="failure"),
             lambda e: e["jobs"]["jobs"][2].update(completed_at="2026-12-02T14:21:00Z"),
@@ -352,7 +368,7 @@ class PlanTests(unittest.TestCase):
         result = receipt({"docs"}, True)
         del result["plan"]["outputs"]["selection"]
         self.assertTrue(failures(result, True))
-        result = receipt({"core"}, False)
+        result = receipt({"core", "docs", "bootstrap", "syntax", "routing"}, False)
         result["plan"]["outputs"]["reused_run"] = "123"
         result["validate"]["result"] = "skipped"
         self.assertEqual(failures(result, False, "push"), [])

@@ -44,18 +44,6 @@ jobs:
           args=(--base "$BASE" --head "$HEAD" --candidate "$CANDIDATE")
           if [[ "$FULL" == true ]]; then args+=(--full); fi
           python3 scripts/ci/plan.py "${args[@]}" >> "$GITHUB_OUTPUT"
-      # The bootstrap regression executes the same documentation contract.
-      # Its selected validate job (or exact integrated evidence) is required.
-      - name: Documentation command contract (no build or installation)
-        if: fromJSON(steps.scope.outputs.selection || '{}').docs && !fromJSON(steps.scope.outputs.selection || '{}').bootstrap
-        run: bash scripts/ci/check_docs.sh
-      - name: Tracked fixture syntax and canonical installer identity
-        if: fromJSON(steps.scope.outputs.selection || '{}').syntax
-        run: python3 scripts/ci/check_syntax.py
-      - name: Qualification routing and gate regression
-        if: fromJSON(steps.scope.outputs.selection || '{}').routing
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/test_plan.py
-
       - name: Validation inputs ${{ steps.scope.outputs.receipt }}
         run: echo 'Exact comparison and selection recorded; see required gate for result.'
       - name: Reuse exact previously validated integration inputs
@@ -67,6 +55,19 @@ jobs:
           HEAD: ${{ github.sha }}
           RECEIPT: ${{ steps.scope.outputs.receipt }}
         run: python3 scripts/ci/reuse.py
+
+      # A successful exact-tree PR plan and required gate prove these same
+      # inputs. Without that receipt, run every applicable check normally.
+      # The bootstrap regression also executes the documentation contract.
+      - name: Documentation command contract (no build or installation)
+        if: steps.reuse.outputs.run_id == '' && fromJSON(steps.scope.outputs.selection || '{}').docs && !fromJSON(steps.scope.outputs.selection || '{}').bootstrap
+        run: bash scripts/ci/check_docs.sh
+      - name: Tracked fixture syntax and canonical installer identity
+        if: steps.reuse.outputs.run_id == '' && fromJSON(steps.scope.outputs.selection || '{}').syntax
+        run: python3 scripts/ci/check_syntax.py
+      - name: Qualification routing and gate regression
+        if: steps.reuse.outputs.run_id == '' && fromJSON(steps.scope.outputs.selection || '{}').routing
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/test_plan.py
 
   validate:
     needs: plan
