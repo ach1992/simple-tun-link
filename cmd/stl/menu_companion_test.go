@@ -228,7 +228,7 @@ func testMenuCompanion(t *testing.T) (menuCompanionSpec, []byte, *bool, menuComp
 		download: func(_ context.Context, spec menuCompanionSpec, path string) error {
 			return menuCopyPinnedAsset(bytes.NewReader(data), path, spec.digest)
 		},
-		copyLocal: func(spec menuCompanionSpec, path, target string) error {
+		copyLocal: func(_ context.Context, spec menuCompanionSpec, path, target string) error {
 			return menuCopyPinnedAsset(bytes.NewReader(data), target, spec.digest)
 		},
 		install: func(_ context.Context, stdout, stderr io.Writer, args ...string) error {
@@ -343,7 +343,7 @@ func TestMenuCompanionOfflineFallbackAndFailedInstallerNoRetry(t *testing.T) {
 
 func TestMenuCompanionLocalSourceCannotChooseArbitraryPath(t *testing.T) {
 	s, _ := menuPinnedCompanion(menuCompanionQUIC, "amd64")
-	if err := menuCopyLocalCompanion(s, "/tmp/foreign-"+s.asset, filepath.Join(t.TempDir(), "asset")); !errors.Is(err, menuCompanionLocalError) {
+	if err := menuCopyLocalCompanion(context.Background(), s, "/tmp/foreign-"+s.asset, filepath.Join(t.TempDir(), "asset")); !errors.Is(err, menuCompanionLocalError) {
 		t.Fatalf("arbitrary local source accepted: %v", err)
 	}
 }
@@ -363,7 +363,7 @@ func TestMenuLocalCompanionOwnershipAndDigestFromPrivateDirectory(t *testing.T) 
 	}
 	uid := uint32(os.Geteuid())
 	target := filepath.Join(t.TempDir(), "snapshot")
-	if err := menuCopyLocalCompanionFromDir(spec, source, target, dir, uid); err != nil {
+	if err := menuCopyLocalCompanionFromDir(context.Background(), spec, source, target, dir, uid); err != nil {
 		t.Fatalf("owned local asset wrongly rejected: %v", err)
 	}
 	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, payload) {
@@ -372,7 +372,7 @@ func TestMenuLocalCompanionOwnershipAndDigestFromPrivateDirectory(t *testing.T) 
 	if err := os.Chmod(source, 0666); err != nil {
 		t.Fatal(err)
 	}
-	if err := menuCopyLocalCompanionFromDir(spec, source, filepath.Join(t.TempDir(), "snapshot"), dir, uid); !errors.Is(err, menuCompanionLocalError) {
+	if err := menuCopyLocalCompanionFromDir(context.Background(), spec, source, filepath.Join(t.TempDir(), "snapshot"), dir, uid); !errors.Is(err, menuCompanionLocalError) {
 		t.Fatalf("world-writable local file admitted: %v", err)
 	}
 	if err := os.Chmod(source, 0600); err != nil {
@@ -384,7 +384,7 @@ func TestMenuLocalCompanionOwnershipAndDigestFromPrivateDirectory(t *testing.T) 
 	if err := os.Symlink(target, source); err != nil {
 		t.Fatal(err)
 	}
-	if err := menuCopyLocalCompanionFromDir(spec, source, filepath.Join(t.TempDir(), "snapshot"), dir, uid); !errors.Is(err, menuCompanionLocalError) {
+	if err := menuCopyLocalCompanionFromDir(context.Background(), spec, source, filepath.Join(t.TempDir(), "snapshot"), dir, uid); !errors.Is(err, menuCompanionLocalError) {
 		t.Fatalf("local source symlink admitted: %v", err)
 	}
 }

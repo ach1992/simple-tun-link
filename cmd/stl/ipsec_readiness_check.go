@@ -16,13 +16,13 @@ func ipsecReadinessCheck(err error) diagnostics.IPsecHostCheck {
 		check.Status = "observed"
 		check.ReasonCode = "ipsec_provisioning_prerequisites_verified"
 		check.Summary = "A new STL-exclusive IPsec service currently passes read-only preflight. It has not been provisioned or started."
-		check.NextStep = "Use the guided IPsec PREPARE with fresh administrator confirmation; repeat preflight under the installed maintenance lock."
+		check.NextStep = "Use a fresh confirmed selected IPsec preparation; the installed maintenance gate repeats preflight."
 		return check
 	}
 	switch err.Error() {
 	case "root systemd host inspection unavailable":
 		check.ReasonCode = "ipsec_provisioning_host_unverified"
-		check.NextStep = "Run sudo stl menu on the local systemd host; inspect timeouts/permissions before retrying."
+		check.NextStep = "Run the read-only IPsec check as root on the local systemd host; inspect timeouts and permissions before retrying."
 	case "root-owned strongSwan executable not verified":
 		check.ReasonCode = "ipsec_provisioning_executable_unverified"
 		check.NextStep = "Verify the distro-owned /usr/sbin/charon-systemd executable and parent permissions; do not replace a foreign binary."

@@ -158,6 +158,8 @@ func (v *menuInstallerOutput) observeLine(line string) {
 	case strings.HasPrefix(line, "stl installer [FAILED]: cannot download complete bounded official release file:"),
 		strings.HasPrefix(line, "stl installer [FAILED]: official release file exceeds verified transfer limit:"):
 		v.stage, v.reason = "official_release_assets", "official_release_asset_unverified"
+	case line == "stl installer [FAILED]: installed STL identity changed since companion confirmation":
+		v.stage, v.reason = "companion_core_identity", "installed_identity_changed"
 	case strings.HasPrefix(line, "stl installer [FAILED]: installed_version_mismatch: prior="):
 		v.stage, v.reason = "installed_version", "installed_version_mismatch"
 	case strings.HasPrefix(line, "STL_ROOT_SNAPSHOT_SHA256_MISMATCH:"),
@@ -207,6 +209,10 @@ func (v *menuInstallerOutput) observeLine(line string) {
 // from the process, not from untrusted child text; stage is explicitly
 // reported, not trusted proof of exactly which side effects occurred.
 func (v *menuInstallerOutput) failure(out io.Writer, action string, err error, ctx context.Context) {
+	v.failureWithInterruption(out, action, err, ctx != nil && ctx.Err() != nil)
+}
+
+func (v *menuInstallerOutput) failureWithInterruption(out io.Writer, action string, err error, interrupted bool) {
 	v.mu.Lock()
 	stage, reason := v.stage, v.reason
 	v.mu.Unlock()
@@ -221,7 +227,7 @@ func (v *menuInstallerOutput) failure(out io.Writer, action string, err error, c
 	if errors.As(err, &exit) && exit.ExitCode() >= 0 {
 		status = fmt.Sprintf("%d", exit.ExitCode())
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if interrupted {
 		reason = "installer_interrupted"
 	}
 	menuField(out, "Reported stage", stage)

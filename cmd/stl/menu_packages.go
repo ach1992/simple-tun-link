@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ach1992/simple-tun-link/internal/backend"
@@ -233,10 +234,24 @@ func missingStrongSwanPackages(missing string) bool {
 }
 
 func runEmbeddedInstaller(ctx context.Context, stdout, stderr io.Writer, args ...string) error {
+	return runEmbeddedInstallerProcess(ctx, false, stdout, stderr, args...)
+}
+
+// A confirmed machine preparation already owns the exact authorized
+// transaction. Ordinary operator cancellation stops at its boundary rather
+// than killing Bash while APT/dpkg or companion publication still owns work.
+// Keep the existing phase deadline; no additional timeout, retry or rollback.
+// Isolate this child from terminal process-group signals so the parent owns
+// cancellation. Standalone/guided installer execution is unchanged.
+func runConfirmedPreparationInstaller(ctx context.Context, stdout, stderr io.Writer, args ...string) error {
+	return runEmbeddedInstallerProcess(ctx, true, stdout, stderr, args...)
+}
+
+func runEmbeddedInstallerProcess(ctx context.Context, settleOnCancel bool, stdout, stderr io.Writer, args ...string) error {
 	if ctx == nil || len(canonicalInstaller) == 0 {
 		return errors.New("canonical installer unavailable")
 	}
-	if len(args) > 0 && args[0] == "prepare" {
+	if len(args) > 0 && (args[0] == "prepare" || args[0] == "companion-wss" || args[0] == "companion-quic") {
 		running, err := os.Open("/proc/self/exe")
 		if err != nil {
 			return fmt.Errorf("running STL identity unavailable")
@@ -249,7 +264,22 @@ func runEmbeddedInstaller(ctx context.Context, stdout, stderr io.Writer, args ..
 		}
 		args = append(append([]string(nil), args...), "--expected-installed-sha256", hex.EncodeToString(sum.Sum(nil)))
 	}
-	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-s", "--"}, args...)...)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	childCtx := ctx
+	if settleOnCancel {
+		childCtx = context.WithoutCancel(ctx)
+		if deadline, ok := ctx.Deadline(); ok {
+			var stop context.CancelFunc
+			childCtx, stop = context.WithDeadline(childCtx, deadline)
+			defer stop()
+		}
+	}
+	cmd := exec.CommandContext(childCtx, "/bin/bash", append([]string{"-s", "--"}, args...)...)
+	if settleOnCancel {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	cmd.Stdin = bytes.NewReader(canonicalInstaller)
 	// Noninteractive root Bash must not inherit BASH_ENV, arbitrary PATH,
 	// injected env hooks or user-controlled loader variables.
@@ -263,7 +293,19 @@ func runEmbeddedInstaller(ctx context.Context, stdout, stderr io.Writer, args ..
 	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := cmd.Run()
+	if settleOnCancel {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if childCtx.Err() != nil {
+			return childCtx.Err()
+		}
+	}
+	if err != nil {
 		// Preserve typed process status for the redacted operator report,
 		// but never forward child diagnostics via the returned error.
 		return fmt.Errorf("canonical installer action failed or was interrupted: %w", err)

@@ -99,7 +99,7 @@ func TestSelectedTUNMachineMenuArtifactVerificationParity(t *testing.T) {
 						preview: func(ctx context.Context, s tunnelOption, _ string) (selectedPackagePreview, error) {
 							return preview(ctx, s)
 						},
-						snapshot: func(*runtimeOptions) linux.CapabilityReport {
+						snapshot: func(context.Context, *runtimeOptions) linux.CapabilityReport {
 							t.Fatal("TUN artifact proof must not invoke native module preparation")
 							return nil
 						},

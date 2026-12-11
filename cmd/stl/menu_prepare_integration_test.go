@@ -91,7 +91,7 @@ func (h *combinedPrepareHost) packageOps() menuPackagePreparationOps {
 
 func (h *combinedPrepareHost) kernelOps() menuKernelPreparationOps {
 	return menuKernelPreparationOps{
-		snapshot: func(_ *runtimeOptions) linux.CapabilityReport {
+		snapshot: func(_ context.Context, _ *runtimeOptions) linux.CapabilityReport {
 			if !h.installed {
 				h.t.Fatal("module check began before successful package verification")
 			}
@@ -270,7 +270,7 @@ func TestCombinedPrepareAllBuiltInAndFailedQueryFailClosed(t *testing.T) {
 	reader = bufio.NewReader(in)
 	out.Reset()
 	ops := host.kernelOps()
-	ops.snapshot = func(*runtimeOptions) linux.CapabilityReport { return failed }
+	ops.snapshot = func(context.Context, *runtimeOptions) linux.CapabilityReport { return failed }
 	ready, checked = menuPrepareSelectedModulesWithOps(in, reader, &out, nil,
 		selected, failed, menuPackagePreparation{}, ops)
 	if ready || checked[linux.CapabilityIPIPGUE].Available ||
@@ -361,11 +361,11 @@ func TestCombinedPrepareNoCrossSelectionConsentAndReadyModes(t *testing.T) {
 	// Same stream contains YES, not a second PREPARE. It must not authorize
 	// module loading on the other backend, regardless of test root-admission.
 	fakeOps := host.kernelOps()
-	fakeOps.snapshot = func(*runtimeOptions) linux.CapabilityReport {
+	fakeOps.snapshot = func(context.Context, *runtimeOptions) linux.CapabilityReport {
 		return linux.CapabilityReport{linux.CapabilityIPIPNative: {ReasonCode: "ipip_probe_unconfirmed"}}
 	}
 	ready, _ := menuPrepareSelectedModulesWithOps(in, reader, &out, nil, other,
-		fakeOps.snapshot(nil), approval, fakeOps)
+		fakeOps.snapshot(context.Background(), nil), approval, fakeOps)
 	if ready || len(host.loadCalls) != 0 || host.lockCount != 0 ||
 		!strings.Contains(out.String(), "Type PREPARE to load") {
 		t.Fatalf("other selection reused earlier PREPARE: %q", out.String())
