@@ -22,15 +22,10 @@ Release and test histories live in Releases, PRs, CI and Issues, not here.
 
 The project language baseline is Go 1.27.0 and the repository pins the current development/build toolchain with the `toolchain` directive. CI must use that directive through `actions/setup-go` rather than silently selecting an older patch.
 
-Use the standard toolchain commands:
-
-~~~bash
-gofmt -w .
-go vet ./...
-go test ./...
-~~~
-
-CI checks formatting, vet, and tests.
+Use the pinned toolchain from the repository root. Format edited Go
+files with `gofmt -w <edited-files>` and choose focused tests during
+implementation; see [Testing](#testing) for the shared local/CI gate.
+Do not format unrelated files or run the broad suite for every edit.
 
 ## Dependency policy
 
@@ -118,16 +113,19 @@ Do not repeatedly run expensive whole-system suites as a proxy for
 understanding changed code. Do not add duplicate tests for trivial
 language behavior or unchanged surfaces.
 
-For a stable broad, shared or otherwise unclassified Go candidate run the
-repository-required acceptance commands (plus exact-candidate GitHub CI).
-For an isolated change use the affected package/test consumers and the
-applicable gates below:
+For a stable broad, shared or otherwise unclassified Go candidate use
+the same read-only Go formatting/vet/test entrypoint as CI:
 
 ~~~sh
-test -z "$(gofmt -l .)"
-go vet ./...
-go test ./...
+python3 -B scripts/ci/core.py
 ~~~
+
+For isolated edits, use the affected package/test consumers and the
+applicable gates below. For example, run a focused `go test` while
+iterating on a regression, and reuse the stable candidate's exact
+required CI rather than running an equivalent broad suite twice.
+The shared entrypoint performs explicit vet and then tests with the
+duplicate default vet subset disabled.
 
 - Unit/fake-runner tests: validators, addressing/collision, versioned
   pairing and JSON contracts, secret redaction, Engine idempotency and
@@ -162,7 +160,10 @@ the required gate checks the complete job set and expected outcomes.
   build, dependency setup or functional suite. [Literal documentation
   checks](../scripts/ci/check_docs.sh) still check shared installer commands;
   actual executable examples trigger the applicable bootstrap, Mirror or
-  native package checks. Comment classification preserves compiler/build
+  native package checks. When bootstrap is selected, its own regression
+  executes the documentation contract once; otherwise the lightweight
+  planner step checks the relevant documentation without a product build.
+  Comment classification preserves compiler/build
   directives, raw strings and cgo; a missing preinstalled Go classifier
   falls back conservatively, without installing a toolchain for docs.
 - Only direct human-rendering label/title/prose literals recognized by the

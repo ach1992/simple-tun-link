@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run Go vet/tests for the selected package and its actual test consumers."""
+"""Check Go formatting, then vet/test the selected packages and actual consumers."""
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -39,6 +40,10 @@ def go_packages():
 
 
 def main():
+    files = subprocess.check_output(["gofmt", "-l", "."], text=True)
+    if files:
+        print(files, end="", file=sys.stderr)
+        raise SystemExit(1)
     scope = json.loads(os.environ.get("STL_CI_CORE_SCOPE", "{}"))
     if scope:
         packages = affected(go_packages(), scope, Path.cwd())

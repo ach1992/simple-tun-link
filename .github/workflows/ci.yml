@@ -44,8 +44,10 @@ jobs:
           args=(--base "$BASE" --head "$HEAD" --candidate "$CANDIDATE")
           if [[ "$FULL" == true ]]; then args+=(--full); fi
           python3 scripts/ci/plan.py "${args[@]}" >> "$GITHUB_OUTPUT"
+      # The bootstrap regression executes the same documentation contract.
+      # Its selected validate job (or exact integrated evidence) is required.
       - name: Documentation command contract (no build or installation)
-        if: fromJSON(steps.scope.outputs.selection || '{}').docs
+        if: fromJSON(steps.scope.outputs.selection || '{}').docs && !fromJSON(steps.scope.outputs.selection || '{}').bootstrap
         run: bash scripts/ci/check_docs.sh
       - name: Tracked fixture syntax and canonical installer identity
         if: fromJSON(steps.scope.outputs.selection || '{}').syntax
@@ -84,13 +86,7 @@ jobs:
         if: fromJSON(needs.plan.outputs.selection || '{}').core
         env:
           STL_CI_CORE_SCOPE: ${{ needs.plan.outputs.core_scope }}
-        run: |
-          files="$(gofmt -l .)"
-          if [ -n "$files" ]; then
-            printf '%s\n' "$files"
-            exit 1
-          fi
-          python3 scripts/ci/core.py
+        run: python3 -B scripts/ci/core.py
       - name: Spoof local TUN queue and readiness (no carrier traffic)
         if: fromJSON(needs.plan.outputs.selection || '{}').spoof && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |

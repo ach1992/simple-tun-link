@@ -118,6 +118,17 @@ EXACT = {
 }
 
 
+# Direct, independently runnable offline checks. This single routing table
+# also identifies known inputs for the early broad-fallback check.
+OFFLINE_CHECKS = {
+    "scripts/ci/check_docs.sh": ("docs", "syntax", "bootstrap"),
+    "scripts/test-install.sh": ("install", "syntax"),
+    "scripts/test-install-requirements.sh": ("requirements", "syntax"),
+    "scripts/test-quick-install.sh": ("bootstrap", "syntax"),
+    "scripts/test-mirror-install.sh": ("mirror", "syntax"),
+}
+
+
 # These are the literal commands consumed by the existing regression/guest
 # fixtures. Changing their executable text is not a prose-only docs change.
 DOC_INPUTS = {
@@ -258,13 +269,10 @@ def select(paths, contents=None, semantic=None):
             if path not in ("cmd/stl/menu_traffic.go", "cmd/stl/menu_connection_details.go"):
                 selected.update(("package", "ipsec"))
             continue
-        if path == "scripts/ci/check_docs.sh":
-            selected.update(("docs", "syntax", "bootstrap"))
+        if path in OFFLINE_CHECKS:
+            selected.update(OFFLINE_CHECKS[path])
             continue
-        if path in ("scripts/test-install.sh", "scripts/test-install-requirements.sh",
-                    "scripts/test-quick-install.sh", "scripts/test-mirror-install.sh"):
-            selected.add("syntax")
-        elif path in EXACT:
+        if path in EXACT:
             selected.update(EXACT[path])
         else:
             directory = os.path.dirname(path)
@@ -286,14 +294,8 @@ def select(paths, contents=None, semantic=None):
             selected.update(("snapshot", "mirror"))
         elif path in ("scripts/quick-install.sh", "scripts/render-stable-bootstrap.sh"):
             selected.update(("bootstrap", "mirror"))
-        elif path == "scripts/prepare-mirror.sh" or path == "scripts/test-mirror-install.sh":
+        elif path == "scripts/prepare-mirror.sh":
             selected.add("mirror")
-        elif path == "scripts/test-quick-install.sh":
-            selected.add("bootstrap")
-        elif path == "scripts/test-install.sh":
-            selected.add("install")
-        elif path == "scripts/test-install-requirements.sh":
-            selected.add("requirements")
     if "managed_wg" in selected:
         selected.add("guard")
     return frozenset(selected)
@@ -380,9 +382,7 @@ def plan(base, head, force=False, candidate=None):
         for path in paths:
             if (not path.endswith(".go") and not documentation(path)
                     and path not in EXACT and path not in TEST_DATA
-                    and path not in ("scripts/ci/check_docs.sh", "scripts/test-install.sh",
-                                     "scripts/test-install-requirements.sh", "scripts/test-quick-install.sh",
-                                     "scripts/test-mirror-install.sh")):
+                    and path not in OFFLINE_CHECKS):
                 return ALL, "shared or unknown input; full qualification", {}
         contents = read_contents(entries)
         classified = semantics(contents)

@@ -35,6 +35,8 @@ class PlanTests(unittest.TestCase):
             (["scripts/e2e/l2tpv3-netns.sh"], {"l2tpv3", "syntax"}),
             (["cmd/stl/menu_presentation.go"], {"core", "snapshot", "package", "ipsec"}),
             (["scripts/test-quick-install.sh"], {"bootstrap", "syntax"}),
+            (["scripts/test-mirror-install.sh"], {"mirror", "syntax"}),
+            (["scripts/test-install.sh"], {"install", "syntax"}),
             (["scripts/test-install-requirements.sh"], {"requirements", "syntax"}),
             (["scripts/test-install.sh", "scripts/test-install-requirements.sh"], {"install", "requirements", "syntax"}),
             (["scripts/e2e/spoof-managed-local-queue.sh"], {"spoof", "syntax"}),
@@ -154,7 +156,7 @@ class PlanTests(unittest.TestCase):
         for path in inputs.keys() - {ordinary}:
             self.assertEqual(select([path], {path: inputs[path]}, {}), {"core"})
 
-    def test_native_fixture_and_requirements_ownership(self):
+    def test_native_fixture_and_offline_check_ownership(self):
         root = Path(__file__).resolve().parents[2]
         from plan import EXACT
         workflow = (root / ".github/workflows/ipsec-provision-e2e.yml").read_text()
@@ -172,6 +174,11 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(ci.count("bash scripts/test-install-requirements.sh"), 1)
         self.assertIn(".requirements && !fromJSON(needs.plan.outputs.selection || '{}').install", ci)
         self.assertIn('bash "$(dirname "$0")/test-install-requirements.sh"', (root / "scripts/test-install.sh").read_text())
+        self.assertEqual(ci.count("bash scripts/ci/check_docs.sh"), 1)
+        self.assertIn(".docs && !fromJSON(steps.scope.outputs.selection || '{}').bootstrap", ci)
+        self.assertIn('source "$repo/scripts/ci/check_docs.sh"', (root / "scripts/test-quick-install.sh").read_text())
+        self.assertTrue(local_required({"docs", "bootstrap"}, False))
+        self.assertTrue(local_required({"docs", "bootstrap"}, True))
 
     def test_real_git(self):
         prior = os.getcwd()
@@ -323,7 +330,8 @@ class PlanTests(unittest.TestCase):
             result.update({name: {"result": "success" if eligible and flag in selected else "skipped"} for name, flag in NATIVE.items()})
             result["validate"] = {"result": "success" if set(CORE).intersection(selected) or (eligible and "spoof" in selected) else "skipped"}
             return result
-        for selected, eligible in (({"docs"}, True), ({"requirements"}, True), ({"requirements"}, False), ({"ipsec"}, True), ({"spoof"}, True), ({"spoof"}, False), ({"core", "masque"}, True),
+        for selected, eligible in (({"docs"}, True), ({"docs", "bootstrap"}, True),
+                                   ({"docs", "bootstrap"}, False), ({"requirements"}, True), ({"requirements"}, False), ({"ipsec"}, True), ({"spoof"}, True), ({"spoof"}, False), ({"core", "masque"}, True),
                                    ({"package", "snapshot", "syntax"}, True),
                                    ({"package", "snapshot", "syntax"}, False),
                                    (ALL, True), (ALL, False)):
@@ -332,6 +340,9 @@ class PlanTests(unittest.TestCase):
             result = receipt({"core", "masque"}, True)
             result["masque-managed-systemd"]["result"] = status
             self.assertTrue(failures(result, True))
+        result = receipt({"docs", "bootstrap"}, True)
+        result["validate"]["result"] = "skipped"
+        self.assertTrue(failures(result, True))
         result = receipt({"docs"}, True)
         result["validate"]["result"] = "success"
         self.assertTrue(failures(result, True))
