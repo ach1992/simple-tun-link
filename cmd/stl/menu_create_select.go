@@ -97,7 +97,11 @@ type tunnelOption struct {
 // Capability hints are observational snapshots, not authorization to load
 // modules, start strongSwan, or promise final Engine/admission success.
 func menuCapabilitySnapshot(options *runtimeOptions) linux.CapabilityReport {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return menuCapabilitySnapshotContext(context.Background(), options)
+}
+
+func menuCapabilitySnapshotContext(parent context.Context, options *runtimeOptions) linux.CapabilityReport {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	runner := createRunner(options)
 	report, err := (linux.CapabilityProbe{Runner: runner}).Probe(ctx)

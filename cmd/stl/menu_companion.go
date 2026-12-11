@@ -399,7 +399,7 @@ func prepareSelectedCompanion(acquire context.Context, spec menuCompanionSpec, o
 	installCtx, stop := context.WithTimeout(installParent, 50*time.Second)
 	defer stop()
 	if err := ops.install(installCtx, stdout, stderr, spec.action, spec.argument, destination); err != nil {
-		return companionPreparationResult{stage: "installation", err: err, attemptedInstall: true, installInterrupted: installCtx.Err() != nil}
+		return companionPreparationResult{stage: "installation", err: err, attemptedInstall: true, installInterrupted: installCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)}
 	}
 	if err := ops.inspect(); err != nil {
 		return companionPreparationResult{stage: "postflight", err: err, attemptedInstall: true}

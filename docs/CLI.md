@@ -2310,6 +2310,23 @@ reconfigured. Ordinary preparation does not stop pre-existing vendor
 services, even when they are eligible for separately authorized operator
 reconciliation. Package or shared-resource effects may persist on failure.
 
+The noninteractive prerequisite command handles SIGINT/SIGTERM across the
+entire selected operation. Before any mutation, interruption reports
+`prerequisite_preparation_cancelled`. If an approved package or companion
+installer transaction is already running, ordinary cancellation prevents
+subsequent phases but lets that exact transaction settle within its
+existing phase deadline; it does not forcibly kill APT/dpkg or attempt
+package rollback. Inspect the returned reason and recovery guidance:
+`package_preparation_interrupted`,
+`post_package_verification_interrupted`, the applicable kernel/native/
+companion failure reason, or
+`runtime_preparation_postflight_interrupted`. An interrupted postflight
+does not report readiness, even if a resource was already published.
+Earlier effects may remain. Reinspect the current state and obtain a fresh
+confirmation; ready resources are reused and unresolved identities are not
+blindly overwritten. The artifact-only/non-running-kernel path retains
+its separate scope.
+
 Static capability discovery does not inspect the host. `--local` additionally
 reports read-only shared resource observations for those modes; root is
 required for positive private ownership/admission evidence. This does not

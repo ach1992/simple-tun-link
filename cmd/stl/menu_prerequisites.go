@@ -148,6 +148,9 @@ func loadSelectedKernelModules(ctx context.Context, load func(context.Context, s
 		seen[name] = true
 	}
 	for _, name := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := load(ctx, name); err != nil {
 			// Prior successfully loaded modules are not unloaded: they may
 			// have become shared with another process or tunnel meanwhile.
@@ -161,7 +164,7 @@ func loadSelectedKernelModules(ctx context.Context, load func(context.Context, s
 // The real menu always wires installed-root/TTY admission, locked mutation,
 // fresh capability/module probes and the literal allowlisted loader.
 type menuKernelPreparationOps struct {
-	snapshot   func(*runtimeOptions) linux.CapabilityReport
+	snapshot   func(context.Context, *runtimeOptions) linux.CapabilityReport
 	canPrepare func(io.Reader, io.Writer) bool
 	observe    func(context.Context, string) linux.KernelModuleState
 	acquire    func(context.Context) (func(), error)
@@ -171,7 +174,7 @@ type menuKernelPreparationOps struct {
 func productionMenuKernelOps(options *runtimeOptions) menuKernelPreparationOps {
 	probe := linux.KernelModuleProbe{Runner: createRunner(options), ModinfoBinary: "/sbin/modinfo"}
 	return menuKernelPreparationOps{
-		snapshot:   menuCapabilitySnapshot,
+		snapshot:   menuCapabilitySnapshotContext,
 		canPrepare: menuCanPrepareKernel,
 		observe:    probe.Observe,
 		acquire: func(ctx context.Context) (func(), error) {
@@ -206,7 +209,7 @@ func menuPrepareSelectedModulesWithOps(input io.Reader, reader *bufio.Reader, ou
 	if approvedSelectedPlan {
 		// A package transaction may have changed kernel/tool readiness.
 		// Never rely on the capability snapshot taken before APT.
-		report = ops.snapshot(options)
+		report = ops.snapshot(context.Background(), options)
 		if report == nil {
 			menuNotice(out, "WARNING", "Post-package kernel readiness is unknown. No modules loaded or tunnel created.")
 			return false, nil
@@ -224,7 +227,7 @@ func menuPrepareSelectedModulesWithOps(input io.Reader, reader *bufio.Reader, ou
 	}
 	// Menu badges are time-local observations. A different operator might
 	// have loaded the module while this menu was being read.
-	if current := ops.snapshot(options); current != nil {
+	if current := ops.snapshot(context.Background(), options); current != nil {
 		report = current
 		if latest, ok := current[capability]; ok && latest.Available {
 			return true, current
@@ -254,7 +257,7 @@ func menuPrepareSelectedModulesWithOps(input io.Reader, reader *bufio.Reader, ou
 	if !menuConfirmSelectedModules(input, reader, out, approvedSelectedPlan) {
 		return false, report
 	}
-	now, failure := applySelectedModulePlan(options, selected, modules, ops)
+	now, failure := applySelectedModulePlan(context.Background(), options, selected, modules, ops)
 	if failure != nil {
 		menuNotice(out, "WARNING", failure.message)
 		if failure.module != "" {
@@ -280,18 +283,18 @@ type selectedModuleFailure struct {
 // Both the interactive and explicitly confirmed machine preparation call
 // this same mutation path. No caller can load a module outside the selected
 // plan or bypass its installed ownership lease and independent readback.
-func applySelectedModulePlan(options *runtimeOptions, selected tunnelOption, modules []string,
+func applySelectedModulePlan(parent context.Context, options *runtimeOptions, selected tunnelOption, modules []string,
 	ops menuKernelPreparationOps) (linux.CapabilityReport, *selectedModuleFailure) {
-	loadCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	loadCtx, stop := context.WithTimeout(parent, 30*time.Second)
 	defer stop()
 	release, lockErr := ops.acquire(loadCtx)
 	if lockErr != nil {
-		return ops.snapshot(options), &selectedModuleFailure{
+		return ops.snapshot(loadCtx, options), &selectedModuleFailure{
 			reason: "installed_maintenance_unavailable", message: "Installed STL maintenance identity unavailable or busy; no module loaded.",
 			next: "Check installed STL ownership and active maintenance/update operations; retry only after the competing operation has finished."}
 	}
 	defer release()
-	latest := ops.snapshot(options)
+	latest := ops.snapshot(loadCtx, options)
 	verifyCtx, done := context.WithTimeout(loadCtx, 8*time.Second)
 	defer done()
 	again, blocked := plainModuleCandidates(selected, latest, func(name string) linux.KernelModuleState {
@@ -306,11 +309,11 @@ func applySelectedModulePlan(options *runtimeOptions, selected tunnelOption, mod
 		}
 	}
 	if err := loadSelectedKernelModules(loadCtx, ops.load, selected, modules); err != nil {
-		return ops.snapshot(options), &selectedModuleFailure{reason: "kernel_module_load_incomplete",
+		return ops.snapshot(loadCtx, options), &selectedModuleFailure{reason: "kernel_module_load_incomplete",
 			message: "Kernel module load failed or is incomplete. Inspect host state before retrying.",
 			cause:   err, next: "Run lsmod and modinfo for the selected module(s) and Create tunnel -> Availability details (read-only); prior loads may persist."}
 	}
-	now := ops.snapshot(options)
+	now := ops.snapshot(loadCtx, options)
 	postCtx, postDone := context.WithTimeout(loadCtx, 8*time.Second)
 	defer postDone()
 	for _, module := range plainRequiredModules(selected) {

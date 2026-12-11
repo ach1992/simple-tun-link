@@ -46,7 +46,7 @@ func TestMachineSelectedPreparation(t *testing.T) {
 					}
 					return p, nil
 				},
-				snapshot: func(_ *runtimeOptions) linux.CapabilityReport {
+				snapshot: func(_ context.Context, _ *runtimeOptions) linux.CapabilityReport {
 					if scope != "running" {
 						t.Fatal("non-running kernel probed live")
 					}

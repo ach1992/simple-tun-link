@@ -318,6 +318,9 @@ func ProvisionNativeExclusive(ctx context.Context) error {
 	if err := NativeProvisionReadiness(ctx); err != nil {
 		return nativeProvisionFailure(NativeProvisionPreflight, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nativeProvisionFailure(NativeProvisionPreflight, err)
+	}
 	if err := publishNativeConfigAt("/", 0, nativePublishHooks{}); err != nil {
 		return nativeProvisionFailure(NativeProvisionConfig, fmt.Errorf("IPsec configuration publication did not complete: %w; inspect private evidence before retry", err))
 	}

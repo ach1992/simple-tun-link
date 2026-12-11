@@ -209,6 +209,9 @@ func ipsecProvisionStageFailure(stage ipsecbackend.NativeProvisionStage, cause e
 }
 
 func applyRuntimePreparation(ctx context.Context, selected tunnelOption, plan runtimePreparation) *runtimePreparationFailure {
+	if ctx.Err() != nil {
+		return &runtimePreparationFailure{stlerr.CodeApply, "runtime_preparation_cancelled", "Selected shared runtime preparation was cancelled before it started. No runtime action was attempted.", "Obtain a fresh selected preview."}
+	}
 	if err := verifyInstalledPreparationIdentity(); err != nil {
 		return &runtimePreparationFailure{stlerr.CodeConflict, "installed_identity_changed", "Installed STL identity is not verified; no runtime preparation attempted.", "Run the currently installed STL executable and obtain a fresh preview."}
 	}
@@ -229,6 +232,7 @@ func applyRuntimePreparation(ctx context.Context, selected tunnelOption, plan ru
 		// The embedded canonical installer binds the running core's SHA-256
 		// and verifies it under its exclusive maintenance lock, even after
 		// an intervening core update during acquisition.
+		ops.install = runConfirmedPreparationInstaller
 		var child menuInstallerOutput
 		out, errOut := child.streams()
 		result := prepareSelectedCompanion(ctx, spec, ops, plan.Source, ctx, out, errOut, nil)
