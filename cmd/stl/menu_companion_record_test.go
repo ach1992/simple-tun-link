@@ -147,7 +147,7 @@ func TestMenuOwnedCompanionRecordReuseForCreateAndImport(t *testing.T) {
 						downloads++
 						return errors.New("must not download")
 					}
-					ops.copyLocal = func(menuCompanionSpec, string, string) error {
+					ops.copyLocal = func(context.Context, menuCompanionSpec, string, string) error {
 						downloads++
 						return errors.New("must not copy")
 					}

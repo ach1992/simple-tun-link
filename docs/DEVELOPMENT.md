@@ -214,6 +214,17 @@ long environment-specific commands or old acceptance reports here:
   [Install](INSTALL.md): installer/offline regressions,
   exact published artifact identity and compatibility/rollback.
 
+For the combined selected runtime preparation contract, use
+`scripts/e2e/selected-runtime-preparation-vm.py` in an explicitly authorized
+fresh Ubuntu systemd VM with the running kernel artifacts, Python 3, current
+authenticated APT metadata, and the verified candidate's extracted local
+installation bundle. Pass that bundle directory and exact build commit,
+with `STL_E2E_DISPOSABLE_GUEST=approved`. The fixture exercises real IPsec
+package/service first use and ESP/NAT-T reuse, WSS online and QUIC local
+acquisition/reuse, changed confirmation and missing local source, static and
+local discovery, unchanged Core and unrelated service identities, and zero
+Links created. It is not peer traffic or a substitute for native CI.
+
 The planner distinguishes exact hosted fixture inputs from product code.
 IPsec service fixtures and the standalone VICI probe select their owning
 IPsec checks; the managed Spoof queue fixture selects its native Spoof

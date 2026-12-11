@@ -48,9 +48,9 @@ func TestCompanionFirstUseNarrowPTYConsentAndLocalRecovery(t *testing.T) {
 					return menuCompanionNetworkError
 				}
 				copyLocal := ops.copyLocal
-				ops.copyLocal = func(s menuCompanionSpec, from, to string) error {
+				ops.copyLocal = func(ctx context.Context, s menuCompanionSpec, from, to string) error {
 					localCopies++
-					return copyLocal(s, from, to)
+					return copyLocal(ctx, s, from, to)
 				}
 				ops.install = func(_ context.Context, _, _ io.Writer, args ...string) error {
 					*installs++

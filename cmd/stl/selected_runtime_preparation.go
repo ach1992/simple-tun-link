@@ -141,6 +141,9 @@ func observeRuntimePreparation(ctx context.Context, selected tunnelOption, inven
 			slices.Contains(fieldsOrEmpty(inventory.missing), "charon-systemd") {
 			p.Status = preparationAfterPackages
 			p.NextStep = "Verify selected package preparation, then recheck native private-service eligibility before publication."
+		} else if check.ReasonCode == "ipsec_provisioning_executable_unverified" && inventory.kernelRelease == "" {
+			p.Status = preparationUnknown
+			p.NextStep = "Obtain the exact selected package and runtime prerequisite plan to distinguish missing packages from an unverified installed executable."
 		} else if check.ReasonCode == "ipsec_provisioning_host_unverified" {
 			p.Status = preparationUnknown
 		}
@@ -151,6 +154,58 @@ func observeRuntimePreparation(ctx context.Context, selected tunnelOption, inven
 type runtimePreparationFailure struct {
 	code                 stlerr.Code
 	reason, detail, next string
+}
+
+// Map the canonical provisioner's stages rather than interpreting nested
+// error prose. Preflight failures do not imply private publication; later
+// stages explicitly retain evidence for operator reconciliation.
+func ipsecPreparationFailure(ctx context.Context, err error) *runtimePreparationFailure {
+	var staged *ipsecbackend.NativeProvisionError
+	if errors.As(err, &staged) {
+		return ipsecProvisionStageFailure(staged.Stage, staged.Unwrap(), ctx != nil && ctx.Err() != nil)
+	}
+	return ipsecProvisionStageFailure("", err, false)
+}
+
+func ipsecProvisionStageFailure(stage ipsecbackend.NativeProvisionStage, cause error, interrupted bool) *runtimePreparationFailure {
+	failure := &runtimePreparationFailure{stlerr.CodeApply, "ipsec_provisioning_incomplete", "Private service publication or admission did not complete; retained effects may exist. No Link was created.", "Inspect stl doctor ipsec --json and existing private artifacts before a new preview."}
+	switch stage {
+	case ipsecbackend.NativeProvisionGate:
+		failure.code, failure.reason = stlerr.CodeConflict, "ipsec_provisioning_gate_unavailable"
+		failure.detail = "Installed maintenance gate was not acquired; no private service publication attempted."
+		failure.next = "Verify the installed Core and maintenance operation, then obtain a fresh preview."
+	case ipsecbackend.NativeProvisionPreflight:
+		check := ipsecReadinessCheck(cause)
+		failure.code, failure.reason, failure.detail, failure.next = stlerr.CodeConflict, check.ReasonCode, check.Summary, check.NextStep
+	case ipsecbackend.NativeProvisionConfig:
+		failure.reason = "ipsec_config_publication_incomplete"
+	case ipsecbackend.NativeProvisionUnit:
+		failure.reason = "ipsec_unit_publication_incomplete"
+	case ipsecbackend.NativeProvisionReload:
+		failure.reason = "ipsec_systemd_reload_incomplete"
+	case ipsecbackend.NativeProvisionPreStart:
+		failure.code, failure.reason = stlerr.CodeVerify, "ipsec_pre_start_admission_denied"
+		failure.detail = "Effective unit admission failed; the private service was not started and no boot edge was enabled. Published artifacts may remain."
+	case ipsecbackend.NativeProvisionStart:
+		failure.reason = "ipsec_service_start_incomplete"
+	case ipsecbackend.NativeProvisionAdmission:
+		failure.code, failure.reason = stlerr.CodeVerify, "ipsec_first_start_unverified"
+	case ipsecbackend.NativeProvisionBoot:
+		failure.reason = "ipsec_boot_enablement_incomplete"
+	case ipsecbackend.NativeProvisionFinal:
+		failure.code, failure.reason = stlerr.CodeVerify, "ipsec_final_admission_unverified"
+	}
+	if interrupted {
+		// Preserve the effectful stage as the reason. Interruption before
+		// publication is distinguishable without losing that stage.
+		if stage == ipsecbackend.NativeProvisionGate || stage == ipsecbackend.NativeProvisionPreflight {
+			failure.reason = "ipsec_provisioning_interrupted_before_publication"
+			failure.detail = "The operation was interrupted before private service publication was attempted."
+		} else {
+			failure.detail += " The operation was interrupted or timed out."
+		}
+	}
+	return failure
 }
 
 func applyRuntimePreparation(ctx context.Context, selected tunnelOption, plan runtimePreparation) *runtimePreparationFailure {
@@ -164,7 +219,7 @@ func applyRuntimePreparation(ctx context.Context, selected tunnelOption, plan ru
 		// The existing provisioner owns the maintenance lease, fresh
 		// native preflight, publication, start and boot enablement.
 		if err := ipsecbackend.ProvisionNativeExclusive(provisionCtx); err != nil {
-			return &runtimePreparationFailure{stlerr.CodeApply, "ipsec_provisioning_incomplete", "Private service publication or admission did not complete; retained effects may exist. No Link was created.", "Inspect stl doctor ipsec --json and existing private artifacts before a new preview."}
+			return ipsecPreparationFailure(provisionCtx, err)
 		}
 	case "companion":
 		spec, ops, ok := selectedCompanion(selected.backend)
@@ -189,11 +244,16 @@ func applyRuntimePreparation(ctx context.Context, selected tunnelOption, plan ru
 			return &runtimePreparationFailure{stlerr.CodeApply, reason, detail + " No installer was started.", "Check the selected source or obtain a new preview for the alternate source."}
 		case "postflight":
 			return &runtimePreparationFailure{stlerr.CodeVerify, "companion_postflight_unverified", "Installer returned success but the helper and record are not verified; effects may remain.", "Inspect retained installer identity before obtaining a fresh preview."}
-		default:
+		case "installation":
+			if result.installInterrupted {
+				return &runtimePreparationFailure{stlerr.CodeApply, "companion_installation_interrupted", "Companion installation was interrupted; effects may remain.", "Inspect retained installer identity before obtaining a fresh preview."}
+			}
 			if child.reason == "installed_identity_changed" {
 				return &runtimePreparationFailure{stlerr.CodeConflict, child.reason, "Installed Core changed during companion preparation; no helper published by this attempt.", "Run the installed STL executable and obtain a fresh preview."}
 			}
 			return &runtimePreparationFailure{stlerr.CodeApply, "companion_installation_incomplete", "Companion installation was denied or incomplete; effects may remain.", "Inspect retained installer identity before obtaining a fresh preview."}
+		default:
+			return &runtimePreparationFailure{stlerr.CodeInternal, "companion_preparation_unverified", "The shared preparation outcome is unknown.", "Inspect the current helper and ownership record."}
 		}
 	default:
 		return &runtimePreparationFailure{stlerr.CodeUnsupported, "runtime_preparation_unsupported", "No selected shared runtime preparation operation is available.", "Use the advertised selected prerequisite workflow."}

@@ -98,7 +98,7 @@ type menuCompanionOps struct {
 	// use a private test directory, never the real helper or install record.
 	stageParent string
 	localFile   string
-	copyLocal   func(menuCompanionSpec, string, string) error
+	copyLocal   func(context.Context, menuCompanionSpec, string, string) error
 }
 
 func productionMenuCompanionOps(inspect func() error, spec menuCompanionSpec) menuCompanionOps {
@@ -127,6 +127,8 @@ func menuCompanionFailure(err error) (code, explanation string) {
 	switch known {
 	case menuCompanionTimeoutConfigError:
 		explanation = "STL_DOWNLOAD_TIMEOUT_SECONDS must be nonnegative integer seconds (for example 900 or 0). No download started."
+	case menuCompanionCancelled:
+		explanation = "Selected companion acquisition was cancelled."
 	case menuCompanionNetworkError:
 		explanation = "Cannot reach the official HTTPS asset; check DNS, network, proxy or provider reachability. A timeout is also possible."
 	case menuCompanionSourceError:
@@ -148,6 +150,7 @@ func menuCompanionFailure(err error) (code, explanation string) {
 const (
 	menuCompanionTimeoutConfigError menuCompanionError = "download_timeout_invalid"
 	menuCompanionNetworkError       menuCompanionError = "official_download_unreachable"
+	menuCompanionCancelled          menuCompanionError = "companion_acquisition_cancelled"
 	menuCompanionSourceError        menuCompanionError = "official_download_rejected"
 	menuCompanionSizeError          menuCompanionError = "companion_size_unverified"
 	menuCompanionHashError          menuCompanionError = "companion_sha256_mismatch"
@@ -268,12 +271,27 @@ func menuDownloadPinnedCompanionWithClient(ctx context.Context, spec menuCompani
 // The local path is fixed, not an arbitrary root-executable path supplied
 // by the terminal. Reject unsafe input ownership and parent traversal before
 // copying into the same protected stage as an online asset.
-func menuCopyLocalCompanion(spec menuCompanionSpec, source, target string) error {
+func menuCopyLocalCompanion(ctx context.Context, spec menuCompanionSpec, source, target string) error {
 	// A production menu can only read the exact root-owned /root/stl asset.
-	return menuCopyLocalCompanionFromDir(spec, source, target, "/root/stl", 0)
+	return menuCopyLocalCompanionFromDir(ctx, spec, source, target, "/root/stl", 0)
 }
 
-func menuCopyLocalCompanionFromDir(spec menuCompanionSpec, source, target, directory string, uid uint32) error {
+type companionContextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r companionContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+func menuCopyLocalCompanionFromDir(ctx context.Context, spec menuCompanionSpec, source, target, directory string, uid uint32) error {
+	if ctx.Err() != nil {
+		return menuCompanionCancelled
+	}
 	if source != filepath.Join(directory, spec.asset) {
 		return menuCompanionLocalError
 	}
@@ -296,7 +314,10 @@ func menuCopyLocalCompanionFromDir(spec menuCompanionSpec, source, target, direc
 	if err != nil || !os.SameFile(info, opened) {
 		return menuCompanionLocalError
 	}
-	if err := menuCopyPinnedAsset(in, target, spec.digest); err != nil {
+	if err := menuCopyPinnedAsset(companionContextReader{ctx, in}, target, spec.digest); err != nil {
+		if ctx.Err() != nil {
+			return menuCompanionCancelled
+		}
 		if errors.Is(err, menuCompanionReadError) {
 			return menuCompanionLocalError
 		}
@@ -335,6 +356,9 @@ func prepareSelectedCompanion(acquire context.Context, spec menuCompanionSpec, o
 	if !menuCompanionAbsent(spec) {
 		return companionPreparationResult{stage: "identity_changed"}
 	}
+	if acquire.Err() != nil || installParent.Err() != nil {
+		return companionPreparationResult{stage: "acquisition", err: menuCompanionCancelled}
+	}
 	stage, err := os.MkdirTemp(ops.stageParent, ".stl-companion-")
 	if err != nil {
 		return companionPreparationResult{stage: "staging", err: err}
@@ -348,15 +372,15 @@ func prepareSelectedCompanion(acquire context.Context, spec menuCompanionSpec, o
 	case "online":
 		err = ops.download(acquire, spec, destination)
 	case "local":
-		err = ops.copyLocal(spec, ops.localFile, destination)
+		err = ops.copyLocal(acquire, spec, ops.localFile, destination)
 	default:
 		err = menuCompanionSourceError
 	}
+	if acquire.Err() != nil || installParent.Err() != nil {
+		return companionPreparationResult{stage: "acquisition", err: menuCompanionCancelled}
+	}
 	if err != nil {
 		return companionPreparationResult{stage: "acquisition", err: err}
-	}
-	if acquire.Err() != nil {
-		return companionPreparationResult{stage: "acquisition", err: menuCompanionNetworkError}
 	}
 	// The canonical installer also rechecks under its maintenance lock.
 	// Reuse a concurrently verified helper without replacing it.
@@ -365,6 +389,9 @@ func prepareSelectedCompanion(acquire context.Context, spec menuCompanionSpec, o
 	}
 	if !menuCompanionAbsent(spec) {
 		return companionPreparationResult{stage: "identity_changed"}
+	}
+	if acquire.Err() != nil || installParent.Err() != nil {
+		return companionPreparationResult{stage: "acquisition", err: menuCompanionCancelled}
 	}
 	if progress != nil {
 		progress("installation")

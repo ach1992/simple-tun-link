@@ -2299,7 +2299,10 @@ canonical installer and postflight; an already verified helper is reused.
 after the exact APT transaction, STL re-observes the real resource before
 publication. An already-ready resource is reused without a restart or
 reinstall; a changed plan, uncertain/foreign identity or incomplete
-publication reports an actionable reason. IPsec `ready` means actual local
+publication reports an actionable reason. Cancellation before companion
+publication is distinct from a network/source failure; interrupted installer
+or native publication stages may retain owned effects and report their
+actual failed stage. IPsec `ready` means actual local
 native admission; `boot_enablement` independently reports the canonical
 boot edge. A fresh private service publication must verify that edge,
 while an existing admitted service is not implicitly restarted or

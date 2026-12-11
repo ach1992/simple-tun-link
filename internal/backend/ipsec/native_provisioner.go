@@ -270,6 +270,36 @@ func publishNativeBootEdgeAt(root string, owner uint32) error {
 	return nil
 }
 
+// NativeProvisionStage distinguishes a denied preflight from a publication
+// or transition that may have left owned evidence. It does not expose
+// arbitrary host or systemd diagnostics to machine consumers.
+type NativeProvisionStage string
+
+const (
+	NativeProvisionGate      NativeProvisionStage = "gate"
+	NativeProvisionPreflight NativeProvisionStage = "preflight"
+	NativeProvisionConfig    NativeProvisionStage = "config"
+	NativeProvisionUnit      NativeProvisionStage = "unit"
+	NativeProvisionReload    NativeProvisionStage = "reload"
+	NativeProvisionPreStart  NativeProvisionStage = "pre_start"
+	NativeProvisionStart     NativeProvisionStage = "start"
+	NativeProvisionAdmission NativeProvisionStage = "admission"
+	NativeProvisionBoot      NativeProvisionStage = "boot_enablement"
+	NativeProvisionFinal     NativeProvisionStage = "final_admission"
+)
+
+type NativeProvisionError struct {
+	Stage NativeProvisionStage
+	cause error
+}
+
+func (e *NativeProvisionError) Error() string { return e.cause.Error() }
+func (e *NativeProvisionError) Unwrap() error { return e.cause }
+
+func nativeProvisionFailure(stage NativeProvisionStage, cause error) error {
+	return &NativeProvisionError{Stage: stage, cause: cause}
+}
+
 // ProvisionNativeExclusive is deliberately narrow: fresh source files are
 // published using the ALREADY reviewed protected, no-replace receipt writers,
 // then a single verified native service is started. It NEVER installs packages,
@@ -278,21 +308,21 @@ func publishNativeBootEdgeAt(root string, owner uint32) error {
 // reconciliation rather than deleting a possibly foreign object.
 func ProvisionNativeExclusive(ctx context.Context) error {
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 {
-		return errors.New("native IPsec provision requires root")
+		return nativeProvisionFailure(NativeProvisionGate, errors.New("native IPsec provision requires root"))
 	}
 	release, err := maintenance.NewInstalledGate().AcquireExclusive(ctx)
 	if err != nil {
-		return errors.New("exclusive installed STL ownership gate unavailable")
+		return nativeProvisionFailure(NativeProvisionGate, errors.New("exclusive installed STL ownership gate unavailable"))
 	}
 	defer release()
 	if err := NativeProvisionReadiness(ctx); err != nil {
-		return err
+		return nativeProvisionFailure(NativeProvisionPreflight, err)
 	}
 	if err := publishNativeConfigAt("/", 0, nativePublishHooks{}); err != nil {
-		return fmt.Errorf("IPsec configuration publication did not complete: %w; inspect private evidence before retry", err)
+		return nativeProvisionFailure(NativeProvisionConfig, fmt.Errorf("IPsec configuration publication did not complete: %w; inspect private evidence before retry", err))
 	}
 	if err := publishNativeUnitAt("/", 0, nativeUnitPublishHooks{}); err != nil {
-		return fmt.Errorf("IPsec unit publication incomplete: %w; private config remains for owner reconciliation", err)
+		return nativeProvisionFailure(NativeProvisionUnit, fmt.Errorf("IPsec unit publication incomplete: %w; private config remains for owner reconciliation", err))
 	}
 	runner := nativeSystemdRunner{Timeout: 25 * time.Second}
 	transition := func(action string) error {
@@ -309,28 +339,28 @@ func ProvisionNativeExclusive(ctx context.Context) error {
 		return nil
 	}
 	if err := transition("daemon-reload"); err != nil {
-		return err
+		return nativeProvisionFailure(NativeProvisionReload, err)
 	}
 	// Attest the EFFECTIVE loaded unit and all executable directives BEFORE
 	// starting anything. A dormant foreign drop-in/generator can become
 	// effective when daemon-reload discovers our just-published unit.
 	admission := NewNativeRuntimeAdmission()
 	if err := admission.attestPreStartUnit(ctx); err != nil {
-		return fmt.Errorf("native IPsec PRE-START admission denied (unit not started; boot edge not enabled): %w", err)
+		return nativeProvisionFailure(NativeProvisionPreStart, fmt.Errorf("native IPsec PRE-START admission denied (unit not started; boot edge not enabled): %w", err))
 	}
 	if err := transition("start"); err != nil {
-		return err
+		return nativeProvisionFailure(NativeProvisionStart, err)
 	}
 	// First prove actual process, socket and foreign-owner exclusion.
 	// Do not create any boot activation edge for an unverified first start.
 	if err := admission.Authorize(ctx); err != nil {
-		return errors.New("native IPsec first start remains unverified; boot edge NOT enabled; manual reconciliation required")
+		return nativeProvisionFailure(NativeProvisionAdmission, errors.New("native IPsec first start remains unverified; boot edge NOT enabled; manual reconciliation required"))
 	}
 	if err := publishNativeBootEdgeAt("/", 0); err != nil {
-		return fmt.Errorf("IPsec boot enablement incomplete: %w; published files retained for reconciliation", err)
+		return nativeProvisionFailure(NativeProvisionBoot, fmt.Errorf("IPsec boot enablement incomplete: %w; published files retained for reconciliation", err))
 	}
 	if err := admission.Authorize(ctx); err != nil {
-		return errors.New("native IPsec boot-edge final attestation failed; reconcile retained private artifacts before further activation")
+		return nativeProvisionFailure(NativeProvisionFinal, errors.New("native IPsec boot-edge final attestation failed; reconcile retained private artifacts before further activation"))
 	}
 	return nil
 }

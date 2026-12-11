@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -229,7 +230,7 @@ func TestSharedCompanionPreparationReobservesAndNeverFallsBack(t *testing.T) {
 		spec, _, _, ops, installs := testMenuCompanion(t)
 		copies := 0
 		ops.download = func(context.Context, menuCompanionSpec, string) error { return menuCompanionNetworkError }
-		ops.copyLocal = func(menuCompanionSpec, string, string) error { copies++; return nil }
+		ops.copyLocal = func(context.Context, menuCompanionSpec, string, string) error { copies++; return nil }
 		result := prepareSelectedCompanion(context.Background(), spec, ops, "online", context.Background(), io.Discard, io.Discard, nil)
 		if result.stage != "acquisition" || !errors.Is(result.err, menuCompanionNetworkError) || copies != 0 || *installs != 0 {
 			t.Fatalf("unexpected fallback: %+v %d %d", result, copies, *installs)
@@ -240,8 +241,65 @@ func TestSharedCompanionPreparationReobservesAndNeverFallsBack(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		result := prepareSelectedCompanion(ctx, spec, ops, "local", context.Background(), io.Discard, io.Discard, nil)
-		if result.stage != "acquisition" || *installs != 0 {
+		if result.stage != "acquisition" || !errors.Is(result.err, menuCompanionCancelled) || *installs != 0 {
 			t.Fatalf("cancelled acquisition installed: %+v", result)
 		}
 	})
+}
+
+func TestIPsecPreparationFailurePreservesStage(t *testing.T) {
+	for _, tc := range []struct {
+		stage  ipsecbackend.NativeProvisionStage
+		reason string
+		code   stlerr.Code
+	}{
+		{ipsecbackend.NativeProvisionGate, "ipsec_provisioning_gate_unavailable", stlerr.CodeConflict},
+		{ipsecbackend.NativeProvisionConfig, "ipsec_config_publication_incomplete", stlerr.CodeApply},
+		{ipsecbackend.NativeProvisionUnit, "ipsec_unit_publication_incomplete", stlerr.CodeApply},
+		{ipsecbackend.NativeProvisionReload, "ipsec_systemd_reload_incomplete", stlerr.CodeApply},
+		{ipsecbackend.NativeProvisionPreStart, "ipsec_pre_start_admission_denied", stlerr.CodeVerify},
+		{ipsecbackend.NativeProvisionStart, "ipsec_service_start_incomplete", stlerr.CodeApply},
+		{ipsecbackend.NativeProvisionAdmission, "ipsec_first_start_unverified", stlerr.CodeVerify},
+		{ipsecbackend.NativeProvisionBoot, "ipsec_boot_enablement_incomplete", stlerr.CodeApply},
+		{ipsecbackend.NativeProvisionFinal, "ipsec_final_admission_unverified", stlerr.CodeVerify},
+	} {
+		f := ipsecProvisionStageFailure(tc.stage, errors.New("SENSITIVE_TEST_SENTINEL"), true)
+		if tc.stage == ipsecbackend.NativeProvisionGate {
+			tc.reason = "ipsec_provisioning_interrupted_before_publication"
+		}
+		if f.reason != tc.reason || f.code != tc.code || strings.Contains(f.detail+f.next, "SENSITIVE_TEST_SENTINEL") {
+			t.Fatalf("stage %s misclassified: %+v", tc.stage, f)
+		}
+	}
+	f := ipsecProvisionStageFailure(ipsecbackend.NativeProvisionPreflight, errors.New("vendor strongSwan service active or ambiguous"), false)
+	if f.code != stlerr.CodeConflict || f.reason != "ipsec_provisioning_vendor_activity_unverified" {
+		t.Fatalf("canonical readiness reason lost: %+v", f)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := ipsecbackend.ProvisionNativeExclusive(ctx)
+	if f := ipsecPreparationFailure(ctx, err); f.reason != "ipsec_provisioning_interrupted_before_publication" {
+		t.Fatalf("production gate did not project typed cancellation: %+v", f)
+	}
+}
+
+func TestCompanionCancellationDuringAcquisition(t *testing.T) {
+	for _, source := range []string{"online", "local"} {
+		t.Run(source, func(t *testing.T) {
+			spec, _, _, ops, installs := testMenuCompanion(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			abort := func() error { calls++; cancel(); return menuCompanionReadError }
+			ops.download = func(context.Context, menuCompanionSpec, string) error { return abort() }
+			ops.copyLocal = func(context.Context, menuCompanionSpec, string, string) error { return abort() }
+			result := prepareSelectedCompanion(ctx, spec, ops, source, ctx, io.Discard, io.Discard, nil)
+			if result.stage != "acquisition" || !errors.Is(result.err, menuCompanionCancelled) || calls != 1 || *installs != 0 {
+				t.Fatalf("cancellation lost or installer ran: %+v calls=%d installs=%d", result, calls, *installs)
+			}
+			if entries, err := os.ReadDir(ops.stageParent); err != nil || len(entries) != 0 {
+				t.Fatalf("acquisition staging retained: %v %v", entries, err)
+			}
+		})
+	}
 }
