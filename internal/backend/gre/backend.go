@@ -163,21 +163,27 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 		return nil, err
 	}
 	result, err := b.runner.Run(ctx, b.ipBinary, "-details", "-json", "link", "show", "type", "gre")
-	if err != nil {
-		if b.moduleProbe(ctx, "ip_gre") {
-			return nil, core.KernelModuleNotLoaded("ip_gre")
-		}
-		return nil, fmt.Errorf("inspect GRE links: %w", err)
+	var links []observedLink
+	if err == nil {
+		links, err = parseGRELinks(result.Stdout)
 	}
-	links, err := parseGRELinks(result.Stdout)
 	if err != nil {
-		return nil, err
+		if !core.IsRemovalObservation(ctx, link.ID) || !linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "ip_gre") {
+			if b.moduleProbe(ctx, "ip_gre") {
+				return nil, core.KernelModuleNotLoaded("ip_gre")
+			}
+			return nil, fmt.Errorf("inspect GRE links: %w", err)
+		}
+		links = nil
 	}
 	obs := observation{Links: links}
 	if link.Encapsulation == domain.EncapFOU || link.Encapsulation == domain.EncapGUE {
 		obs.Mappings, err = b.inspectFOU(ctx)
 		if err != nil {
-			return nil, err
+			if !core.IsRemovalObservation(ctx, link.ID) || !linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "fou") {
+				return nil, err
+			}
+			obs.Mappings = nil
 		}
 	}
 	for i := range links {

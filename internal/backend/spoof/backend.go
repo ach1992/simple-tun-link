@@ -300,7 +300,8 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 		if p.stop != (h.UnitExists || h.InterfaceExists || req.Link.Spoof.ManageIngress && h.FirewallExists) {
 			return errors.New("Spoof Remove plan stale")
 		}
-		if req.Operation == core.OperationPause && !p.stop {
+		// A firewall-only cleanup needs no helper material or executable.
+		if !h.UnitExists {
 			return nil
 		}
 		return b.host.Preflight(ctx, req.Link, true)

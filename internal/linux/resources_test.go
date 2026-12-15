@@ -236,3 +236,21 @@ func TestCollisionInventoryRetainsMASQUEAttributionWithoutGrantingNativeOwnershi
 		}
 	}
 }
+
+func TestInterfaceClaimsDoNotRequireUnrelatedInventories(t *testing.T) {
+	runner := resourceRunner{output: map[string]string{"ip -json link show": `[{"ifname":"stl0","ifalias":"stl:lnk_0123456789abcdef0123456789abcdef"}]`}}
+	inspector := CollisionInspector{Snapshotter: HostSnapshotter{Runner: runner}}
+	ctx := context.Background()
+	claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: "stl0"}
+	result, err := inspector.Inspect(ctx, []domain.ResourceClaim{claim})
+	if err != nil || len(result) != 1 {
+		t.Fatalf("interface-only inspection: %v %v", result, err)
+	}
+	if _, err = inspector.Inspect(ctx, []domain.ResourceClaim{claim, {Kind: domain.ResourceUDPListenPort, Key: "4500"}}); err == nil {
+		t.Fatal("required socket inventory failure ignored")
+	}
+	runner.output["ip -json link show"] = "null"
+	if _, err = inspector.Inspect(ctx, []domain.ResourceClaim{claim}); err == nil {
+		t.Fatal("null interface inventory accepted")
+	}
+}

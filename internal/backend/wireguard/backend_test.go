@@ -944,3 +944,49 @@ func TestWireGuardRoutedAllowedIPsCanonicalReadback(t *testing.T) {
 		t.Fatal("foreign peer accepted")
 	}
 }
+
+type inactiveWireGuardKernel struct {
+	*fakeKernel
+	inactive bool
+}
+
+func (r *inactiveWireGuardKernel) KernelResourceFamilyInactive(_ context.Context, family string) bool {
+	return r.inactive && family == "wireguard"
+}
+func (r *inactiveWireGuardKernel) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	cmd := strings.Join(args, " ")
+	if cmd == "-details -json link show type wireguard" || bin == "wg" {
+		return linux.CommandResult{}, errors.New("kernel/tools unavailable")
+	}
+	return r.fakeKernel.Run(ctx, bin, args...)
+}
+func TestWireGuardEngineRemoveAfterKernelFamilyLoss(t *testing.T) {
+	engine, b, link, _, k, fw, store := engineFixture(t)
+	k.target = observedLink{}
+	runner := &inactiveWireGuardKernel{fakeKernel: k}
+	b.runner = runner
+	ctx := context.Background()
+	if _, err := engine.Remove(ctx, link.ID); err == nil {
+		t.Fatal("unknown vacancy accepted")
+	}
+	if !fw.exists {
+		t.Fatal("failed removal changed firewall")
+	}
+	runner.inactive = true
+	if _, err := b.Inspect(ctx, link); err == nil {
+		t.Fatal("ordinary inspection accepted failed inventory")
+	}
+	if _, err := engine.Remove(ctx, link.ID); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Links) != 0 || fw.exists {
+		t.Fatal("committed Link or firewall remains")
+	}
+	if k.deletedInterfaces != 0 {
+		t.Fatal("attempted to delete nonexistent interface")
+	}
+}

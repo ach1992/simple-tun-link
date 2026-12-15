@@ -163,13 +163,19 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 	}
 	links, err := b.readIPIPLinks(ctx)
 	if err != nil {
-		return nil, err
+		if !core.IsRemovalObservation(ctx, link.ID) || !linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "ipip") {
+			return nil, err
+		}
+		links = nil
 	}
 	obs := observation{Links: links}
 	if link.Encapsulation == domain.EncapFOU || link.Encapsulation == domain.EncapGUE {
 		obs.Mappings, err = b.inspectFOU(ctx)
 		if err != nil {
-			return nil, err
+			if !core.IsRemovalObservation(ctx, link.ID) || !linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "fou") {
+				return nil, err
+			}
+			obs.Mappings = nil
 		}
 	}
 	for i := range links {

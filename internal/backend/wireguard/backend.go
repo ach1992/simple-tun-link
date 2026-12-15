@@ -186,12 +186,15 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 		return nil, err
 	}
 	result, err := b.runner.Run(ctx, b.ipBinary, "-details", "-json", "link", "show", "type", "wireguard")
-	if err != nil {
-		return nil, fmt.Errorf("cannot inspect WireGuard link identities: %w", err)
+	var links []observedLink
+	if err == nil {
+		links, err = parseLinks(result.Stdout)
 	}
-	links, err := parseLinks(result.Stdout)
 	if err != nil {
-		return nil, err
+		if b.Kind() != domain.BackendWireGuard || !core.IsRemovalObservation(ctx, link.ID) ||
+			!linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "wireguard") {
+			return nil, fmt.Errorf("cannot inspect WireGuard link identities: %w", err)
+		}
 	}
 	obs := observation{Links: links}
 	for i := range links {
@@ -614,6 +617,10 @@ func (b *Backend) rejectWireGuardSocketAndKeyCollision(ctx context.Context, link
 	for _, entry := range []struct{ field, want string }{{"listen-port", strconv.Itoa(int(link.WireGuard.ListenPort))}, {"public-key", link.WireGuard.LocalPublicKey}} {
 		out, err := b.runner.Run(ctx, b.wgBinary, "show", "all", entry.field)
 		if err != nil {
+			if b.Kind() == domain.BackendWireGuard && core.IsRemovalObservation(ctx, link.ID) &&
+				linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "wireguard") {
+				return nil
+			}
 			return fmt.Errorf("cannot inspect WireGuard global %s", entry.field)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(out.Stdout)), "\n") {

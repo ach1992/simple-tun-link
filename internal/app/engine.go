@@ -401,6 +401,7 @@ func (e *Engine) remove(ctx context.Context, id domain.LinkID, expected *domain.
 
 // Shared canonical Remove once the caller holds the maintenance/Link locks.
 func (e *Engine) removeLocked(ctx context.Context, id domain.LinkID, expected *domain.Link, reconcileIPsec bool, snapshot state.Snapshot) (Result, error) {
+	ctx = backend.WithRemovalObservation(ctx, id)
 	var reconcileErr error
 	snapshot, reconcileErr = e.reconcileLocalHostLocked(ctx, snapshot, id)
 	if reconcileErr != nil {
@@ -850,6 +851,9 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 	}()
 	request.OwnedResources = append([]domain.ResourceClaim(nil), prior.OwnedResources...)
 	link := request.Link
+	if request.Operation == backend.OperationRemove {
+		ctx = backend.WithRemovalObservation(ctx, link.ID)
+	}
 	localTransition := request.Operation == backend.OperationPause || request.ResumePaused || request.RestartLocal
 	queueEdit := request.EditTXQueue && link.Backend.SupportsLocalTXQueueEdit() &&
 		prior.Desired.ID == link.ID && prior.Desired.SameExceptTXQueue(link) &&

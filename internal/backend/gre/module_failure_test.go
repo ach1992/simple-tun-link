@@ -3,6 +3,7 @@ package gre
 import (
 	"context"
 	"errors"
+	core "github.com/ach1992/simple-tun-link/internal/backend"
 	"strings"
 	"testing"
 
@@ -73,6 +74,109 @@ func TestGREMissingKernelModuleReasonRemainsFailClosed(t *testing.T) {
 					strings.Contains(call, "del ") || strings.Contains(call, "set ") {
 					t.Fatalf("read-only inspection mutated host: %q", call)
 				}
+			}
+		})
+	}
+}
+
+type removalVacancyRunner struct {
+	*fakeRunner
+	inactive       map[string]bool
+	failUnfiltered bool
+}
+
+func (r *removalVacancyRunner) KernelResourceFamilyInactive(_ context.Context, family string) bool {
+	return r.inactive[family]
+}
+func (r *removalVacancyRunner) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	if r.failUnfiltered && strings.Join(args, " ") == "-json link show" {
+		return linux.CommandResult{}, errors.New("unverified local inventory")
+	}
+	return r.fakeRunner.Run(ctx, bin, args...)
+}
+func TestGRERemoveVacantKernelFamilies(t *testing.T) {
+	for _, encap := range []domain.Encapsulation{domain.EncapNative, domain.EncapFOU, domain.EncapGUE} {
+		t.Run(string(encap), func(t *testing.T) {
+			link := testLink()
+			link.Encapsulation = encap
+			if encap != domain.EncapNative {
+				link.GRE.UDPPort = 55072
+			}
+			name, _ := InterfaceName(link.ID)
+			k := &fakeRunner{link: link, name: name}
+			fw := &fakeFirewall{}
+			b := newTestBackend(t, k, fw, fakeCollisions{})
+			ctx := context.Background()
+			ensure := core.Request{Operation: core.OperationEnsure, Link: link}
+			obs, err := b.Inspect(ctx, link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := b.Plan(ctx, ensure, obs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = b.Validate(ctx, ensure, obs, created); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = b.Apply(ctx, ensure, obs, created); err != nil {
+				t.Fatal(err)
+			}
+			k.state = observedLink{}
+			k.mappings = nil
+			k.failCreateBefore = "-details -json link show type gre"
+			k.failFOUInventory = true
+			runner := &removalVacancyRunner{fakeRunner: k, inactive: map[string]bool{"ip_gre": true, "fou": true}}
+			b.runner = runner
+			remove := core.Request{Operation: core.OperationRemove, Link: link, Prior: &link, OwnedResources: created.Resources()}
+			scoped := core.WithRemovalObservation(ctx, link.ID)
+			if _, err = b.Inspect(ctx, link); err == nil {
+				t.Fatal("ordinary inspection accepted failed inventory")
+			}
+			runner.inactive["ip_gre"] = false
+			if _, err = b.Inspect(scoped, link); err == nil {
+				t.Fatal("unproven module vacancy accepted")
+			}
+			runner.inactive["ip_gre"] = true
+			runner.failUnfiltered = true
+			if _, err = b.Inspect(scoped, link); err == nil {
+				t.Fatal("unverified interface inventory accepted")
+			}
+			runner.failUnfiltered = false
+			k.extra = []observedLink{{Exists: true, IfIndex: 81, Name: name}}
+			if _, err = b.Inspect(scoped, link); err == nil {
+				t.Fatal("foreign interface accepted")
+			}
+			k.extra = nil
+			if encap != domain.EncapNative {
+				runner.inactive["fou"] = false
+				if _, err = b.Inspect(scoped, link); err == nil {
+					t.Fatal("unknown FOU/GUE inventory accepted")
+				}
+				runner.inactive["fou"] = true
+			}
+			obs, err = b.Inspect(scoped, link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			planned, err := b.Plan(scoped, remove, obs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = b.Validate(scoped, remove, obs, planned); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = b.Apply(scoped, remove, obs, planned); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = b.Verify(scoped, remove); err != nil {
+				t.Fatal(err)
+			}
+			if fw.present || k.state.Exists || len(k.mappings) != 0 {
+				t.Fatal("owned resources remain")
+			}
+			if _, err = b.ObserveLocalRecovery(scoped, link); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
