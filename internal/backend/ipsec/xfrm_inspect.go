@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-
-	"os/exec"
 )
 
 // XFRMRunner uses an internal, secret-safe output seam rather than importing
@@ -21,7 +19,17 @@ type XFRMRunner func(context.Context, string, ...string) ([]byte, error)
 func NewXFRMVacancyInspector(ipBinary string) XFRMVacancyInspector {
 	return XFRMVacancyInspector{
 		Runner: func(ctx context.Context, binary string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, binary, args...).Output()
+			// Reuse the IPsec capture boundary. Successful exit alone is
+			// insufficient when ip reports a partial or interrupted dump.
+			result, err := (BoundedExecRunner{}).RunBounded(ctx, CaptureLimits{
+				Stdout: 4 << 20, Stderr: 64 << 10,
+			}, binary, args...)
+			defer clear(result.Stderr)
+			if err != nil || len(result.Stderr) != 0 {
+				clear(result.Stdout)
+				return nil, fmt.Errorf("XFRM inventory inspection unavailable")
+			}
+			return result.Stdout, nil
 		},
 		IPBinary: ipBinary,
 	}
@@ -196,9 +204,13 @@ func clearXFRMJSONObject(fields map[string]json.RawMessage) {
 // include raw encryption material, even on otherwise read-only commands.
 func (i XFRMVacancyInspector) read(ctx context.Context, ip string, allowEmpty bool, args ...string) ([]byte, error) {
 	raw, err := i.Runner(ctx, ip, args...)
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		clear(raw)
 		return nil, fmt.Errorf("XFRM inventory inspection unavailable")
+	}
+	if len(raw) > 4<<20 {
+		clear(raw)
+		return nil, fmt.Errorf("invalid XFRM inventory response")
 	}
 	// Kernel iproute2 prints an empty stdout (not "[]") for a successful
 	// empty xfrm state/policy inventory. Allow this only after a successful
@@ -208,7 +220,7 @@ func (i XFRMVacancyInspector) read(ctx context.Context, ip string, allowEmpty bo
 		return []byte("[]"), nil
 	}
 	// Reject excessive or malformed output instead of trusting partial data.
-	if len(raw) == 0 || len(raw) > 4<<20 || (!allowEmpty && !bytes.HasPrefix(xfrmTrimASCIIWhitespace(raw), []byte("["))) {
+	if len(raw) == 0 || (!allowEmpty && !bytes.HasPrefix(xfrmTrimASCIIWhitespace(raw), []byte("["))) {
 		clear(raw)
 		return nil, fmt.Errorf("invalid XFRM inventory response")
 	}
