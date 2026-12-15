@@ -421,7 +421,11 @@ explicit committed source for route hints and proves actual local
 assignment independently. A confirmed missing local endpoint before
 effects can defer that Link until a kernel address event/readback; ready
 independent Links continue, and the deferred Link re-enters ordinary
-locked admission. The same scheduler handles confirmed missing routes
+locked admission. While deferred observers exist, the scheduler also checks
+the committed State snapshot and cancels obsolete observations on intent or
+recovery changes; this does not extend the Link deadline or poll network
+mutations. Removed or paused intent is not replayed, and missing committed
+State remains a shared integrity failure. The same scheduler handles confirmed missing routes
 when the existing MTU policy actually requires a source-bound route.
 Spoof dependencies use the effective primary and alternate local receiver
 binds, not advertised NAT endpoints. No blind effect replay, fixed boot sleep, alternate

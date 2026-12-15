@@ -422,7 +422,11 @@ cancelable. Restore uses the committed local endpoint (or the actual
 Spoof primary and alternate receiver binds) rather than selecting a new address after network
 changes. A positively confirmed missing local address before effects
 can wait for assignment events within the existing Link deadline while
-ready independent Links proceed. Where the saved MTU policy requires a
+ready independent Links proceed. A concurrent committed Remove, Pause or
+Edit invalidates an obsolete readiness wait even without a network event.
+Restore skips removed or paused intent and re-evaluates changed active intent
+within the original Link budget; a missing State file is not proof of removal.
+Where the saved MTU policy requires a
 source-bound route, confirmed local route unavailability can also wait for
 route, rule or address changes within that same deadline. Other Links
 are not required to have a usable peer route merely to restore locally. A positive observation only permits
