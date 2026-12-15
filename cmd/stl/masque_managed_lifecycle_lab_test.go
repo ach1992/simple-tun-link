@@ -72,38 +72,49 @@ func (b *masqueLabVerificationBackend) Verify(ctx context.Context, req backend.R
 func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	root := os.Getenv("STL_MASQUE_MANAGED_LAB")
 	if root == "" {
-		t.Skip("requires disposable hosted PR runner")
+		t.Skip("requires disposable hosted PR runner or explicitly approved native VM")
 	}
-	if os.Geteuid() != 0 || os.Getenv("GITHUB_ACTIONS") != "true" ||
-		os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
-		os.Getenv("GITHUB_REPOSITORY") != "ach1992/simple-tun-link" ||
-		os.Getenv("GITHUB_EVENT_NAME") != "pull_request" ||
-		!filepath.IsAbs(root) || filepath.Clean(root) != root {
-		t.Fatal("MASQUE managed lab is restricted to its disposable hosted PR fixture")
+	faultVM := os.Getenv("STL_MASQUE_NATIVE_FAULT_LAB") == "approved"
+	if os.Geteuid() != 0 || !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		t.Fatal("MASQUE lab requires an absolute private fixture owned by root")
 	}
-	var event struct {
-		Repository struct {
-			FullName string `json:"full_name"`
+	if faultVM {
+		// These additional fault scenarios are opt-in only on a disposable
+		// independent VM, never on a container sharing its host kernel.
+		if err := exec.Command("/usr/bin/systemd-detect-virt", "--vm", "--quiet").Run(); err != nil {
+			t.Fatal("MASQUE fault lab requires an independent disposable VM")
 		}
-		PullRequest struct {
-			Head struct {
-				Repo struct {
-					FullName string `json:"full_name"`
-				}
+	} else {
+		if os.Getenv("GITHUB_ACTIONS") != "true" ||
+			os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
+			os.Getenv("GITHUB_REPOSITORY") != "ach1992/simple-tun-link" ||
+			os.Getenv("GITHUB_EVENT_NAME") != "pull_request" {
+			t.Fatal("MASQUE managed lab is restricted to its disposable hosted PR fixture")
+		}
+		var event struct {
+			Repository struct {
+				FullName string `json:"full_name"`
 			}
-			Base struct {
-				Repo struct {
-					FullName string `json:"full_name"`
+			PullRequest struct {
+				Head struct {
+					Repo struct {
+						FullName string `json:"full_name"`
+					}
 				}
-			}
-		} `json:"pull_request"`
-	}
-	raw, err := os.ReadFile(os.Getenv("GITHUB_EVENT_PATH"))
-	if err != nil || json.Unmarshal(raw, &event) != nil ||
-		event.Repository.FullName != "ach1992/simple-tun-link" ||
-		event.PullRequest.Head.Repo.FullName != event.Repository.FullName ||
-		event.PullRequest.Base.Repo.FullName != event.Repository.FullName {
-		t.Fatal("MASQUE managed lab requires actual same-repository event")
+				Base struct {
+					Repo struct {
+						FullName string `json:"full_name"`
+					}
+				}
+			} `json:"pull_request"`
+		}
+		raw, err := os.ReadFile(os.Getenv("GITHUB_EVENT_PATH"))
+		if err != nil || json.Unmarshal(raw, &event) != nil ||
+			event.Repository.FullName != "ach1992/simple-tun-link" ||
+			event.PullRequest.Head.Repo.FullName != event.Repository.FullName ||
+			event.PullRequest.Base.Repo.FullName != event.Repository.FullName {
+			t.Fatal("MASQUE managed lab requires actual same-repository event")
+		}
 	}
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
@@ -509,6 +520,143 @@ func TestMASQUEManagedLocalLifecycleLab(t *testing.T) {
 	}
 	for i, transport := range []string{"h2", "h3"} {
 		newFixture(i, transport, "listen", normalSource)
+	}
+	if faultVM {
+		// The two genuine helpers have established bilateral traffic. Stop
+		// only the exact original generation, keeping the committed intent.
+		quiesce := func(f *fixture) {
+			t.Helper()
+			stopPeer(f)
+			before := observe(f)
+			if !before.RuntimeReady {
+				t.Fatal("fault fixture has no established original helper")
+			}
+			if _, err := host.Stop(ctx, f.link, before); err != nil {
+				t.Fatal(err)
+			}
+			after := observe(f)
+			if after.UnitExists || after.UnitActive || after.InterfaceExists {
+				t.Fatal("original service/TUN vacancy was not independently observed")
+			}
+			_ = saved(f)
+		}
+		remove := func(f *fixture, incomplete bool) {
+			t.Helper()
+			id := string(f.link.ID)
+			var out, diag bytes.Buffer
+			code := linkLifecycleCommand([]string{"remove", id, "--confirm", id, "--json"}, nil, &out, &diag, opts)
+			if incomplete {
+				var failure lifecycleFailureResponse
+				if code == 0 || json.Unmarshal(out.Bytes(), &failure) != nil ||
+					failure.Outcome != "removed_cleanup_incomplete" || failure.PartialResult == nil || !failure.PartialResult.Removed ||
+					failure.Error == nil || failure.Error.ReasonCode != "masque_material_retirement_incomplete" {
+					t.Fatalf("expected truthful post-commit retirement refusal: %d %s %s", code, out.String(), diag.String())
+				}
+			} else {
+				var result lifecycleResultResponse
+				if code != 0 || json.Unmarshal(out.Bytes(), &result) != nil || !result.Removed {
+					t.Fatalf("vacant Remove failed: %d %s %s; Inspect: %v", code, out.String(), diag.String(), traceHost.lastInspectError)
+				}
+			}
+			snap, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found := snap.Find(f.link.ID); found {
+				t.Fatal("removed Link still committed")
+			}
+			if _, found := snap.FindMASQUEOperation(f.link.ID); found {
+				t.Fatal("Remove journal was not consumed")
+			}
+			r, found := snap.FindMASQUERemovalReceipt(f.link.ID)
+			if !found || r.Link != f.link || r.Retired == incomplete {
+				t.Fatal("exact removal/retirement receipt disagrees with outcome")
+			}
+		}
+		h2, h3 := links[0], links[1]
+		siblingBefore, siblingSaved := observe(h3), saved(h3)
+		quiesce(h2)
+		// A missing launch executable must not prevent no-effect Remove.
+		// Restore our fixture executable even on a failed assertion, before
+		// the outer fixture attempts cleanup of its independent live helper.
+		func() {
+			if err := os.Rename(executable, executable+".missing"); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := os.Rename(executable+".missing", executable); err != nil {
+					t.Error(err)
+				}
+			}()
+			remove(h2, false)
+		}()
+		if observe(h3) != siblingBefore || !reflect.DeepEqual(saved(h3), siblingSaved) {
+			t.Fatal("vacant H2 Remove changed independent H3 owner")
+		}
+		traffic(h3)
+		t.Log("MASQUE_H2_VACANT_MISSING_EXECUTABLE_PEER_OFFLINE_SIBLING=PASS")
+
+		quiesce(h3)
+		cmd("addr", "del", "198.51.100.21/30", "dev", localIF)
+		material := filepath.Join(localRoot, "masque", string(h3.link.ID))
+		tlsPath := filepath.Join(material, "server-cert.pem")
+		backup := filepath.Join(root, "original-server-cert.pem")
+		if err := os.Rename(tlsPath, backup); err != nil {
+			t.Fatal(err)
+		}
+		// A changed file is not the original generation, even though its
+		// name, mode and owner match. Do not silently erase it on Remove.
+		if err := os.WriteFile(tlsPath, []byte("independent changed fixture certificate"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		remove(h3, true)
+		got, err := os.ReadFile(tlsPath)
+		if err != nil || string(got) != "independent changed fixture certificate" {
+			t.Fatal("unverified replacement material was not preserved")
+		}
+		id := string(h3.link.ID)
+		var out, diag bytes.Buffer
+		if code := linkMASQUERetirementCommand([]string{id, "--confirm", id, "--json"}, &out, &diag, opts); code == 0 {
+			t.Fatal("changed material authorized retirement")
+		}
+		// Only the fixture owner replaces its own intentional fault with
+		// the exact original file. Receipt-bound retirement can now finish.
+		if err := os.Rename(backup, tlsPath); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		diag.Reset()
+		if code := linkMASQUERetirementCommand([]string{id, "--confirm", id, "--json"}, &out, &diag, opts); code != 0 {
+			t.Fatalf("receipt-bound retry failed: %d %s %s", code, out.String(), diag.String())
+		}
+		if _, err := os.Lstat(material); !os.IsNotExist(err) {
+			t.Fatal("original material survived verified retirement")
+		}
+		t.Log("MASQUE_H3_VACANT_CHANGED_TLS_MISSING_UNDERLAY_RECEIPT_RETRY=PASS")
+
+		// Loss of the entire material parent is a different failure from a
+		// partial/changed generation. Use a fresh, established fixture and
+		// remove only the known test-owned directory after runtime vacancy.
+		cmd("addr", "add", "198.51.100.21/30", "dev", localIF)
+		third := newFixture(2, "h2", "listen", normalSource)
+		quiesce(third)
+		parent := filepath.Join(localRoot, "masque")
+		entries, err := os.ReadDir(parent)
+		if err != nil || len(entries) != 1 || entries[0].Name() != string(third.link.ID) {
+			t.Fatal("material fault requires exactly the one fixture generation")
+		}
+		// Move the exact fixture generation out of the STL root rather
+		// than deleting it; verify that this independent copy stays intact.
+		archive := filepath.Join(root, "independent-material-copy")
+		if err := os.Rename(parent, archive); err != nil {
+			t.Fatal(err)
+		}
+		remove(third, false)
+		if _, err := os.Stat(filepath.Join(archive, string(third.link.ID), "agent.json")); err != nil {
+			t.Fatal("independent material copy was affected")
+		}
+		t.Log("MASQUE_VACANT_MISSING_MATERIAL_PARENT=PASS")
+		return
 	}
 	for _, f := range links {
 		sample := qualifyPassiveTraffic(t, opts, f.link.ID, func(ctx context.Context) error {

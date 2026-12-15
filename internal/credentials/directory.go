@@ -71,6 +71,36 @@ func OpenProtected(root string, create bool) (int, error) {
 	return fd, nil
 }
 
+// SyncAbsentPrivateChild proves that a backend directory entry is absent
+// and makes that absence durable in its private State parent. A dangling
+// symlink, other existing entry or inaccessible path is not absence. This
+// grants no authority to remove anything; callers own the receipt and
+// runtime-vacancy checks before using this recovery path.
+func SyncAbsentPrivateChild(root, name string) error {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" || !safeChild(name) {
+		return fmt.Errorf("invalid private directory absence scope")
+	}
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open private State parent: %w", err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("inspect private State parent: %w", err)
+	}
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&0o077 != 0 {
+		return fmt.Errorf("State parent is not private and owner-controlled")
+	}
+	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("private directory absence unverified")
+	}
+	if err := unix.Fsync(fd); err != nil {
+		return fmt.Errorf("private directory absence durability uncertain: %w", err)
+	}
+	return nil
+}
+
 // SameDirectory compares held directory descriptors, not merely pathnames.
 func SameDirectory(first, second int) bool {
 	return VerifySameDirectory(first, second) == nil
