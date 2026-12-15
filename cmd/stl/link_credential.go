@@ -71,7 +71,10 @@ func (g wireGuardRetirementGuard) VerifyUnused(ctx context.Context, id domain.Li
 	}
 	peers, err := g.runner.Run(ctx, "wg", "show", "all", "public-key")
 	if err != nil {
-		return fmt.Errorf("cannot inspect public WireGuard identities")
+		if len(peers.Stdout) != 0 || !linux.LocalWireGuardImplementationsInactive(ctx, g.runner) || linux.VerifyLocalInterfaceVacancy(ctx, g.runner, "ip", name, id, 0) != nil || !linux.LocalWireGuardImplementationsInactive(ctx, g.runner) {
+			return fmt.Errorf("cannot inspect public WireGuard identities or prove both implementations inactive")
+		}
+		peers.Stdout = nil
 	}
 	for _, line := range strings.Split(string(peers.Stdout), "\n") {
 		if strings.TrimSpace(line) == "" {

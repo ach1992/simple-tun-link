@@ -424,7 +424,15 @@ func (e *Engine) removeLocked(ctx context.Context, id domain.LinkID, expected *d
 	}
 	record, ok := snapshot.Find(id)
 	if !ok {
-		return Result{}, stlerr.New(stlerr.CodeInvalid, "remove", string(id), "", "Link is not present in local state")
+		// Absence of desired intent alone does not prove a successful prior
+		// host teardown, especially if a pending reservation or orphan exists.
+		// Make repeated Remove a non-mutating, explicit saved-state outcome.
+		if blocked := ipsecRecoveryRequired(snapshot, id); blocked != nil {
+			return Result{}, blocked
+		}
+		missing := stlerr.New(stlerr.CodeInvalid, "remove", string(id), "", "Link is not present in local state")
+		missing.ReasonCode = "saved_link_not_committed"
+		return Result{}, missing
 	}
 	if expected != nil && record.Desired != *expected {
 		return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "",
@@ -434,8 +442,7 @@ func (e *Engine) removeLocked(ctx context.Context, id domain.LinkID, expected *d
 	if prior.Backend == domain.BackendIPsec {
 		_, pending := snapshot.FindIPsecRemoveOperation(id)
 		if pending && !reconcileIPsec {
-			return Result{}, stlerr.New(stlerr.CodeConflict, "remove", string(id), "ipsec",
-				"interrupted IPsec Remove is journaled; use link reconcile-ipsec with exact confirmation")
+			return Result{}, ipsecRecoveryRequired(snapshot, id)
 		}
 		if !pending && reconcileIPsec {
 			return Result{}, stlerr.New(stlerr.CodeConflict, "ipsec_reconcile_remove", string(id), "ipsec",
@@ -1201,6 +1208,13 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 		} else if plan.Empty() {
 			return Result{}, fmt.Errorf("fresh QUIC requires positive original creation")
 		}
+		// Only a fully vacant committed original from an independently
+		// verified extinct kernel generation can avoid launch/rollback
+		// executable admission. Its recorded material and Remove journal
+		// are still required; no host Apply is possible for this plan.
+		coldVacantRemove := request.Operation == backend.OperationRemove &&
+			prior.Desired.ID == link.ID && plan.Empty() &&
+			backend.HasQUICColdBootExtinctionWitness(ctx, link.ID)
 		var original *state.QUICGeneration
 		if prior.Desired.ID == link.ID {
 			g := prior.QUICGeneration
@@ -1248,15 +1262,22 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			return Result{}, contextualize(prepareErr, stlerr.CodeState, "quic_prepare", link, "managed QUIC preparation failed; preserve any journal and material")
 		}
 		ctx = preparedCtx
-		var closeScope func() error
-		ctx, closeScope, err = quicRuntime.BeginQUIC(ctx, link, original)
-		if err != nil {
-			return Result{}, contextualize(err, stlerr.CodeValidate, "quic_begin", link, "managed QUIC retained identity scope unavailable")
+		if coldVacantRemove {
+			vacant, vacancyErr := quicRuntime.QUICHostVacant(ctx, link)
+			if vacancyErr != nil || !vacant {
+				return Result{}, fmt.Errorf("QUIC cold removal vacancy changed; preserve exact journal")
+			}
+		} else {
+			var closeScope func() error
+			ctx, closeScope, err = quicRuntime.BeginQUIC(ctx, link, original)
+			if err != nil {
+				return Result{}, contextualize(err, stlerr.CodeValidate, "quic_begin", link, "managed QUIC retained identity scope unavailable")
+			}
+			if closeScope == nil {
+				return Result{}, fmt.Errorf("managed QUIC scope did not provide descriptor cleanup")
+			}
+			defer func() { _ = closeScope() }()
 		}
-		if closeScope == nil {
-			return Result{}, fmt.Errorf("managed QUIC scope did not provide descriptor cleanup")
-		}
-		defer func() { _ = closeScope() }()
 		if provision, ok := ctx.Value(quicProvisionKey{}).(*quicProvision); ok && provision.publishHandoff != nil {
 			if err := provision.publishHandoff(); err != nil {
 				return Result{}, contextualize(err, stlerr.CodeState, "quic_handoff", link, "protected QUIC handoff publication failed; no host Apply")

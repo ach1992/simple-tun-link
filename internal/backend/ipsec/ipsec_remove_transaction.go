@@ -188,8 +188,8 @@ func (b *OperationalBackend) requireIPsecKernelEffectsVacant(ctx context.Context
 }
 
 // applyJournalledVacantRemove advances the existing durable Remove journal
-// when the exact original PSK and every scoped host resource are already
-// absent. It NEVER calls Terminate, UnloadConnection, UnloadShared, Delete,
+// when every scoped host resource is already absent and the original PSK
+// is proven absent or the private daemon is proven absent. It NEVER calls Terminate, UnloadConnection, UnloadShared, Delete,
 // or any route/peer operation. Every transition refreshes protected PSK,
 // exclusive daemon, VICI and XFRM vacancy under Engine resource locks.
 // Interrupted journal writes remain replayable through explicit reconciliation.
@@ -205,31 +205,50 @@ func (b *OperationalBackend) runJournalledVacantRemove(ctx context.Context, p op
 	if inspectScoped == nil {
 		return nil, fmt.Errorf("private VICI observer unavailable")
 	}
-	if !p.Remove || !p.CredentialAbsent || b.removeJournal == nil || b.advanceRemove == nil {
-		return nil, fmt.Errorf("credential-free IPsec Remove missing exact journal authority")
+	if !p.Remove || (!p.CredentialAbsent && !p.DaemonAbsent) || b.removeJournal == nil || b.advanceRemove == nil {
+		return nil, fmt.Errorf("no-effect IPsec Remove missing exact journal authority")
 	}
 	current, err := b.removeJournal(ctx, p.Profile)
 	if err != nil {
 		return nil, fmt.Errorf("cannot verify committed IPsec Remove journal")
 	}
+	// A previous positive original device must not disappear ahead of
+	// its recorded deletion. Preserve the existing journal boundary.
+	if p.DaemonAbsent && current.IfIndex > 0 && current.Phase != state.IPsecRemoveIssuingDevice && current.Phase != state.IPsecRemoveDeviceAbsent {
+		return nil, fmt.Errorf("original IPsec device disappeared before journalled deletion")
+	}
 	phase := current.Phase
 	for n := 0; n < len(state.IPsecRemovePhases); n++ {
-		if err := b.authorize(ctx); err != nil {
-			return nil, err
+		if p.CredentialAbsent {
+			if err := b.Keys.VerifyAbsent(p.Profile.Link.ID); err != nil {
+				return nil, fmt.Errorf("protected IPsec PSK absence changed during finalization")
+			}
+		} else {
+			key, err := b.Keys.Load(p.Profile.Link.ID)
+			if err != nil {
+				return nil, fmt.Errorf("protected IPsec PSK identity unavailable during no-effect finalization")
+			}
+			key.Zeroize()
 		}
-		if err := b.Keys.VerifyAbsent(p.Profile.Link.ID); err != nil {
-			return nil, fmt.Errorf("protected IPsec PSK absence changed during finalization")
-		}
-		device, err := b.inspectDevice(ctx, p.Profile)
-		if err != nil || device.Exists {
-			return nil, fmt.Errorf("IPsec device vacancy changed during no-effect finalization")
-		}
-		objects, err := inspectScoped(ctx, p.Profile)
-		if err != nil || objects.ConnectionNamePresent || objects.SecretNamePresent {
-			return nil, fmt.Errorf("IPsec daemon ownership/vacancy changed during no-effect finalization")
-		}
-		if err := b.XFRM.RequireVacant(ctx, p.Profile); err != nil {
-			return nil, fmt.Errorf("IPsec policy/SA vacancy unverified during no-effect finalization")
+		if p.DaemonAbsent {
+			if err := b.inspectVacantDaemon(ctx, p.Profile); err != nil {
+				return nil, ipsecRemoveRuntimeError(p.Profile.Link, err)
+			}
+		} else {
+			if err := b.authorize(ctx); err != nil {
+				return nil, err
+			}
+			device, err := b.inspectDevice(ctx, p.Profile)
+			if err != nil || device.Exists {
+				return nil, fmt.Errorf("IPsec device vacancy changed during no-effect finalization")
+			}
+			objects, err := inspectScoped(ctx, p.Profile)
+			if err != nil || objects.ConnectionNamePresent || objects.SecretNamePresent {
+				return nil, fmt.Errorf("IPsec daemon ownership/vacancy changed during no-effect finalization")
+			}
+			if err := b.XFRM.RequireVacant(ctx, p.Profile); err != nil {
+				return nil, fmt.Errorf("IPsec policy/SA vacancy unverified during no-effect finalization")
+			}
 		}
 		if phase == state.IPsecRemoveDeviceAbsent {
 			// There were no host mutations; no rollback key can be needed.

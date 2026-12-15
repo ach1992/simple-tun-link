@@ -708,6 +708,16 @@ explicit. Uncertain issuing phases, missing provenance, unverified device
 identity or ambiguous publication require the indicated owner verification
 or existing XFRM abort procedure. Do not retry an uncertain daemon write,
 adopt a replacement, erase journals, or infer success from name presence.
+For Remove, a missing or stopped private IPsec service is not by itself
+an error or evidence of vacancy. When its exact local manager, process,
+VICI socket, IKE port and scoped XFRM inventories positively establish
+absence, STL can finalize the committed Link through its durable Remove
+journal without starting or installing strongSwan. The original protected
+credential is retained for receipt-bound retirement (or its absence is
+independently proven). An interrupted Remove can use the same evidence
+through `reconcile-ipsec`. Unknown or surviving resources still require
+exact-owner recovery; this path never unloads an unadmitted daemon.
+
 See [IPsec E2E](operations/IPSEC-REAL-E2E.md) for the packet and recovery tests.
 
 Native L2TPv3 retains the exact tunnel, session, Ethernet identity, address
@@ -1191,10 +1201,22 @@ intent remains available after proven owner-scoped host reconciliation,
 using the existing protected local credentials and provider checks. It
 does not verify the private handoff; use `verify-handoff` for that proof.
 
+A repeated `link remove` on an ID with no committed Link returns
+`saved_link_not_committed` without attempting another host removal or
+claiming an earlier teardown succeeded. Inspect `stl link intent <id> --json`
+for outstanding recovery and retirement receipts.
+
 After successful WireGuard Remove and independent resource-absence
 checks, `link credential retire` requires the exact removal receipt
 and expected local public key; it cannot be authorized from an
-absent Link alone. IPsec uses corresponding exact staged
+absent Link alone. When the `wg` inventory is unavailable, the
+alternative read-only vacancy proof requires both an inactive running-kernel
+WireGuard implementation and absent standard userspace UAPI endpoints,
+in addition to the applicable interface, firewall and socket checks.
+A fully vacant QUIC original with verified old-kernel extinction does not
+need the launch executable to finalize Remove, but its exact recorded
+material, durable journal and retirement checks remain required.
+IPsec uses corresponding exact staged
 `activate-ipsec`, `connect-ipsec`, explicit
 `reconcile-ipsec`/`reconcile-xfrm-ipsec` and receipt-bound
 `retire-ipsec`; PSK retirement does not require a currently

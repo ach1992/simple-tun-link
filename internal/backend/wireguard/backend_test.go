@@ -947,9 +947,13 @@ func TestWireGuardRoutedAllowedIPsCanonicalReadback(t *testing.T) {
 
 type inactiveWireGuardKernel struct {
 	*fakeKernel
-	inactive bool
+	inactive        bool
+	userspaceVacant bool
 }
 
+func (r *inactiveWireGuardKernel) WireGuardUserspaceEndpointsAbsent(context.Context) bool {
+	return r.userspaceVacant
+}
 func (r *inactiveWireGuardKernel) KernelResourceFamilyInactive(_ context.Context, family string) bool {
 	return r.inactive && family == "wireguard"
 }
@@ -973,6 +977,13 @@ func TestWireGuardEngineRemoveAfterKernelFamilyLoss(t *testing.T) {
 		t.Fatal("failed removal changed firewall")
 	}
 	runner.inactive = true
+	if _, err := engine.Remove(ctx, link.ID); err == nil {
+		t.Fatal("kernel absence accepted with unknown userspace WG identity")
+	}
+	if !fw.exists {
+		t.Fatal("unknown userspace identity changed firewall")
+	}
+	runner.userspaceVacant = true
 	if _, err := b.Inspect(ctx, link); err == nil {
 		t.Fatal("ordinary inspection accepted failed inventory")
 	}

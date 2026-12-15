@@ -63,6 +63,12 @@ func (b *OperationalBackend) changeLocalActivation(ctx context.Context, req core
 // The final Engine verification must still refer to the original device.
 // Never compensate a newly observed generation with an old plan.
 func (p operationalPlan) VerifyAppliedObservation(verified core.Observation) error {
+	if p.DaemonAbsent {
+		o, ok := verified.(operationalObservation)
+		if !ok || o.Profile != p.Profile || !o.DaemonAbsent || o.Iface.Exists || o.Connection || o.Shared {
+			return fmt.Errorf("IPsec no-effect removal observation changed")
+		}
+	}
 	if p.ActivationBefore.State == "" {
 		return nil
 	}

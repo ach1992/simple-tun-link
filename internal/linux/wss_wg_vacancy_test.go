@@ -201,3 +201,45 @@ func TestWSSGlobalWGKernelVacantRejectsEachSuccessfulWGDiagnostic(t *testing.T) 
 		t.Fatalf("clean empty WG inventory rejected: %v", err)
 	}
 }
+
+type inactiveWGInventory struct {
+	*wssVacancyRunner
+	kernel, userspace bool
+}
+
+func (r *inactiveWGInventory) KernelResourceFamilyInactive(_ context.Context, family string) bool {
+	return r.kernel && family == "wireguard"
+}
+func (r *inactiveWGInventory) WireGuardUserspaceEndpointsAbsent(context.Context) bool {
+	return r.userspace
+}
+
+func TestWSSGuardVacancyMissingWGToolRequiresIndependentWitnesses(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))
+	for _, tc := range []struct {
+		name                                          string
+		kernel, userspace, occupied, failSocket, want bool
+	}{
+		{"both inactive", true, true, false, false, true},
+		{"kernel alone", true, false, false, false, false},
+		{"userspace alone", false, true, false, false, false},
+		{"foreign listener", true, true, true, false, false},
+		{"unknown socket inventory", true, true, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := "ss -H -u -l -n sport = :51871"
+			result := map[string]string{socket: ""}
+			if tc.occupied {
+				result[socket] = "UNCONN 0 0 0.0.0.0:51871 0.0.0.0:*\n"
+			}
+			if tc.failSocket {
+				delete(result, socket)
+			}
+			r := &inactiveWGInventory{wssVacancyRunner: &wssVacancyRunner{result: result, fail: "wg show interfaces"}, kernel: tc.kernel, userspace: tc.userspace}
+			vacant, err := WSSGlobalWGKernelVacant(context.Background(), r, "wg", key, 51871)
+			if vacant != tc.want || (tc.want && err != nil) {
+				t.Fatalf("vacant=%t err=%v", vacant, err)
+			}
+		})
+	}
+}

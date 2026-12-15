@@ -239,7 +239,9 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	}
 	if options == nil {
 		var err error
-		if savedOperation {
+		if operation == "link_remove" {
+			options, err = savedRuntimeOptionsForMutation(state.DefaultRoot, id, true, guards...)
+		} else if savedOperation {
 			options, err = productionSavedRuntimeOptions(id, guards...)
 		} else {
 			options, err = productionRuntimeOptions()
@@ -579,6 +581,12 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.Detail = observedPublic.Detail
 			safe.NextStep = observedPublic.NextStep
+		case observedPublic != nil && evidence.HostMutation == "not_attempted" &&
+			evidence.DesiredState == "no_commit_attempted" && evidence.Rollback == "not_required" &&
+			(operation == "link_remove" || operation == "link_reconcile-ipsec") &&
+			((observedPublic.Backend == string(domain.BackendIPsec) && observedPublic.ReasonCode == "ipsec_remove_runtime_unverified") ||
+				(observedPublic.Backend == string(domain.BackendL2TPv3) && observedPublic.ReasonCode == "l2tpv3_kernel_inventory_unverified")):
+			safe.ReasonCode, safe.Detail, safe.NextStep = observedPublic.ReasonCode, observedPublic.Detail, observedPublic.NextStep
 		case evidence.HostMutation == "not_attempted" && operation == "link_remove":
 			safe.ReasonCode = "rejected_before_host_apply"
 			safe.NextStep = "Inspect only this Link's saved owner identity, local kernel, firewall, helper and recovery journal. No remote connectivity or Create preparation is needed; reconcile uncertain resources before retrying removal. Engine did not invoke host Apply."
@@ -781,7 +789,12 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 			}
 		case "saved_link_not_committed":
 			safe.ReasonCode = observedPublic.ReasonCode
-			safe.NextStep = "Select an existing Link from stl link list --json. Repair and Edit never create a new saved Link."
+			if operation == "link_remove" {
+				safe.Detail = "No committed Link with this ID; no removal or host cleanup was attempted"
+				safe.NextStep = "Inspect stl link intent " + safe.ObjectID + " --json for saved state, pending operations or removal receipts. If already removed, no repeat Remove is needed. Complete any exact receipt-bound cleanup separately; do not erase State or unrelated resources."
+			} else {
+				safe.NextStep = "Select an existing Link from stl link list --json. Repair and Edit never create a new saved Link."
+			}
 		case "saved_link_preview_changed":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = "Return to My tunnels and review the latest saved settings before confirming again."
@@ -1312,6 +1325,10 @@ func productionSavedRuntimeOptions(id domain.LinkID, guards ...*app.SavedPrecond
 // This first State read selects only the backend constructor; it is never
 // used as mutation authority and is always refreshed under Engine locks.
 func savedRuntimeOptionsForState(root string, id domain.LinkID, guards ...*app.SavedPrecondition) (*runtimeOptions, error) {
+	return savedRuntimeOptionsForMutation(root, id, false, guards...)
+}
+
+func savedRuntimeOptionsForMutation(root string, id domain.LinkID, removing bool, guards ...*app.SavedPrecondition) (*runtimeOptions, error) {
 	if err := id.Validate(); err != nil {
 		return nil, err
 	}
@@ -1320,13 +1337,13 @@ func savedRuntimeOptionsForState(root string, id domain.LinkID, guards ...*app.S
 	// guarded against. Let the canonical locked Engine classify it; do
 	// not use this initial lookup as the mutation authority. An empty
 	// registry cannot mutate a Link that appears during this interval.
-	if errors.Is(err, state.ErrNotFound) && len(guards) != 0 && guards[0] != nil && !guards[0].Absent {
+	if errors.Is(err, state.ErrNotFound) && (removing || len(guards) != 0 && guards[0] != nil && !guards[0].Absent) {
 		return &runtimeOptions{stateRoot: root}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return assembleRuntimeOptionsForBackend(root, kind)
+	return assembleRuntimeOptionsForBackendsMode(root, removing, kind)
 }
 
 // A saved backend is a construction hint, not mutation authority. The

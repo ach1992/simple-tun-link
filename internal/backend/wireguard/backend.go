@@ -617,8 +617,10 @@ func (b *Backend) rejectWireGuardSocketAndKeyCollision(ctx context.Context, link
 	for _, entry := range []struct{ field, want string }{{"listen-port", strconv.Itoa(int(link.WireGuard.ListenPort))}, {"public-key", link.WireGuard.LocalPublicKey}} {
 		out, err := b.runner.Run(ctx, b.wgBinary, "show", "all", entry.field)
 		if err != nil {
-			if b.Kind() == domain.BackendWireGuard && core.IsRemovalObservation(ctx, link.ID) &&
-				linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "wireguard") {
+			if b.Kind() == domain.BackendWireGuard && core.IsRemovalObservation(ctx, link.ID) && len(out.Stdout) == 0 &&
+				linux.LocalWireGuardImplementationsInactive(ctx, b.runner) &&
+				linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, link.ID, 0) == nil &&
+				linux.LocalWireGuardImplementationsInactive(ctx, b.runner) {
 				return nil
 			}
 			return fmt.Errorf("cannot inspect WireGuard global %s", entry.field)

@@ -14,6 +14,7 @@ import (
 	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/pairing"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -375,7 +376,14 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 	op := "link_" + args[0]
 	if opts == nil {
 		var err error
-		opts, err = productionRuntimeOptions()
+		if args[0] == "reconcile-ipsec" {
+			// Reconcile dispatches the exact durable journal in the Engine.
+			// A Remove journal can finish with positively vacant local host
+			// resources; other journal kinds still require live admission.
+			opts, err = assembleRuntimeOptionsForBackendsMode(state.DefaultRoot, true, domain.BackendIPsec)
+		} else {
+			opts, err = productionRuntimeOptions()
+		}
 		if err != nil {
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeState, op, id,
 				"cannot initialize IPsec runtime before operation", nil)
@@ -383,7 +391,13 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 	}
 	// Post-Remove credential retirement is local, not a daemon operation.
 	// A stopped service must not trap an already committed removal receipt.
-	if args[0] != "retire-ipsec" {
+	removeRecovery := false
+	if args[0] == "reconcile-ipsec" {
+		if snapshot, readErr := state.NewFileStore(opts.stateRoot).Load(context.Background()); readErr == nil {
+			_, removeRecovery = snapshot.FindIPsecRemoveOperation(id)
+		}
+	}
+	if args[0] != "retire-ipsec" && !removeRecovery {
 		pre, stop := context.WithTimeout(context.Background(), readOperationTimeout)
 		_, admissionErr := activeIPsecBackend(pre, opts)
 		stop()
