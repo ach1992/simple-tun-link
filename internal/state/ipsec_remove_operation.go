@@ -2,7 +2,9 @@ package state
 
 import (
 	"fmt"
+
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 )
 
 // IPsecRemoveOperation holds the original committed ownership and the last
@@ -14,6 +16,12 @@ type IPsecRemoveOperation struct {
 	Nonce   string      `json:"nonce"`
 	Phase   string      `json:"phase"`
 	IfIndex int         `json:"if_index,omitempty"`
+	// A trusted boot witness is captured before any original Remove effect.
+	// Legacy journals have neither field. An explicit legacy recovery arm
+	// is a current-generation boundary, never a fabricated birth witness.
+	KernelBootID     string `json:"kernel_boot_id,omitempty"`
+	KernelBootSource string `json:"kernel_boot_source,omitempty"`
+	LegacyBootArmed  bool   `json:"legacy_boot_armed,omitempty"`
 }
 
 const (
@@ -75,7 +83,9 @@ func validateIPsecRemoveOperations(s Snapshot) error {
 		record, ok := s.Find(op.Intent.ID)
 		if !ok || record.Desired != op.Intent || op.Intent.Backend != domain.BackendIPsec ||
 			!validIPsecVICINonce(op.Nonce) || !validIPsecRemovePhase(op.Phase) ||
-			op.IfIndex < 0 || seen[op.Intent.ID] {
+			op.IfIndex < 0 || seen[op.Intent.ID] ||
+			(op.KernelBootID == "" && (op.KernelBootSource != "" || op.LegacyBootArmed)) ||
+			(op.KernelBootID != "" && (!hostidentity.ValidBootID(op.KernelBootID) || op.KernelBootSource != hostidentity.VerifiedHostBootSourceV1 || op.IfIndex <= 0)) {
 			return fmt.Errorf("invalid or orphaned IPsec Remove journal")
 		}
 		if _, pending := s.FindPendingIPsec(op.Intent.ID); pending {

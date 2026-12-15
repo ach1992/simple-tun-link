@@ -365,6 +365,14 @@ func assembleRuntimeOptions(stateRoot string) (*runtimeOptions, error) {
 // optional runtime cannot prevent cleanup of an independently owned Link.
 // A missing selected backend still fails closed in the canonical Engine.
 func assembleRuntimeBackendOptions(stateRoot string, selectedBackends ...domain.Backend) (*runtimeOptions, error) {
+	return assembleRuntimeBackendOptionsMode(stateRoot, false, selectedBackends...)
+}
+
+// The removal-only constructor may register the exact selected IPsec
+// adapter even when live daemon admission fails. Its backend still requires
+// live admission for any VICI/kernel effect, or positive complete vacancy
+// inside canonical Remove. Other runtime/capability consumers remain unchanged.
+func assembleRuntimeBackendOptionsMode(stateRoot string, allowIPsecRemoval bool, selectedBackends ...domain.Backend) (*runtimeOptions, error) {
 	for _, selected := range selectedBackends {
 		if selected == "" {
 			continue
@@ -509,7 +517,7 @@ func assembleRuntimeBackendOptions(stateRoot string, selectedBackends ...domain.
 		if errors.Is(admissionErr, ipsecbackend.ErrNativeExecutableStale) {
 			options.ipsecAdmissionFailure = ipsecbackend.ErrNativeExecutableStale
 		}
-		if admissionErr == nil {
+		if admissionErr == nil || allowIPsecRemoval {
 			protectedKeys, keyErr := ipsecbackend.NewPSKStore(options.stateRoot)
 			writer, writerErr := ipsecbackend.NewScopedWriter(ipsecbackend.NativeExclusiveVICIPath)
 			if keyErr == nil && writerErr == nil {
@@ -540,7 +548,11 @@ func assembleRuntimeOptionsForBackend(stateRoot string, selected domain.Backend)
 }
 
 func assembleRuntimeOptionsForBackends(stateRoot string, selected ...domain.Backend) (*runtimeOptions, error) {
-	options, err := assembleRuntimeBackendOptions(stateRoot, selected...)
+	return assembleRuntimeOptionsForBackendsMode(stateRoot, false, selected...)
+}
+
+func assembleRuntimeOptionsForBackendsMode(stateRoot string, allowIPsecRemoval bool, selected ...domain.Backend) (*runtimeOptions, error) {
+	options, err := assembleRuntimeBackendOptionsMode(stateRoot, allowIPsecRemoval, selected...)
 	if err != nil {
 		return nil, err
 	}

@@ -246,7 +246,18 @@ func (s *FileStore) Load(ctx context.Context) (Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
 	}
-	return s.loadUnlocked()
+	return s.loadUnlocked(false)
+}
+
+// LoadCommitted is the same strict snapshot reader, but a missing file is
+// not an empty committed snapshot. A deferred Restore already observed
+// durable Links and must not interpret a missing State mount as their
+// concurrent removal.
+func (s *FileStore) LoadCommitted(ctx context.Context) (Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	return s.loadUnlocked(true)
 }
 
 func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) (resultErr error) {
@@ -268,7 +279,7 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) (r
 		}
 	}()
 
-	snapshot, err := s.loadUnlocked()
+	snapshot, err := s.loadUnlocked(false)
 	if err != nil {
 		return err
 	}
@@ -371,9 +382,9 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) (r
 	return s.writeAtomic(snapshot)
 }
 
-func (s *FileStore) loadUnlocked() (Snapshot, error) {
+func (s *FileStore) loadUnlocked(requireCommitted bool) (Snapshot, error) {
 	f, err := os.Open(s.statePath)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && !requireCommitted {
 		return EmptySnapshot(), nil
 	}
 	if err != nil {

@@ -18,10 +18,10 @@ func VerifyLocalInterfaceVacancy(ctx context.Context, runner Runner, ipBinary, n
 	if err != nil {
 		return err
 	}
-	if runner == nil || name == "" || index < 0 {
+	if ctx == nil || ctx.Err() != nil || runner == nil || name == "" || index < 0 {
 		return fmt.Errorf("invalid local interface vacancy query")
 	}
-	result, err := runner.Run(ctx, ipBinary, "-json", "link", "show")
+	result, err := RunInventory(ctx, runner, ipBinary, "-json", "link", "show")
 	if err != nil {
 		return fmt.Errorf("inspect unfiltered local interface inventory: %w", err)
 	}

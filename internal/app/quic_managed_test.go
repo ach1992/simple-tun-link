@@ -65,6 +65,7 @@ type managedQUICBackend struct {
 	closedWithOwner                       bool
 	recoveryCalls                         int
 	recoveryVacancyError                  bool
+	beginError                            bool
 }
 
 func (b *managedQUICBackend) Kind() domain.Backend { return domain.BackendWireGuardQUIC }
@@ -96,8 +97,8 @@ func (b *managedQUICBackend) Plan(_ context.Context, req backend.Request, observ
 	}
 	return managedQUICPlan{claims: claims, empty: o.index > 0}, nil
 }
-func (b *managedQUICBackend) Validate(context.Context, backend.Request, backend.Observation, backend.Plan) error {
-	if !b.active {
+func (b *managedQUICBackend) Validate(ctx context.Context, req backend.Request, _ backend.Observation, p backend.Plan) error {
+	if !b.active && !(req.Operation == backend.OperationRemove && p.Empty() && backend.HasQUICColdBootExtinctionWitness(ctx, req.Link.ID)) {
 		return fmt.Errorf("scope missing at Validate")
 	}
 	b.events = append(b.events, "validate")
@@ -169,6 +170,9 @@ func (b *managedQUICBackend) QUICDiagnostic(ctx context.Context, link domain.Lin
 }
 
 func (b *managedQUICBackend) BeginQUIC(ctx context.Context, link domain.Link, _ *state.QUICGeneration) (context.Context, func() error, error) {
+	if b.beginError {
+		return nil, nil, fmt.Errorf("launch executable unavailable")
+	}
 	if b.active {
 		return nil, nil, fmt.Errorf("nested managed scope")
 	}
@@ -911,4 +915,29 @@ func TestManagedQUICTuningPreservesExactGenerationAndScope(t *testing.T) {
 		t.Fatal("fixture did not recreate")
 	}
 	check(policy, false, newIndex)
+}
+
+func TestManagedQUICColdVacantRemoveDoesNotNeedLaunchExecutable(t *testing.T) {
+	e, b, link := managedQUICEngineFixture(t)
+	createManagedQUIC(t, e, b, link)
+	b.beginError = true
+	delete(b.owners, link.ID)
+	ctx := context.Background()
+	if _, err := e.Remove(ctx, link.ID); err == nil {
+		t.Fatal("same boot missing original accepted")
+	}
+	b.boot = testWSSBootAfter
+	before := b.applyCount
+	result, err := e.Remove(ctx, link.ID)
+	if err != nil || result.Changed || !result.Removed || b.applyCount != before {
+		t.Fatalf("cold no-effect removal: %+v %v", result, err)
+	}
+	s, err := b.store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := s.FindRemovalReceipt(link.ID)
+	if !ok || !r.Retired || r.QUICOriginalTermination != state.QUICOriginalKernelGenerationExtinct || len(s.Links) != 0 || len(s.QUICCrashOperations) != 0 {
+		t.Fatal("cold removal did not publish exact receipt")
+	}
 }

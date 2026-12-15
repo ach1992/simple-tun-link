@@ -173,6 +173,42 @@ func TestPrivilegedSpoofRetirementCrashQuarantineRecovery(t *testing.T) {
 			}
 		})
 	}
+	t.Run("missing_material_parent_and_foreign_symlink", func(t *testing.T) {
+		link, original, store := makeOriginal()
+		parent := filepath.Dir(original)
+		archive := filepath.Join(root, "independent-spoof-copy")
+		if err := os.Rename(parent, archive); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "absent-target"), parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.RetireAfterRemove(context.Background(), link); err == nil {
+			t.Fatal("foreign dangling symlink authorized retirement")
+		}
+		if target, err := os.Readlink(parent); err != nil || target != filepath.Join(root, "absent-target") {
+			t.Fatal("foreign symlink changed")
+		}
+		if snap, err := store.Load(context.Background()); err != nil {
+			t.Fatal(err)
+		} else if receipt, ok := snap.FindSpoofRemovalReceipt(link.ID); !ok || receipt.Retired {
+			t.Fatal("foreign parent falsely retired")
+		}
+		if err := os.Remove(parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.RetireAfterRemove(context.Background(), link); err != nil {
+			t.Fatal("entire material parent absent:", err)
+		}
+		if _, err := os.Stat(filepath.Join(archive, filepath.Base(original), "material.json")); err != nil {
+			t.Fatal("independent material copy affected:", err)
+		}
+		if snap, err := store.Load(context.Background()); err != nil {
+			t.Fatal(err)
+		} else if receipt, ok := snap.FindSpoofRemovalReceipt(link.ID); !ok || !receipt.Retired {
+			t.Fatal("verified absent material not retired")
+		}
+	})
 	t.Run("foreign_original_is_preserved", func(t *testing.T) {
 		link, original, store := makeOriginal()
 		foreign := filepath.Join(original, "foreign.critical")

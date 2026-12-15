@@ -155,6 +155,9 @@ func parseJSON[T any](raw []byte, label string) ([]T, error) {
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return nil, fmt.Errorf("parse L2TPv3 %s inventory: %w", label, err)
 	}
+	if items == nil {
+		return nil, fmt.Errorf("invalid L2TPv3 %s inventory: expected JSON array", label)
+	}
 	return items, nil
 }
 func mtuResource(l domain.Link, id identity) []domain.ResourceClaim {

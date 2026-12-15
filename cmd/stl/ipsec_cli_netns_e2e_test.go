@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -41,7 +42,23 @@ func (a cliLabAdmission) Authorize(ctx context.Context) error {
 		os.Getenv("STL_IPSEC_CLI_FIXTURE") != "approved" {
 		return fmt.Errorf("disposable CLI test authorization denied")
 	}
-	if _, err := os.Stat("/.dockerenv"); err != nil {
+	if os.Getenv("STL_IPSEC_NATIVE_FAULT_LAB") == "approved" {
+		// Native VM fault qualification uses this test-only admission on the
+		// isolated peer, never on the installed host side. Require real VM
+		// isolation and no default route in the peer namespace.
+		self, selfErr := os.Readlink("/proc/self/ns/net")
+		initNS, initErr := os.Readlink("/proc/1/ns/net")
+		if a.side != "b" || selfErr != nil || initErr != nil || self == initNS ||
+			exec.CommandContext(ctx, "systemd-detect-virt", "--vm", "--quiet").Run() != nil {
+			return fmt.Errorf("native fault fixture requires a separate peer namespace in a disposable VM")
+		}
+		for _, family := range []string{"-4", "-6"} {
+			routes, err := exec.CommandContext(ctx, "ip", family, "route", "show", "default").Output()
+			if err != nil || len(bytes.TrimSpace(routes)) != 0 {
+				return fmt.Errorf("native fault peer must have no default route")
+			}
+		}
+	} else if _, err := os.Stat("/.dockerenv"); err != nil {
 		return fmt.Errorf("must use Docker fixture")
 	}
 	if _, err := os.Stat(cliLabRoot + "/" + a.side + ".pid"); err != nil {

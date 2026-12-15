@@ -1,6 +1,7 @@
 package linux
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -67,6 +68,12 @@ type ipRouteRow struct {
 }
 
 func (s HostSnapshotter) Snapshot(ctx context.Context) (hostSnapshot, error) {
+	return s.snapshot(ctx, true, true, true)
+}
+
+// Only collect inventories required by the selected claims. An interface-only
+// ownership check must not depend on route or UDP socket discovery.
+func (s HostSnapshotter) snapshot(ctx context.Context, links, network, udp bool) (hostSnapshot, error) {
 	if s.Runner == nil {
 		return hostSnapshot{}, fmt.Errorf("host snapshot runner is required")
 	}
@@ -79,105 +86,110 @@ func (s HostSnapshotter) Snapshot(ctx context.Context) (hostSnapshot, error) {
 		ssBinary = "ss"
 	}
 
-	linksResult, err := s.Runner.Run(ctx, ipBinary, "-json", "link", "show")
-	if err != nil {
-		return hostSnapshot{}, fmt.Errorf("inspect links: %w", err)
-	}
-	var linkRows []ipLinkRow
-	if err := json.Unmarshal(linksResult.Stdout, &linkRows); err != nil {
-		return hostSnapshot{}, fmt.Errorf("parse link JSON: %w", err)
-	}
-	interfaces := make(map[string]ObservedResource, len(linkRows))
-	ownersByInterface := make(map[string]domain.LinkID, len(linkRows))
-	for _, row := range linkRows {
-		if row.IfName == "" || strings.ContainsAny(row.IfName, "\r\n\x00") {
-			return hostSnapshot{}, fmt.Errorf("link inspection returned an invalid interface name")
-		}
-		var owner domain.LinkID
-		if parsed, ok := ParseOwnerTag(strings.TrimSpace(row.IfAlias)); ok {
-			owner = parsed
-			ownersByInterface[row.IfName] = parsed
-		}
-		claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: row.IfName}
-		interfaces[row.IfName] = ObservedResource{Claim: claim, Owner: owner, Source: "ip-link", Interface: row.IfName, Alias: row.IfAlias}
-	}
-
-	addressesResult, err := s.Runner.Run(ctx, ipBinary, "-json", "address", "show")
-	if err != nil {
-		return hostSnapshot{}, fmt.Errorf("inspect addresses: %w", err)
-	}
-	var addressRows []ipAddressRow
-	if err := json.Unmarshal(addressesResult.Stdout, &addressRows); err != nil {
-		return hostSnapshot{}, fmt.Errorf("parse address JSON: %w", err)
-	}
-	var addresses []ObservedResource
-	for _, row := range addressRows {
-		owner := ownersByInterface[row.IfName]
-		for _, info := range row.AddrInfo {
-			addr, err := netip.ParseAddr(strings.TrimSpace(info.Local))
-			if err != nil || info.PrefixLen < 0 || info.PrefixLen > addr.BitLen() {
-				return hostSnapshot{}, fmt.Errorf("address inspection returned an invalid address")
-			}
-			prefix := netip.PrefixFrom(addr, info.PrefixLen).Masked()
-			addresses = append(addresses,
-				ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkAddress, Key: addr.String()}, Owner: owner, Source: "ip-address", Interface: row.IfName, Alias: interfaces[row.IfName].Alias},
-				ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()}, Owner: owner, Source: "ip-address", Interface: row.IfName, Alias: interfaces[row.IfName].Alias},
-			)
-		}
-	}
-
-	routesResult, err := s.Runner.Run(ctx, ipBinary, "-json", "route", "show", "table", "all")
-	if err != nil {
-		return hostSnapshot{}, fmt.Errorf("inspect routes: %w", err)
-	}
-	var routeRows []ipRouteRow
-	if err := json.Unmarshal(routesResult.Stdout, &routeRows); err != nil {
-		return hostSnapshot{}, fmt.Errorf("parse route JSON: %w", err)
-	}
-	var routes []ObservedResource
-	for _, row := range routeRows {
-		dst := strings.TrimSpace(row.Destination)
-		if dst == "" || dst == "default" {
-			continue
-		}
-		prefix, err := netip.ParsePrefix(dst)
+	interfaces := make(map[string]ObservedResource)
+	ownersByInterface := make(map[string]domain.LinkID)
+	if links || network {
+		linksResult, err := RunInventory(ctx, s.Runner, ipBinary, "-json", "link", "show")
 		if err != nil {
-			// iproute2 may represent a host route as a bare address
-			// rather than with /32 or /128. Ignoring it can allocate
-			// a Link subnet over another existing host route.
-			addr, addrErr := netip.ParseAddr(dst)
-			if addrErr != nil || addr.Zone() != "" {
-				return hostSnapshot{}, fmt.Errorf("route inspection returned an invalid destination")
+			return hostSnapshot{}, fmt.Errorf("inspect links: %w", err)
+		}
+		var linkRows []ipLinkRow
+		if raw := bytes.TrimSpace(linksResult.Stdout); len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &linkRows) != nil {
+			return hostSnapshot{}, fmt.Errorf("link inventory unavailable or malformed")
+		}
+		for _, row := range linkRows {
+			if _, duplicate := interfaces[row.IfName]; duplicate || row.IfName == "" || strings.ContainsAny(row.IfName, "\r\n\x00") {
+				return hostSnapshot{}, fmt.Errorf("link inspection returned an invalid interface name")
 			}
-			prefix = netip.PrefixFrom(addr, addr.BitLen())
+			var owner domain.LinkID
+			if parsed, ok := ParseOwnerTag(strings.TrimSpace(row.IfAlias)); ok {
+				owner = parsed
+				ownersByInterface[row.IfName] = parsed
+			}
+			claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: row.IfName}
+			interfaces[row.IfName] = ObservedResource{Claim: claim, Owner: owner, Source: "ip-link", Interface: row.IfName, Alias: row.IfAlias}
 		}
-		prefix = prefix.Masked()
-		// An IPv4/IPv6 /0 is the default route even when iproute2
-		// spells it as a prefix rather than the keyword 'default'.
-		// Reserving /0 would incorrectly forbid every Link subnet.
-		if prefix.Bits() == 0 {
-			continue
-		}
-		routes = append(routes, ObservedResource{
-			Claim:     domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()},
-			Owner:     ownersByInterface[row.Device],
-			Source:    "ip-route",
-			Interface: row.Device, Alias: interfaces[row.Device].Alias,
-		})
+
 	}
 
-	// All-state UDP inventory includes connected, locally bound sockets;
-	// the listener-only -l view can falsely report an exclusive port as free.
-	ssResult, err := s.Runner.Run(ctx, ssBinary, "-H", "-u", "-a", "-n")
-	if err != nil {
-		return hostSnapshot{}, fmt.Errorf("inspect local UDP sockets: %w", err)
+	var addresses, routes []ObservedResource
+	if network {
+		addressesResult, err := RunInventory(ctx, s.Runner, ipBinary, "-json", "address", "show")
+		if err != nil {
+			return hostSnapshot{}, fmt.Errorf("inspect addresses: %w", err)
+		}
+		var addressRows []ipAddressRow
+		if err := json.Unmarshal(addressesResult.Stdout, &addressRows); err != nil || addressRows == nil {
+			return hostSnapshot{}, fmt.Errorf("address inventory unavailable or malformed")
+		}
+		for _, row := range addressRows {
+			owner := ownersByInterface[row.IfName]
+			for _, info := range row.AddrInfo {
+				addr, err := netip.ParseAddr(strings.TrimSpace(info.Local))
+				if err != nil || info.PrefixLen < 0 || info.PrefixLen > addr.BitLen() {
+					return hostSnapshot{}, fmt.Errorf("address inspection returned an invalid address")
+				}
+				prefix := netip.PrefixFrom(addr, info.PrefixLen).Masked()
+				addresses = append(addresses,
+					ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkAddress, Key: addr.String()}, Owner: owner, Source: "ip-address", Interface: row.IfName, Alias: interfaces[row.IfName].Alias},
+					ObservedResource{Claim: domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()}, Owner: owner, Source: "ip-address", Interface: row.IfName, Alias: interfaces[row.IfName].Alias},
+				)
+			}
+		}
+
+		routesResult, err := RunInventory(ctx, s.Runner, ipBinary, "-json", "route", "show", "table", "all")
+		if err != nil {
+			return hostSnapshot{}, fmt.Errorf("inspect routes: %w", err)
+		}
+		var routeRows []ipRouteRow
+		if err := json.Unmarshal(routesResult.Stdout, &routeRows); err != nil || routeRows == nil {
+			return hostSnapshot{}, fmt.Errorf("route inventory unavailable or malformed")
+		}
+		for _, row := range routeRows {
+			dst := strings.TrimSpace(row.Destination)
+			if dst == "" || dst == "default" {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(dst)
+			if err != nil {
+				// iproute2 may represent a host route as a bare address
+				// rather than with /32 or /128. Ignoring it can allocate
+				// a Link subnet over another existing host route.
+				addr, addrErr := netip.ParseAddr(dst)
+				if addrErr != nil || addr.Zone() != "" {
+					return hostSnapshot{}, fmt.Errorf("route inspection returned an invalid destination")
+				}
+				prefix = netip.PrefixFrom(addr, addr.BitLen())
+			}
+			prefix = prefix.Masked()
+			// An IPv4/IPv6 /0 is the default route even when iproute2
+			// spells it as a prefix rather than the keyword 'default'.
+			// Reserving /0 would incorrectly forbid every Link subnet.
+			if prefix.Bits() == 0 {
+				continue
+			}
+			routes = append(routes, ObservedResource{
+				Claim:     domain.ResourceClaim{Kind: domain.ResourceLinkSubnet, Key: prefix.String()},
+				Owner:     ownersByInterface[row.Device],
+				Source:    "ip-route",
+				Interface: row.Device, Alias: interfaces[row.Device].Alias,
+			})
+		}
+
 	}
-	if len(ssResult.Stderr) != 0 {
-		return hostSnapshot{}, fmt.Errorf("local UDP socket inventory contains unverified diagnostics")
-	}
-	udpPorts, err := parseUDPListeners(string(ssResult.Stdout))
-	if err != nil {
-		return hostSnapshot{}, err
+
+	var udpPorts map[uint16]ObservedResource
+	if udp {
+		// All-state UDP inventory includes connected, locally bound sockets;
+		// the listener-only -l view can falsely report an exclusive port as free.
+		ssResult, err := RunInventory(ctx, s.Runner, ssBinary, "-H", "-u", "-a", "-n")
+		if err != nil {
+			return hostSnapshot{}, fmt.Errorf("inspect local UDP sockets: %w", err)
+		}
+		udpPorts, err = parseUDPListeners(string(ssResult.Stdout))
+		if err != nil {
+			return hostSnapshot{}, err
+		}
 	}
 
 	return hostSnapshot{interfaces: interfaces, addresses: addresses, routes: routes, udpPorts: udpPorts}, nil
@@ -266,15 +278,26 @@ func (i CollisionInspector) Vacant(ctx context.Context, claims []domain.Resource
 }
 
 func (i CollisionInspector) Inspect(ctx context.Context, claims []domain.ResourceClaim) ([]ObservedResource, error) {
-	snapshot, err := i.Snapshotter.Snapshot(ctx)
+	var links, network, udp bool
+	for _, claim := range claims {
+		if err := claim.Validate(); err != nil {
+			return nil, err
+		}
+		switch claim.Kind {
+		case domain.ResourceInterface:
+			links = true
+		case domain.ResourceLinkAddress, domain.ResourceLinkSubnet:
+			network = true
+		case domain.ResourceUDPListenPort:
+			udp = true
+		}
+	}
+	snapshot, err := i.Snapshotter.snapshot(ctx, links, network, udp)
 	if err != nil {
 		return nil, err
 	}
 	var conflicts []ObservedResource
 	for _, claim := range claims {
-		if err := claim.Validate(); err != nil {
-			return nil, err
-		}
 		observed, handled, err := snapshot.conflicts(claim)
 		if err != nil {
 			return nil, err

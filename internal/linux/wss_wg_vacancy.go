@@ -3,6 +3,7 @@ package linux
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -25,12 +26,16 @@ func WSSGlobalWGKernelVacant(ctx context.Context, runner BoundedRunner, wgBinary
 	if wgBinary == "" || port == 0 || !validWSSWGPublicKey(publicKey) {
 		return false, fmt.Errorf("invalid WSS WG guard vacancy identity")
 	}
+	unavailable := errors.New("global WG inventory unavailable without output")
 	probe := func(args ...string) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		out, err := runner.RunBounded(ctx,
 			CaptureLimits{Stdout: 1 << 20, Stderr: 64 << 10}, wgBinary, args...)
+		if err != nil && ctx.Err() == nil && len(out.Stdout) == 0 {
+			return nil, unavailable
+		}
 		if err != nil || ctx.Err() != nil || len(out.Stdout) > 1<<20 || len(out.Stderr) != 0 {
 			return nil, fmt.Errorf("global WG inventory incomplete or canceled")
 		}
@@ -38,7 +43,19 @@ func WSSGlobalWGKernelVacant(ctx context.Context, runner BoundedRunner, wgBinary
 	}
 	namesRaw, err := probe("show", "interfaces")
 	if err != nil {
-		return false, err
+		// A positive alternative witness is available only from the same
+		// local runner. Keep the independent birthplace socket census.
+		if !errors.Is(err, unavailable) || !LocalWireGuardImplementationsInactive(ctx, runner) {
+			return false, err
+		}
+		vacant, socketErr := udpPortVacant(ctx, runner, port, "-l")
+		if socketErr != nil {
+			return false, fmt.Errorf("guard-namespace UDP socket inventory unverified: %w", socketErr)
+		}
+		if !LocalWireGuardImplementationsInactive(ctx, runner) {
+			return false, fmt.Errorf("WireGuard implementation vacancy changed")
+		}
+		return vacant, ctx.Err()
 	}
 	names := make(map[string]struct{})
 	for _, name := range strings.Fields(string(namesRaw)) {

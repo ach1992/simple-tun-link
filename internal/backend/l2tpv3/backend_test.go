@@ -186,6 +186,9 @@ func (h *fakeKernel) Run(_ context.Context, binary string, args ...string) (linu
 	}
 	encode := func(v any) (linux.CommandResult, error) {
 		b, _ := json.Marshal(v)
+		if string(b) == "null" {
+			b = []byte("[]")
+		}
 		return linux.CommandResult{Stdout: b}, nil
 	}
 	switch {
@@ -597,6 +600,113 @@ func TestOptionalCounterAcquisitionRevalidatesRuntime(t *testing.T) {
 			}
 			if len(k.adminWrites) != writes {
 				t.Fatal("diagnostic mutated runtime")
+			}
+		})
+	}
+}
+
+type inactiveL2TPKernel struct {
+	*fakeKernel
+	inactive bool
+}
+
+func (k *inactiveL2TPKernel) KernelResourceFamilyInactive(_ context.Context, module string) bool {
+	return module == "l2tp_core" && k.inactive
+}
+func TestL2TPv3RemoveAfterKernelFamilyLoss(t *testing.T) {
+	link := testLink()
+	k := newFakeKernel(t, link)
+	fw := &fakeFirewall{}
+	b := testBackend(t, link, k, fw, fakeCollisions{})
+	created, _, err := exercise(t, b, core.Request{Operation: core.OperationEnsure, Link: link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.tunnels = nil
+	k.sessions = nil
+	k.ifc = nil
+	k.addr = nil
+	k.neigh = nil
+	k.fail = "-json l2tp show tunnel"
+	runner := &inactiveL2TPKernel{fakeKernel: k, inactive: true}
+	b.runner = runner
+	b.routes = brokenL2TPRemoveRoute{}
+	ctx := context.Background()
+	scoped := core.WithRemovalObservation(ctx, link.ID)
+	if _, err = b.Inspect(ctx, link); err == nil {
+		t.Fatal("ordinary inspection accepted failed inventory")
+	}
+	runner.inactive = false
+	if _, err = b.Inspect(scoped, link); err == nil {
+		t.Fatal("unproven core vacancy accepted")
+	}
+	runner.inactive = true
+	k.otherInterfaces = []iface{{IfIndex: 333, IfName: k.id.name}}
+	if _, err = b.Inspect(scoped, link); err == nil {
+		t.Fatal("foreign interface accepted")
+	}
+	k.otherInterfaces = nil
+	k.fail = "-json l2tp show session"
+	if _, err = b.Inspect(scoped, link); err == nil {
+		t.Fatal("failed session dump masked")
+	}
+	k.fail = "-json l2tp show tunnel"
+	remove := core.Request{Operation: core.OperationRemove, Link: link, Prior: &link, OwnedResources: created.Resources()}
+	obs, err := b.Inspect(scoped, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := b.Plan(scoped, remove, obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = b.Validate(scoped, remove, obs, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.Apply(scoped, remove, obs, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.Verify(scoped, remove); err != nil {
+		t.Fatal(err)
+	}
+	if fw.active {
+		t.Fatal("owned firewall remained")
+	}
+	if _, err = b.ObserveLocalRecovery(scoped, link); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestL2TPv3NullInventoryRejected(t *testing.T) {
+	if _, err := parseJSON[tunnel]([]byte("null"), "tunnel"); err == nil {
+		t.Fatal("null inventory accepted")
+	}
+}
+
+type partialL2TPInventory struct {
+	*fakeKernel
+	command string
+}
+
+func (r partialL2TPInventory) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	result, err := r.fakeKernel.Run(ctx, bin, args...)
+	if strings.Join(args, " ") == r.command && err == nil {
+		result.Stderr = []byte("Dump was interrupted; PRIVATE_DIAGNOSTIC")
+	}
+	return result, err
+}
+func TestL2TPRemovalRejectsPartialInventory(t *testing.T) {
+	for _, cmd := range []string{"-json l2tp show tunnel", "-json l2tp show session", "-json link show"} {
+		t.Run(cmd, func(t *testing.T) {
+			l := testLink()
+			k := newFakeKernel(t, l)
+			b := testBackend(t, l, k, &fakeFirewall{}, fakeCollisions{})
+			b.runner = partialL2TPInventory{fakeKernel: k, command: cmd}
+			_, err := b.Inspect(core.WithRemovalObservation(context.Background(), l.ID), l)
+			if err == nil {
+				t.Fatal("partial L2TP inventory accepted as complete")
+			}
+			if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+				t.Fatal("raw inventory diagnostic leaked")
 			}
 		})
 	}

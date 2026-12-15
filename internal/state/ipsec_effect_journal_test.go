@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 )
 
 func TestIPsecXFRMCrashJournalRetainsOriginalIfindexAcrossNewStore(t *testing.T) {
@@ -97,7 +98,7 @@ func TestIPsecRemoveCrashJournalRestartAndScope(t *testing.T) {
 			store := NewFileStore(root)
 			if err := store.Update(ctx, func(s *Snapshot) error {
 				s.Upsert(record)
-				s.IPsecRemoveOperations = []IPsecRemoveOperation{{Intent: entry.Link, Nonce: strings.Repeat("3", 32), Phase: phase, IfIndex: 99}}
+				s.IPsecRemoveOperations = []IPsecRemoveOperation{{Intent: entry.Link, Nonce: strings.Repeat("3", 32), Phase: phase, IfIndex: 99, KernelBootID: "11111111-2222-4333-8444-555555555555", KernelBootSource: hostidentity.VerifiedHostBootSourceV1}}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
@@ -107,7 +108,7 @@ func TestIPsecRemoveCrashJournalRestartAndScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			journal, ok := snap.FindIPsecRemoveOperation(entry.Link.ID)
-			if !ok || journal.Phase != phase || journal.IfIndex != 99 || len(snap.Links) != 1 {
+			if !ok || journal.Phase != phase || journal.IfIndex != 99 || journal.KernelBootID != "11111111-2222-4333-8444-555555555555" || journal.KernelBootSource != hostidentity.VerifiedHostBootSourceV1 || len(snap.Links) != 1 {
 				t.Fatal("committed Link owner receipt lost across process restart")
 			}
 		})
@@ -125,7 +126,13 @@ func TestIPsecRemoveCrashJournalRestartAndScope(t *testing.T) {
 		},
 		"foreign-intent": func(s *Snapshot) { s.IPsecRemoveOperations[0].Intent.ID = "lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
 		"negative-index": func(s *Snapshot) { s.IPsecRemoveOperations[0].IfIndex = -1 },
-		"unknown-phase":  func(s *Snapshot) { s.IPsecRemoveOperations[0].Phase = "unsafe-replace" },
+		"bad-boot": func(s *Snapshot) {
+			s.IPsecRemoveOperations[0].KernelBootID = "invalid"
+			s.IPsecRemoveOperations[0].KernelBootSource = hostidentity.VerifiedHostBootSourceV1
+		},
+		"untrusted-boot-source":   func(s *Snapshot) { s.IPsecRemoveOperations[0].KernelBootID = "11111111-2222-4333-8444-555555555555" },
+		"legacy-arm-without-boot": func(s *Snapshot) { s.IPsecRemoveOperations[0].LegacyBootArmed = true },
+		"unknown-phase":           func(s *Snapshot) { s.IPsecRemoveOperations[0].Phase = "unsafe-replace" },
 		"overlap-reapply": func(s *Snapshot) {
 			s.IPsecReapplyOperations = []IPsecReapplyOperation{{Intent: entry.Link, Nonce: strings.Repeat("4", 32), Phase: IPsecVICIPrepared}}
 		},

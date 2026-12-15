@@ -301,3 +301,41 @@ func TestPrivateCreateOnlyRequiresExclusiveOriginatingInode(t *testing.T) {
 		t.Fatal("existing general-purpose idempotent writer lost its established behavior:", err)
 	}
 }
+
+func TestSyncAbsentPrivateChildRequiresPositiveAbsence(t *testing.T) {
+	_, root := privateTestDir(t)
+	if err := SyncAbsentPrivateChild(root, "backend"); err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range []string{"", "..", "another/path"} {
+		if err := SyncAbsentPrivateChild(root, child); err == nil {
+			t.Fatal("accepted invalid child scope")
+		}
+	}
+	path := filepath.Join(root, "backend")
+	if err := os.Symlink(filepath.Join(root, "missing-target"), path); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncAbsentPrivateChild(root, "backend"); err == nil {
+		t.Fatal("accepted dangling symlink as absence")
+	}
+	if _, err := os.Readlink(path); err != nil {
+		t.Fatal("symlink modified:", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncAbsentPrivateChild(root, "backend"); err == nil {
+		t.Fatal("accepted existing directory as absence")
+	}
+	if err := os.Chmod(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	if err := SyncAbsentPrivateChild(root, "absent"); err == nil {
+		t.Fatal("accepted unsafe parent")
+	}
+}

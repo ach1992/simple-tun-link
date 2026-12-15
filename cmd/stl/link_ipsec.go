@@ -14,6 +14,7 @@ import (
 	ipsecbackend "github.com/ach1992/simple-tun-link/internal/backend/ipsec"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/pairing"
+	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
@@ -375,7 +376,14 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 	op := "link_" + args[0]
 	if opts == nil {
 		var err error
-		opts, err = productionRuntimeOptions()
+		if args[0] == "reconcile-ipsec" {
+			// Reconcile dispatches the exact durable journal in the Engine.
+			// A Remove journal can finish with positively vacant local host
+			// resources; other journal kinds still require live admission.
+			opts, err = assembleRuntimeOptionsForBackendsMode(state.DefaultRoot, true, domain.BackendIPsec)
+		} else {
+			opts, err = productionRuntimeOptions()
+		}
 		if err != nil {
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeState, op, id,
 				"cannot initialize IPsec runtime before operation", nil)
@@ -383,7 +391,13 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 	}
 	// Post-Remove credential retirement is local, not a daemon operation.
 	// A stopped service must not trap an already committed removal receipt.
-	if args[0] != "retire-ipsec" {
+	removeRecovery := false
+	if args[0] == "reconcile-ipsec" {
+		if snapshot, readErr := state.NewFileStore(opts.stateRoot).Load(context.Background()); readErr == nil {
+			_, removeRecovery = snapshot.FindIPsecRemoveOperation(id)
+		}
+	}
+	if args[0] != "retire-ipsec" && !removeRecovery {
 		pre, stop := context.WithTimeout(context.Background(), readOperationTimeout)
 		_, admissionErr := activeIPsecBackend(pre, opts)
 		stop()
@@ -413,6 +427,11 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(err), op, id,
 				"no exact committed IPsec removal receipt, or protected credential retirement is unconfirmed", err)
 		}
+		if handled, cleanupErr := retireIPsecProtectedHandoff(opts, id, nil); !handled || cleanupErr != nil {
+			return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeState, op, &app.Result{LinkID: id, Removed: true},
+				"IPsec Link removal and key retirement committed; original receiver offer cleanup incomplete",
+				&stlerr.OperationEvidence{Stage: "protected_handoff_cleanup", HostMutation: "attempted", DesiredState: "committed", Rollback: "not_required"}, ipsecHandoffCleanupFailure(id))
+		}
 		if isJSON {
 			if err := json.NewEncoder(out).Encode(ipsecRetireResult{
 				SchemaVersion: jsonSchemaVersion, Operation: op, LinkID: id, Retired: true}); err != nil {
@@ -441,10 +460,26 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 		return 0
 	}
 	if args[0] == "reconcile-ipsec" {
+		var prepared *protectedHandoffRemoval
+		if removeRecovery {
+			prepared, _ = prepareProtectedHandoffRemoval(opts, id)
+		}
 		result, recoverErr := engine.ReconcileIPsec(ctx, id)
 		if recoverErr != nil {
+			if result.Removed {
+				return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeOf(recoverErr), op, &result,
+					"IPsec Remove reconciliation committed; finish protected retirement using its exact receipt",
+					stlerr.EvidenceOf(recoverErr), recoverErr)
+			}
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(recoverErr), op, id,
 				"exact IPsec transaction reconciliation not confirmed; inspect its durable journal", recoverErr)
+		}
+		if result.Removed {
+			if handled, cleanupErr := retireIPsecProtectedHandoff(opts, id, prepared); !handled || cleanupErr != nil {
+				return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeState, op, &result,
+					"IPsec Remove reconciliation committed; original receiver offer cleanup incomplete",
+					&stlerr.OperationEvidence{Stage: "protected_handoff_cleanup", HostMutation: "attempted", DesiredState: "committed", Rollback: "not_required"}, ipsecHandoffCleanupFailure(id))
+			}
 		}
 		if isJSON {
 			response := lifecycleResultResponse{

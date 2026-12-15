@@ -13,7 +13,7 @@ import (
 )
 
 func (b *Backend) inspectFOU(ctx context.Context) ([]linux.FOUMapping, error) {
-	result, err := b.runner.Run(ctx, b.ipBinary, "-json", "fou", "show")
+	result, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-json", "fou", "show")
 	if err != nil {
 		if b.moduleProbe(ctx, "fou") {
 			return nil, backend.KernelModuleNotLoaded("fou")

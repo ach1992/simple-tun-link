@@ -55,3 +55,26 @@ func TestSavedLifecycleCLISelectsOnlyCommittedLink(t *testing.T) {
 		t.Fatalf("MTU changed other intent or did not persist: %v", err)
 	}
 }
+
+func TestRepeatedRemoveIsExplicitNonMutatingOutcome(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	b := newLifecycleFake()
+	a, raw := makeLifecycleDesired(t, "a", "10.70.90.0/31")
+	id := string(a.ID)
+	args := []string{"link", "remove", id, "--confirm", id, "--json"}
+	if code, _, errText := runLifecycleTest(t, root, b, []string{"link", "ensure", "--stdin", "--json"}, raw); code != 0 {
+		t.Fatal(errText)
+	}
+	if code, out, _ := runLifecycleTest(t, root, b, args, ""); code != 0 {
+		t.Fatal(out)
+	}
+	n := len(b.applies)
+	code, out, _ := runLifecycleTest(t, root, b, args, "")
+	var result lifecycleFailureResponse
+	if code == 0 || json.Unmarshal([]byte(out), &result) != nil || result.Error == nil || result.Error.ReasonCode != "saved_link_not_committed" || len(b.applies) != n {
+		t.Fatalf("repeat removal: %d %s", code, out)
+	}
+	if result.PartialResult != nil && result.PartialResult.Removed {
+		t.Fatal("invented prior removal")
+	}
+}

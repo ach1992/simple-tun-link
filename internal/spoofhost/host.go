@@ -451,8 +451,10 @@ func (h *Host) StopObserved(ctx context.Context, link domain.Link, before spoofb
 		before.InterfaceExists && !before.UnitExists {
 		return nil, errors.New("Spoof cannot stop unverified original helper/TUN")
 	}
-	if err := h.Preflight(ctx, link, true); err != nil {
-		return nil, err
+	if before.UnitExists {
+		if err := h.Preflight(ctx, link, true); err != nil {
+			return nil, err
+		}
 	}
 	var runtimeUndo, ingressUndo core.Rollback
 	undo := func(c context.Context) error {

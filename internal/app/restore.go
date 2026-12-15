@@ -185,11 +185,13 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 	// behind an absent endpoint. Waiting and retry share the original Link
 	// operation deadline and do not hold Link or resource locks.
 	type delayedRestore struct {
-		record  state.LinkRecord
-		ctx     context.Context
-		cancel  context.CancelFunc
-		target  restoreReadinessTarget
-		failure error
+		record       state.LinkRecord
+		ctx          context.Context
+		cancel       context.CancelFunc
+		cancelWait   context.CancelFunc
+		stateChanged bool
+		target       restoreReadinessTarget
+		failure      error
 	}
 	type networkReady struct {
 		id  domain.LinkID
@@ -236,12 +238,20 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			failure = restoreAddressFailure(record.Desired, failure)
 		}
 		if wait != nil && target != observed && linkCtx.Err() == nil {
-			fresh, loadErr := e.store.Load(linkCtx)
+			fresh, loadErr := e.loadRestoreWaitSnapshot(linkCtx)
 			if loadErr != nil {
 				cancel()
 				return stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify State before waiting for local network", errors.Join(pendingFailures(), failure, loadErr))
 			}
-			if current, found := fresh.Find(record.Desired.ID); found && current.Desired == record.Desired && !current.Paused &&
+			current, found := fresh.Find(record.Desired.ID)
+			// Remove/Pause may win immediately after the failed locked attempt,
+			// before its readiness observer is even registered.
+			if (!found || current.Paused || current.WSSSupersededBy != "") &&
+				!restoreRecoveryPending(fresh, record.Desired.ID) {
+				cancel()
+				return nil
+			}
+			if found && current.Desired == record.Desired && !current.Paused &&
 				current.WSSSupersededBy == "" && !restoreRecoveryPending(fresh, record.Desired.ID) &&
 				!unavailableRestoreProducer(fresh, record.Desired.ID, target.localAddress()) {
 				addresses, _ := current.Desired.LocalUnderlayAddresses()
@@ -249,12 +259,19 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 				// required routes use the original committed underlay.
 				if slices.Contains(addresses, target.localAddress()) ||
 					(target.route.Source.IsLoopback() && current.Desired.Backend == domain.BackendWireGuardWSS) {
-					pending[record.Desired.ID] = delayedRestore{record, linkCtx, cancel, target, failure}
+					// Separate observer cancellation from the original Link
+					// budget. A concurrent committed mutation can invalidate
+					// the target without requiring a new operation deadline.
+					waitCtx, cancelWait := context.WithCancel(linkCtx)
+					pending[record.Desired.ID] = delayedRestore{
+						record: current, ctx: linkCtx, cancel: cancel, cancelWait: cancelWait,
+						target: target, failure: failure,
+					}
 					waiters.Add(1)
 					go func(id domain.LinkID, c context.Context, observe func(context.Context) error) {
 						defer waiters.Done()
 						ready <- networkReady{id, observe(c)}
-					}(record.Desired.ID, linkCtx, wait)
+					}(record.Desired.ID, waitCtx, wait)
 					return nil
 				}
 			}
@@ -286,20 +303,80 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			return results, err
 		}
 	}
-	for len(pending) > 0 {
-		select {
-		case <-ctx.Done():
-			return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), pendingFailures()))
-		case event := <-ready:
-			wait := pending[event.id]
-			delete(pending, event.id)
-			if event.err != nil || wait.ctx.Err() != nil {
-				wait.cancel()
-				perLinkFailures = append(perLinkFailures, errors.Join(wait.failure, event.err, wait.ctx.Err()))
-				continue
+	if len(pending) != 0 {
+		// One collection-wide State observation cadence, only while a
+		// network waiter exists. Network retries remain event-driven;
+		// unchanged State does not trigger a retry or extend a deadline.
+		// Observe independent Remove/Pause/Edit even when no netlink event
+		// occurs (for example an old public address was never reassigned).
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		readCurrent := func() (state.Snapshot, error) {
+			fresh, err := e.loadRestoreWaitSnapshot(ctx)
+			if err != nil {
+				return state.Snapshot{}, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "cannot verify committed State during local network wait", errors.Join(pendingFailures(), err))
 			}
-			if err := attempt(wait.record, wait.ctx, wait.cancel, wait.target); err != nil {
-				return results, err
+			return fresh, nil
+		}
+		obsolete := func(fresh state.Snapshot, id domain.LinkID, wait delayedRestore) bool {
+			return !stateMatchesPrior(fresh, id, wait.record) ||
+				restoreRecoveryPending(fresh, id) ||
+				unavailableRestoreProducer(fresh, id, wait.target.localAddress())
+		}
+		for len(pending) > 0 {
+			select {
+			case <-ctx.Done():
+				return results, stlerr.Wrap(stlerr.CodeState, "restore_all", "", "", "restore canceled or timed out", errors.Join(ctx.Err(), pendingFailures()))
+			case <-ticker.C:
+				fresh, err := readCurrent()
+				if err != nil {
+					return results, err
+				}
+				for id, wait := range pending {
+					if !wait.stateChanged && obsolete(fresh, id, wait) {
+						wait.stateChanged = true
+						pending[id] = wait
+						// Keep the entry until its observer acknowledges
+						// cancellation. No stale event can affect a new wait.
+						wait.cancelWait()
+					}
+				}
+			case event := <-ready:
+				wait := pending[event.id]
+				wait.cancelWait()
+				// Recheck even on timeout or a racing readiness event.
+				// A verified concurrent Remove/Pause is not a failed Restore.
+				fresh, err := readCurrent()
+				if err != nil {
+					return results, err
+				}
+				delete(pending, event.id)
+				current, present := fresh.Find(event.id)
+				recovery := restoreRecoveryPending(fresh, event.id)
+				if (!present || current.Paused || current.WSSSupersededBy != "") && !recovery {
+					wait.cancel()
+					continue
+				}
+				if wait.stateChanged || obsolete(fresh, event.id, wait) {
+					// Reevaluate the latest committed owner using the same
+					// locked dispatcher and original budget. No stale target
+					// or previous observer cancellation authorizes effects.
+					if !present {
+						current = wait.record
+					}
+					if err := attempt(current, wait.ctx, wait.cancel, restoreReadinessTarget{}); err != nil {
+						return results, err
+					}
+					continue
+				}
+				if event.err != nil || wait.ctx.Err() != nil {
+					wait.cancel()
+					perLinkFailures = append(perLinkFailures, errors.Join(wait.failure, event.err, wait.ctx.Err()))
+					continue
+				}
+				if err := attempt(wait.record, wait.ctx, wait.cancel, wait.target); err != nil {
+					return results, err
+				}
 			}
 		}
 	}
@@ -315,6 +392,17 @@ func (e *Engine) RestoreAllWithLinkTimeout(ctx context.Context, perLink time.Dur
 			fmt.Sprintf("%d independent Link(s) could not be restored", len(perLinkFailures)), errors.Join(perLinkFailures...))
 	}
 	return results, nil
+}
+
+// Only a real committed snapshot can cancel a pending restore. Keep the
+// existing Store interface for injected/alternate state implementations.
+func (e *Engine) loadRestoreWaitSnapshot(ctx context.Context) (state.Snapshot, error) {
+	if store, ok := e.store.(interface {
+		LoadCommitted(context.Context) (state.Snapshot, error)
+	}); ok {
+		return store.LoadCommitted(ctx)
+	}
+	return e.store.Load(ctx)
 }
 
 type restoreReadinessTarget struct {
@@ -543,7 +631,7 @@ func (e *Engine) restorePersisted(ctx context.Context, id domain.LinkID) (result
 		}
 	}()
 
-	fresh, err := e.store.Load(ctx)
+	fresh, err := e.loadRestoreWaitSnapshot(ctx)
 	if err != nil {
 		return Result{}, false, stlerr.Wrap(stlerr.CodeState, "restore", string(id), "", "cannot reload persisted Link intent", err)
 	}

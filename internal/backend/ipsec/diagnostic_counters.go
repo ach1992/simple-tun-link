@@ -48,7 +48,7 @@ func parseIPsecPacketCounters(raw []byte, profile Profile, ifindex int) (uint64,
 		return 0, 0, fmt.Errorf("IPsec packet counter inventory unverified")
 	}
 	defer clear(records[0])
-	name, ifid, isXFRM, err := xfrmLinkIdentity(records[0])
+	name, alias, ifid, isXFRM, err := xfrmLinkIdentity(records[0])
 	if err != nil || !isXFRM || name != profile.InterfaceName || ifid != profile.InterfaceID {
 		return 0, 0, fmt.Errorf("IPsec packet counter identity unverified")
 	}
@@ -65,8 +65,7 @@ func parseIPsecPacketCounters(raw []byte, profile Profile, ifindex int) (uint64,
 	if err != nil {
 		return 0, 0, fmt.Errorf("IPsec packet counter ownership unavailable")
 	}
-	var alias string
-	if err := json.Unmarshal(link["ifalias"], &alias); err != nil || alias != owner {
+	if alias != owner {
 		return 0, 0, fmt.Errorf("IPsec packet counter owner tag unverified")
 	}
 	statsRaw, ok := link["stats64"]

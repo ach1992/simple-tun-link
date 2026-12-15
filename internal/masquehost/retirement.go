@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ach1992/simple-tun-link/internal/credentials"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"golang.org/x/sys/unix"
@@ -43,10 +44,14 @@ func (h *Host) RetireMatching(ctx context.Context, link domain.Link) error {
 		return errors.New("MASQUE original service and TUN must be verified absent before retiring credentials")
 	}
 	parent := filepath.Join(h.root, materialDir)
-	for _, dir := range []string{h.root, parent} {
-		if err := safeRootDirectory(dir); err != nil {
-			return err
+	if err := safeRootDirectory(h.root); err != nil {
+		return err
+	}
+	if err := safeRootDirectory(parent); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return credentials.SyncAbsentPrivateChild(h.root, materialDir)
 		}
+		return err
 	}
 	orig, err := h.materialPath(link.ID)
 	if err != nil {

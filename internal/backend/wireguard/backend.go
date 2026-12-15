@@ -185,20 +185,23 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 	if err != nil {
 		return nil, err
 	}
-	result, err := b.runner.Run(ctx, b.ipBinary, "-details", "-json", "link", "show", "type", "wireguard")
-	if err != nil {
-		return nil, fmt.Errorf("cannot inspect WireGuard link identities: %w", err)
+	result, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-details", "-json", "link", "show", "type", "wireguard")
+	var links []observedLink
+	if err == nil {
+		links, err = parseLinks(result.Stdout)
 	}
-	links, err := parseLinks(result.Stdout)
 	if err != nil {
-		return nil, err
+		if b.Kind() != domain.BackendWireGuard || !core.IsRemovalObservation(ctx, link.ID) ||
+			!linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ipBinary, name, link.ID, "wireguard") {
+			return nil, fmt.Errorf("cannot inspect WireGuard link identities: %w", err)
+		}
 	}
 	obs := observation{Links: links}
 	for i := range links {
 		if links[i].Name != name {
 			continue
 		}
-		a, err := b.runner.Run(ctx, b.ipBinary, "-json", "address", "show", "dev", name)
+		a, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-json", "address", "show", "dev", name)
 		if err != nil {
 			return nil, fmt.Errorf("cannot inspect WireGuard addresses: %w", err)
 		}
@@ -235,7 +238,7 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 // `wg show ... private-key` (which disclose secret material).
 func (b *Backend) inspectPublicWG(ctx context.Context, o *observedLink) error {
 	get := func(field string) ([]byte, error) {
-		result, err := b.runner.Run(ctx, b.wgBinary, "show", o.Name, field)
+		result, err := linux.RunInventory(ctx, b.runner, b.wgBinary, "show", o.Name, field)
 		if err != nil {
 			return nil, fmt.Errorf("cannot inspect WireGuard %s", field)
 		}
@@ -538,6 +541,11 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 				return err
 			}
 		}
+		if !obs.Target.Exists {
+			if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, p.name, req.Link.ID, 0); err != nil {
+				return err
+			}
+		}
 		return b.rejectForeignReplacement(ctx, req.Link.ID, p.name)
 	}
 	// Common host inspection supports only interface/address/subnet/UDP;
@@ -612,8 +620,14 @@ func (b *Backend) rejectForeignReplacement(ctx context.Context, id domain.LinkID
 func (b *Backend) rejectWireGuardSocketAndKeyCollision(ctx context.Context, link domain.Link) error {
 	name, _ := InterfaceName(link.ID)
 	for _, entry := range []struct{ field, want string }{{"listen-port", strconv.Itoa(int(link.WireGuard.ListenPort))}, {"public-key", link.WireGuard.LocalPublicKey}} {
-		out, err := b.runner.Run(ctx, b.wgBinary, "show", "all", entry.field)
+		out, err := linux.RunInventory(ctx, b.runner, b.wgBinary, "show", "all", entry.field)
 		if err != nil {
+			if b.Kind() == domain.BackendWireGuard && core.IsRemovalObservation(ctx, link.ID) && len(out.Stdout) == 0 &&
+				linux.LocalWireGuardImplementationsInactive(ctx, b.runner) &&
+				linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, link.ID, 0) == nil &&
+				linux.LocalWireGuardImplementationsInactive(ctx, b.runner) {
+				return nil
+			}
 			return fmt.Errorf("cannot inspect WireGuard global %s", entry.field)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(out.Stdout)), "\n") {
@@ -679,6 +693,10 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 			}
 		}
 	case core.OperationRemove:
+		name, _ := InterfaceName(req.Link.ID)
+		if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, req.Link.ID, 0); err != nil {
+			return nil, err
+		}
 		if obs.Target.Exists && obs.Target.Owner == req.Link.ID {
 			return nil, fmt.Errorf("owned WireGuard interface still exists")
 		}

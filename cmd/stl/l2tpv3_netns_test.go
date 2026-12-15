@@ -137,6 +137,10 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 		return nil
 	}
 	var runner linux.Runner = faultRunner
+	if action == "cold-remove" {
+		// Exercise actual local kernel evidence, not the fault-injection runner.
+		runner = linux.ExecRunner{}
+	}
 	locks := state.NewLockManager(root)
 	b, err := l2tp.New(l2tp.Options{Runner: runner, Routes: linux.RouteResolver{Runner: runner},
 		Firewall:   linux.IPTablesFirewall{Runner: runner, Locks: locks},
@@ -257,6 +261,36 @@ func TestL2TPv3NetnsE2E(t *testing.T) {
 			t.Fatalf("real kernel L2TPv3 status: %+v %v", observed, err)
 		}
 		t.Logf("L2TPV3_NETNS_STATUS_OK role=%s %+v", role, observed)
+	case "cold-remove":
+		store := state.NewFileStore(root)
+		before, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := before.Find(link.ID); !ok {
+			t.Fatal("cold-remove requires a committed Link")
+		}
+		if _, err := runner.Run(ctx, "ip", "-json", "l2tp", "show", "tunnel"); err == nil {
+			t.Fatal("cold-remove requires actual unavailable L2TP inventory")
+		}
+		if !linux.LocalKernelFamilyInactive(ctx, runner, "l2tp_core") {
+			t.Fatal("actual kernel-family vacancy cannot be proven")
+		}
+		res, err := engine.Remove(ctx, link.ID)
+		if err != nil || !res.Removed {
+			t.Fatalf("real Linux L2TPv3 cold Remove: %+v %v", res, err)
+		}
+		after, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := after.Find(link.ID); ok {
+			t.Fatal("cold-remove left a committed Link")
+		}
+		if len(after.Links) != len(before.Links)-1 {
+			t.Fatal("cold-remove changed unrelated State")
+		}
+		t.Logf("L2TPV3_NETNS_COLD_REMOVE_OK role=%s", role)
 	case "remove":
 		res, err := engine.Remove(ctx, link.ID)
 		if err != nil || !res.Changed {

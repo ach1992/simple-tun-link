@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -45,7 +46,7 @@ func (g wireGuardRetirementGuard) VerifyUnused(ctx context.Context, id domain.Li
 	if err != nil {
 		return err
 	}
-	rows, err := g.runner.Run(ctx, "ip", "-details", "-json", "link", "show")
+	rows, err := linux.RunInventory(ctx, g.runner, "ip", "-details", "-json", "link", "show")
 	if err != nil {
 		return fmt.Errorf("cannot inspect live network interface ownership")
 	}
@@ -69,9 +70,12 @@ func (g wireGuardRetirementGuard) VerifyUnused(ctx context.Context, id domain.Li
 			return fmt.Errorf("WireGuard Link interface or STL owner alias remains live")
 		}
 	}
-	peers, err := g.runner.Run(ctx, "wg", "show", "all", "public-key")
+	peers, err := linux.RunInventory(ctx, g.runner, "wg", "show", "all", "public-key")
 	if err != nil {
-		return fmt.Errorf("cannot inspect public WireGuard identities")
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, linux.ErrInventoryDiagnostics) || len(peers.Stdout) != 0 || !linux.LocalWireGuardImplementationsInactive(ctx, g.runner) || linux.VerifyLocalInterfaceVacancy(ctx, g.runner, "ip", name, id, 0) != nil || !linux.LocalWireGuardImplementationsInactive(ctx, g.runner) {
+			return fmt.Errorf("cannot inspect public WireGuard identities or prove both implementations inactive")
+		}
+		peers.Stdout = nil
 	}
 	for _, line := range strings.Split(string(peers.Stdout), "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -92,7 +96,7 @@ func (g wireGuardRetirementGuard) VerifyUnused(ctx context.Context, id domain.Li
 	if fw {
 		return fmt.Errorf("owned firewall rule remains active")
 	}
-	return nil
+	return ctx.Err()
 }
 
 type wireGuardCredentialRetireResponse struct {

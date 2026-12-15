@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/ach1992/simple-tun-link/internal/credentials"
 	"github.com/ach1992/simple-tun-link/internal/domain"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
@@ -75,7 +76,16 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 		return err
 	}
 	if err := requirePrivateDirectory(parent); err != nil {
-		return err
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := credentials.SyncAbsentPrivateChild(h.root, filepath.Base(parent)); err != nil {
+			return err
+		}
+		if err := checkpoint("quarantine_parent_durable"); err != nil {
+			return err
+		}
+		return finishSpoofRetirement(ctx, store, link, receipt.Retired)
 	}
 	originalInfo, originalErr := os.Lstat(orig)
 	targetInfo, targetErr := os.Lstat(quarantine)
@@ -239,10 +249,14 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 	if err := checkpoint("quarantine_parent_durable"); err != nil {
 		return err
 	}
-	if receipt.Retired {
+	return finishSpoofRetirement(ctx, store, link, receipt.Retired)
+}
+
+func finishSpoofRetirement(ctx context.Context, store state.Store, link domain.Link, retired bool) error {
+	if retired {
 		return nil
 	}
-	err = store.Update(ctx, func(s *state.Snapshot) error {
+	err := store.Update(ctx, func(s *state.Snapshot) error {
 		r, ok := s.FindSpoofRemovalReceipt(link.ID)
 		if !ok || r.Link != link {
 			return errors.New("Spoof retirement authorization changed")

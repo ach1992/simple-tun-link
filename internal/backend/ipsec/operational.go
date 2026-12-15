@@ -45,10 +45,11 @@ type OperationalOptions struct {
 // only public underlay addresses or an IPsec-looking kernel interface.
 type OperationalBackend struct {
 	OperationalOptions
-	phaseJournal  func(context.Context, Profile, string, string) error
-	removeJournal func(context.Context, Profile) (RemovalCheckpoint, error)
-	advanceRemove func(context.Context, Profile, string, string) error
-	advanceDevice func(context.Context, Profile, string, string, int) error
+	phaseJournal    func(context.Context, Profile, string, string) error
+	removeJournal   func(context.Context, Profile) (RemovalCheckpoint, error)
+	advanceRemove   func(context.Context, Profile, string, string) error
+	armLegacyRemove func(context.Context, Profile, RemovalCheckpoint) error
+	advanceDevice   func(context.Context, Profile, string, string, int) error
 }
 
 // SetPhaseJournal binds an Engine-owned durable phase transition to the
@@ -60,12 +61,21 @@ func (b *OperationalBackend) SetPhaseJournal(fn func(context.Context, Profile, s
 // RemovalCheckpoint is read from durable, Engine-owned committed Link state;
 // it must never be synthesized by the backend from a matching VICI name.
 type RemovalCheckpoint struct {
-	Phase   string
-	IfIndex int
+	Phase               string
+	IfIndex             int
+	Nonce               string
+	KernelBootID        string
+	CurrentKernelBootID string
+	LegacyBootArmed     bool
 }
 
 func (b *OperationalBackend) SetRemoveJournal(load func(context.Context, Profile) (RemovalCheckpoint, error), advance func(context.Context, Profile, string, string) error) {
 	b.removeJournal, b.advanceRemove = load, advance
+}
+
+// SetRemoveLegacyBootArm binds the Engine-owned legacy recovery checkpoint.
+func (b *OperationalBackend) SetRemoveLegacyBootArm(arm func(context.Context, Profile, RemovalCheckpoint) error) {
+	b.armLegacyRemove = arm
 }
 
 // SetDeviceJournal binds ifindex evidence before the non-atomic Linux alias
@@ -178,10 +188,11 @@ func (b *OperationalBackend) DiagnosticState(ctx context.Context, l domain.Link)
 }
 
 type operationalObservation struct {
-	Profile    Profile
-	Iface      xfrmLink
-	Connection bool
-	Shared     bool
+	Profile      Profile
+	Iface        xfrmLink
+	Connection   bool
+	Shared       bool
+	DaemonAbsent bool
 }
 
 func (o operationalObservation) RemovalIfIndex() int { return o.Iface.Index }
@@ -205,6 +216,9 @@ type operationalPlan struct {
 	// protected PSK file's descriptor-verified absence; it never permits
 	// rollback-free teardown of a live or unknown owner-scoped resource.
 	CredentialAbsent bool
+	// DaemonAbsent permits only a positive, no-host-effect Remove.
+	DaemonAbsent   bool
+	RemoveRecovery bool
 }
 
 func (p operationalPlan) Empty() bool {
@@ -234,12 +248,18 @@ func (b *OperationalBackend) authorize(ctx context.Context) error {
 }
 
 func (b *OperationalBackend) Inspect(ctx context.Context, link domain.Link) (core.Observation, error) {
-	if err := b.authorize(ctx); err != nil {
-		return nil, err
-	}
 	p, err := NewProfile(link)
 	if err != nil {
 		return nil, err
+	}
+	if err := b.authorize(ctx); err != nil {
+		if !core.IsRemovalObservation(ctx, link.ID) {
+			return nil, err
+		}
+		if absentErr := b.inspectVacantDaemon(ctx, p); absentErr != nil {
+			return nil, ipsecRemoveRuntimeError(link, errors.Join(err, absentErr))
+		}
+		return operationalObservation{Profile: p, DaemonAbsent: true}, nil
 	}
 	iface, err := b.inspectDevice(ctx, p)
 	if err != nil {
@@ -269,7 +289,10 @@ func (b *OperationalBackend) Plan(ctx context.Context, req core.Request, observe
 			return nil, fmt.Errorf("IPsec reconfiguration/rekey is not supported; use a new Link")
 		}
 	}
-	p := operationalPlan{Profile: o.Profile, Claims: o.Profile.ResourceClaims()}
+	p := operationalPlan{Profile: o.Profile, Claims: o.Profile.ResourceClaims(), DaemonAbsent: o.DaemonAbsent, RemoveRecovery: req.IPsecRemoveRecovery}
+	if o.DaemonAbsent && (req.Operation != core.OperationRemove || !core.IsRemovalObservation(ctx, req.Link.ID) || o.Iface.Exists || o.Connection || o.Shared) {
+		return nil, fmt.Errorf("absent-daemon observation is not operational admission")
+	}
 	switch req.Operation {
 	case core.OperationEnsure:
 		key, err := b.Keys.Load(req.Link.ID)
@@ -363,20 +386,25 @@ func ipsecClaimsRecorded(owned []domain.ResourceClaim, p Profile) bool {
 }
 
 func (b *OperationalBackend) Validate(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) error {
-	if err := b.authorize(ctx); err != nil {
-		return err
-	}
 	o, ok := observed.(operationalObservation)
 	p, valid := candidate.(operationalPlan)
-	if !ok || !valid || p.Profile != o.Profile || p.Profile.Link != req.Link {
+	if !ok || !valid || p.Profile != o.Profile || p.Profile.Link != req.Link || p.DaemonAbsent != o.DaemonAbsent {
 		return fmt.Errorf("IPsec operation plan identity invalid")
 	}
 	fresh, err := b.Inspect(ctx, req.Link)
 	if err != nil {
 		return err
 	}
-	if current := fresh.(operationalObservation); current.Iface != o.Iface || current.Connection != o.Connection || current.Shared != o.Shared {
+	if current := fresh.(operationalObservation); current.Iface != o.Iface || current.Connection != o.Connection || current.Shared != o.Shared || current.DaemonAbsent != o.DaemonAbsent {
 		return fmt.Errorf("IPsec kernel or VICI identity changed during operation")
+	}
+	if p.DaemonAbsent {
+		if req.Operation != core.OperationRemove || req.Prior == nil || !ipsecClaimsRecorded(req.OwnedResources, o.Profile) || o.Iface.Exists || o.Connection || o.Shared {
+			return fmt.Errorf("absent-daemon Remove requires exact vacant committed owner")
+		}
+		if err := b.inspectVacantDaemon(ctx, p.Profile); err != nil {
+			return ipsecRemoveRuntimeError(req.Link, err)
+		}
 	}
 	if p.CredentialAbsent {
 		if req.Operation != core.OperationRemove || req.Prior == nil ||
@@ -416,16 +444,22 @@ func (b *OperationalBackend) Validate(ctx context.Context, req core.Request, obs
 			return stlerr.LocalUnderlayUnverified("ipsec_validate", string(req.Link.ID), string(req.Link.Backend), err)
 		}
 	}
-	if err := b.authorize(ctx); err != nil {
-		return err
+	if p.DaemonAbsent {
+		return b.inspectVacantDaemon(ctx, p.Profile)
 	}
-	return nil
+	return b.authorize(ctx)
 }
 
 func (b *OperationalBackend) Apply(ctx context.Context, req core.Request, observed core.Observation, candidate core.Plan) (core.Rollback, error) {
 	p, ok := candidate.(operationalPlan)
 	if !ok || p.Profile.Link != req.Link {
 		return nil, fmt.Errorf("invalid IPsec Apply plan")
+	}
+	if p.DaemonAbsent {
+		if req.Operation != core.OperationRemove || req.Prior == nil || !ipsecClaimsRecorded(req.OwnedResources, p.Profile) {
+			return nil, fmt.Errorf("absent-daemon plan cannot authorize IPsec effects")
+		}
+		return b.applyJournalledVacantRemove(ctx, p)
 	}
 	if err := b.authorize(ctx); err != nil {
 		return nil, err
@@ -782,4 +816,12 @@ func (b *OperationalBackend) rollbackCreation(ctx context.Context, p Profile, pr
 		}
 	}
 	return nil
+}
+
+func ipsecRemoveRuntimeError(link domain.Link, cause error) error {
+	out := stlerr.Wrap(stlerr.CodeInspect, "ipsec_remove", string(link.ID), string(link.Backend),
+		"private IPsec runtime is not admitted and complete daemon/XFRM vacancy is unverified", cause)
+	out.ReasonCode = "ipsec_remove_runtime_unverified"
+	out.NextStep = "Run stl doctor ipsec --json and inspect the private service with systemctl status simple-tun-link-ipsec.service. Verify exact local XFRM and VICI ownership; if live resources remain, restore only the original admitted service or use the existing journal-bound reconciliation. Do not start a foreign service or erase State."
+	return out
 }

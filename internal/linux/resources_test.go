@@ -236,3 +236,44 @@ func TestCollisionInventoryRetainsMASQUEAttributionWithoutGrantingNativeOwnershi
 		}
 	}
 }
+
+func TestInterfaceClaimsDoNotRequireUnrelatedInventories(t *testing.T) {
+	runner := resourceRunner{output: map[string]string{"ip -json link show": `[{"ifname":"stl0","ifalias":"stl:lnk_0123456789abcdef0123456789abcdef"}]`}}
+	inspector := CollisionInspector{Snapshotter: HostSnapshotter{Runner: runner}}
+	ctx := context.Background()
+	claim := domain.ResourceClaim{Kind: domain.ResourceInterface, Key: "stl0"}
+	result, err := inspector.Inspect(ctx, []domain.ResourceClaim{claim})
+	if err != nil || len(result) != 1 {
+		t.Fatalf("interface-only inspection: %v %v", result, err)
+	}
+	if _, err = inspector.Inspect(ctx, []domain.ResourceClaim{claim, {Kind: domain.ResourceUDPListenPort, Key: "4500"}}); err == nil {
+		t.Fatal("required socket inventory failure ignored")
+	}
+	runner.output["ip -json link show"] = "null"
+	if _, err = inspector.Inspect(ctx, []domain.ResourceClaim{claim}); err == nil {
+		t.Fatal("null interface inventory accepted")
+	}
+}
+
+func TestCollisionInspectorRejectsIncompleteNetworkInventory(t *testing.T) {
+	for _, command := range []string{"ip -json address show", "ip -json route show table all"} {
+		for _, partial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/partial=%t", command, partial), func(t *testing.T) {
+				r := resourceRunner{output: map[string]string{"ip -json link show": "[]", "ip -json address show": "[]", "ip -json route show table all": "[]"}, stderr: map[string]string{}}
+				if partial {
+					r.stderr[command] = "Dump was interrupted; PRIVATE_DIAGNOSTIC"
+				} else {
+					r.output[command] = "null"
+				}
+				inspector := CollisionInspector{Snapshotter: HostSnapshotter{Runner: r}}
+				vacant, err := inspector.Vacant(context.Background(), []domain.ResourceClaim{{Kind: domain.ResourceLinkSubnet, Key: "10.80.20.0/31"}})
+				if err == nil || vacant {
+					t.Fatal("incomplete network inventory proved vacancy")
+				}
+				if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+					t.Fatal("raw diagnostic leaked")
+				}
+			})
+		}
+	}
+}

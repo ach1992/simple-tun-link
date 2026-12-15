@@ -356,3 +356,42 @@ func TestSpoofLocalLifecyclePlansAndRollback(t *testing.T) {
 		t.Fatal("restart accepted missing claims")
 	}
 }
+
+func TestSpoofVacantRemoveNeedsNoStartPrerequisites(t *testing.T) {
+	for _, outer := range []string{"", "icmp"} {
+		t.Run(outer, func(t *testing.T) {
+			ctx := context.Background()
+			link := spoofFixture(t, outer)
+			host := &fixtureHost{}
+			b, err := New(host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims, err := expectedClaims(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := core.Request{Operation: core.OperationRemove, Link: link, Prior: &link, OwnedResources: claims}
+			obs, err := b.Inspect(ctx, link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := b.Plan(ctx, req, obs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !p.Empty() {
+				t.Fatal("vacant host requires mutation")
+			}
+			if err = b.Validate(ctx, req, obs, p); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = b.Verify(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if host.preflights != 0 || host.stops != 0 || host.starts != 0 {
+				t.Fatal("vacant removal requested helper prerequisites")
+			}
+		})
+	}
+}

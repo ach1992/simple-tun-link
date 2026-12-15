@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -72,6 +74,10 @@ func TestXFRMVacancyRejectsForeignAliasNameIDPolicyAndState(t *testing.T) {
 	}{
 		{"foreign-non-xfrm-name", "ip -details -json link show",
 			fmt.Sprintf(`[{"ifname":"%s","ifalias":"stl:lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","linkinfo":{"info_kind":"veth"}}]`, p.InterfaceName)},
+		{"renamed-owner", "ip -details -json link show", fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s","linkinfo":{"info_kind":"dummy"}}]`, p.Link.ID)},
+		{"duplicate-owner-field", "ip -details -json link show", fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s","ifalias":"unrelated"}]`, p.Link.ID)},
+		{"noncanonical-owner-field", "ip -details -json link show", fmt.Sprintf(`[{"ifname":"renamed","IFALIAS":"stl:%s"}]`, p.Link.ID)},
+		{"invalid-owner-field", "ip -details -json link show", `[{"ifname":"renamed","ifalias":null}]`},
 		{"foreign-xfrm-id", "ip -details -json link show",
 			fmt.Sprintf(`[{"ifname":"other-xfrm","linkinfo":{"info_kind":"xfrm","info_data":{"if_id":"%s"}}}]`, hexID)},
 		{"xfrm-id-decimal", "ip -details -json link show",
@@ -806,5 +812,58 @@ func TestXFRMASCIIWhitespaceLexing(t *testing.T) {
 	token := xfrmTrimASCIIWhitespace(rawNBSP)
 	if !bytes.Equal(token, []byte{'e', 't', 'h', 0xc2, 0xa0}) {
 		t.Fatalf("UTF-8 NBSP was normalized away: got %x", token)
+	}
+}
+
+func TestXFRMDefaultRunnerRejectsDiagnosticOutput(t *testing.T) {
+	p, err := NewProfile(testIPsecLink(t, domain.EncapESP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, script string
+		wantError    bool
+	}{
+		{"clean-empty", "exit 0", false},
+		{"stderr-success", "printf 'private interrupted dump' >&2; exit 0", true},
+		{"stdout-with-stderr", "printf '[]'; printf 'private interrupted dump' >&2; exit 0", true},
+		{"failed-empty", "exit 1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary := filepath.Join(t.TempDir(), "ip-fixture")
+			script := "#!/bin/sh\nif [ \"$1\" = -details ]; then printf '[]'; exit 0; fi\n" + tc.script + "\n"
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := NewXFRMVacancyInspector(binary).RequireVacant(context.Background(), p)
+			if (err != nil) != tc.wantError || (err != nil && strings.Contains(err.Error(), "private")) {
+				t.Fatalf("unexpected vacancy result: %v", err)
+			}
+		})
+	}
+}
+
+func TestXFRMVacancyRejectsOversizedEmptyAndCanceledDump(t *testing.T) {
+	p, err := NewProfile(testIPsecLink(t, domain.EncapESP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := goodXFRMFixture()
+	f.rows["ip -json xfrm policy"] = bytes.Repeat([]byte(" "), (4<<20)+1)
+	if err := (XFRMVacancyInspector{Runner: f.Run}).RequireVacant(context.Background(), p); err == nil {
+		t.Fatal("oversized whitespace accepted as vacancy")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f = goodXFRMFixture()
+	runner := func(ctx context.Context, binary string, args ...string) ([]byte, error) {
+		raw, err := f.Run(ctx, binary, args...)
+		if strings.Join(args, " ") == "-json xfrm state" {
+			cancel()
+		}
+		return raw, err
+	}
+	if err := (XFRMVacancyInspector{Runner: runner}).RequireVacant(ctx, p); err == nil {
+		t.Fatal("canceled successful dump accepted as vacancy")
 	}
 }
