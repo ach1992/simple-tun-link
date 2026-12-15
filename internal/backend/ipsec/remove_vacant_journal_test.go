@@ -138,3 +138,25 @@ func TestIPsecMissingPSKVacantJournalFullReadOnlyProgressAndResume(t *testing.T)
 		}
 	}
 }
+
+type partialXFRMInventory struct{ vacantDeviceRunner }
+
+func (r *partialXFRMInventory) RunBounded(ctx context.Context, limits CaptureLimits, bin string, args ...string) (CommandResult, error) {
+	result, err := r.vacantDeviceRunner.RunBounded(ctx, limits, bin, args...)
+	result.Stderr = []byte("Dump was interrupted; PRIVATE_DIAGNOSTIC")
+	return result, err
+}
+func TestIPsecRemoveRejectsPartialDeviceInventory(t *testing.T) {
+	profile, err := NewProfile(testIPsecLink(t, domain.EncapESP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &OperationalBackend{OperationalOptions: OperationalOptions{Admission: &admittedAbsentIPsec{}, Runner: &partialXFRMInventory{}, IPBinary: "ip"}}
+	_, err = b.inspectDevice(context.Background(), profile)
+	if err == nil {
+		t.Fatal("partial XFRM inventory accepted as complete")
+	}
+	if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+		t.Fatal("raw diagnostic leaked")
+	}
+}

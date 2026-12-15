@@ -45,6 +45,32 @@ type CaptureLimits struct {
 	Stderr int
 }
 
+// RunInventory reads an authoritative local inventory. Netlink tools can
+// exit successfully after an interrupted dump; a diagnostic on stderr then
+// prevents treating even syntactically valid stdout as a complete snapshot.
+// Do not expose raw tool diagnostics or alter mutation-command semantics.
+func RunInventory(ctx context.Context, runner Runner, name string, args ...string) (CommandResult, error) {
+	if ctx == nil || runner == nil {
+		return CommandResult{}, fmt.Errorf("inventory requires a context and runner")
+	}
+	if err := ctx.Err(); err != nil {
+		return CommandResult{}, err
+	}
+	result, err := runner.Run(ctx, name, args...)
+	// Preserve stdout as negative evidence on failure: callers with an
+	// independent vacancy witness may still need to rule out partial rows.
+	if err != nil {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if len(result.Stderr) != 0 {
+		return result, fmt.Errorf("local inventory is incomplete or contains unverified diagnostics")
+	}
+	return result, nil
+}
+
 // BoundedRunner is optional: sensitive, untrusted-command diagnostics must
 // fail closed when the configured runner cannot enforce capture bounds.
 type BoundedRunner interface {

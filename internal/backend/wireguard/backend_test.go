@@ -1001,3 +1001,69 @@ func TestWireGuardEngineRemoveAfterKernelFamilyLoss(t *testing.T) {
 		t.Fatal("attempted to delete nonexistent interface")
 	}
 }
+
+type partialWGInventory struct {
+	*fakeKernel
+	command string
+}
+
+func (r partialWGInventory) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	result, err := r.fakeKernel.Run(ctx, bin, args...)
+	if strings.Join(args, " ") == r.command && err == nil {
+		result.Stderr = []byte("Dump was interrupted; PRIVATE_DIAGNOSTIC")
+	}
+	return result, err
+}
+func TestWireGuardRemoveRejectsPartialInventory(t *testing.T) {
+	for _, field := range []string{"links", "address", "public-key"} {
+		t.Run(field, func(t *testing.T) {
+			engine, b, link, _, k, _, store := engineFixture(t)
+			cmd := "-details -json link show type wireguard"
+			if field == "address" {
+				cmd = "-json address show dev " + k.target.Name
+			}
+			if field == "public-key" {
+				cmd = "show " + k.target.Name + " public-key"
+			}
+			b.runner = partialWGInventory{fakeKernel: k, command: cmd}
+			_, err := engine.Remove(context.Background(), link.ID)
+			if err == nil {
+				t.Fatal("partial inventory permitted Remove")
+			}
+			if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+				t.Fatal("raw diagnostic leaked")
+			}
+			snapshot, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found := snapshot.Find(link.ID); !found || !k.target.Exists || k.deletedInterfaces != 0 {
+				t.Fatal("unverified inventory modified Link")
+			}
+		})
+	}
+}
+
+type filteredVacancyRunner struct {
+	*fakeKernel
+	unfiltered string
+}
+
+func (r filteredVacancyRunner) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	if strings.Join(args, " ") == "-json link show" {
+		return linux.CommandResult{Stdout: []byte(r.unfiltered)}, nil
+	}
+	return r.fakeKernel.Run(ctx, bin, args...)
+}
+func TestWireGuardRemoveVerifyRequiresUnfilteredVacancy(t *testing.T) {
+	b, l, _, k, _ := fixture(t)
+	k.target = observedLink{}
+	name, _ := InterfaceName(l.ID)
+	alias, _ := linux.OwnerTag(l.ID)
+	for _, row := range []string{`[{"ifindex":81,"ifname":"renamed-tunnel","ifalias":"` + alias + `"}]`, `[{"ifindex":81,"ifname":"` + name + `","ifalias":"` + alias + `"}]`} {
+		b.runner = filteredVacancyRunner{fakeKernel: k, unfiltered: row}
+		if _, err := b.Verify(core.WithRemovalObservation(context.Background(), l.ID), core.Request{Operation: core.OperationRemove, Link: l, Prior: &l}); err == nil {
+			t.Fatal("owned local interface was reported absent")
+		}
+	}
+}

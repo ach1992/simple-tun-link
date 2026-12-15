@@ -194,7 +194,7 @@ func (b *Backend) inspectKernelIdentity(ctx context.Context, link domain.Link) (
 	if err != nil {
 		return nil, err
 	}
-	lRes, err := b.runner.Run(ctx, b.ip, "-json", "link", "show")
+	lRes, err := linux.RunInventory(ctx, b.runner, b.ip, "-json", "link", "show")
 	if err != nil {
 		return nil, fmt.Errorf("inspect L2TPv3 link inventory: %w", err)
 	}
@@ -240,7 +240,7 @@ func (b *Backend) inspectKernelIdentity(ctx context.Context, link domain.Link) (
 // Keep tunnel/session inventory failures actionable without exposing raw
 // command output. An unavailable helper module is not a vacant L2TP core.
 func (b *Backend) inspectTunnelSessions(ctx context.Context, link domain.Link, id identity) ([]tunnel, []session, error) {
-	tRes, err := b.runner.Run(ctx, b.ip, "-json", "l2tp", "show", "tunnel")
+	tRes, err := linux.RunInventory(ctx, b.runner, b.ip, "-json", "l2tp", "show", "tunnel")
 	if err != nil {
 		if core.IsRemovalObservation(ctx, link.ID) && linux.InactiveKernelFamilyInterfaceVacant(ctx, b.runner, b.ip, id.name, link.ID, "l2tp_core") {
 			return nil, nil, nil
@@ -259,7 +259,7 @@ func (b *Backend) inspectTunnelSessions(ctx context.Context, link domain.Link, i
 			return nil, nil, fmt.Errorf("L2TPv3 tunnel inventory has invalid matching host identity")
 		}
 	}
-	sRes, err := b.runner.Run(ctx, b.ip, "-json", "l2tp", "show", "session")
+	sRes, err := linux.RunInventory(ctx, b.runner, b.ip, "-json", "l2tp", "show", "session")
 	if err != nil {
 		return nil, nil, l2tpInventoryError("session", err)
 	}
@@ -292,7 +292,7 @@ func (b *Backend) inspectKernelDetails(ctx context.Context, o observation) (core
 	id := o.id
 
 	if o.iface != nil {
-		addr, err := b.runner.Run(ctx, b.ip, "-json", "address", "show", "dev", id.name)
+		addr, err := linux.RunInventory(ctx, b.runner, b.ip, "-json", "address", "show", "dev", id.name)
 		if err != nil {
 			return nil, fmt.Errorf("inspect L2TPv3 Link IPv4 address: %w", err)
 		}
@@ -321,7 +321,7 @@ func (b *Backend) inspectKernelDetails(ctx context.Context, o observation) (core
 				o.foreignAddress = true
 			}
 		}
-		nRes, err := b.runner.Run(ctx, b.ip, "-json", "neigh", "show", "dev", id.name)
+		nRes, err := linux.RunInventory(ctx, b.runner, b.ip, "-json", "neigh", "show", "dev", id.name)
 		if err != nil {
 			return nil, fmt.Errorf("inspect L2TPv3 neighbor inventory: %w", err)
 		}

@@ -89,12 +89,12 @@ func (s HostSnapshotter) snapshot(ctx context.Context, links, network, udp bool)
 	interfaces := make(map[string]ObservedResource)
 	ownersByInterface := make(map[string]domain.LinkID)
 	if links || network {
-		linksResult, err := s.Runner.Run(ctx, ipBinary, "-json", "link", "show")
+		linksResult, err := RunInventory(ctx, s.Runner, ipBinary, "-json", "link", "show")
 		if err != nil {
 			return hostSnapshot{}, fmt.Errorf("inspect links: %w", err)
 		}
 		var linkRows []ipLinkRow
-		if raw := bytes.TrimSpace(linksResult.Stdout); len(raw) == 0 || raw[0] != '[' || len(linksResult.Stderr) != 0 || json.Unmarshal(raw, &linkRows) != nil {
+		if raw := bytes.TrimSpace(linksResult.Stdout); len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &linkRows) != nil {
 			return hostSnapshot{}, fmt.Errorf("link inventory unavailable or malformed")
 		}
 		for _, row := range linkRows {
@@ -114,13 +114,13 @@ func (s HostSnapshotter) snapshot(ctx context.Context, links, network, udp bool)
 
 	var addresses, routes []ObservedResource
 	if network {
-		addressesResult, err := s.Runner.Run(ctx, ipBinary, "-json", "address", "show")
+		addressesResult, err := RunInventory(ctx, s.Runner, ipBinary, "-json", "address", "show")
 		if err != nil {
 			return hostSnapshot{}, fmt.Errorf("inspect addresses: %w", err)
 		}
 		var addressRows []ipAddressRow
-		if err := json.Unmarshal(addressesResult.Stdout, &addressRows); err != nil {
-			return hostSnapshot{}, fmt.Errorf("parse address JSON: %w", err)
+		if err := json.Unmarshal(addressesResult.Stdout, &addressRows); err != nil || addressRows == nil {
+			return hostSnapshot{}, fmt.Errorf("address inventory unavailable or malformed")
 		}
 		for _, row := range addressRows {
 			owner := ownersByInterface[row.IfName]
@@ -137,13 +137,13 @@ func (s HostSnapshotter) snapshot(ctx context.Context, links, network, udp bool)
 			}
 		}
 
-		routesResult, err := s.Runner.Run(ctx, ipBinary, "-json", "route", "show", "table", "all")
+		routesResult, err := RunInventory(ctx, s.Runner, ipBinary, "-json", "route", "show", "table", "all")
 		if err != nil {
 			return hostSnapshot{}, fmt.Errorf("inspect routes: %w", err)
 		}
 		var routeRows []ipRouteRow
-		if err := json.Unmarshal(routesResult.Stdout, &routeRows); err != nil {
-			return hostSnapshot{}, fmt.Errorf("parse route JSON: %w", err)
+		if err := json.Unmarshal(routesResult.Stdout, &routeRows); err != nil || routeRows == nil {
+			return hostSnapshot{}, fmt.Errorf("route inventory unavailable or malformed")
 		}
 		for _, row := range routeRows {
 			dst := strings.TrimSpace(row.Destination)
@@ -182,12 +182,9 @@ func (s HostSnapshotter) snapshot(ctx context.Context, links, network, udp bool)
 	if udp {
 		// All-state UDP inventory includes connected, locally bound sockets;
 		// the listener-only -l view can falsely report an exclusive port as free.
-		ssResult, err := s.Runner.Run(ctx, ssBinary, "-H", "-u", "-a", "-n")
+		ssResult, err := RunInventory(ctx, s.Runner, ssBinary, "-H", "-u", "-a", "-n")
 		if err != nil {
 			return hostSnapshot{}, fmt.Errorf("inspect local UDP sockets: %w", err)
-		}
-		if len(ssResult.Stderr) != 0 {
-			return hostSnapshot{}, fmt.Errorf("local UDP socket inventory contains unverified diagnostics")
 		}
 		udpPorts, err = parseUDPListeners(string(ssResult.Stdout))
 		if err != nil {

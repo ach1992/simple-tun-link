@@ -254,3 +254,26 @@ func TestInterfaceClaimsDoNotRequireUnrelatedInventories(t *testing.T) {
 		t.Fatal("null interface inventory accepted")
 	}
 }
+
+func TestCollisionInspectorRejectsIncompleteNetworkInventory(t *testing.T) {
+	for _, command := range []string{"ip -json address show", "ip -json route show table all"} {
+		for _, partial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/partial=%t", command, partial), func(t *testing.T) {
+				r := resourceRunner{output: map[string]string{"ip -json link show": "[]", "ip -json address show": "[]", "ip -json route show table all": "[]"}, stderr: map[string]string{}}
+				if partial {
+					r.stderr[command] = "Dump was interrupted; PRIVATE_DIAGNOSTIC"
+				} else {
+					r.output[command] = "null"
+				}
+				inspector := CollisionInspector{Snapshotter: HostSnapshotter{Runner: r}}
+				vacant, err := inspector.Vacant(context.Background(), []domain.ResourceClaim{{Kind: domain.ResourceLinkSubnet, Key: "10.80.20.0/31"}})
+				if err == nil || vacant {
+					t.Fatal("incomplete network inventory proved vacancy")
+				}
+				if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+					t.Fatal("raw diagnostic leaked")
+				}
+			})
+		}
+	}
+}

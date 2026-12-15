@@ -182,7 +182,7 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 		if links[i].Name != name {
 			continue
 		}
-		addrResult, err := b.runner.Run(ctx, b.ipBinary, "-json", "address", "show", "dev", name)
+		addrResult, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-json", "address", "show", "dev", name)
 		if err != nil {
 			return nil, fmt.Errorf("inspect IPIP Link Addresses: %w", err)
 		}
@@ -202,7 +202,7 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 // does not establish a trustworthy inventory (unloaded ipip has returned [{}]).
 // No failed observation is ever converted into a safe empty inventory.
 func (b *Backend) readIPIPLinks(ctx context.Context) ([]observedLink, error) {
-	result, err := b.runner.Run(ctx, b.ipBinary, "-details", "-json", "link", "show", "type", "ipip")
+	result, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-details", "-json", "link", "show", "type", "ipip")
 	if err == nil {
 		var links []observedLink
 		links, err = parseIPIPLinks(result.Stdout)
@@ -410,6 +410,11 @@ func (b *Backend) Validate(ctx context.Context, req core.Request, observed core.
 				return err
 			}
 		}
+		if !obs.Target.Exists {
+			if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, p.name, req.Link.ID, 0); err != nil {
+				return err
+			}
+		}
 		return b.rejectForeignInterfaceReplacement(ctx, req.Link.ID, p.name)
 	}
 
@@ -509,6 +514,10 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 			}
 		}
 	case core.OperationRemove:
+		name, _ := InterfaceName(req.Link.ID)
+		if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, req.Link.ID, 0); err != nil {
+			return nil, err
+		}
 		if obs.Target.Exists && obs.Target.Owner == req.Link.ID {
 			return nil, fmt.Errorf("owned IPIP interface still exists")
 		}

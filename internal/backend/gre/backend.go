@@ -162,7 +162,7 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 	if err != nil {
 		return nil, err
 	}
-	result, err := b.runner.Run(ctx, b.ipBinary, "-details", "-json", "link", "show", "type", "gre")
+	result, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-details", "-json", "link", "show", "type", "gre")
 	var links []observedLink
 	if err == nil {
 		links, err = parseGRELinks(result.Stdout)
@@ -190,7 +190,7 @@ func (b *Backend) Inspect(ctx context.Context, link domain.Link) (core.Observati
 		if links[i].Name != name {
 			continue
 		}
-		addrResult, err := b.runner.Run(ctx, b.ipBinary, "-json", "address", "show", "dev", name)
+		addrResult, err := linux.RunInventory(ctx, b.runner, b.ipBinary, "-json", "address", "show", "dev", name)
 		if err != nil {
 			return nil, fmt.Errorf("inspect GRE Link Addresses: %w", err)
 		}
@@ -434,6 +434,11 @@ func (b *Backend) validate(ctx context.Context, req core.Request, observed core.
 				return err
 			}
 		}
+		if !obs.Target.Exists {
+			if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, p.name, req.Link.ID, 0); err != nil {
+				return err
+			}
+		}
 		return b.rejectForeignInterfaceReplacement(ctx, req.Link.ID, p.name)
 	}
 
@@ -528,6 +533,10 @@ func (b *Backend) Verify(ctx context.Context, req core.Request) (core.Observatio
 			}
 		}
 	case core.OperationRemove:
+		name, _ := InterfaceName(req.Link.ID)
+		if err := linux.VerifyLocalInterfaceVacancy(ctx, b.runner, b.ipBinary, name, req.Link.ID, 0); err != nil {
+			return nil, err
+		}
 		if obs.Target.Exists && obs.Target.Owner == req.Link.ID {
 			return nil, fmt.Errorf("owned GRE interface still exists")
 		}

@@ -15,6 +15,7 @@ import (
 type moduleFailureRunner struct {
 	fakeRunner
 	failureCommand string
+	partial        bool
 	calls          []string
 }
 
@@ -22,6 +23,9 @@ func (r *moduleFailureRunner) Run(ctx context.Context, command string, args ...s
 	commandLine := strings.Join(args, " ")
 	r.calls = append(r.calls, commandLine)
 	if commandLine == r.failureCommand {
+		if r.partial {
+			return linux.CommandResult{Stdout: []byte("[]"), Stderr: []byte("Dump was interrupted; PRIVATE_DIAGNOSTIC")}, nil
+		}
 		return linux.CommandResult{Stderr: []byte("PSK=MUST_NEVER_LEAK")}, errors.New("failed to inspect kernel inventory")
 	}
 	return r.fakeRunner.Run(ctx, command, args...)
@@ -179,5 +183,55 @@ func TestIPIPRemoveVacantKernelFamilies(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestIPIPRemovalRejectsPartialInventory(t *testing.T) {
+	for _, cmd := range []string{"-details -json link show type ipip", "-json fou show"} {
+		t.Run(cmd, func(t *testing.T) {
+			link := testLink()
+			link.Encapsulation = domain.EncapFOU
+			link.IPIP.UDPPort = 55072
+			runner := &moduleFailureRunner{fakeRunner: fakeRunner{link: link}, failureCommand: cmd, partial: true}
+			b, err := New(Options{Runner: runner, Routes: fakeRoute{linux.Route{Peer: link.Underlay.Peer, Source: link.Underlay.Local, Device: "eth0"}}, Firewall: &fakeFirewall{}, Collisions: fakeCollisions{}, ModuleProbe: func(context.Context, string) bool { return false }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = b.Inspect(core.WithRemovalObservation(context.Background(), link.ID), link)
+			if err == nil {
+				t.Fatal("partial kernel inventory accepted as complete")
+			}
+			if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+				t.Fatal("raw inventory diagnostic leaked")
+			}
+		})
+	}
+}
+
+// An empty type-filtered dump does not prove the name/owner is absent.
+type filteredVacancyRunner struct {
+	*fakeRunner
+	unfiltered string
+}
+
+func (r filteredVacancyRunner) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	if strings.Join(args, " ") == "-json link show" {
+		return linux.CommandResult{Stdout: []byte(r.unfiltered)}, nil
+	}
+	return r.fakeRunner.Run(ctx, bin, args...)
+}
+func TestIPIPRemoveVerifyRequiresUnfilteredVacancy(t *testing.T) {
+	l := testLink()
+	name, _ := InterfaceName(l.ID)
+	alias, _ := linux.OwnerTag(l.ID)
+	for _, row := range []string{`[{"ifindex":81,"ifname":"renamed-tunnel","ifalias":"` + alias + `"}]`, `[{"ifindex":81,"ifname":"` + name + `","ifalias":"` + alias + `"}]`} {
+		k := &fakeRunner{link: l, name: name}
+		b := newTestBackend(t, k, &fakeFirewall{}, fakeCollisions{})
+		b.runner = filteredVacancyRunner{fakeRunner: k, unfiltered: row}
+		ctx := core.WithRemovalObservation(context.Background(), l.ID)
+		req := core.Request{Operation: core.OperationRemove, Link: l, Prior: &l}
+		if _, err := b.Verify(ctx, req); err == nil {
+			t.Fatal("owned local interface was reported absent")
+		}
 	}
 }

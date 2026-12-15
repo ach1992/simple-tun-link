@@ -681,3 +681,33 @@ func TestL2TPv3NullInventoryRejected(t *testing.T) {
 		t.Fatal("null inventory accepted")
 	}
 }
+
+type partialL2TPInventory struct {
+	*fakeKernel
+	command string
+}
+
+func (r partialL2TPInventory) Run(ctx context.Context, bin string, args ...string) (linux.CommandResult, error) {
+	result, err := r.fakeKernel.Run(ctx, bin, args...)
+	if strings.Join(args, " ") == r.command && err == nil {
+		result.Stderr = []byte("Dump was interrupted; PRIVATE_DIAGNOSTIC")
+	}
+	return result, err
+}
+func TestL2TPRemovalRejectsPartialInventory(t *testing.T) {
+	for _, cmd := range []string{"-json l2tp show tunnel", "-json l2tp show session", "-json link show"} {
+		t.Run(cmd, func(t *testing.T) {
+			l := testLink()
+			k := newFakeKernel(t, l)
+			b := testBackend(t, l, k, &fakeFirewall{}, fakeCollisions{})
+			b.runner = partialL2TPInventory{fakeKernel: k, command: cmd}
+			_, err := b.Inspect(core.WithRemovalObservation(context.Background(), l.ID), l)
+			if err == nil {
+				t.Fatal("partial L2TP inventory accepted as complete")
+			}
+			if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+				t.Fatal("raw inventory diagnostic leaked")
+			}
+		})
+	}
+}

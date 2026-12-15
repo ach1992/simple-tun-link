@@ -21,7 +21,7 @@ func VerifyLocalInterfaceVacancy(ctx context.Context, runner Runner, ipBinary, n
 	if ctx == nil || ctx.Err() != nil || runner == nil || name == "" || index < 0 {
 		return fmt.Errorf("invalid local interface vacancy query")
 	}
-	result, err := runner.Run(ctx, ipBinary, "-json", "link", "show")
+	result, err := RunInventory(ctx, runner, ipBinary, "-json", "link", "show")
 	if err != nil {
 		return fmt.Errorf("inspect unfiltered local interface inventory: %w", err)
 	}
@@ -31,7 +31,7 @@ func VerifyLocalInterfaceVacancy(ctx context.Context, runner Runner, ipBinary, n
 		Alias string `json:"ifalias"`
 	}
 	raw := bytes.TrimSpace(result.Stdout)
-	if ctx.Err() != nil || len(result.Stderr) != 0 || len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &rows) != nil {
+	if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &rows) != nil {
 		return fmt.Errorf("invalid local interface inventory")
 	}
 	seenIndex := make(map[int]bool)

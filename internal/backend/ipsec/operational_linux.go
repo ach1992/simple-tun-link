@@ -35,10 +35,11 @@ func (b *OperationalBackend) inspectDevice(ctx context.Context, p Profile) (xfrm
 	result, err := b.Runner.RunBounded(ctx,
 		CaptureLimits{Stdout: 256 << 10, Stderr: 1024},
 		b.IPBinary, "-details", "-json", "link", "show")
-	if err != nil {
-		return xfrmLink{}, fmt.Errorf("IPsec interface inventory failed")
-	}
 	defer clear(result.Stdout)
+	defer clear(result.Stderr)
+	if err != nil || ctx.Err() != nil || len(result.Stderr) != 0 {
+		return xfrmLink{}, fmt.Errorf("IPsec interface inventory failed or incomplete")
+	}
 	var entries []json.RawMessage
 	if len(result.Stdout) == 0 || len(result.Stdout) > 256<<10 ||
 		json.Unmarshal(result.Stdout, &entries) != nil || entries == nil {
@@ -99,10 +100,11 @@ func (b *OperationalBackend) inspectDevice(ctx context.Context, p Profile) (xfrm
 	addressResult, err := b.Runner.RunBounded(ctx,
 		CaptureLimits{Stdout: 32 << 10, Stderr: 1024},
 		b.IPBinary, "-json", "address", "show", "dev", p.InterfaceName)
-	if err != nil {
+	defer clear(addressResult.Stdout)
+	defer clear(addressResult.Stderr)
+	if err != nil || ctx.Err() != nil || len(addressResult.Stderr) != 0 {
 		return xfrmLink{}, fmt.Errorf("cannot verify exact IPsec Link Address")
 	}
-	defer clear(addressResult.Stdout)
 	var records []struct {
 		Index    int    `json:"ifindex"`
 		Name     string `json:"ifname"`

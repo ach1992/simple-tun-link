@@ -121,3 +121,24 @@ func TestParentBoundExecRunnerDirectChildEvidence(t *testing.T) {
 		t.Fatalf("deadline left direct child unverified: %+v %v", r.Execution, err)
 	}
 }
+
+func TestRunInventoryPreservesNegativeEvidenceAndDoesNotExposeDiagnostics(t *testing.T) {
+	runner := ExecRunner{Timeout: time.Second}
+	result, err := RunInventory(context.Background(), runner, "/bin/sh", "-c", "printf '[{}]'; printf PRIVATE_DIAGNOSTIC >&2")
+	if err == nil || string(result.Stdout) != "[{}]" || strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+		t.Fatalf("diagnostic-bearing dump was not safely rejected: %v", err)
+	}
+	result, err = RunInventory(context.Background(), runner, "/bin/sh", "-c", "printf '[{}]'; exit 3")
+	if err == nil || string(result.Stdout) != "[{}]" {
+		t.Fatal("negative evidence lost on command error")
+	}
+	result, err = RunInventory(context.Background(), runner, "/bin/echo", "[]")
+	if err != nil || strings.TrimSpace(string(result.Stdout)) != "[]" {
+		t.Fatal("clean empty inventory was not accepted")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := RunInventory(ctx, runner, "/bin/true"); !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled inventory was not rejected")
+	}
+}
