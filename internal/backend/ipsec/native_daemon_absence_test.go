@@ -177,3 +177,96 @@ func TestIPsecAbsentDaemonJournalledRemove(t *testing.T) {
 		}
 	}
 }
+
+func TestIPsecEarlyRemoveJournalGenerationRecovery(t *testing.T) {
+	const oldBoot = "11111111-2222-4333-8444-555555555555"
+	const newBoot = "22222222-3333-4444-8555-666666666666"
+	for _, encap := range []domain.Encapsulation{domain.EncapESP, domain.EncapNATT} {
+		for _, phase := range state.IPsecRemovePhases[:len(state.IPsecRemovePhases)-2] {
+			for _, scenario := range []string{"same-boot", "new-boot", "unknown-boot", "new-boot-orphan-SA", "new-boot-owner-alias", "legacy-arm-and-reboot", "legacy-same-boot"} {
+				t.Run(string(encap)+"/"+phase+"/"+scenario, func(t *testing.T) {
+					link := testIPsecLink(t, encap)
+					profile, err := NewProfile(link)
+					if err != nil {
+						t.Fatal(err)
+					}
+					root := t.TempDir()
+					if err := os.Chmod(root, 0700); err != nil {
+						t.Fatal(err)
+					}
+					keys, err := NewPSKStore(root)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := keys.PutNew(link.ID, []byte("0123456789abcdef0123456789abcdef")); err != nil {
+						t.Fatal(err)
+					}
+					a := &stoppedDaemonWitness{absent: true}
+					x := goodXFRMFixture()
+					r := &vacantDeviceRunner{}
+					b := &OperationalBackend{OperationalOptions: OperationalOptions{Admission: a, Keys: keys, Runner: r, XFRM: XFRMVacancyInspector{Runner: x.Run}, IPBinary: "ip"}}
+					checkpoint := RemovalCheckpoint{Phase: phase, IfIndex: 42, Nonce: strings.Repeat("a", 32), KernelBootID: oldBoot, CurrentKernelBootID: newBoot}
+					switch scenario {
+					case "same-boot":
+						checkpoint.CurrentKernelBootID = oldBoot
+					case "unknown-boot":
+						checkpoint.CurrentKernelBootID = ""
+					case "new-boot-orphan-SA":
+						x.rows["ip -json xfrm state"] = []byte(fmt.Sprintf(`[{"if_id":%d}]`, profile.InterfaceID))
+					case "new-boot-owner-alias":
+						x.rows["ip -details -json link show"] = []byte(fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s"}]`, link.ID))
+					case "legacy-arm-and-reboot":
+						checkpoint.KernelBootID = ""
+					case "legacy-same-boot":
+						checkpoint.LegacyBootArmed = true
+						checkpoint.CurrentKernelBootID = oldBoot
+					}
+					writes, arms := 0, 0
+					b.SetRemoveJournal(func(context.Context, Profile) (RemovalCheckpoint, error) { return checkpoint, nil },
+						func(_ context.Context, _ Profile, from, to string) error {
+							if checkpoint.Phase != from || !state.IPsecRemoveNextPhase(from, to) {
+								t.Fatal("invalid phase transition")
+							}
+							checkpoint.Phase = to
+							writes++
+							return nil
+						})
+					b.SetRemoveLegacyBootArm(func(_ context.Context, _ Profile, expected RemovalCheckpoint) error {
+						if expected != checkpoint || checkpoint.KernelBootID != "" {
+							t.Fatal("invalid legacy arm")
+						}
+						checkpoint.KernelBootID = checkpoint.CurrentKernelBootID
+						checkpoint.LegacyBootArmed = true
+						arms++
+						return nil
+					})
+					ctx := core.WithRemovalObservation(context.Background(), link.ID)
+					plan := operationalPlan{Profile: profile, Remove: true, DaemonAbsent: true, RemoveRecovery: true}
+					_, err = b.applyJournalledVacantRemove(ctx, plan)
+					if scenario == "legacy-arm-and-reboot" {
+						if err == nil || arms != 1 || writes != 0 || checkpoint.Phase != phase {
+							t.Fatal("legacy arm advanced host journal")
+						}
+						_, err = b.applyJournalledVacantRemove(ctx, plan)
+						if err == nil || arms != 1 || writes != 0 {
+							t.Fatal("same-boot retry re-armed or completed")
+						}
+						checkpoint.CurrentKernelBootID = oldBoot
+						_, err = b.applyJournalledVacantRemove(ctx, plan)
+					}
+					success := scenario == "new-boot" || scenario == "legacy-arm-and-reboot"
+					if success {
+						if err != nil || checkpoint.Phase != state.IPsecRemoveDeviceAbsent {
+							t.Fatalf("verified extinction could not finish: %v", err)
+						}
+					} else if err == nil || checkpoint.Phase != phase || writes != 0 || arms != 0 {
+						t.Fatalf("unverified generation advanced: %v", err)
+					}
+					if len(r.calls) != 0 {
+						t.Fatal("no-effect recovery invoked kernel mutation")
+					}
+				})
+			}
+		}
+	}
+}

@@ -3,6 +3,7 @@ package ipsec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,5 +159,91 @@ func TestIPsecRemoveRejectsPartialDeviceInventory(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
 		t.Fatal("raw diagnostic leaked")
+	}
+}
+
+type aliasInventoryRunner struct{ raw []byte }
+
+func (r aliasInventoryRunner) RunBounded(context.Context, CaptureLimits, string, ...string) (CommandResult, error) {
+	return CommandResult{Stdout: append([]byte(nil), r.raw...)}, nil
+}
+func TestIPsecOperationalInspectionRejectsRenamedOwner(t *testing.T) {
+	p, err := NewProfile(testIPsecLink(t, domain.EncapESP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s","linkinfo":{"info_kind":"dummy"}}]`, p.Link.ID),
+		fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s","ifalias":"other"}]`, p.Link.ID),
+		fmt.Sprintf(`[{"ifname":"renamed","IFALIAS":"stl:%s"}]`, p.Link.ID),
+	} {
+		b := &OperationalBackend{OperationalOptions: OperationalOptions{Admission: &admittedAbsentIPsec{}, Runner: aliasInventoryRunner{raw: []byte(raw)}, IPBinary: "ip"}}
+		if _, err := b.inspectDevice(context.Background(), p); err == nil {
+			t.Fatal("unverified renamed owner accepted")
+		}
+	}
+}
+
+func TestIPsecLiveDaemonVacantRecoveryGeneration(t *testing.T) {
+	const oldBoot = "11111111-2222-4333-8444-555555555555"
+	const newBoot = "22222222-3333-4444-8555-666666666666"
+	for _, scenario := range []string{"early-old", "early-current", "early-unknown", "early-foreign-vici", "late-unknown"} {
+		t.Run(scenario, func(t *testing.T) {
+			link := testIPsecLink(t, domain.EncapESP)
+			p, err := NewProfile(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			keys, err := NewPSKStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = keys.PutNew(link.ID, []byte("0123456789abcdef0123456789abcdef")); err != nil {
+				t.Fatal(err)
+			}
+			x := goodXFRMFixture()
+			r := &vacantDeviceRunner{}
+			b := &OperationalBackend{OperationalOptions: OperationalOptions{Admission: &admittedAbsentIPsec{}, Runner: r, Keys: keys, XFRM: XFRMVacancyInspector{Runner: x.Run}, IPBinary: "ip"}}
+			checkpoint := RemovalCheckpoint{Phase: state.IPsecRemovePrepared, IfIndex: 42, KernelBootID: oldBoot, CurrentKernelBootID: newBoot}
+			switch scenario {
+			case "early-current":
+				checkpoint.CurrentKernelBootID = oldBoot
+			case "early-unknown":
+				checkpoint.CurrentKernelBootID = ""
+			case "late-unknown":
+				checkpoint.CurrentKernelBootID = ""
+				checkpoint.Phase = state.IPsecRemoveIssuingDevice
+			}
+			initial := checkpoint.Phase
+			b.SetRemoveJournal(func(context.Context, Profile) (RemovalCheckpoint, error) { return checkpoint, nil }, func(_ context.Context, _ Profile, from, to string) error {
+				if checkpoint.Phase != from || !state.IPsecRemoveNextPhase(from, to) {
+					t.Fatal("invalid transition")
+				}
+				checkpoint.Phase = to
+				return nil
+			})
+			inspect := func(context.Context, Profile) (Snapshot, error) {
+				return Snapshot{ConnectionNamePresent: scenario == "early-foreign-vici"}, nil
+			}
+			plan := operationalPlan{Profile: p, Claims: p.ResourceClaims(), Remove: true, RemoveRecovery: true}
+			_, err = b.runJournalledVacantRemove(context.Background(), plan, inspect)
+			success := scenario == "early-old" || scenario == "late-unknown"
+			if success {
+				if err != nil || checkpoint.Phase != state.IPsecRemoveDeviceAbsent {
+					t.Fatalf("read-only recovery failed: %v", err)
+				}
+			} else if err == nil || checkpoint.Phase != initial {
+				t.Fatal("uncertain generation advanced")
+			}
+			for _, call := range r.calls {
+				if call != "ip -details -json link show" {
+					t.Fatal("unexpected mutation")
+				}
+			}
+		})
 	}
 }

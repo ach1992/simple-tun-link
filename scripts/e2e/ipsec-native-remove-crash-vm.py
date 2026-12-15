@@ -47,6 +47,8 @@ def sync_count(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("link_id")
+    parser.add_argument("--phase", choices=("prepared", "issuing-terminate",
+                        "issuing-unload-connection", "device-absent"), default="device-absent")
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--binary-sha256", required=True)
     args = parser.parse_args()
@@ -61,6 +63,7 @@ def main():
     require(hashlib.sha256(STL.read_bytes()).hexdigest() == args.binary_sha256 and
             run_json("version", "--json")["commit"] == args.source_sha,
             "installed CLI does not match expected build")
+    boot = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     before = snapshot()
     records = [r for r in before["links"] if r["desired"]["id"] == args.link_id]
     require(len(records) == 1 and records[0]["desired"]["backend"] == "ipsec",
@@ -113,20 +116,25 @@ def main():
                     now = snapshot()
                     journals = [j for j in now.get("ipsec_remove_operations", [])
                                 if j["intent"]["id"] == args.link_id]
-                    if (len(journals) == 1 and journals[0]["phase"] == "device-absent"
+                    if (len(journals) == 1 and journals[0]["phase"] == args.phase
                             and journals[0]["if_index"] == index):
                         count = sync_count(directory)
                         if baseline is None:
                             baseline = count
                         elif count > baseline:
                             require(pidfd is not None, "exact installed tracee unavailable")
-                            require(not iface.exists(), "original interface still present")
+                            require(iface.exists() == (args.phase != "device-absent"),
+                                    "unexpected original interface presence")
+                            if iface.exists():
+                                require(int((iface / "ifindex").read_text()) == index and
+                                        (iface / "ifalias").read_text().strip() == "stl:" + args.link_id,
+                                        "original interface identity changed")
                             require(now["links"] == before["links"], "committed Link changed too early")
                             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                             break
                     time.sleep(0.01)
                 else:
-                    raise RuntimeError("no exact durable device-absent crash boundary observed")
+                    raise RuntimeError("no exact durable selected crash boundary observed")
                 rc = tracer.wait(timeout=15)
                 require(rc in (-signal.SIGKILL, 128 + signal.SIGKILL),
                         f"expected SIGKILL status, got {rc}")
@@ -143,10 +151,16 @@ def main():
                         "unexpected premature receipt")
                 journals = [j for j in after.get("ipsec_remove_operations", [])
                             if j["intent"]["id"] == args.link_id]
-                require(len(journals) == 1 and journals[0]["phase"] == "device-absent"
-                        and journals[0]["if_index"] == index and not iface.exists(),
-                        "durable original device-absent recovery proof missing")
-                print(f"NATIVE_IPSEC_REMOVE_CRASH_DURABLE_DEVICE_ABSENT=PASS ifindex={index} signal=SIGKILL tracer_status={rc}")
+                require(len(journals) == 1 and journals[0]["phase"] == args.phase
+                        and journals[0]["if_index"] == index
+                        and iface.exists() == (args.phase != "device-absent"),
+                        "durable selected recovery proof missing")
+                if args.phase != "device-absent":
+                    require(journals[0].get("kernel_boot_id") == boot and
+                            journals[0].get("kernel_boot_source") == "linux-initial-pid-unshadowed-procfs-v1",
+                            "trusted journal generation missing")
+                label = "NATIVE_IPSEC_REMOVE_CRASH_DURABLE_DEVICE_ABSENT" if args.phase == "device-absent" else "NATIVE_IPSEC_REMOVE_CRASH_DURABLE"
+                print(f"{label}=PASS phase={args.phase} ifindex={index} signal=SIGKILL tracer_status={rc}")
             finally:
                 if tracer.poll() is None:
                     # Only this newly created isolated tracer process group.

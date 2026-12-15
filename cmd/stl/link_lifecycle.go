@@ -366,14 +366,23 @@ func executeLinkMutationWithActivation(operation string, desired domain.Link, id
 	}
 
 	if operation == "link_remove" {
-		if protectedRemovalErr == nil {
+		ipsecHandled, ipsecCleanupErr := retireIPsecProtectedHandoff(options, id, protectedRemoval)
+		if ipsecHandled {
+			protectedRemovalErr = ipsecCleanupErr
+		} else if ipsecCleanupErr != nil {
+			protectedRemovalErr = ipsecCleanupErr
+		} else if protectedRemovalErr == nil {
 			protectedRemovalErr = protectedRemoval.retireAfterRemove(options)
 		}
 		if protectedRemovalErr != nil {
+			var guidance error
+			if ipsecHandled {
+				guidance = ipsecHandoffCleanupFailure(id)
+			}
 			return lifecycleFailureWithEvidence(stdout, stderr, jsonOutput, stlerr.CodeState, operation, &result,
 				"Link was removed, but its original protected receiver Setup Link cleanup is incomplete; do not repeat Remove",
 				&stlerr.OperationEvidence{Stage: "protected_handoff_cleanup", HostMutation: "attempted",
-					DesiredState: "committed", Rollback: "not_required"}, nil)
+					DesiredState: "committed", Rollback: "not_required"}, guidance)
 		}
 	}
 	if jsonOutput {
@@ -719,7 +728,7 @@ func lifecycleFailureWithEvidence(stdout, stderr io.Writer, jsonOutput bool, cod
 				safe.NextStep = observedPublic.NextStep
 			}
 		case "wss_activation_recovery_required", "ipsec_paused_reapply_recovery_required", "ipsec_reapply_owner_verification_required",
-			"ipsec_xfrm_recovery_required", "ipsec_remove_recovery_required":
+			"ipsec_xfrm_recovery_required", "ipsec_remove_recovery_required", "ipsec_remove_generation_unverified", "ipsec_handoff_cleanup_incomplete":
 			safe.ReasonCode = observedPublic.ReasonCode
 			safe.NextStep = observedPublic.NextStep
 			if evidence != nil && evidence.DesiredState == "visible_unconfirmed" {

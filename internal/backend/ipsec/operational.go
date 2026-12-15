@@ -45,10 +45,11 @@ type OperationalOptions struct {
 // only public underlay addresses or an IPsec-looking kernel interface.
 type OperationalBackend struct {
 	OperationalOptions
-	phaseJournal  func(context.Context, Profile, string, string) error
-	removeJournal func(context.Context, Profile) (RemovalCheckpoint, error)
-	advanceRemove func(context.Context, Profile, string, string) error
-	advanceDevice func(context.Context, Profile, string, string, int) error
+	phaseJournal    func(context.Context, Profile, string, string) error
+	removeJournal   func(context.Context, Profile) (RemovalCheckpoint, error)
+	advanceRemove   func(context.Context, Profile, string, string) error
+	armLegacyRemove func(context.Context, Profile, RemovalCheckpoint) error
+	advanceDevice   func(context.Context, Profile, string, string, int) error
 }
 
 // SetPhaseJournal binds an Engine-owned durable phase transition to the
@@ -60,12 +61,21 @@ func (b *OperationalBackend) SetPhaseJournal(fn func(context.Context, Profile, s
 // RemovalCheckpoint is read from durable, Engine-owned committed Link state;
 // it must never be synthesized by the backend from a matching VICI name.
 type RemovalCheckpoint struct {
-	Phase   string
-	IfIndex int
+	Phase               string
+	IfIndex             int
+	Nonce               string
+	KernelBootID        string
+	CurrentKernelBootID string
+	LegacyBootArmed     bool
 }
 
 func (b *OperationalBackend) SetRemoveJournal(load func(context.Context, Profile) (RemovalCheckpoint, error), advance func(context.Context, Profile, string, string) error) {
 	b.removeJournal, b.advanceRemove = load, advance
+}
+
+// SetRemoveLegacyBootArm binds the Engine-owned legacy recovery checkpoint.
+func (b *OperationalBackend) SetRemoveLegacyBootArm(arm func(context.Context, Profile, RemovalCheckpoint) error) {
+	b.armLegacyRemove = arm
 }
 
 // SetDeviceJournal binds ifindex evidence before the non-atomic Linux alias
@@ -207,7 +217,8 @@ type operationalPlan struct {
 	// rollback-free teardown of a live or unknown owner-scoped resource.
 	CredentialAbsent bool
 	// DaemonAbsent permits only a positive, no-host-effect Remove.
-	DaemonAbsent bool
+	DaemonAbsent   bool
+	RemoveRecovery bool
 }
 
 func (p operationalPlan) Empty() bool {
@@ -278,7 +289,7 @@ func (b *OperationalBackend) Plan(ctx context.Context, req core.Request, observe
 			return nil, fmt.Errorf("IPsec reconfiguration/rekey is not supported; use a new Link")
 		}
 	}
-	p := operationalPlan{Profile: o.Profile, Claims: o.Profile.ResourceClaims(), DaemonAbsent: o.DaemonAbsent}
+	p := operationalPlan{Profile: o.Profile, Claims: o.Profile.ResourceClaims(), DaemonAbsent: o.DaemonAbsent, RemoveRecovery: req.IPsecRemoveRecovery}
 	if o.DaemonAbsent && (req.Operation != core.OperationRemove || !core.IsRemovalObservation(ctx, req.Link.ID) || o.Iface.Exists || o.Connection || o.Shared) {
 		return nil, fmt.Errorf("absent-daemon observation is not operational admission")
 	}

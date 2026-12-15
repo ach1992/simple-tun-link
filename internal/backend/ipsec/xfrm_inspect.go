@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/ach1992/simple-tun-link/internal/domain"
 )
 
 // XFRMRunner uses an internal, secret-safe output seam rather than importing
@@ -113,15 +115,19 @@ func xfrmLinkInventoryVacant(raw []byte, p Profile) error {
 	if parseErr != nil || entries == nil {
 		return fmt.Errorf("invalid XFRM host link inventory")
 	}
+	owner, err := domain.OwnerTag(p.Link.ID)
+	if err != nil {
+		return fmt.Errorf("invalid XFRM owner identity")
+	}
 	seen := make(map[string]bool, len(entries))
 	for _, entry := range entries {
-		name, xfrmID, isXFRM, err := xfrmLinkIdentity(entry)
+		name, alias, xfrmID, isXFRM, err := xfrmLinkIdentity(entry)
 		if err != nil || name == "" || seen[name] {
 			return fmt.Errorf("ambiguous host interface inventory")
 		}
 		seen[name] = true
-		if name == p.InterfaceName {
-			return fmt.Errorf("IPsec interface name already occupied")
+		if name == p.InterfaceName || alias == owner {
+			return fmt.Errorf("IPsec interface name or owner alias already occupied")
 		}
 		if isXFRM && xfrmID == p.InterfaceID {
 			return fmt.Errorf("IPsec XFRM interface ID already occupied")
@@ -134,64 +140,69 @@ func xfrmLinkInventoryVacant(raw []byte, p Profile) error {
 // verified identity. An ordinary physical link can legitimately lack
 // linkinfo, and a bridge slave can have only info_slave_kind/info_slave_data;
 // neither form needs an XFRM if_id.
-func xfrmLinkIdentity(raw []byte) (name string, ifID uint32, xfrm bool, err error) {
-	link, err := xfrmUniqueJSONObject(raw, "ifname", "linkinfo")
+func xfrmLinkIdentity(raw []byte) (name, alias string, ifID uint32, xfrm bool, err error) {
+	link, err := xfrmUniqueJSONObject(raw, "ifname", "ifalias", "linkinfo")
 	if err != nil {
-		return "", 0, false, fmt.Errorf("ambiguous XFRM link record")
+		return "", "", 0, false, fmt.Errorf("ambiguous XFRM link record")
 	}
 	defer clearXFRMJSONObject(link)
 	if err := json.Unmarshal(link["ifname"], &name); err != nil || name == "" {
-		return "", 0, false, fmt.Errorf("missing XFRM interface name")
+		return "", "", 0, false, fmt.Errorf("missing XFRM interface name")
+	}
+	if field, present := link["ifalias"]; present {
+		if len(field) == 0 || field[0] != '"' || json.Unmarshal(field, &alias) != nil {
+			return "", "", 0, false, fmt.Errorf("invalid XFRM interface owner alias")
+		}
 	}
 	rawInfo, present := link["linkinfo"]
 	if !present {
-		return name, 0, false, nil
+		return name, alias, 0, false, nil
 	}
 	info, err := xfrmUniqueJSONObject(rawInfo, "info_kind", "info_data")
 	if err != nil {
-		return "", 0, false, fmt.Errorf("ambiguous XFRM linkinfo")
+		return "", "", 0, false, fmt.Errorf("ambiguous XFRM linkinfo")
 	}
 	defer clearXFRMJSONObject(info)
 	rawKind, kindPresent := info["info_kind"]
 	rawData, dataPresent := info["info_data"]
 	if !kindPresent {
 		if dataPresent {
-			return "", 0, false, fmt.Errorf("XFRM link data without link kind")
+			return "", "", 0, false, fmt.Errorf("XFRM link data without link kind")
 		}
-		return name, 0, false, nil
+		return name, alias, 0, false, nil
 	}
 	var kind string
 	if err := json.Unmarshal(rawKind, &kind); err != nil || kind == "" {
-		return "", 0, false, fmt.Errorf("invalid XFRM link kind")
+		return "", "", 0, false, fmt.Errorf("invalid XFRM link kind")
 	}
 	if strings.EqualFold(kind, "xfrm") && kind != "xfrm" {
-		return "", 0, false, fmt.Errorf("noncanonical XFRM link kind")
+		return "", "", 0, false, fmt.Errorf("noncanonical XFRM link kind")
 	}
 	if !dataPresent {
 		if kind == "xfrm" {
-			return "", 0, false, fmt.Errorf("XFRM link has no interface ID data")
+			return "", "", 0, false, fmt.Errorf("XFRM link has no interface ID data")
 		}
-		return name, 0, false, nil
+		return name, alias, 0, false, nil
 	}
 	// Examine data on every link kind before declaring vacancy. An otherwise
 	// ordinary link may have arbitrary driver data, but a purported non-XFRM
 	// link advertising an XFRM if_id is inconsistent and cannot be trusted.
 	data, err := xfrmUniqueJSONObject(rawData, "if_id")
 	if err != nil {
-		return "", 0, false, fmt.Errorf("ambiguous XFRM interface ID data")
+		return "", "", 0, false, fmt.Errorf("ambiguous XFRM interface ID data")
 	}
 	defer clearXFRMJSONObject(data)
 	if kind != "xfrm" {
 		if _, hasID := data["if_id"]; hasID {
-			return "", 0, false, fmt.Errorf("inconsistent non-XFRM interface identifier")
+			return "", "", 0, false, fmt.Errorf("inconsistent non-XFRM interface identifier")
 		}
-		return name, 0, false, nil
+		return name, alias, 0, false, nil
 	}
 	ifID, err = xfrmIfID(data["if_id"], true)
 	if err != nil {
-		return "", 0, false, fmt.Errorf("cannot verify foreign XFRM interface identity")
+		return "", "", 0, false, fmt.Errorf("cannot verify foreign XFRM interface identity")
 	}
-	return name, ifID, true, nil
+	return name, alias, ifID, true, nil
 }
 
 func clearXFRMJSONObject(fields map[string]json.RawMessage) {

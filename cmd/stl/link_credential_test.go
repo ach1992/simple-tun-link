@@ -17,17 +17,27 @@ import (
 )
 
 type retirementProbeFake struct {
-	linkName       string
-	alias          string
-	livePublic     string
-	ownedFirewall  bool
-	inspectionFail bool
-	calls          []string
+	linkName         string
+	alias            string
+	livePublic       string
+	ownedFirewall    bool
+	inspectionFail   bool
+	diagnosticBinary string
+	partialStdout    []byte
+	cancelBinary     string
+	cancel           context.CancelFunc
+	calls            []string
 }
 
 func (r *retirementProbeFake) Run(_ context.Context, binary string, args ...string) (linux.CommandResult, error) {
 	line := binary + " " + strings.Join(args, " ")
 	r.calls = append(r.calls, line)
+	if r.cancelBinary == binary && r.cancel != nil {
+		defer r.cancel()
+	}
+	if r.diagnosticBinary == binary {
+		return linux.CommandResult{Stdout: r.partialStdout, Stderr: []byte("interrupted dump; PRIVATE_DIAGNOSTIC")}, nil
+	}
 	if r.inspectionFail {
 		return linux.CommandResult{}, errors.New("unavailable host tool")
 	}
@@ -100,6 +110,9 @@ func TestWireGuardCredentialRetireNeedsCommittedAndLiveHostAbsence(t *testing.T)
 		{"active-public-key", func() { probe.livePublic = public }, func() { probe.livePublic = "" }},
 		{"malformed-public-key-observation", func() { probe.livePublic = "not-a-public-key" }, func() { probe.livePublic = "" }},
 		{"owned-firewall", func() { probe.ownedFirewall = true }, func() { probe.ownedFirewall = false }},
+		{"partial-interface-inventory", func() { probe.diagnosticBinary = "ip"; probe.partialStdout = []byte("[]") }, func() { probe.diagnosticBinary = "" }},
+		{"partial-empty-public-key-inventory", func() { probe.diagnosticBinary = "wg"; probe.partialStdout = nil }, func() { probe.diagnosticBinary = "" }},
+		{"partial-surviving-public-key", func() { probe.diagnosticBinary = "wg"; probe.partialStdout = []byte("other-wg " + public + "\n") }, func() { probe.diagnosticBinary = "" }},
 		{"unknown-inspection", func() { probe.inspectionFail = true }, func() { probe.inspectionFail = false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,6 +124,37 @@ func TestWireGuardCredentialRetireNeedsCommittedAndLiveHostAbsence(t *testing.T)
 			}
 			if _, err := keys.Load(link.ID); err != nil {
 				t.Fatalf("unproven absence destroyed key: %v", err)
+			}
+			snapshot, err := state.NewFileStore(root).Load(context.Background())
+			receipt, found := snapshot.FindRemovalReceipt(link.ID)
+			if err != nil || !found || receipt.Retired || receipt.LocalPublicKey != public {
+				t.Fatal("unproven absence modified retirement receipt")
+			}
+
+		})
+	}
+	for _, binary := range []string{"ip", "wg", "iptables"} {
+		t.Run("cancel-during-"+binary, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			probe.cancelBinary, probe.cancel = binary, cancel
+			defer func() { probe.cancelBinary, probe.cancel = "", nil }()
+			engine, err := buildRuntimeEngine(*opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retired, err := engine.RetireWireGuardCredential(ctx, link.ID, public, keys,
+				wireGuardRetirementGuard{runner: probe, firewall: linux.IPTablesFirewall{Runner: probe}})
+			if err == nil || retired {
+				t.Fatal("cancelled inventory authorized retirement")
+			}
+			if _, err = keys.Load(link.ID); err != nil {
+				t.Fatal("cancelled inventory deleted key", err)
+			}
+			snapshot, err := state.NewFileStore(root).Load(context.Background())
+			receipt, found := snapshot.FindRemovalReceipt(link.ID)
+			if err != nil || !found || receipt.Retired {
+				t.Fatal("cancelled inventory changed receipt")
 			}
 		})
 	}

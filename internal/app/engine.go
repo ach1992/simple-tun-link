@@ -119,6 +119,11 @@ func New(backends *backend.Registry, store state.Store, locks Locker) (*Engine, 
 			operational.SetRemoveJournal(e.ipsecRemovalCheckpoint, e.advanceIPsecRemovePhase)
 		}
 		if operational, ok := impl.(interface {
+			SetRemoveLegacyBootArm(func(context.Context, ipsec.Profile, ipsec.RemovalCheckpoint) error)
+		}); ok {
+			operational.SetRemoveLegacyBootArm(e.armLegacyIPsecRemoveBoot)
+		}
+		if operational, ok := impl.(interface {
 			SetDeviceJournal(func(context.Context, ipsec.Profile, string, string, int) error)
 		}); ok {
 			operational.SetDeviceJournal(e.advanceIPsecXFRMPhase)
@@ -1589,6 +1594,12 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			if o, ok := observed.(interface{ RemovalIfIndex() int }); ok {
 				originalIndex = o.RemovalIfIndex()
 			}
+			boot, source := "", ""
+			if originalIndex > 0 && e.kernelBootID != nil {
+				if got, readErr := e.kernelBootID(); readErr == nil && hostidentity.ValidBootID(got) {
+					boot, source = got, hostidentity.VerifiedHostBootSourceV1
+				}
+			}
 			var nonce [16]byte
 			if _, err := rand.Read(nonce[:]); err != nil {
 				return Result{}, stlerr.New(stlerr.CodeState, "ipsec_remove", string(link.ID), "ipsec",
@@ -1604,7 +1615,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				}
 				s.IPsecRemoveOperations = append(s.IPsecRemoveOperations, state.IPsecRemoveOperation{
 					Intent: link, Nonce: hex.EncodeToString(nonce[:]), Phase: state.IPsecRemovePrepared,
-					IfIndex: originalIndex})
+					IfIndex: originalIndex, KernelBootID: boot, KernelBootSource: source})
 				return nil
 			}); err != nil {
 				return Result{}, stlerr.New(stlerr.CodeState, "ipsec_remove", string(link.ID), "ipsec",
@@ -2525,7 +2536,7 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 				// that removes the committed Link, never in a best-effort
 				// follow-up that can be lost across a crash.
 				snapshot.IPsecRemovalReceipts = append(snapshot.IPsecRemovalReceipts,
-					state.IPsecRemovalReceipt{LinkID: link.ID, PSKSHA256: ipsecRetirementDigest, VerifiedAbsent: ipsecRetirementAbsent})
+					state.IPsecRemovalReceipt{LinkID: link.ID, PSKSHA256: ipsecRetirementDigest, VerifiedAbsent: ipsecRetirementAbsent, Original: link})
 			}
 		default:
 			return fmt.Errorf("unsupported operation %q", request.Operation)

@@ -45,6 +45,10 @@ type CaptureLimits struct {
 	Stderr int
 }
 
+// ErrInventoryDiagnostics marks a successful command with an incomplete or
+// otherwise unverified inventory. It contains no raw diagnostic text.
+var ErrInventoryDiagnostics = errors.New("local inventory is incomplete or contains unverified diagnostics")
+
 // RunInventory reads an authoritative local inventory. Netlink tools can
 // exit successfully after an interrupted dump; a diagnostic on stderr then
 // prevents treating even syntactically valid stdout as a complete snapshot.
@@ -66,7 +70,7 @@ func RunInventory(ctx context.Context, runner Runner, name string, args ...strin
 		return result, err
 	}
 	if len(result.Stderr) != 0 {
-		return result, fmt.Errorf("local inventory is incomplete or contains unverified diagnostics")
+		return result, ErrInventoryDiagnostics
 	}
 	return result, nil
 }

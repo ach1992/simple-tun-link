@@ -427,6 +427,11 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(err), op, id,
 				"no exact committed IPsec removal receipt, or protected credential retirement is unconfirmed", err)
 		}
+		if handled, cleanupErr := retireIPsecProtectedHandoff(opts, id, nil); !handled || cleanupErr != nil {
+			return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeState, op, &app.Result{LinkID: id, Removed: true},
+				"IPsec Link removal and key retirement committed; original receiver offer cleanup incomplete",
+				&stlerr.OperationEvidence{Stage: "protected_handoff_cleanup", HostMutation: "attempted", DesiredState: "committed", Rollback: "not_required"}, ipsecHandoffCleanupFailure(id))
+		}
 		if isJSON {
 			if err := json.NewEncoder(out).Encode(ipsecRetireResult{
 				SchemaVersion: jsonSchemaVersion, Operation: op, LinkID: id, Retired: true}); err != nil {
@@ -455,10 +460,26 @@ func linkIPsecLifecycleCommand(args []string, out, errOut io.Writer, opts *runti
 		return 0
 	}
 	if args[0] == "reconcile-ipsec" {
+		var prepared *protectedHandoffRemoval
+		if removeRecovery {
+			prepared, _ = prepareProtectedHandoffRemoval(opts, id)
+		}
 		result, recoverErr := engine.ReconcileIPsec(ctx, id)
 		if recoverErr != nil {
+			if result.Removed {
+				return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeOf(recoverErr), op, &result,
+					"IPsec Remove reconciliation committed; finish protected retirement using its exact receipt",
+					stlerr.EvidenceOf(recoverErr), recoverErr)
+			}
 			return ipsecFailure(out, errOut, isJSON, stlerr.CodeOf(recoverErr), op, id,
 				"exact IPsec transaction reconciliation not confirmed; inspect its durable journal", recoverErr)
+		}
+		if result.Removed {
+			if handled, cleanupErr := retireIPsecProtectedHandoff(opts, id, prepared); !handled || cleanupErr != nil {
+				return lifecycleFailureWithEvidence(out, errOut, isJSON, stlerr.CodeState, op, &result,
+					"IPsec Remove reconciliation committed; original receiver offer cleanup incomplete",
+					&stlerr.OperationEvidence{Stage: "protected_handoff_cleanup", HostMutation: "attempted", DesiredState: "committed", Rollback: "not_required"}, ipsecHandoffCleanupFailure(id))
+			}
 		}
 		if isJSON {
 			response := lifecycleResultResponse{

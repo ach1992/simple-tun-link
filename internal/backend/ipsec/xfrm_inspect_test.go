@@ -74,6 +74,10 @@ func TestXFRMVacancyRejectsForeignAliasNameIDPolicyAndState(t *testing.T) {
 	}{
 		{"foreign-non-xfrm-name", "ip -details -json link show",
 			fmt.Sprintf(`[{"ifname":"%s","ifalias":"stl:lnk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","linkinfo":{"info_kind":"veth"}}]`, p.InterfaceName)},
+		{"renamed-owner", "ip -details -json link show", fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s","linkinfo":{"info_kind":"dummy"}}]`, p.Link.ID)},
+		{"duplicate-owner-field", "ip -details -json link show", fmt.Sprintf(`[{"ifname":"renamed","ifalias":"stl:%s","ifalias":"unrelated"}]`, p.Link.ID)},
+		{"noncanonical-owner-field", "ip -details -json link show", fmt.Sprintf(`[{"ifname":"renamed","IFALIAS":"stl:%s"}]`, p.Link.ID)},
+		{"invalid-owner-field", "ip -details -json link show", `[{"ifname":"renamed","ifalias":null}]`},
 		{"foreign-xfrm-id", "ip -details -json link show",
 			fmt.Sprintf(`[{"ifname":"other-xfrm","linkinfo":{"info_kind":"xfrm","info_data":{"if_id":"%s"}}}]`, hexID)},
 		{"xfrm-id-decimal", "ip -details -json link show",

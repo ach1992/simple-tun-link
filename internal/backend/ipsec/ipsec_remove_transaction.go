@@ -5,7 +5,9 @@ import (
 	"fmt"
 
 	core "github.com/ach1992/simple-tun-link/internal/backend"
+	"github.com/ach1992/simple-tun-link/internal/hostidentity"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
 
 // applyJournalledRemove is the only effectful per-Link IPsec teardown path.
@@ -41,14 +43,16 @@ func (b *OperationalBackend) applyJournalledRemove(ctx context.Context, p operat
 		if err != nil {
 			return nil, err
 		}
-		if device.Exists && (checkpoint.IfIndex <= 0 || device.Index != checkpoint.IfIndex ||
+		if device.Exists && (checkpoint.kernelExtinct() || checkpoint.LegacyBootArmed || checkpoint.bootUnverified() ||
+			checkpoint.IfIndex <= 0 || device.Index != checkpoint.IfIndex ||
 			!device.matchesOwnedConfig(profile)) {
 			return nil, fmt.Errorf("IPsec interface is not the journal's original owned device")
 		}
-		if !device.Exists && checkpoint.IfIndex > 0 &&
-			checkpoint.Phase != state.IPsecRemoveIssuingDevice &&
-			checkpoint.Phase != state.IPsecRemoveDeviceAbsent {
-			return nil, fmt.Errorf("IPsec owned device disappeared before its journaled deletion")
+		if !device.Exists && (checkpoint.kernelExtinct() || checkpoint.LegacyBootArmed || checkpoint.earlyMissing() || checkpoint.bootUnverified()) {
+			// Never act on a potentially new daemon/device generation. A
+			// recovered boot or early loss is finalized only through the
+			// complete scoped no-effect observation.
+			return b.runJournalledVacantRemove(ctx, p, b.Writer.Inspect)
 		}
 		switch checkpoint.Phase {
 		case state.IPsecRemovePrepared:
@@ -205,17 +209,16 @@ func (b *OperationalBackend) runJournalledVacantRemove(ctx context.Context, p op
 	if inspectScoped == nil {
 		return nil, fmt.Errorf("private VICI observer unavailable")
 	}
-	if !p.Remove || (!p.CredentialAbsent && !p.DaemonAbsent) || b.removeJournal == nil || b.advanceRemove == nil {
+	if !p.Remove || b.removeJournal == nil || b.advanceRemove == nil {
 		return nil, fmt.Errorf("no-effect IPsec Remove missing exact journal authority")
 	}
 	current, err := b.removeJournal(ctx, p.Profile)
 	if err != nil {
 		return nil, fmt.Errorf("cannot verify committed IPsec Remove journal")
 	}
-	// A previous positive original device must not disappear ahead of
-	// its recorded deletion. Preserve the existing journal boundary.
-	if p.DaemonAbsent && current.IfIndex > 0 && current.Phase != state.IPsecRemoveIssuingDevice && current.Phase != state.IPsecRemoveDeviceAbsent {
-		return nil, fmt.Errorf("original IPsec device disappeared before journalled deletion")
+	if !p.CredentialAbsent && !p.DaemonAbsent && !current.earlyMissing() &&
+		!current.kernelExtinct() && !current.LegacyBootArmed && !current.bootUnverified() {
+		return nil, fmt.Errorf("no-effect IPsec Remove lacks a verified recovery scope")
 	}
 	phase := current.Phase
 	for n := 0; n < len(state.IPsecRemovePhases); n++ {
@@ -250,6 +253,20 @@ func (b *OperationalBackend) runJournalledVacantRemove(ctx context.Context, p op
 				return nil, fmt.Errorf("IPsec policy/SA vacancy unverified during no-effect finalization")
 			}
 		}
+		// A genuine old-kernel extinction may settle an early journal,
+		// but only after the full current vacancy above. An unexplained
+		// disappearance on the same boot never grants that authority.
+		if current.earlyMissing() && !current.kernelExtinct() {
+			if current.KernelBootID == "" && p.RemoveRecovery && b.armLegacyRemove != nil &&
+				hostidentity.ValidBootID(current.CurrentKernelBootID) {
+				if err := b.armLegacyRemove(ctx, p.Profile, current); err != nil {
+					return nil, fmt.Errorf("legacy IPsec Remove recovery boot arm not durably verified")
+				}
+				current.LegacyBootArmed = true
+				current.KernelBootID = current.CurrentKernelBootID
+			}
+			return nil, ipsecRemoveGenerationRequired(p.Profile, current)
+		}
 		if phase == state.IPsecRemoveDeviceAbsent {
 			// There were no host mutations; no rollback key can be needed.
 			return func(context.Context) error { return nil }, nil
@@ -270,4 +287,30 @@ func (b *OperationalBackend) runJournalledVacantRemove(ctx context.Context, p op
 		phase = next
 	}
 	return nil, fmt.Errorf("IPsec no-effect Remove journal did not reach completion")
+}
+
+func (c RemovalCheckpoint) earlyMissing() bool {
+	return c.IfIndex > 0 && c.Phase != state.IPsecRemoveIssuingDevice && c.Phase != state.IPsecRemoveDeviceAbsent
+}
+func (c RemovalCheckpoint) kernelExtinct() bool {
+	return c.IfIndex > 0 && hostidentity.ValidBootID(c.KernelBootID) &&
+		hostidentity.ValidBootID(c.CurrentKernelBootID) && c.KernelBootID != c.CurrentKernelBootID
+}
+func (c RemovalCheckpoint) bootUnverified() bool {
+	return c.IfIndex > 0 && c.KernelBootID != "" && !hostidentity.ValidBootID(c.CurrentKernelBootID)
+}
+func ipsecRemoveGenerationRequired(p Profile, c RemovalCheckpoint) error {
+	out := stlerr.New(stlerr.CodeConflict, "ipsec_reconcile_remove", string(p.Link.ID), "ipsec",
+		"original IPsec device disappeared before its recorded deletion; generation extinction not yet verified")
+	out.ReasonCode = "ipsec_remove_generation_unverified"
+	command := "stl link reconcile-ipsec " + string(p.Link.ID) + " --confirm " + string(p.Link.ID) + " --json"
+	switch {
+	case c.bootUnverified() || !hostidentity.ValidBootID(c.CurrentKernelBootID):
+		out.NextStep = "Run " + command + " from the original host with its trusted kernel boot identity available. Preserve the journal; do not recreate the tunnel or erase State."
+	case c.KernelBootID == "":
+		out.NextStep = "Run " + command + " to record a trusted legacy recovery boundary after complete local vacancy. Do not recreate the tunnel or erase State."
+	default:
+		out.NextStep = "Current scoped resources are vacant, but the original generation is not proven extinct. Inspect the original host; if appropriate, explicitly authorize a local reboot, then run " + command + ". No peer or recreated tunnel is required."
+	}
+	return out
 }

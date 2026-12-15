@@ -722,6 +722,23 @@ independently proven). An interrupted Remove can use the same evidence
 through `reconcile-ipsec`. Unknown or surviving resources still require
 exact-owner recovery; this path never unloads an unadmitted daemon.
 
+A Remove journal now records a trusted kernel boot identity when available.
+If the original ifindex disappeared before the recorded device-deletion phase,
+a proven later boot and complete current owner-alias, XFRM and daemon vacancy
+allow no-effect reconciliation. Same-boot unexplained loss is not proof of
+deletion. For an older journal without a trusted generation, explicit
+`reconcile-ipsec` can record a recovery boundary only after full current
+vacancy; follow its diagnostic for an operator-approved local reboot and
+subsequent reconciliation. Do not recreate the original tunnel or erase
+State to satisfy recovery.
+
+Both Remove and successful Remove reconciliation retire the exact
+menu-owned original receiver offer and its provenance. If that cleanup
+is incomplete, use `stl link retire-ipsec <link-id> --confirm <link-id> --json`
+to resume from the committed receipt, including after one of the two files
+has already been retired. Operator-supplied CLI output files and substituted
+or unverified files are never adopted for deletion.
+
 See [IPsec E2E](operations/IPSEC-REAL-E2E.md) for the packet and recovery tests.
 
 Native L2TPv3 retains the exact tunnel, session, Ethernet identity, address

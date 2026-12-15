@@ -50,10 +50,14 @@ func (b *OperationalBackend) inspectDevice(ctx context.Context, p Profile) (xfrm
 			clear(entry)
 		}
 	}()
+	owner, err := domain.OwnerTag(p.Link.ID)
+	if err != nil {
+		return xfrmLink{}, err
+	}
 	var found xfrmLink
 	names := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		name, ifid, isXFRM, err := xfrmLinkIdentity(entry)
+		name, alias, ifid, isXFRM, err := xfrmLinkIdentity(entry)
 		if err != nil || name == "" {
 			return xfrmLink{}, fmt.Errorf("ambiguous IPsec host interface identity")
 		}
@@ -62,8 +66,8 @@ func (b *OperationalBackend) inspectDevice(ctx context.Context, p Profile) (xfrm
 		}
 		names[name] = struct{}{}
 		if name != p.InterfaceName {
-			if isXFRM && ifid == p.InterfaceID {
-				return xfrmLink{}, fmt.Errorf("another XFRM interface occupies this Link identity")
+			if alias == owner || isXFRM && ifid == p.InterfaceID {
+				return xfrmLink{}, fmt.Errorf("another interface occupies this Link owner alias or XFRM identity")
 			}
 			continue
 		}
@@ -75,16 +79,11 @@ func (b *OperationalBackend) inspectDevice(ctx context.Context, p Profile) (xfrm
 			return xfrmLink{}, fmt.Errorf("IPsec interface metadata is ambiguous")
 		}
 		var index int
-		var alias string
 		var flags []string
 		indexErr := json.Unmarshal(row["ifindex"], &index)
-		aliasErr := error(nil)
-		if raw, ok := row["ifalias"]; ok {
-			aliasErr = json.Unmarshal(raw, &alias)
-		}
 		flagsErr := json.Unmarshal(row["flags"], &flags)
 		clearXFRMJSONObject(row)
-		if indexErr != nil || aliasErr != nil || flagsErr != nil || index <= 0 {
+		if indexErr != nil || flagsErr != nil || index <= 0 {
 			return xfrmLink{}, fmt.Errorf("incomplete IPsec interface metadata")
 		}
 		found = xfrmLink{Exists: true, Index: index, ID: ifid, Alias: alias, Up: slices.Contains(flags, "UP")}
