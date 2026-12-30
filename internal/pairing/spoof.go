@@ -20,7 +20,6 @@ import (
 const (
 	SpoofSetupVersion = 1
 	spoofCodePrefix   = "stl-spoof-v1."
-	maxSpoofCodeSize  = 4096
 )
 
 // SpoofSetup is the ONE confidential A->B manual handoff. Its unexported
@@ -196,15 +195,15 @@ func (s SpoofSetup) EncodeSensitive() (string, error) {
 
 func DecodeSensitiveSpoofSetup(code string) (SpoofSetup, error) {
 	code = strings.TrimSpace(code)
-	if len(code) > maxSpoofCodeSize || !strings.HasPrefix(code, spoofCodePrefix) {
-		return SpoofSetup{}, errors.New("invalid or oversized confidential Spoof Setup Code")
+	if !strings.HasPrefix(code, spoofCodePrefix) {
+		return SpoofSetup{}, errors.New("invalid confidential Spoof Setup Code")
 	}
 	body, check, ok := strings.Cut(strings.TrimPrefix(code, spoofCodePrefix), ".")
 	if !ok || strings.Contains(check, ".") || len(check) != 16 {
 		return SpoofSetup{}, errors.New("invalid Spoof Setup Code checksum")
 	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(body)
-	if err != nil || len(raw) == 0 || len(raw) > maxSpoofCodeSize {
+	if err != nil || len(raw) == 0 {
 		return SpoofSetup{}, errors.New("invalid Spoof Setup Code encoding")
 	}
 	want, err := hex.DecodeString(check)

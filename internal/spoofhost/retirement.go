@@ -177,10 +177,19 @@ func (h *Host) retireAfterRemove(ctx context.Context, link domain.Link, phase fu
 				return fmt.Errorf("Spoof quarantine has unexpected file %q; preserve all", name)
 			}
 			info, err := os.Lstat(filepath.Join(quarantine, name))
-			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || (name != "history.json" && info.Size() > 8192) ||
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || (name != "history.json" && name != "link.json" && info.Size() > 8192) ||
 				info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 				folder.Close()
 				return errors.New("Spoof quarantine file identity unverified")
+			}
+			if name == "link.json" {
+				// The writer accepts variable-length endpoint lists. Verify the
+				// actual original config instead of inferring identity from size.
+				cfg, e := readConfigFile(filepath.Join(quarantine, name), link.ID)
+				if e != nil || !MatchesConfig(link, cfg) {
+					folder.Close()
+					return errors.New("Spoof quarantine config does not match original")
+				}
 			}
 		}
 		// Retire the receipt marker last, after all original resources.

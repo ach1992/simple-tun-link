@@ -138,11 +138,13 @@ func readProtectedOffer(path string) (pairing.SpoofSetup, string, error) {
 	}
 	defer f.Close()
 	stat, err := f.Stat()
-	if err != nil || !stat.Mode().IsRegular() || stat.Mode().Perm()&0077 != 0 || stat.Size() > 4096 {
-		return pairing.SpoofSetup{}, "", errors.New("Setup Code file missing, insecure or oversized")
+	if err != nil || !stat.Mode().IsRegular() || stat.Mode().Perm()&0077 != 0 || stat.Size() <= 0 {
+		return pairing.SpoofSetup{}, "", errors.New("Setup Code file missing, insecure or empty")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || len(raw) > 4096 {
+	// Bound the read to the opened regular file, including the writer's
+	// final newline. Valid endpoint lists have no fixed encoded length.
+	raw, err := io.ReadAll(io.LimitReader(f, stat.Size()+1))
+	if err != nil || int64(len(raw)) != stat.Size() {
 		return pairing.SpoofSetup{}, "", errors.New("cannot read protected Setup Code")
 	}
 	offer, err := pairing.DecodeSensitiveSpoofSetup(string(raw))

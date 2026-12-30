@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +54,12 @@ func TestSpoofSetupReviewLifecycle(t *testing.T) {
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("allocation changed State")
 	}
-	create := []string{"create-spoof", "--json", "--creator", "198.51.100.8:48001", "--recipient", "203.0.113.6:48002", "--creator-private", "10.245.80.1", "--recipient-private", "10.245.80.2", "--sources", src, "--link-id", string(id), "--output", path}
+	// Exercise valid writer output beyond both historical read ceilings.
+	var alts []string
+	for i := 0; i < 500; i++ {
+		alts = append(alts, fmt.Sprintf("203.0.113.6:%d", 49000+i))
+	}
+	create := []string{"create-spoof", "--json", "--recipient-alts", strings.Join(alts, ","), "--creator", "198.51.100.8:48001", "--recipient", "203.0.113.6:48002", "--creator-private", "10.245.80.1", "--recipient-private", "10.245.80.2", "--sources", src, "--link-id", string(id), "--output", path}
 	create[len(create)-3] = ""
 	run(false, create...)
 	create[len(create)-3] = string(id)
@@ -70,6 +76,15 @@ func TestSpoofSetupReviewLifecycle(t *testing.T) {
 	b.failApply = true
 	if r := run(false, create...); r.Phase != "published" || !r.Retain || r.Evidence == nil {
 		t.Fatalf("partial %+v", r)
+	}
+	cfgPath, err := spoofhost.ConfigPath(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, limit := range map[string]int64{path: 4096, cfgPath: 8192} {
+		if info, e := os.Stat(file); e != nil || info.Size() <= limit {
+			t.Fatal("large fixture no longer exercises reader boundary")
+		}
 	}
 	review := []string{"review-spoof", "--setup", path, "--json"}
 	if r := run(true, review...); r.ID != id || r.Phase != "preview" || r.Proof != "none" {
