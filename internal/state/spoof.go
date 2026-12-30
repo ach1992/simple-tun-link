@@ -58,3 +58,54 @@ func validateSpoofReceiptTransition(before, after []SpoofRemovalReceipt) error {
 	}
 	return nil
 }
+
+// A pending setup reserves the exact staged identity, never a live interface.
+// Only the corresponding initial Ensure can consume it.
+func (s Snapshot) FindPendingSpoof(id domain.LinkID) (domain.Link, bool) {
+	for _, l := range s.PendingSpoof {
+		if l.ID == id {
+			return l, true
+		}
+	}
+	return domain.Link{}, false
+}
+
+func (s *Snapshot) ConsumePendingSpoof(link domain.Link) error {
+	for i, l := range s.PendingSpoof {
+		if l == link {
+			s.PendingSpoof = append(s.PendingSpoof[:i], s.PendingSpoof[i+1:]...)
+			return nil
+		}
+	}
+	return errors.New("exact pending Spoof identity missing at commit")
+}
+
+func validatePendingSpoof(s Snapshot) error {
+	links := s.PendingSpoof
+	s.PendingSpoof = nil // Check reservations belonging to other lifecycles.
+	seen := make(map[domain.LinkID]bool, len(links))
+	for _, l := range links {
+		_, saved := s.Find(l.ID)
+		_, replacing := s.FindReplacement(l.ID)
+		if l.Backend != domain.BackendSpoof || l.Validate() != nil || saved || replacing || seen[l.ID] || s.retainedIdentityExceptLocal(l.ID) {
+			return errors.New("invalid or conflicting pending Spoof identity")
+		}
+		if op, found := s.FindLocalHostOperation(l.ID); found && (op.Intent != l || op.Operation != "ensure") {
+			return errors.New("pending Spoof identity differs from host operation")
+		}
+		seen[l.ID] = true
+	}
+	return nil
+}
+
+func validatePendingSpoofTransition(before []domain.Link, after Snapshot) error {
+	for _, l := range before {
+		if next, ok := after.FindPendingSpoof(l.ID); ok && next == l {
+			continue
+		}
+		if rec, ok := after.Find(l.ID); !ok || rec.Desired != l || rec.ProviderIdentity.Incarnation == "" {
+			return errors.New("pending Spoof setup requires exact initial commit")
+		}
+	}
+	return nil
+}

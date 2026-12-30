@@ -307,7 +307,71 @@ func (e *Engine) EnsureWithSpoofProvision(ctx context.Context, desired domain.Li
 	if desired.Backend != domain.BackendSpoof || stage == nil {
 		return Result{}, stlerr.New(stlerr.CodeUnsupported, "spoof_provision", string(desired.ID), "spoof", "Spoof requires local protected provisioning")
 	}
-	return e.ensureWithProvision(ctx, desired, true, stage, nil)
+	return e.EnsureWithSpoofSetup(ctx, desired, func(reserve func() error) error {
+		if err := stage(); err != nil {
+			return err
+		}
+		return reserve()
+	})
+}
+
+// ContinueSpoofProvision never creates a new reservation from protected
+// files alone. The exact selection is checked again under the Link lock.
+func (e *Engine) ContinueSpoofProvision(ctx context.Context, desired domain.Link, verify func() error) (Result, error) {
+	if desired.Backend != domain.BackendSpoof || verify == nil {
+		return Result{}, errors.New("invalid Spoof continuation")
+	}
+	s, err := e.store.Load(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	guard := SavedPrecondition{LinkID: desired.ID}
+	if saved, ok := s.Find(desired.ID); ok {
+		original := saved.Desired
+		original.TXQueue = desired.TXQueue
+		if original.Spoof.Role == "creator" {
+			original.Spoof.PeerPublicKey = ""
+		}
+		if original != desired {
+			return Result{}, errors.New("protected topology differs from original")
+		}
+		desired = saved.Desired
+		guard.Incarnation = saved.ProviderIdentity.Incarnation
+		guard.Revision = saved.ProviderIdentity.Revision
+	} else if pending, ok := s.FindPendingSpoof(desired.ID); ok && pending == desired {
+		guard.pendingSpoof = true
+	} else {
+		return Result{}, errors.New("protected setup has no matching State reservation or committed identity")
+	}
+	return e.ensureWithProvision(WithSavedPrecondition(ctx, guard), desired, true, verify, nil)
+}
+
+// EnsureWithSpoofSetup is for initial issuance only. Stage runs under Link
+// and resource locks. Reserve after protected staging, before publishing
+// the original. A failed Apply leaves the receipt for exact recovery.
+func (e *Engine) EnsureWithSpoofSetup(ctx context.Context, desired domain.Link, stage func(reserve func() error) error) (Result, error) {
+	if desired.Backend != domain.BackendSpoof || stage == nil {
+		return Result{}, errors.New("invalid Spoof setup")
+	}
+	ctx = WithSavedPrecondition(ctx, SavedPrecondition{LinkID: desired.ID, Absent: true})
+	return e.ensureWithProvision(ctx, desired, true, func() error {
+		reserved := false
+		err := stage(func() error {
+			err := e.store.Update(ctx, func(s *state.Snapshot) error {
+				if err := checkSavedPrecondition(ctx, *s, desired.ID, "ensure"); err != nil {
+					return err
+				}
+				s.PendingSpoof = append(s.PendingSpoof, desired)
+				return nil
+			})
+			reserved = err == nil
+			return err
+		})
+		if err == nil && !reserved {
+			return errors.New("missing protected Spoof reservation")
+		}
+		return err
+	}, nil)
 }
 
 // SetSpoofRetirementStore installs exact committed-identity credential cleanup
@@ -667,6 +731,9 @@ func (e *Engine) executeEnsureLockedWithActivation(ctx context.Context, desired 
 	}
 	if blocked := WSSRecoveryRequired(snapshot, desired.ID, "ensure"); blocked != nil {
 		return Result{}, blocked
+	}
+	if pending, found := snapshot.FindPendingSpoof(desired.ID); found && (pending != desired || provision == nil) {
+		return Result{}, stlerr.New(stlerr.CodeConflict, "ensure", string(desired.ID), string(desired.Backend), "protected Spoof setup requires the original identity")
 	}
 	if pending, found := snapshot.FindPendingSender(desired.ID); found {
 		// Keep the established manual WSS retry after owner-scoped host
@@ -2351,6 +2418,11 @@ func (e *Engine) executeLockedWithIPsecAndSpoofProvision(ctx context.Context, re
 			publishedPairing = next.PairingReceipt
 			snapshot.Upsert(next)
 		case backend.OperationEnsure:
+			if spoofProvision != nil && prior.Desired.ID == "" {
+				if err := snapshot.ConsumePendingSpoof(link); err != nil {
+					return err
+				}
+			}
 			pairingReceipt := prior.PairingReceipt
 			if prior.Desired.ID == "" && isCarrierSenderBackend(link.Backend) && ctx.Value(carrierRecipientKey{}) == true {
 				pairingReceipt = state.PairingReceipt{Origin: "recipient"}

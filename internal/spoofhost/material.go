@@ -30,6 +30,7 @@ type Material struct {
 	role            string
 	staticPrivate   [32]byte
 	bootstrapSecret [32]byte
+	issuance        string
 }
 
 func NewMaterial(id domain.LinkID, role string, localPrivate, bootstrap [32]byte) (Material, error) {
@@ -58,6 +59,12 @@ func (m Material) Validate() error {
 	if err := m.id.Validate(); err != nil {
 		return err
 	}
+	if m.issuance != "" {
+		raw, err := hex.DecodeString(m.issuance)
+		if err != nil || len(raw) != 32 || m.role != "creator" {
+			return errors.New("invalid issuance receipt")
+		}
+	}
 	if m.role != "creator" && m.role != "recipient" {
 		return errors.New("invalid Spoof material role")
 	}
@@ -68,12 +75,21 @@ func (m Material) Validate() error {
 	return err
 }
 
+// WithIssuance binds new creator material to the exact original handoff.
+// Historical material retains its byte encoding and its original digest.
+func (m Material) WithIssuance(code string) Material {
+	m.issuance = fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
+	return m
+}
+func (m Material) Issuance() string { return m.issuance }
+
 type diskMaterial struct {
 	SchemaVersion int           `json:"schema_version"`
 	LinkID        domain.LinkID `json:"link_id"`
 	Role          string        `json:"role"`
 	PrivateKey    string        `json:"static_private_key"`
 	Bootstrap     string        `json:"bootstrap_secret"`
+	Issuance      string        `json:"issuance_sha256,omitempty"`
 }
 
 func (m Material) encodeProtected() ([]byte, error) {
@@ -82,7 +98,7 @@ func (m Material) encodeProtected() ([]byte, error) {
 	}
 	return json.Marshal(diskMaterial{SchemaVersion: materialVersion, LinkID: m.id, Role: m.role,
 		PrivateKey: base64.RawURLEncoding.EncodeToString(m.staticPrivate[:]),
-		Bootstrap:  base64.RawURLEncoding.EncodeToString(m.bootstrapSecret[:])})
+		Issuance:   m.issuance, Bootstrap: base64.RawURLEncoding.EncodeToString(m.bootstrapSecret[:])})
 }
 func parseMaterial(raw []byte) (Material, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -103,7 +119,7 @@ func parseMaterial(raw []byte) (Material, error) {
 	if err != nil || len(bootstrap) != 32 {
 		return Material{}, errors.New("invalid Spoof local bootstrap secret")
 	}
-	m := Material{id: wire.LinkID, role: wire.Role}
+	m := Material{id: wire.LinkID, role: wire.Role, issuance: wire.Issuance}
 	copy(m.staticPrivate[:], secret)
 	copy(m.bootstrapSecret[:], bootstrap)
 	if err := m.Validate(); err != nil {
@@ -132,6 +148,20 @@ func requirePrivateDirectory(path string) error {
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 ||
 		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("protected Spoof directory %q has unsafe mode, type or owner", path)
+	}
+	return nil
+}
+
+// CheckProtectedDirectories validates the existing chain without creating it.
+func CheckProtectedDirectories(root string, id domain.LinkID) error {
+	path, err := MaterialFile(root, id)
+	if err != nil {
+		return err
+	}
+	for _, dir := range []string{root, filepath.Join(root, "spoof"), filepath.Dir(path)} {
+		if err := requirePrivateDirectory(dir); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -238,7 +268,7 @@ func ReadMaterial(root string, id domain.LinkID, expectedSHA string) (Material, 
 	if err != nil {
 		return Material{}, "", err
 	}
-	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return Material{}, "", fmt.Errorf("protected Spoof material absent: %w", err)
 	}

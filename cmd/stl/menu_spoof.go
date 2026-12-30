@@ -400,7 +400,7 @@ func menuImportSpoof(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 	if err != nil {
 		return p.failed(err)
 	}
-	offer, err := readProtectedOffer(setupFile)
+	offer, confirmation, err := readProtectedOffer(setupFile)
 	if err != nil {
 		menuNotice(out, "WARNING", "The protected Setup Code is missing, unsafe or invalid. No Link was changed.")
 		return 1
@@ -497,7 +497,7 @@ func menuImportSpoof(input io.Reader, reader *bufio.Reader, out, errOut io.Write
 		menuNotice(out, "INFO", "Cancelled. No Spoof Link was imported.")
 		return 0
 	}
-	args := []string{"import-spoof", "--setup", setupFile, "--sources", source}
+	args := []string{"import-spoof", "--setup", setupFile, "--sources", source, "--confirm", confirmation}
 	if txProfile != "" {
 		args = append(args, "--tx-outer", txProfile)
 	}

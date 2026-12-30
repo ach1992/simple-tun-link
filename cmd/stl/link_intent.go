@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 
 	"github.com/ach1992/simple-tun-link/internal/app"
 	ipipbackend "github.com/ach1992/simple-tun-link/internal/backend/ipip"
 	"github.com/ach1992/simple-tun-link/internal/domain"
+	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
 	"github.com/ach1992/simple-tun-link/internal/stlerr"
 )
@@ -135,6 +138,8 @@ func selectedIntent(s state.Snapshot, id domain.LinkID) linkIntentResponse {
 	pending("replacement", ok)
 	_, ok = s.FindPendingSender(id)
 	pending("sender", ok)
+	_, ok = s.FindPendingSpoof(id)
+	pending("spoof_setup", ok)
 	_, ok = s.FindPendingIPsec(id)
 	pending("ipsec_pending", ok)
 	_, ok = s.FindIPsecVICIOperation(id)
@@ -190,7 +195,21 @@ func linkIntentCommand(args []string, out, errOut io.Writer, options *runtimeOpt
 	if err != nil {
 		return readCommandError(out, errOut, true, stlerr.CodeState, "link_intent", "cannot read local desired-state snapshot")
 	}
-	if json.NewEncoder(out).Encode(selectedIntent(s, domain.LinkID(args[0]))) != nil {
+	intent := selectedIntent(s, domain.LinkID(args[0]))
+	// A partial stage or missing State file may leave only a protected
+	// directory. Never infer ownership or a safe-to-reuse ID from this.
+	if intent.SavedState == "absent" && !intent.RetainedIdentity {
+		filename, pathErr := spoofhost.MaterialFile(root, intent.LinkID)
+		if pathErr != nil {
+			return readCommandError(out, errOut, true, stlerr.CodeState, "link_intent", "cannot inspect protected identity")
+		}
+		if _, err := os.Lstat(filepath.Dir(filename)); !os.IsNotExist(err) {
+			intent.RetainedIdentity = true
+			intent.SavedState = "pending"
+			intent.PendingOperations = append(intent.PendingOperations, "spoof_reconciliation")
+		}
+	}
+	if json.NewEncoder(out).Encode(intent) != nil {
 		return 1
 	}
 	return 0

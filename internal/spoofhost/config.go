@@ -131,7 +131,10 @@ func ReadConfig(root string, id domain.LinkID) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	return readConfigFile(filename, id)
+}
+func readConfigFile(filename string, id domain.LinkID) (Config, error) {
+	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return Config{}, fmt.Errorf("Spoof protected Link config: %w", err)
 	}
@@ -139,11 +142,11 @@ func ReadConfig(root string, id domain.LinkID) (Config, error) {
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 ||
-		info.Size() > 8192 || info.Size() == 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		info.Size() <= 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return Config{}, errors.New("Spoof protected config has unsafe file identity")
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, 8193))
-	if err != nil || len(raw) > 8192 {
+	raw, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
+	if err != nil || int64(len(raw)) != info.Size() {
 		return Config{}, errors.New("Spoof Link config invalid length")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -170,3 +173,9 @@ func ReadConfig(root string, id domain.LinkID) (Config, error) {
 // ConfigPath is derived solely from the canonical State root and Link ID;
 // it never accepts an operator-controlled helper config basename.
 func ConfigPath(root string, id domain.LinkID) (string, error) { return configPath(root, id) }
+
+// MatchesConfig uses the same normalization as durable config publication.
+func MatchesConfig(link domain.Link, cfg Config) bool {
+	want, err := normalizedConfig(link)
+	return err == nil && want == cfg
+}

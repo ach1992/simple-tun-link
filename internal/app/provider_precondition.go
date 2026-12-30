@@ -17,6 +17,7 @@ type SavedPrecondition struct {
 	Revision           string
 	Incarnation        string
 	Absent             bool
+	pendingSpoof       bool
 }
 
 type savedPreconditionKey struct{}
@@ -26,9 +27,10 @@ func WithSavedPrecondition(ctx context.Context, p SavedPrecondition) context.Con
 }
 
 func (p SavedPrecondition) Validate() bool {
-	return (p.Revision == "" || state.ValidProviderRevision(p.Revision)) &&
-		(p.Incarnation == "" || state.ValidProviderIncarnation(p.Incarnation)) &&
-		(!p.Absent || (p.Revision == "" && p.Incarnation == ""))
+	if p.Absent || p.pendingSpoof {
+		return p.Absent != p.pendingSpoof && p.Revision == "" && p.Incarnation == ""
+	}
+	return (p.Revision == "" || state.ValidProviderRevision(p.Revision)) && (p.Incarnation == "" || state.ValidProviderIncarnation(p.Incarnation))
 }
 
 // Called only with the exact Link lock held and a fresh State snapshot.
@@ -44,7 +46,10 @@ func checkSavedPrecondition(ctx context.Context, s state.Snapshot, id domain.Lin
 	record, exists := s.Find(id)
 	_, replacing := s.FindReplacement(id)
 	match := false
-	if p.Absent {
+	if p.pendingSpoof {
+		_, found := s.FindPendingSpoof(id)
+		match = operation == "ensure" && !exists && !replacing && found
+	} else if p.Absent {
 		match = !exists && !replacing && !s.RetainedIdentity(id)
 	} else {
 		match = exists &&

@@ -14,6 +14,7 @@ import (
 )
 
 type providerMode struct {
+	SetupReviewVersion            int                  `json:"setup_review_version,omitempty"`
 	SenderVerificationVersion     int                  `json:"sender_verification_version,omitempty"`
 	Backend                       domain.Backend       `json:"backend"`
 	Encapsulation                 domain.Encapsulation `json:"encapsulation"`
@@ -122,6 +123,7 @@ func providerModes() []providerMode {
 	})
 	for _, e := range []domain.Encapsulation{domain.EncapUDP, domain.EncapNative} {
 		add(domain.BackendSpoof, e, func(m *providerMode) {
+			m.SetupReviewVersion = 2
 			m.CreateCommand = "create-spoof"
 			m.PairingFormat = "protected_spoof_setup"
 			m.PairingSchemas = []int{pairing.SpoofSetupVersion}

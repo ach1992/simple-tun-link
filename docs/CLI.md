@@ -2462,3 +2462,54 @@ exact confirmation. The Engine checks the phase inside participant locks.
 A terminal receipt recovery uses its separate exact confirmation instead
 of a live phase. Replacement preview includes the successor's configured
 and planned IPIP receive port where applicable.
+
+### Protected Setup Code review (version 2)
+
+Both Spoof modes advertise `setup_review_version: 2` in Link capabilities.
+All review commands use JSON and read no Source inventory. No review runs
+Ensure, creates State, starts a helper, tests traffic or claims live ownership.
+
+* `stl link review-spoof --allocate-id --json` generates a random candidate.
+  Keep it in the manager's reservation and pass it to `create-spoof --link-id ID`.
+  This is correlation only. The Engine checks vacancy under lock. Omitting
+  the option keeps automatic ID allocation. Never retry Create on uncertain
+  publication, even with a new file name.
+* `stl link review-spoof --setup PRIVATE-FILE --json` returns preview only.
+  The public projection contains the ID, endpoints, private tunnel addresses,
+  alternate endpoints and outer profile. Compare with the intended reservation
+  using optional `--link-id ID` and `--recipient IPv4:PORT`. Explicitly empty
+  or repeated selections are invalid.
+* Managed callers must retain the successful review's `confirmation` locally
+  and pass it as `--confirm SHA256` to `import-spoof` or `resume-spoof`.
+  It covers the exact bytes including the final newline. Never refresh it
+  automatically on mismatch. The native menu passes it automatically.
+  Standalone invocation without a prior review still accepts a direct file
+  and makes no claim about a previous selection. The JSON envelope remains v1.
+* `link intent ID --json` reports `pending_operations` containing `spoof_setup`
+  for a staged reservation, even if the separate Code file is unavailable.
+  `spoof_reconciliation` instead means an unresolved local footprint without
+  a matching State record. Both block reuse by managers. Only an exact State
+  reservation or committed original can authorize continuation. Restore a
+  trusted consistent backup if State is lost, including pre-v15 interrupted
+  attempts with no durable reservation. Never synthesize a receipt from files.
+  A destination collision after reservation preserves the private original
+  under `.stl-offer-*` in the output directory. Verify it locally against the
+  creator and the selected ID before any recovery. Never replace a competing file.
+* Add `--role creator` on the actual issuing host, or `--role recipient` on the
+  receiving host. For subsequent checks pass the saved `--phase`, `--revision`
+  and `--incarnation` where present. A different generation, role, recipient or
+  phase conflicts. Treat `pending` as protected local evidence only and
+  `committed` as matching saved intent. Neither proves delivery or host health.
+  Require the creator's `original_digest` for original issuance. Historical
+  `historical_equivalence` and `recipient_equivalent` cannot establish issuance.
+  Read current status separately. A result is a snapshot, never a mutation lock.
+* On nonzero exit inspect the structured phase and optional Engine evidence.
+  For `conflicting`, `retired`, `reconciliation_required`, `publication_uncertain`
+  or `published` with an error, preserve original files and reconcile locally.
+  After interruption with intact matching creator material and original Code,
+  use the existing confirmed resume procedure with the original local options.
+  If an original is missing or damaged, restore trusted originals first.
+  Never infer absence or authorize replacement from a failed read.
+  Machine results omit confidential file locations, including the former
+  create success field `setup_code_file`. Retain the caller's own output path
+  privately and honor `retain_original`. Human commands still show local guidance.

@@ -460,6 +460,14 @@ operations and checks optional caller preconditions inside existing Link and
 resource admission. Public intent is an allowlisted projection, not the
 State serialization; live status still requires native observation.
 
+State v15 records the exact endpoint-local Spoof setup in `pending_spoof`
+under Engine locks after protected staging and before creator publication
+or host Apply. It reserves identity only. The initial commit consumes that
+same intent atomically. Local host recovery remains an independent check.
+Protected files without matching State require reconciliation. They cannot
+authorize creation, enrollment or resumption. Confirmation binds the bytes
+of the reviewed file to the one buffer parsed by the importer.
+
 State v14 preserves original sender issuance digests across atomic pairing
 commit. WSS/MASQUE reuse durable sender reservations; QUIC retains the
 digest in its existing managed crash journal; IPsec retains the staged
