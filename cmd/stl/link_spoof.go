@@ -24,6 +24,8 @@ import (
 	"github.com/ach1992/simple-tun-link/internal/pairing"
 	"github.com/ach1992/simple-tun-link/internal/spoofhost"
 	"github.com/ach1992/simple-tun-link/internal/state"
+	"github.com/ach1992/simple-tun-link/internal/stlerr"
+	"golang.org/x/sys/unix"
 )
 
 func spoofCLIError(err error, stderr io.Writer) int {
@@ -50,7 +52,7 @@ func sourceReady(path string) error {
 	}
 	return nil
 }
-func writeProtectedOffer(path, code string) error {
+func writeProtectedOffer(path, code string, stage func() error) (resultErr error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return errors.New("Setup Code output must be an absolute normalized file path")
 	}
@@ -58,9 +60,24 @@ func writeProtectedOffer(path, code string) error {
 	if err != nil || !stat.IsDir() || stat.Mode().Perm()&0022 != 0 {
 		return errors.New("Setup Code parent directory unavailable or writable by others")
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return errors.New("refuse to overwrite confidential Setup Code")
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".stl-offer-*")
 	if err != nil {
 		return fmt.Errorf("refuse to overwrite confidential Setup Code: %w", err)
+	}
+	pending := true
+	defer func() {
+		if pending {
+			if e := os.Remove(f.Name()); e != nil && !os.IsNotExist(e) {
+				resultErr = errors.Join(resultErr, e)
+			}
+		}
+	}()
+	if err = stage(); err != nil {
+		f.Close()
+		return err
 	}
 	if _, err = f.WriteString(code + "\n"); err != nil {
 		f.Close()
@@ -70,19 +87,39 @@ func writeProtectedOffer(path, code string) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err := unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, path, unix.RENAME_NOREPLACE); err != nil {
+		return err
+	}
+	pending = false
+	return syncSetupDir(filepath.Dir(path))
+}
+func syncSetupDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 func readProtectedOffer(path string) (pairing.SpoofSetup, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return pairing.SpoofSetup{}, errors.New("Setup Code must be in a protected absolute file")
 	}
-	stat, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return pairing.SpoofSetup{}, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
 	if err != nil || !stat.Mode().IsRegular() || stat.Mode().Perm()&0077 != 0 || stat.Size() > 4096 {
 		return pairing.SpoofSetup{}, errors.New("Setup Code file missing, insecure or oversized")
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return pairing.SpoofSetup{}, err
+	raw, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(raw) > 4096 {
+		return pairing.SpoofSetup{}, errors.New("cannot read protected Setup Code")
 	}
 	return pairing.DecodeSensitiveSpoofSetup(string(raw))
 }
@@ -212,13 +249,13 @@ func spoofLocalOptions(bindIPv4 *string, bindPort *int, bindAlts, ingressDevice 
 func spoofResult(out io.Writer, jsonOutput bool, op string, result app.Result, offerPath string) int {
 	if jsonOutput {
 		v := struct {
-			SchemaVersion int           `json:"schema_version"`
-			Operation     string        `json:"operation"`
-			LinkID        domain.LinkID `json:"link_id"`
-			Provisioned   bool          `json:"provisioned"`
-			PeerConnected bool          `json:"peer_connected"`
-			SetupCodeFile string        `json:"setup_code_file,omitempty"`
-		}{1, op, result.LinkID, true, false, offerPath}
+			SchemaVersion  int           `json:"schema_version"`
+			Operation      string        `json:"operation"`
+			LinkID         domain.LinkID `json:"link_id"`
+			Provisioned    bool          `json:"provisioned"`
+			PeerConnected  bool          `json:"peer_connected"`
+			RetainOriginal bool          `json:"retain_original"`
+		}{1, op, result.LinkID, true, false, true}
 		if json.NewEncoder(out).Encode(v) != nil {
 			return 1
 		}
@@ -230,7 +267,7 @@ func spoofResult(out io.Writer, jsonOutput bool, op string, result app.Result, o
 	}
 	return 0
 }
-func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions) int {
+func runSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeOptions, report *setupReport) int {
 	if len(args) == 0 {
 		return 2
 	}
@@ -246,6 +283,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 	case "create-spoof":
 		f := flag.NewFlagSet("create-spoof", flag.ContinueOnError)
 		f.SetOutput(stderr)
+		reserved := f.String("link-id", "", "optional previously allocated Link ID")
 		creator := f.String("creator", "", "creator's real IPv4:PORT")
 		recipient := f.String("recipient", "", "recipient's real IPv4:PORT")
 		creatorIP := f.String("creator-private", "", "creator's tunnel IPv4")
@@ -266,13 +304,14 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		mtuRaw := f.String("mtu", "auto", "private TUN MTU: auto or 576..65431 IPv4 bytes")
 		output := f.String("output", "", "private 0600 Setup Code filename")
 		asJSON := f.Bool("json", false, "machine response")
-		if f.Parse(args[1:]) != nil || len(f.Args()) != 0 {
+		if f.Parse(args[1:]) != nil || len(f.Args()) != 0 || (report.machine && !*asJSON) {
 			return 2
 		}
 		if *output == "" {
 			return spoofCLIError(errors.New("private --output filename required"), stderr)
 		}
 		if err := sourceReady(*sources); err != nil {
+			report.Phase = "source_unavailable"
 			return spoofCLIError(err, stderr)
 		}
 		a, err := netip.ParseAddrPort(*creator)
@@ -291,10 +330,22 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(errors.New("invalid --recipient-private IPv4"), stderr)
 		}
-		id, err := domain.NewLinkID()
+		id := domain.LinkID(*reserved)
+		provided := false
+		f.Visit(func(v *flag.Flag) {
+			if v.Name == "link-id" {
+				provided = true
+			}
+		})
+		if !provided {
+			id, err = domain.NewLinkID()
+		} else {
+			err = id.Validate()
+		}
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
+		report.ID = id
 		private, pub, err := spoof.GenerateIdentity()
 		if err != nil {
 			return spoofCLIError(err, stderr)
@@ -324,6 +375,11 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
+		code, err := offer.EncodeSensitive()
+		if err != nil {
+			return spoofCLIError(err, stderr)
+		}
+		m = m.WithIssuance(code)
 		mtu, err := parseSpoofMTU(*mtuRaw)
 		if err != nil {
 			return spoofCLIError(err, stderr)
@@ -342,13 +398,6 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if *output == "" {
 			return spoofCLIError(errors.New("confidential Setup Code file required"), stderr)
 		}
-		code, err := offer.EncodeSensitive()
-		if err != nil {
-			return spoofCLIError(err, stderr)
-		}
-		if err = writeProtectedOffer(*output, code); err != nil {
-			return spoofCLIError(err, stderr)
-		}
 		opts, err := spoofCLIOptions(options)
 		if err != nil {
 			return spoofCLIError(err, stderr)
@@ -359,18 +408,52 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		}
 		ctx, cancel := signalOperationContext(budget)
 		defer cancel()
+		report.Retain = true
+		report.Phase = "preflight_failed"
+		ctx = app.WithSavedPrecondition(ctx, app.SavedPrecondition{LinkID: id, Absent: true})
 		result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
-			if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
-				return err
+			filename, e := spoofhost.MaterialFile(opts.stateRoot, id)
+			if e != nil {
+				return e
 			}
-			return spoofhost.StageConfig(opts.stateRoot, link)
+			if _, e = os.Lstat(filepath.Dir(filename)); !os.IsNotExist(e) {
+				report.Phase = "conflicting"
+				report.Retain = true
+				return errors.New("protected Link directory already reserved or unavailable")
+			}
+			e = writeProtectedOffer(*output, code, func() error {
+				report.Phase = "reconciliation_required"
+				report.Retain = true
+				if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
+					return err
+				}
+				if err := spoofhost.StageConfig(opts.stateRoot, link); err != nil {
+					return err
+				}
+				for _, dir := range []string{filepath.Dir(filename), filepath.Dir(filepath.Dir(filename)), opts.stateRoot} {
+					if err := syncSetupDir(dir); err != nil {
+						return err
+					}
+				}
+				report.Phase = "publication_uncertain"
+				return nil
+			})
+			if e == nil {
+				report.Phase = "published"
+			}
+			return e
 		})
 		if err != nil {
+			report.Evidence = stlerr.EvidenceOf(err)
+			if report.Phase != "published" {
+				return spoofCLIError(err, stderr)
+			}
 			return spoofCLIError(fmt.Errorf("Setup Code preserved at %s but Link provisioning not confirmed: %w", *output, err), stderr)
 		}
 		return spoofResult(stdout, *asJSON, "create", result, *output)
 
 	case "import-spoof", "resume-spoof":
+		report.Retain = true
 		f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		f.SetOutput(stderr)
 		setup := f.String("setup", "", "private creator-issued Setup Code file")
@@ -386,12 +469,14 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		discoveryPPS := f.Int("discovery-pps", 0, "local disconnected discovery packets per second; use original for resume")
 		backgroundPPS := f.Int("background-pps", 0, "local connected background packets per second; use original for resume")
 		asJSON := f.Bool("json", false, "machine response")
-		if f.Parse(args[1:]) != nil || len(f.Args()) != 0 {
+		if f.Parse(args[1:]) != nil || len(f.Args()) != 0 || (report.machine && !*asJSON) {
 			return 2
 		}
 		if err := sourceReady(*sources); err != nil {
+			report.Phase = "source_unavailable"
 			return spoofCLIError(err, stderr)
 		}
+		report.Phase = "invalid_setup"
 		offer, err := readProtectedOffer(*setup)
 		if err != nil {
 			return spoofCLIError(err, stderr)
@@ -400,6 +485,8 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		if err != nil {
 			return spoofCLIError(err, stderr)
 		}
+		report.ID = offer.LinkID()
+		report.Phase = "reconciliation_required"
 		// A confirmed re-import MUST reuse the original locally protected B key.
 		filename, err := spoofhost.MaterialFile(opts.stateRoot, offer.LinkID())
 		if err != nil {
@@ -410,7 +497,7 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 			if err != nil {
 				return spoofCLIError(err, stderr)
 			}
-			if m.Role() != "creator" || m.BootstrapKey() != offer.Secret() {
+			if !matchesIssuance(m, offer) || m.Role() != "creator" || m.BootstrapKey() != offer.Secret() {
 				return spoofCLIError(errors.New("Creator resume requires exact original protected identity"), stderr)
 			}
 			own, err := m.PublicKey()
@@ -457,18 +544,22 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 			ctx, cancel := signalOperationContext(budget)
 			defer cancel()
 			result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
-				if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
+				if _, _, err := spoofhost.ReadMaterial(opts.stateRoot, link.ID, link.Spoof.MaterialSHA256); err != nil {
 					return err
 				}
 				return spoofhost.StageConfig(opts.stateRoot, link)
 			})
 			if err != nil {
+				report.Evidence = stlerr.EvidenceOf(err)
+				report.Phase = "reconciliation_required"
 				return spoofCLIError(err, stderr)
 			}
 			return spoofResult(stdout, *asJSON, "resume", result, "")
 		}
+		freshRecipient := false
 		var m spoofhost.Material
 		if _, err = os.Lstat(filename); os.IsNotExist(err) {
+			freshRecipient = true
 			private, _, e := spoof.GenerateIdentity()
 			if e != nil {
 				return spoofCLIError(e, stderr)
@@ -509,13 +600,27 @@ func linkSpoofCommand(args []string, stdout, stderr io.Writer, options *runtimeO
 		}
 		ctx, cancel := signalOperationContext(budget)
 		defer cancel()
+		if freshRecipient {
+			ctx = app.WithSavedPrecondition(ctx, app.SavedPrecondition{LinkID: link.ID, Absent: true})
+		}
 		result, err := engine.EnsureWithSpoofProvision(ctx, link, func() error {
-			if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
+			if freshRecipient {
+				if _, e := os.Lstat(filepath.Dir(filename)); !os.IsNotExist(e) {
+					return errors.New("recipient protected directory already exists or unavailable")
+				}
+			}
+			if !freshRecipient {
+				if _, _, err := spoofhost.ReadMaterial(opts.stateRoot, link.ID, link.Spoof.MaterialSHA256); err != nil {
+					return err
+				}
+			} else if _, err := spoofhost.StageMaterial(opts.stateRoot, m); err != nil {
 				return err
 			}
 			return spoofhost.StageConfig(opts.stateRoot, link)
 		})
 		if err != nil {
+			report.Evidence = stlerr.EvidenceOf(err)
+			report.Phase = "reconciliation_required"
 			return spoofCLIError(err, stderr)
 		}
 		return spoofResult(stdout, *asJSON, "import", result, "")

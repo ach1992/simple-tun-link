@@ -131,7 +131,7 @@ func ReadConfig(root string, id domain.LinkID) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return Config{}, fmt.Errorf("Spoof protected Link config: %w", err)
 	}
@@ -170,3 +170,9 @@ func ReadConfig(root string, id domain.LinkID) (Config, error) {
 // ConfigPath is derived solely from the canonical State root and Link ID;
 // it never accepts an operator-controlled helper config basename.
 func ConfigPath(root string, id domain.LinkID) (string, error) { return configPath(root, id) }
+
+// MatchesConfig uses the same normalization as durable config publication.
+func MatchesConfig(link domain.Link, cfg Config) bool {
+	want, err := normalizedConfig(link)
+	return err == nil && want == cfg
+}
