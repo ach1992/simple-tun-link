@@ -75,6 +75,26 @@ func TestSpoofSetupReviewLifecycle(t *testing.T) {
 	if r := run(true, review...); r.ID != id || r.Phase != "preview" || r.Proof != "none" {
 		t.Fatal(r)
 	}
+	intent := func() linkIntentResponse {
+		t.Helper()
+		var out, diag bytes.Buffer
+		rc := runWithRuntimeInput([]string{"link", "intent", string(id), "--json"}, strings.NewReader(""), &out, &diag, opts)
+		var got linkIntentResponse
+		if rc != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &got) != nil || strings.Contains(out.String(), dir) {
+			t.Fatal("invalid public intent")
+		}
+		return got
+	}
+	if err := os.Rename(path, path+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if got := intent(); got.SavedState != "pending" || !got.RetainedIdentity || len(got.PendingOperations) != 1 || got.PendingOperations[0] != "spoof_setup" || got.Link != nil {
+		t.Errorf("unreported interrupted setup: %+v", got)
+	}
+	if err := os.Rename(path+".held", path); err != nil {
+		t.Fatal(err)
+	}
+	recipientReview := append(append([]string{}, review...), "--role", "recipient")
 	review = append(review, "--role", "creator")
 	for range 2 {
 		if r := run(true, review...); r.Phase != "pending" || r.Proof != "original_digest" {
@@ -87,7 +107,7 @@ func TestSpoofSetupReviewLifecycle(t *testing.T) {
 		t.Fatal("duplicate publication")
 	}
 	run(false, append(review, "--recipient", "203.0.113.7:48002")...)
-	run(false, append(review, "--role", "recipient")...)
+	run(false, recipientReview...)
 	b.failApply = false
 	run(true, "resume-spoof", "--setup", path, "--sources", src, "--json")
 	r := run(true, review...)
@@ -97,6 +117,32 @@ func TestSpoofSetupReviewLifecycle(t *testing.T) {
 	run(true, append(review, "--revision", r.Revision, "--incarnation", r.Incarnation, "--phase", "committed")...)
 	run(false, append(review, "--revision", "r1:"+strings.Repeat("a", 32))...)
 	run(false, append(review, "--phase", "pending")...)
+	if got := intent(); got.SavedState != "committed" || len(got.PendingOperations) != 0 {
+		t.Fatal("pending not consumed")
+	}
+	for _, flag := range []string{"--revision", "--incarnation", "--phase", "--link-id", "--recipient", "--role"} {
+		if got := run(false, append(review, flag, "")...); got.Phase != "input_rejected" {
+			t.Fatalf("empty %s accepted", flag)
+		}
+	}
+	statePath := filepath.Join(root, "state.json")
+	if err := os.Rename(statePath, statePath+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if lost := run(false, review...); lost.Phase != "reconciliation_required" || lost.Proof != "none" {
+		t.Fatal("lost State treated as pending")
+	}
+	calls := len(b.applies)
+	run(false, "resume-spoof", "--setup", path, "--sources", src, "--json")
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) || len(b.applies) != calls {
+		t.Fatal("resume adopted orphan")
+	}
+	if got := intent(); !got.RetainedIdentity || got.SavedState == "absent" {
+		t.Fatal("unreported orphan")
+	}
+	if err := os.Rename(statePath+".held", statePath); err != nil {
+		t.Fatal(err)
+	}
 	filename, _ := spoofhost.MaterialFile(root, id)
 	if err := os.WriteFile(filename, []byte("broken"), 0600); err != nil {
 		t.Fatal(err)
@@ -115,10 +161,45 @@ func TestSpoofSetupReviewLifecycle(t *testing.T) {
 	if run(false, review...).Phase != "retired" {
 		t.Fatal("retired identity accepted")
 	}
+	opts.stateRoot = filepath.Join(dir, "other")
+	// A second valid original with identical public endpoint fields and ID.
+	run(true, create...)
 	opts.stateRoot = filepath.Join(dir, "recipient")
-	run(true, "import-spoof", "--setup", path, "--sources", src, "--json")
-	if run(true, append(review, "--role", "recipient")...).Proof != "recipient_equivalent" {
+	preview := run(true, "review-spoof", "--setup", path, "--json")
+	if preview.Confirmation == "" {
+		t.Fatal("missing original confirmation")
+	}
+	if err := os.Rename(path, path+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	before := len(b.applies)
+	for _, token := range []string{preview.Confirmation, ""} {
+		run(false, "import-spoof", "--setup", path, "--sources", src, "--confirm", token, "--json")
+	}
+	if _, err := os.Stat(opts.stateRoot); !os.IsNotExist(err) || len(b.applies) != before {
+		t.Fatal("mismatched original caused local effects")
+	}
+	if err := os.Rename(path+".held", path); err != nil {
+		t.Fatal(err)
+	}
+	run(true, "import-spoof", "--setup", path, "--sources", src, "--confirm", preview.Confirmation, "--json")
+	if run(true, recipientReview...).Proof != "recipient_equivalent" {
 		t.Fatal("recipient claimed sender proof")
+	}
+	statePath = filepath.Join(opts.stateRoot, "state.json")
+	if err := os.Rename(statePath, statePath+".held"); err != nil {
+		t.Fatal(err)
+	}
+	calls = len(b.applies)
+	run(false, "import-spoof", "--setup", path, "--sources", src, "--confirm", preview.Confirmation, "--json")
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) || len(b.applies) != calls {
+		t.Fatal("recipient adopted orphan")
+	}
+	if err := os.Rename(statePath+".held", statePath); err != nil {
+		t.Fatal(err)
 	}
 	recipientFile, _ := spoofhost.MaterialFile(opts.stateRoot, id)
 	if err := os.Remove(recipientFile); err != nil {
@@ -159,8 +240,15 @@ func TestProtectedPublicationBoundaries(t *testing.T) {
 	if data, err := os.ReadFile(path); err != nil || string(data) != "foreign" {
 		t.Fatal("foreign data lost")
 	}
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
-		t.Fatal("staging copy remains")
+	retained, err := filepath.Glob(filepath.Join(dir, ".stl-offer-*"))
+	if err != nil || len(retained) != 1 {
+		t.Fatal("lost original after collision")
+	}
+	if raw, err := os.ReadFile(retained[0]); err != nil || string(raw) != "private\n" {
+		t.Fatal("wrong staged original")
+	}
+	if err := os.Remove(retained[0]); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

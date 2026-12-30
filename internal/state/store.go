@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	SchemaVersion                     = 14
+	SchemaVersion                     = 15
+	preSpoofSetupSchemaVersion        = 14
 	prePairingReceiptSchemaVersion    = 13
 	preLocalHostRecoverySchemaVersion = 12
 	preProviderContractSchemaVersion  = 11
@@ -78,6 +79,7 @@ type Snapshot struct {
 	SchemaVersion           int                      `json:"schema_version"`
 	Replacements            []ReplacementOperation   `json:"replacement_operations,omitempty"`
 	Links                   []LinkRecord             `json:"links"`
+	PendingSpoof            []domain.Link            `json:"pending_spoof,omitempty"`
 	PendingSenders          []PendingSender          `json:"pending_senders,omitempty"`
 	PendingIPsec            []PendingIPsec           `json:"pending_ipsec,omitempty"`
 	IPsecVICIOperations     []IPsecVICIOperation     `json:"ipsec_vici_operations,omitempty"`
@@ -148,6 +150,7 @@ func (s *Snapshot) normalize() {
 	sort.Slice(s.Links, func(i, j int) bool {
 		return s.Links[i].Desired.ID < s.Links[j].Desired.ID
 	})
+	sort.Slice(s.PendingSpoof, func(i, j int) bool { return s.PendingSpoof[i].ID < s.PendingSpoof[j].ID })
 	sort.Slice(s.PendingSenders, func(i, j int) bool { return s.PendingSenders[i].Link.ID < s.PendingSenders[j].Link.ID })
 	sort.Slice(s.PendingIPsec, func(i, j int) bool { return s.PendingIPsec[i].Link.ID < s.PendingIPsec[j].Link.ID })
 	sort.Slice(s.IPsecVICIOperations, func(i, j int) bool {
@@ -320,6 +323,7 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) (r
 	for i := range previousMASQUE {
 		previousMASQUE[i].Resources = append([]domain.ResourceClaim(nil), previousMASQUE[i].Resources...)
 	}
+	previousSpoof := append([]domain.Link(nil), snapshot.PendingSpoof...)
 	previousSpoofRetirements := append([]SpoofRemovalReceipt(nil), snapshot.SpoofRemovalReceipts...)
 	previousRetirements := append([]MASQUERemovalReceipt(nil), snapshot.MASQUERemovalReceipts...)
 	previousMASQUERecoveries := append([]MASQUERecoveryReceipt(nil), snapshot.MASQUERecoveryReceipts...)
@@ -342,6 +346,9 @@ func (s *FileStore) Update(ctx context.Context, mutate func(*Snapshot) error) (r
 		return err
 	}
 	if err := validateReplacementTransition(previousOwners, previousReplacements, snapshot); err != nil {
+		return err
+	}
+	if err := validatePendingSpoofTransition(previousSpoof, snapshot); err != nil {
 		return err
 	}
 	if err := validateSpoofReceiptTransition(previousSpoofRetirements, snapshot.SpoofRemovalReceipts); err != nil {
@@ -421,6 +428,9 @@ func (s *FileStore) loadUnlocked(requireCommitted bool) (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("decode state: multiple JSON values")
 		}
 		return Snapshot{}, fmt.Errorf("decode state trailing data: %w", err)
+	}
+	if snapshot.SchemaVersion <= preSpoofSetupSchemaVersion && snapshot.PendingSpoof != nil {
+		return Snapshot{}, fmt.Errorf("legacy State cannot carry pending Spoof identity")
 	}
 	if snapshot.SchemaVersion <= prePairingReceiptSchemaVersion {
 		var document any
@@ -605,7 +615,7 @@ func migrateSnapshot(snapshot Snapshot) (Snapshot, error) {
 	switch snapshot.SchemaVersion {
 	case SchemaVersion:
 		return snapshot, nil
-	case prePairingReceiptSchemaVersion, preLocalHostRecoverySchemaVersion, preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
+	case preSpoofSetupSchemaVersion, prePairingReceiptSchemaVersion, preLocalHostRecoverySchemaVersion, preProviderContractSchemaVersion, preMASQUEMTUTuningSchemaVersion, preReplacementSchemaVersion, preTXQueueSchemaVersion, preLocalActivationSchemaVersion:
 		snapshot.SchemaVersion = SchemaVersion
 		return snapshot, nil
 	case preMASQUESchemaVersion:
@@ -779,6 +789,9 @@ func validateSnapshot(snapshot Snapshot) error {
 		return err
 	}
 	if err := validateReplacements(snapshot); err != nil {
+		return err
+	}
+	if err := validatePendingSpoof(snapshot); err != nil {
 		return err
 	}
 	if err := validateSpoofReceipts(snapshot); err != nil {

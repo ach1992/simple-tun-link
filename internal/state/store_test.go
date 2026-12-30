@@ -338,3 +338,35 @@ func TestProviderStateV11ReadIsUnchangedAndNewFieldsRequireV12(t *testing.T) {
 		}
 	}
 }
+
+func TestSpoofSetupStateVersionBoundary(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	path := filepath.Join(root, "state.json")
+	store := NewFileStore(root)
+	old := `{"schema_version":14,"links":[]}`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.LoadCommitted(ctx)
+	if err != nil || s.SchemaVersion != SchemaVersion || len(s.PendingSpoof) != 0 {
+		t.Fatal("legacy read", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != old {
+		t.Fatal("read rewrote State")
+	}
+	if err := store.Update(ctx, func(*Snapshot) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	var saved Snapshot
+	if err != nil || json.Unmarshal(raw, &saved) != nil || saved.SchemaVersion != SchemaVersion {
+		t.Fatal("upgrade not persisted")
+	}
+	if err := os.WriteFile(path, []byte(`{"schema_version":14,"links":[],"pending_spoof":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(ctx); err == nil {
+		t.Fatal("accepted v15 setup journal in legacy schema")
+	}
+}

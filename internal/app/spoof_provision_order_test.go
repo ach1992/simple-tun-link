@@ -115,3 +115,59 @@ func TestSpoofProvisionDefersProtectedWriteUntilAfterLockedResourceAdmission(t *
 		t.Fatalf("independent Spoof provisioning failed: staged=%d err=%v", staged, err)
 	}
 }
+
+func TestSpoofSetupReservationSurvivesInterruptedPublication(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store := state.NewFileStore(root)
+	registry, err := backend.NewRegistry(&provisioningSpoofFake{fakeBackend: newFakeBackend()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(registry, store, state.NewLockManager(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := provisioningSpoofLink(t, "reviewed", "10.88.4.1/32", "10.88.4.2/32")
+	_, err = engine.EnsureWithSpoofSetup(ctx, link, func(reserve func() error) error {
+		if e := reserve(); e != nil {
+			t.Fatal(e)
+		}
+		s, e := store.LoadCommitted(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if got, ok := s.FindPendingSpoof(link.ID); !ok || got != link || !s.RetainedIdentity(link.ID) {
+			t.Fatal("publication before durable reservation")
+		}
+		return errors.New("destination appeared")
+	})
+	if err == nil {
+		t.Fatal("publication failure reported success")
+	}
+	if err := store.Update(ctx, func(s *state.Snapshot) error { s.PendingSpoof = nil; return nil }); err == nil {
+		t.Fatal("discarded staged identity")
+	}
+	if err := store.Update(ctx, func(s *state.Snapshot) error { s.PendingSpoof[0].DisplayName = "other"; return nil }); err == nil {
+		t.Fatal("rewrote reservation")
+	}
+	stage := func() error { t.Fatal("foreign or duplicate writer reached stage"); return nil }
+	if _, err := engine.EnsureWithSpoofProvision(ctx, link, stage); err == nil {
+		t.Fatal("duplicate identity")
+	}
+	other := link
+	other.DisplayName = "foreign"
+	if _, err := engine.ContinueSpoofProvision(ctx, other, stage); err == nil {
+		t.Fatal("incorrect continuation")
+	}
+	if _, err := engine.ContinueSpoofProvision(ctx, link, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.LoadCommitted(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.Find(link.ID); !ok || got.Desired != link || s.RetainedIdentity(link.ID) {
+		t.Fatal("missing exact transition")
+	}
+}

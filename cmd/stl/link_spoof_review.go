@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"net/netip"
@@ -18,6 +19,7 @@ import (
 
 type setupReport struct {
 	machine             bool
+	Confirmation        string                    `json:"confirmation,omitempty"`
 	Version             int                       `json:"schema_version"`
 	Operation           string                    `json:"operation"`
 	ID                  domain.LinkID             `json:"link_id,omitempty"`
@@ -88,6 +90,20 @@ func matchesIssuance(m spoofhost.Material, o pairing.SpoofSetup) bool {
 	return err == nil && (m.Issuance() == "" || m.Issuance() == m.WithIssuance(code).Issuance())
 }
 
+// An omitted guard permits discovery. An explicit empty or repeated guard
+// must never silently discard the caller's selection.
+func setupGuard(f *flag.FlagSet, name string) *string {
+	var value string
+	f.Func(name, "exact "+name, func(v string) error {
+		if value != "" || strings.TrimSpace(v) == "" {
+			return errors.New("expected a single nonempty selection")
+		}
+		value = v
+		return nil
+	})
+	return &value
+}
+
 func reviewSpoof(args []string, out io.Writer, opts *runtimeOptions) int {
 	r := setupReport{Version: 1, Operation: "review-spoof", Retain: true, Proof: "none"}
 	finish := func(phase string, rc int) int {
@@ -100,14 +116,14 @@ func reviewSpoof(args []string, out io.Writer, opts *runtimeOptions) int {
 	f := flag.NewFlagSet("review-spoof", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	allocate := f.Bool("allocate-id", false, "")
-	path := f.String("setup", "", "")
+	path := setupGuard(f, "setup")
 	machine := f.Bool("json", false, "")
-	role := f.String("role", "", "")
-	id := f.String("link-id", "", "")
-	recipient := f.String("recipient", "", "")
-	rev := f.String("revision", "", "")
-	inc := f.String("incarnation", "", "")
-	expected := f.String("phase", "", "")
+	role := setupGuard(f, "role")
+	id := setupGuard(f, "link-id")
+	recipient := setupGuard(f, "recipient")
+	rev := setupGuard(f, "revision")
+	inc := setupGuard(f, "incarnation")
+	expected := setupGuard(f, "phase")
 	if f.Parse(args) != nil || f.NArg() != 0 || !*machine || (*role != "" && *role != "creator" && *role != "recipient") {
 		return finish("input_rejected", 2)
 	}
@@ -123,7 +139,7 @@ func reviewSpoof(args []string, out io.Writer, opts *runtimeOptions) int {
 		r.Retain = false
 		return finish("candidate", 0)
 	}
-	o, err := readProtectedOffer(*path)
+	o, token, err := readProtectedOffer(*path)
 	if err != nil {
 		return finish("invalid_setup", 1)
 	}
@@ -142,6 +158,7 @@ func reviewSpoof(args []string, out io.Writer, opts *runtimeOptions) int {
 		if *inc != "" || *rev != "" || *expected != "" {
 			return finish("input_rejected", 2)
 		}
+		r.Confirmation = token
 		return finish("preview", 0)
 	}
 	root := state.DefaultRoot
@@ -149,21 +166,22 @@ func reviewSpoof(args []string, out io.Writer, opts *runtimeOptions) int {
 		root = opts.stateRoot
 	}
 	phase := r.inspectSetup(root, o, *role)
+	if phase != "committed" && phase != "pending" {
+		return finish(phase, 1)
+	}
 	if (*inc != "" && *inc != r.Incarnation) || (*rev != "" && *rev != r.Revision) || (*expected != "" && *expected != phase) {
 		r.Proof = "none"
 		return finish("conflicting", 1)
 	}
-	if phase == "committed" || phase == "pending" {
-		return finish(phase, 0)
-	}
-	return finish(phase, 1)
+	r.Confirmation = token
+	return finish(phase, 0)
 }
 
 // Read only protected local evidence. No Engine initialization, host probes,
 // route changes or inferred peer connectivity. A preview alone proves nothing.
 func (r *setupReport) inspectSetup(root string, o pairing.SpoofSetup, role string) string {
 	store := state.NewFileStore(root)
-	snapshot, err := store.Load(context.Background())
+	snapshot, err := store.LoadCommitted(context.Background())
 	if err != nil {
 		return "reconciliation_required"
 	}
@@ -180,8 +198,12 @@ func (r *setupReport) inspectSetup(root string, o pairing.SpoofSetup, role strin
 	if _, ok := snapshot.FindLocalHostOperation(r.ID); ok {
 		return "reconciliation_required"
 	}
-	if !saved && snapshot.RetainedIdentity(r.ID) {
+	pending, staged := snapshot.FindPendingSpoof(r.ID)
+	if !saved && !staged && snapshot.RetainedIdentity(r.ID) {
 		return "conflicting"
+	}
+	if !saved && !staged {
+		return "reconciliation_required"
 	}
 	if saved && (record.Desired.Backend != domain.BackendSpoof || record.Desired.Spoof.Role != role) {
 		return "conflicting"
@@ -206,6 +228,9 @@ func (r *setupReport) inspectSetup(root string, o pairing.SpoofSetup, role strin
 	if err != nil || reconstructed != cfg.Link {
 		return "conflicting"
 	}
+	if staged && !spoofhost.MatchesConfig(pending, cfg) {
+		return "conflicting"
+	}
 	phase := "pending"
 	if saved {
 		if !spoofhost.MatchesConfig(record.Desired, cfg) {
@@ -215,12 +240,15 @@ func (r *setupReport) inspectSetup(root string, o pairing.SpoofSetup, role strin
 		r.Incarnation = record.ProviderIdentity.Incarnation
 		phase = "committed"
 	}
-	latest, err := store.Load(context.Background())
+	latest, err := store.LoadCommitted(context.Background())
 	if err != nil {
 		return "reconciliation_required"
 	}
 	now, exists := latest.Find(r.ID)
-	if exists != saved || now.ProviderIdentity != record.ProviderIdentity || now.Desired != record.Desired || latest.RetainedIdentity(r.ID) != snapshot.RetainedIdentity(r.ID) {
+	current, stillPending := latest.FindPendingSpoof(r.ID)
+	_, local := latest.FindLocalHostOperation(r.ID)
+	_, replacing := latest.FindReplacement(r.ID)
+	if local || replacing || stillPending != staged || current != pending || exists != saved || now.ProviderIdentity != record.ProviderIdentity || now.Desired != record.Desired || latest.RetainedIdentity(r.ID) != snapshot.RetainedIdentity(r.ID) {
 		return "reconciliation_required"
 	}
 	r.Role = role

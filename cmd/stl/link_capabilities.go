@@ -123,7 +123,7 @@ func providerModes() []providerMode {
 	})
 	for _, e := range []domain.Encapsulation{domain.EncapUDP, domain.EncapNative} {
 		add(domain.BackendSpoof, e, func(m *providerMode) {
-			m.SetupReviewVersion = 1
+			m.SetupReviewVersion = 2
 			m.CreateCommand = "create-spoof"
 			m.PairingFormat = "protected_spoof_setup"
 			m.PairingSchemas = []int{pairing.SpoofSetupVersion}

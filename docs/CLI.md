@@ -2463,9 +2463,9 @@ A terminal receipt recovery uses its separate exact confirmation instead
 of a live phase. Replacement preview includes the successor's configured
 and planned IPIP receive port where applicable.
 
-### Protected Setup Code review (version 1)
+### Protected Setup Code review (version 2)
 
-Both Spoof modes advertise `setup_review_version: 1` in Link capabilities.
+Both Spoof modes advertise `setup_review_version: 2` in Link capabilities.
 All review commands use JSON and read no Source inventory. No review runs
 Ensure, creates State, starts a helper, tests traffic or claims live ownership.
 
@@ -2477,7 +2477,24 @@ Ensure, creates State, starts a helper, tests traffic or claims live ownership.
 * `stl link review-spoof --setup PRIVATE-FILE --json` returns preview only.
   The public projection contains the ID, endpoints, private tunnel addresses,
   alternate endpoints and outer profile. Compare with the intended reservation
-  using optional `--link-id ID` and `--recipient IPv4:PORT`.
+  using optional `--link-id ID` and `--recipient IPv4:PORT`. Explicitly empty
+  or repeated selections are invalid.
+* Managed callers must retain the successful review's `confirmation` locally
+  and pass it as `--confirm SHA256` to `import-spoof` or `resume-spoof`.
+  It covers the exact bytes including the final newline. Never refresh it
+  automatically on mismatch. The native menu passes it automatically.
+  Standalone invocation without a prior review still accepts a direct file
+  and makes no claim about a previous selection. The JSON envelope remains v1.
+* `link intent ID --json` reports `pending_operations` containing `spoof_setup`
+  for a staged reservation, even if the separate Code file is unavailable.
+  `spoof_reconciliation` instead means an unresolved local footprint without
+  a matching State record. Both block reuse by managers. Only an exact State
+  reservation or committed original can authorize continuation. Restore a
+  trusted consistent backup if State is lost, including pre-v15 interrupted
+  attempts with no durable reservation. Never synthesize a receipt from files.
+  A destination collision after reservation preserves the private original
+  under `.stl-offer-*` in the output directory. Verify it locally against the
+  creator and the selected ID before any recovery. Never replace a competing file.
 * Add `--role creator` on the actual issuing host, or `--role recipient` on the
   receiving host. For subsequent checks pass the saved `--phase`, `--revision`
   and `--incarnation` where present. A different generation, role, recipient or

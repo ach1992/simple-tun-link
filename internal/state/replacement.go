@@ -74,6 +74,9 @@ func (s Snapshot) RetainedIdentity(id domain.LinkID) bool {
 }
 
 func (s Snapshot) retainedIdentityExceptLocal(id domain.LinkID) bool {
+	if _, ok := s.FindPendingSpoof(id); ok {
+		return true
+	}
 	if _, ok := s.FindPendingSender(id); ok {
 		return true
 	}
